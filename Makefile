@@ -7,7 +7,7 @@ DIR     := $(BUILD)/.dir
 OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o
 BIN     := $(BUILD)/harness
 
-.PHONY: all build vectors model test coverage gate clean
+.PHONY: all build vectors model test dump coverage gate clean
 
 all: build
 
@@ -24,12 +24,20 @@ $(BUILD)/crc32.o: src/crc32.asm | $(DIR)
 $(BUILD)/adler32.o: src/adler32.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
+$(BUILD)/dump.o: tests/dump.asm vectors | $(DIR)
+	$(NASM) -I$(BUILD)/ -f elf64 -o $@ $<
+
 $(BUILD)/harness.o: tests/harness.asm vectors | $(DIR)
 	$(NASM) -I$(BUILD)/ -f elf64 -o $@ $<
 
 build: $(BIN)
 
 $(BIN): $(BUILD)/harness.o $(OBJS)
+	$(LD) -o $@ $^
+
+dump: $(BUILD)/dump
+
+$(BUILD)/dump: $(BUILD)/dump.o $(OBJS)
 	$(LD) -o $@ $^
 
 model: | $(DIR)

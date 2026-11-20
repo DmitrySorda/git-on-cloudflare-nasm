@@ -63,6 +63,25 @@ pattern_1024         crc OK  adler OK  (crc=0x5D3DE8ED adler=0x332EFE10)
 Что это доказывает: сам алгоритм и границы start/end воспроизводят zlib и binascii.
 Что это НЕ доказывает: что написанный NASM-код делает то же самое — это покажет только сборка и прогон.
 
+### 1.4 Makefile проверен сухим прогоном
+
+Сухой прогон `make -n build` печатает ровно те команды, которые будут выполнены:
+
+```
+mkdir -p build
+touch build/.dir
+python3 tools/vectors.py --out build/vectors.inc
+nasm -Ibuild/ -f elf64 -o build/harness.o tests/harness.asm
+nasm -f elf64 -o build/crc32.o src/crc32.asm
+nasm -f elf64 -o build/adler32.o src/adler32.asm
+ld -o build/harness build/harness.o build/crc32.o build/adler32.o
+```
+
+По ходу проверки найден и исправлен дефект: цель `build` была одновременно каталогом
+и фоносовой целью, из-за чего make сообщал о циклической зависимости
+(`Циклическая зависимость vectors <- build пропущена`). Теперь каталог создаётся
+через метку `build/.dir`, предупреждений нет.
+
 ## 2. Что НЕ проверено (честно)
 
 - `make build` не запускался: `nasm` в системе отсутствует, каталог `/usr/bin/nasm` пуст,

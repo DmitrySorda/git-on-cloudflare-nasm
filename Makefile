@@ -3,6 +3,7 @@ LD      ?= ld
 PYTHON  ?= python3
 
 BUILD   := build
+DIR     := $(BUILD)/.dir
 OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o
 BIN     := $(BUILD)/harness
 
@@ -10,19 +11,20 @@ BIN     := $(BUILD)/harness
 
 all: build
 
-$(BUILD):
+$(DIR):
 	mkdir -p $(BUILD)
+	touch $@
 
-vectors: | $(BUILD)
+vectors: | $(DIR)
 	$(PYTHON) tools/vectors.py --out $(BUILD)/vectors.inc
 
-$(BUILD)/crc32.o: src/crc32.asm | $(BUILD)
+$(BUILD)/crc32.o: src/crc32.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
-$(BUILD)/adler32.o: src/adler32.asm | $(BUILD)
+$(BUILD)/adler32.o: src/adler32.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
-$(BUILD)/harness.o: tests/harness.asm vectors | $(BUILD)
+$(BUILD)/harness.o: tests/harness.asm vectors | $(DIR)
 	$(NASM) -I$(BUILD)/ -f elf64 -o $@ $<
 
 build: $(BIN)
@@ -30,7 +32,7 @@ build: $(BIN)
 $(BIN): $(BUILD)/harness.o $(OBJS)
 	$(LD) -o $@ $^
 
-model:
+model: | $(DIR)
 	$(PYTHON) tools/model_check.py
 
 test: build

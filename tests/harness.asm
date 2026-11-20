@@ -10,6 +10,9 @@ extern crc32_finish
 extern adler32_update
 extern ofs_delta_distance
 extern sha1
+extern pack_header
+extern pack_entry
+extern pack_trailer
 
 %include "vectors.inc"
 
@@ -17,6 +20,8 @@ section .bss
 outbuf:  resb 128
 ofs_out: resb 8
 sha1_out: resb 24
+pack_tail_buf: resb 24
+packbuf: resb 200000
 
 section .text
 _start:
@@ -105,7 +110,7 @@ _start:
     xor     r12d, r12d
 .sha1_next:
     cmp     r12d, SHA1_COUNT
-    jae     .finish
+    jae     .pack_start
     mov     r15, rsi
     mov     rdi, [r15]
     mov     esi, [r15 + 8]
@@ -135,6 +140,89 @@ _start:
     lea     rsi, [r15 + 32]
     inc     r12d
     jmp     .sha1_next
+
+; --- PACK: сборка пака нашими функциями и побайтовая сверка с эталоном ---
+.pack_start:
+    lea     rbp, [packbuf]
+    mov     edi, PACK_COUNT
+    mov     rsi, rbp
+    call    pack_header
+    mov     r15, rax
+    xor     r12d, r12d
+.pack_next:
+    cmp     r12d, PACK_COUNT
+    jae     .pack_trailer_step
+    mov     rax, r12
+    shl     rax, 4
+    lea     r10, [pack_table]
+    add     r10, rax
+    mov     edi, [r10 + 8]
+    mov     esi, [r10 + 12]
+    mov     rdx, [r10]
+    lea     rcx, [rbp + r15]
+    call    pack_entry
+    add     r15, rax
+    inc     r12d
+    jmp     .pack_next
+.pack_trailer_step:
+    mov     rdi, rbp
+    mov     rsi, r15
+    lea     rdx, [rbp + r15]           ; трейлер пишется сразу в пак
+    call    pack_trailer
+    add     r15, 20
+    cmp     r15, PACK_EXPECTED_LEN
+    jne     .pack_fail
+    xor     rcx, rcx
+.pack_cmp:
+    cmp     rcx, r15
+    jae     .pack_ok
+    lea     r11, [rbp + rcx]
+    mov     al, [r11]
+    lea     r11, [pack_expected]
+    add     r11, rcx
+    cmp     al, [r11]
+    jne     .pack_fail
+    inc     rcx
+    jmp     .pack_cmp
+.pack_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .pack_adv
+.pack_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.pack_adv:
+    inc     r13d
+
+    ; крупный объект: ветка нескольких stored-блоков (> 65535 байт)
+    mov     edi, 3
+    mov     esi, PACK_BIG_LEN
+    lea     rdx, [pack_big_data]
+    lea     rcx, [packbuf]
+    call    pack_entry
+    cmp     rax, PACK_BIG_ENTRY_LEN
+    jne     .packbig_fail
+    xor     rcx, rcx
+.packbig_cmp:
+    cmp     rcx, rax
+    jae     .packbig_ok
+    lea     r11, [packbuf]
+    add     r11, rcx
+    mov     al, [r11]
+    lea     r11, [pack_big_expected]
+    add     r11, rcx
+    cmp     al, [r11]
+    jne     .packbig_fail
+    inc     rcx
+    jmp     .packbig_cmp
+.packbig_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .packbig_adv
+.packbig_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.packbig_adv:
+    inc     r13d
+    jmp     .finish
 
 .finish:
     mov     byte [rbx + r13], 10

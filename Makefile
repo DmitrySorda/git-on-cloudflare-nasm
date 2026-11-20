@@ -4,10 +4,10 @@ PYTHON  ?= python3
 
 BUILD   := build
 DIR     := $(BUILD)/.dir
-OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o
+OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/pack.o
 BIN     := $(BUILD)/harness
 
-.PHONY: all build vectors model test dump coverage gate clean
+.PHONY: all build vectors model test dump packdump validate-pack coverage gate clean
 
 all: build
 
@@ -30,6 +30,9 @@ $(BUILD)/ofsdelta.o: src/ofsdelta.asm | $(DIR)
 $(BUILD)/sha1.o: src/sha1.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
+$(BUILD)/pack.o: src/pack.asm | $(DIR)
+	$(NASM) -f elf64 -o $@ $<
+
 $(BUILD)/dump.o: tests/dump.asm vectors | $(DIR)
 	$(NASM) -I$(BUILD)/ -f elf64 -o $@ $<
 
@@ -42,6 +45,20 @@ $(BIN): $(BUILD)/harness.o $(OBJS)
 	$(LD) -o $@ $^
 
 dump: $(BUILD)/dump
+
+packdump: $(BUILD)/packdump
+
+$(BUILD)/packdump.o: tests/packdump.asm vectors | $(DIR)
+	$(NASM) -I$(BUILD)/ -f elf64 -o $@ $<
+
+$(BUILD)/packdump: $(BUILD)/packdump.o $(OBJS)
+	$(LD) -o $@ $^
+
+validate-pack: packdump
+	$(BUILD)/packdump > $(BUILD)/ours.pack
+	$(PYTHON) tools/vectors.py --out $(BUILD)/regen.inc --pack-out $(BUILD)/expected.pack >/dev/null
+	cmp $(BUILD)/ours.pack $(BUILD)/expected.pack
+	@echo "PASS: собранный пак совпал с эталоном побайтово"
 
 $(BUILD)/dump: $(BUILD)/dump.o $(OBJS)
 	$(LD) -o $@ $^

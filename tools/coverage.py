@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Покрытие машинных инструкций для функций модуля.
+
+Знаменатель: адреса инструкций из objdump внутри диапазона символа из readelf -sW.
+Числитель: адреса инструкций, на которых сработал gdb во время прогона харнесса.
+Порог: 100 процентов по каждой функции, иначе вердикт FAIL и код выхода 1.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+DISASM_RE = re.compile(r"^\s*([0-9a-f]+):\t")
+
+
+def read_function_ranges(binary, wanted):
+    """Возвращает {имя: (адрес, размер)} для функций из списка wanted."""
+    output = subprocess.run("readelf -sW ".split() + [binary], capture_output=True, text=True, check=True).stdout
+    found = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 8:
+            continue
+        if fields[3] != "FUNC":
+            continue
+        name = fields[7]
+        if name not in wanted:
+            continue
+        size = int(fields[2], 10)
+        if size <= 0:
+            continue
+        found[name] = (int(fields[1], 16), size)
+    missing = [name for name in wanted if name not in found]
+    if missing:
+        raise SystemExit("символы не найдены в %s: %s" % (binary, ", ".join(missing)))
+    return found
+
+
+def read_instructions(binary, ranges):
+    """Возвращает {имя: [адреса инструкций]} строго внутри диапазона символа."""
+    output = subprocess.run(
+        ["objdump", "-d", "--no-show-raw-insn", binary],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    per_function = {name: [] for name in ranges}
+    ordered = sorted(ranges.items(), key=lambda item: item[1][0])
+    for line in output.splitlines():
+        match = DISASM_RE.match(line)
+        if not match:
+            continue
+        address = int(match.group(1), 16)
+        for name, (start, size) in ordered:
+            if start <= address < start + size:
+                per_function[name].append(address)
+                break
+    for name, addresses in per_function.items():
+        if not addresses:
+            raise SystemExit("у функции %s не найдено ни одной инструкции" % name)
+    return per_function
+
+
+def collect_hits(binary, addresses, workdir):
+    """Прогоняет binary под gdb и возвращает множество исполненных адресов."""
+    os.makedirs(workdir, exist_ok=True)
+    hits_path = os.path.join(workdir, "hits.json")
+    script_path = os.path.join(workdir, "coverage.gdb.py")
+    lines = []
+    lines.append("import gdb")
+    lines.append("import json")
+    lines.append("")
+    lines.append("ADDRS = [%s]" % ", ".join("0x%x" % address for address in addresses))
+    lines.append("BINARY = %r" % binary)
+    lines.append("HITS = %r" % hits_path)
+    lines.append("hits = set()")
+    lines.append("")
+    lines.append("class Recorder(gdb.Breakpoint):")
+    lines.append("    def __init__(self, address):")
+    lines.append("        gdb.Breakpoint.__init__(self, '*0x%x' % address)")
+    lines.append("        self.address = address")
+    lines.append("")
+    lines.append("    def stop(self):")
+    lines.append("        hits.add(self.address)")
+    lines.append("        return False")
+    lines.append("")
+    lines.append("gdb.execute('set pagination off')")
+    lines.append("gdb.execute('set confirm off')")
+    lines.append("gdb.execute('file %s' % BINARY)")
+    lines.append("for address in ADDRS:")
+    lines.append("    Recorder(address)")
+    lines.append("gdb.execute('run')")
+    lines.append("with open(HITS, 'w') as handle:")
+    lines.append("    json.dump(sorted(hits), handle)")
+    with open(script_path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    subprocess.run(
+        ["gdb", "-batch", "-nx", "-x", script_path],
+        capture_output=True, text=True, check=False, timeout=600,
+    )
+    if not os.path.exists(hits_path):
+        raise SystemExit("gdb не записал %s: прогон не состоялся" % hits_path)
+    with open(hits_path, encoding="utf-8") as handle:
+        return set(json.load(handle))
+
+
+def build_report(binary, ranges, instructions, hits):
+    functions = []
+    total_all = 0
+    covered_all = 0
+    for name in sorted(ranges, key=lambda item: ranges[item][0]):
+        addresses = instructions[name]
+        uncovered = [address for address in addresses if address not in hits]
+        total = len(addresses)
+        covered = total - len(uncovered)
+        total_all += total
+        covered_all += covered
+        functions.append({
+            "name": name,
+            "start": "0x%x" % ranges[name][0],
+            "size": ranges[name][1],
+            "instructions_total": total,
+            "instructions_covered": covered,
+            "percent": round(100.0 * covered / total, 4),
+            "uncovered": ["0x%x" % address for address in uncovered],
+        })
+    percent_all = round(100.0 * covered_all / total_all, 4)
+    failed = [item["name"] for item in functions if item["instructions_covered"] != item["instructions_total"]]
+    return {
+        "binary": binary,
+        "functions": functions,
+        "instructions_total": total_all,
+        "instructions_covered": covered_all,
+        "percent": percent_all,
+        "verdict": "PASS" if not failed and percent_all == 100.0 else "FAIL",
+        "failed_functions": failed,
+    }
+
+
+def print_report(report):
+    print("%-18s %8s %8s %9s" % ("функция", "всего", "покрыто", "процент"))
+    print("-" * 46)
+    for item in report["functions"]:
+        print("%-18s %8d %8d %8.2f%%" % (
+            item["name"], item["instructions_total"], item["instructions_covered"], item["percent"]))
+        for address in item["uncovered"]:
+            print("    непокрытый адрес: %s" % address)
+    print("-" * 46)
+    print("итого: %d из %d инструкций, %.2f процента" % (
+        report["instructions_covered"], report["instructions_total"], report["percent"]))
+    print("вердикт: %s" % report["verdict"])
+
+
+def write_markdown(report, path):
+    lines = []
+    lines.append("# Покрытие машинных инструкций")
+    lines.append("")
+    lines.append("Бинарник: `%s`" % report["binary"])
+    lines.append("")
+    lines.append("| Функция | Всего | Покрыто | Процент | Непокрытые адреса |")
+    lines.append("| --- | ---: | ---: | ---: | --- |")
+    for item in report["functions"]:
+        uncovered = ", ".join(item["uncovered"]) if item["uncovered"] else "нет"
+        lines.append("| `%s` | %d | %d | %.2f | %s |" % (
+            item["name"], item["instructions_total"], item["instructions_covered"], item["percent"], uncovered))
+    lines.append("")
+    lines.append("Итого: %d из %d инструкций, %.2f процента. Вердикт: **%s**." % (
+        report["instructions_covered"], report["instructions_total"], report["percent"], report["verdict"]))
+    lines.append("")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="покрытие машинных инструкций")
+    parser.add_argument("binary", help="исполняемый файл с символами")
+    parser.add_argument("--funcs", default="crc32_update,crc32_finish,adler32_update",
+                        help="список функций через запятую")
+    parser.add_argument("--workdir", default="build", help="куда класть журнал gdb")
+    parser.add_argument("--json-out", default="reports/coverage.json")
+    parser.add_argument("--md-out", default="reports/coverage.md")
+    parser.add_argument("--gate", action="store_true", help="код выхода 1 при покрытии ниже 100 процентов")
+    args = parser.parse_args()
+
+    wanted = [name.strip() for name in args.funcs.split(",") if name.strip()]
+    ranges = read_function_ranges(args.binary, wanted)
+    instructions = read_instructions(args.binary, ranges)
+    addresses = sorted({address for values in instructions.values() for address in values})
+    hits = collect_hits(args.binary, addresses, args.workdir)
+    report = build_report(args.binary, ranges, instructions, hits)
+    print_report(report)
+
+    for path in (args.json_out, args.md_out):
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+    with open(args.json_out, "w", encoding="utf-8") as handle:
+        json.dump(report, handle, ensure_ascii=False, indent=2)
+    write_markdown(report, args.md_out)
+
+    if args.gate and report["verdict"] != "PASS":
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

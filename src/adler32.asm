@@ -8,6 +8,7 @@
 default rel
 
 global adler32_update
+global adler32_update_end
 
 section .text align=16
 
@@ -37,3 +38,4 @@ adler32_update:
     mov     eax, r8d
     or      eax, r9d
     ret
+adler32_update_end:

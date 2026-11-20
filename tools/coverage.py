@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Покрытие машинных инструкций для функций модуля.
 
-Знаменатель: адреса инструкций из objdump внутри диапазона символа из readelf -sW.
-Числитель: адреса инструкций, на которых сработал gdb во время прогона харнесса.
+Знаменатель: адреса инструкций из objdump внутри границ символа.
+Границы берутся так: метка NAME_end из таблицы символов, иначе размер символа
+(st_size), иначе ближайший следующий символ по адресу. Так работают и объекты
+от gcc (STT_FUNC с размером), и объекты от NASM (NOTYPE без размера).
+Числитель: адреса инструкций, на которых сработал gdb во время прогона.
 Порог: 100 процентов по каждой функции, иначе вердикт FAIL и код выхода 1.
 """
 import argparse
@@ -15,31 +18,60 @@ import sys
 DISASM_RE = re.compile(r"^\s*([0-9a-f]+):\t")
 
 
-def read_function_ranges(binary, wanted):
-    """Возвращает {имя: (адрес, размер)} для функций из списка wanted."""
-    output = subprocess.run("readelf -sW ".split() + [binary], capture_output=True, text=True, check=True).stdout
-    found = {}
+def read_symbols(binary):
+    """Возвращает {имя: (адрес, размер)} по таблице символов."""
+    output = subprocess.run(
+        ["readelf", "-sW", binary], capture_output=True, text=True, check=True,
+    ).stdout
+    symbols = {}
     for line in output.splitlines():
         fields = line.split()
-        if len(fields) < 8:
+        if len(fields) < 8 or not fields[0].endswith(":"):
             continue
-        if fields[3] != "FUNC":
+        try:
+            address = int(fields[1], 16)
+            size = int(fields[2], 10)
+        except ValueError:
             continue
         name = fields[7]
-        if name not in wanted:
+        symbols.setdefault(name, (address, size))
+    return symbols
+
+
+def resolve_range(name, symbols, ordered_addresses):
+    if name not in symbols:
+        return None
+    start, size = symbols[name]
+    end_symbol = symbols.get(name + "_end")
+    if end_symbol is not None and end_symbol[0] > start:
+        return (start, end_symbol[0] - start, "метка %s_end" % name)
+    if size > 0:
+        return (start, size, "размер символа")
+    following = [address for address in ordered_addresses if address > start]
+    if following:
+        return (start, min(following) - start, "следующий символ")
+    return None
+
+
+def read_function_ranges(binary, wanted):
+    symbols = read_symbols(binary)
+    ordered_addresses = sorted({value[0] for value in symbols.values()})
+    found = {}
+    missing = []
+    for name in wanted:
+        resolved = resolve_range(name, symbols, ordered_addresses)
+        if resolved is None:
+            missing.append(name)
             continue
-        size = int(fields[2], 10)
-        if size <= 0:
-            continue
-        found[name] = (int(fields[1], 16), size)
-    missing = [name for name in wanted if name not in found]
+        start, size, source = resolved
+        found[name] = (start, size)
+        print("границы %-16s 0x%x + %d байт (%s)" % (name, start, size, source))
     if missing:
         raise SystemExit("символы не найдены в %s: %s" % (binary, ", ".join(missing)))
     return found
 
 
 def read_instructions(binary, ranges):
-    """Возвращает {имя: [адреса инструкций]} строго внутри диапазона символа."""
     output = subprocess.run(
         ["objdump", "-d", "--no-show-raw-insn", binary],
         capture_output=True, text=True, check=True,
@@ -62,10 +94,11 @@ def read_instructions(binary, ranges):
 
 
 def collect_hits(binary, addresses, workdir):
-    """Прогоняет binary под gdb и возвращает множество исполненных адресов."""
     os.makedirs(workdir, exist_ok=True)
     hits_path = os.path.join(workdir, "hits.json")
     script_path = os.path.join(workdir, "coverage.gdb.py")
+    if os.path.exists(hits_path):
+        os.remove(hits_path)
     lines = []
     lines.append("import gdb")
     lines.append("import json")
@@ -94,12 +127,12 @@ def collect_hits(binary, addresses, workdir):
     lines.append("    json.dump(sorted(hits), handle)")
     with open(script_path, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
-    subprocess.run(
+    completed = subprocess.run(
         ["gdb", "-batch", "-nx", "-x", script_path],
-        capture_output=True, text=True, check=False, timeout=600,
+        capture_output=True, text=True, check=False, timeout=900,
     )
     if not os.path.exists(hits_path):
-        raise SystemExit("gdb не записал %s: прогон не состоялся" % hits_path)
+        raise SystemExit("gdb не записал %s: прогон не состоялся\n%s" % (hits_path, completed.stderr[-2000:]))
     with open(hits_path, encoding="utf-8") as handle:
         return set(json.load(handle))
 
@@ -138,6 +171,7 @@ def build_report(binary, ranges, instructions, hits):
 
 
 def print_report(report):
+    print("")
     print("%-18s %8s %8s %9s" % ("функция", "всего", "покрыто", "процент"))
     print("-" * 46)
     for item in report["functions"]:
@@ -186,6 +220,7 @@ def main():
     ranges = read_function_ranges(args.binary, wanted)
     instructions = read_instructions(args.binary, ranges)
     addresses = sorted({address for values in instructions.values() for address in values})
+    print("адресов под наблюдением: %d" % len(addresses))
     hits = collect_hits(args.binary, addresses, args.workdir)
     report = build_report(args.binary, ranges, instructions, hits)
     print_report(report)

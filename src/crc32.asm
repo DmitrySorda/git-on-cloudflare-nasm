@@ -9,7 +9,9 @@
 default rel
 
 global crc32_update
+global crc32_update_end
 global crc32_finish
+global crc32_finish_end
 global crc32_table
 
 section .rodata align=16
@@ -46,8 +48,10 @@ crc32_update:
     jb      .loop
 .done:
     ret
+crc32_update_end:
 
 crc32_finish:
     mov     eax, edi
     not     eax
     ret
+crc32_finish_end:

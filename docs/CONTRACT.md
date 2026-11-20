@@ -11,6 +11,7 @@
 | `crc32_finish` | RDI = crc | RAX = crc xor 0xFFFFFFFF |
 | `adler32_update` | RDI = adler, RSI = указатель, RDX = start, RCX = end | RAX = adler |
 | `ofs_delta_distance` | RDI = rel (младшие 32 бита), RSI = буфер не меньше 5 байт | RAX = число записанных байт; байты по RSI, старший первым; при rel = 0 пишется один байт 0x00 |
+| `sha1` | RDI = данные, RSI = длина, RDX = буфер на 20 байт | дайджест пишется в RDX, big-endian, как у git |
 | `crc32_table` | нет | 256 значений dword в .rodata, полином 0xEDB88320 |
 
 ## Обязательства реализации
@@ -23,12 +24,12 @@
 
 ## Границы этапа
 
-Внутри: `crc32_update`, `crc32_finish`, `adler32_update`, `ofs_delta_distance`, таблица CRC-32.
+Внутри: `crc32_update`, `crc32_finish`, `adler32_update`, `ofs_delta_distance`, `sha1`, таблица CRC-32.
 Вне этапа: класс InflateCursor и pako, pack-индексер, Durable Objects, D1, R2, auth, React-клиент.
 
 ## Критерий приёмки
 
 - Сборка без ошибок и предупреждений.
 - Совпадение с эталоном zlib и binascii на всех векторах `tools/vectors.py`.
-- Покрытие 100 процентов машинных инструкций по каждой из четырёх функций.
+- Покрытие 100 процентов машинных инструкций по каждой из пяти функций.
 - Список исключений пуст: недостижимых инструкций быть не должно.

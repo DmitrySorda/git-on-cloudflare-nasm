@@ -6,6 +6,7 @@
 """
 import argparse
 import binascii
+import hashlib
 import zlib
 
 
@@ -95,9 +96,14 @@ def main():
     print("OFS_DELTA:")
     for rel, encoded in ofs_rows:
         print("  rel=%-12d len=%d bytes=%s" % (rel, len(encoded), " ".join("%02x" % b for b in encoded)))
+    print("")
+    print("SHA1:")
+    for name, data in SHA1_VECTORS:
+        print("  %-12s len=%-5d %s" % (name, len(data), hashlib.sha1(data).hexdigest()))
     if args.out:
         emit_inc(rows, args.out)
         emit_ofs(ofs_rows, args.out)
+        emit_sha1(args.out)
         print("")
         print("записано: %s" % args.out)
 
@@ -121,6 +127,43 @@ def encode_ofs_distance(rel):
 
 
 OFS_VECTORS = [0, 1, 127, 128, 129, 255, 256, 16511, 16512, 0x7FFFFF, 0xFFFFFFFF]
+
+SHA1_VECTORS = [
+    ("empty", b""),
+    ("abc", b"abc"),
+    ("a55", b"a" * 55),
+    ("a56", b"a" * 56),
+    ("a64", b"a" * 64),
+    ("a65", b"a" * 65),
+    ("standard_56", b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+    ("fox", b"The quick brown fox jumps over the lazy dog"),
+    ("a1000", b"a" * 1000),
+]
+
+
+def emit_sha1(path):
+    lines = []
+    lines.append("")
+    lines.append("; --- SHA-1 ---")
+    lines.append("%%define SHA1_COUNT %d" % len(SHA1_VECTORS))
+    lines.append("section .rodata align=16")
+    for index, (name, data) in enumerate(SHA1_VECTORS):
+        lines.append("sha1_data_%d:" % index)
+        blob = data if data else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("sha1_table:")
+    for index, (name, data) in enumerate(SHA1_VECTORS):
+        digest = hashlib.sha1(data).digest()
+        lines.append("    dq sha1_data_%d" % index)
+        lines.append("    dd %d" % len(data))
+        lines.append("    db " + ", ".join("0x%02X" % byte for byte in digest))
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
 
 
 def emit_ofs(rows, path):

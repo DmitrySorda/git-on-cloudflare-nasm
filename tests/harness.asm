@@ -9,12 +9,14 @@ extern crc32_update
 extern crc32_finish
 extern adler32_update
 extern ofs_delta_distance
+extern sha1
 
 %include "vectors.inc"
 
 section .bss
 outbuf:  resb 128
 ofs_out: resb 8
+sha1_out: resb 24
 
 section .text
 _start:
@@ -67,7 +69,7 @@ _start:
     xor     r12d, r12d
 .ofs_next:
     cmp     r12d, OFS_COUNT
-    jae     .finish
+    jae     .sha1_start
     mov     r15, rsi
     mov     edi, [r15]
     lea     rsi, [ofs_out]
@@ -96,6 +98,43 @@ _start:
     lea     rsi, [r15 + 16]
     inc     r12d
     jmp     .ofs_next
+
+; --- SHA-1: дайджест против эталона hashlib ---
+.sha1_start:
+    lea     rsi, [sha1_table]
+    xor     r12d, r12d
+.sha1_next:
+    cmp     r12d, SHA1_COUNT
+    jae     .finish
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    lea     rdx, [sha1_out]
+    call    sha1
+    lea     rdi, [sha1_out]
+    lea     r10, [r15 + 12]
+    xor     ecx, ecx
+.sha1_cmp:
+    cmp     ecx, 20
+    jae     .sha1_ok
+    lea     r11, [rdi + rcx]
+    mov     al, [r11]
+    lea     r11, [r10 + rcx]
+    cmp     al, [r11]
+    jne     .sha1_fail
+    inc     ecx
+    jmp     .sha1_cmp
+.sha1_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .sha1_adv
+.sha1_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.sha1_adv:
+    inc     r13d
+    lea     rsi, [r15 + 32]
+    inc     r12d
+    jmp     .sha1_next
 
 .finish:
     mov     byte [rbx + r13], 10

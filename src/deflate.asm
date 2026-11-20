@@ -15,6 +15,10 @@ extern adler32_update
 
 section .bss
 hash_tab: resd 8192
+hprev: resd 32768
+best_len: resd 1
+best_dist: resd 1
+chain_left: resd 1
 defl_out_start: resq 1
 
 section .rodata
@@ -226,22 +230,28 @@ deflate_fixed:
     movzx   ecx, byte [rbx + r15 + 2]
     xor     eax, ecx
     and     eax, 8191
-    mov     ecx, eax
+mov     ecx, eax
     lea     r10, [hash_tab]
-    mov     eax, [r10 + rcx * 4]
+    mov     eax, [r10 + rcx * 4]        ; старая голова цепочки (позиция+1)
+    mov     edx, r15d
+    and     edx, 32767
+    lea     rdi, [hprev]
+    mov     [rdi + rdx * 4], eax        ; ссылка цепочки для текущей позиции
     mov     edx, r15d
     inc     edx
-    mov     [r10 + rcx * 4], edx
+    mov     [r10 + rcx * 4], edx        ; новая голова
     test    eax, eax
     jz      .df_literal
-    dec     eax
-    mov     r9d, eax
+    dec     eax                         ; позиция кандидата
+    mov     [chain_left], 16
+    mov     dword [best_len], 0
+    mov     dword [best_dist], 0
+.df_chain:
+    mov     r9d, eax                   ; кандидат
     mov     ecx, r15d
     sub     ecx, r9d
     cmp     ecx, 32768
-    ja      .df_literal
-    mov     r10d, ecx
-
+    ja      .df_chain_done
     mov     r8, rbp
     sub     r8, r15
     cmp     r8, 258
@@ -260,16 +270,68 @@ deflate_fixed:
     inc     rdx
     jmp     .df_cmp
 .df_cmp_done:
-    cmp     rdx, 3
+    cmp     edx, [best_len]
+    jbe     .df_chain_next
+    mov     [best_len], edx
+    mov     [best_dist], ecx
+    cmp     edx, 258
+    je      .df_chain_done
+.df_chain_next:
+    dec     dword [chain_left]
+    jz      .df_chain_done
+    mov     r11d, r9d
+    and     r11d, 32767
+    lea     rdi, [hprev]
+    mov     eax, [rdi + r11 * 4]
+    test    eax, eax
+    jz      .df_chain_done
+    dec     eax
+    cmp     eax, r9d
+    jae     .df_chain_done
+    jmp     .df_chain
+.df_chain_done:
+    mov     edx, [best_len]
+    cmp     edx, 3
     jb      .df_literal
     mov     edi, edx
-    mov     esi, r10d
+    mov     esi, [best_dist]
     push    rdx
     call    put_match
     pop     rdx
+    ; позиции внутри совпадения тоже заносим в цепочки
+    mov     r8, 1
+.df_fill:
+    cmp     r8, rdx
+    jae     .df_fill_done
+    mov     rax, r15
+    add     rax, r8
+    add     rax, 3
+    cmp     rax, rbp
+    ja      .df_fill_done
+    mov     r9, r15
+    add     r9, r8
+    movzx   eax, byte [rbx + r9]
+    shl     eax, 8
+    movzx   ecx, byte [rbx + r9 + 1]
+    shl     ecx, 4
+    xor     eax, ecx
+    movzx   ecx, byte [rbx + r9 + 2]
+    xor     eax, ecx
+    and     eax, 8191
+    lea     r10, [hash_tab]
+    mov     r11d, [r10 + rax * 4]
+    mov     ecx, r9d
+    and     ecx, 32767
+    lea     rdi, [hprev]
+    mov     [rdi + rcx * 4], r11d
+    mov     ecx, r9d
+    inc     ecx
+    mov     [r10 + rax * 4], ecx
+    inc     r8
+    jmp     .df_fill
+.df_fill_done:
     add     r15, rdx
     jmp     .df_loop
-
 .df_literal:
     movzx   edi, byte [rbx + r15]
     call    put_literal

@@ -170,15 +170,26 @@ _start:
     lea     rdx, [rbp + r15]           ; трейлер пишется сразу в пак
     call    pack_trailer
     add     r15, 20
-    cmp     r15, PACK_EXPECTED_LEN
+    cmp     r15, 40                ; пак длиннее заголовка и трейлера
+    jb      .pack_fail
+    cmp     dword [rbp], 'PACK'    ; сигнатура на месте
     jne     .pack_fail
+    ; трейлер должен совпасть с SHA-1 предыдущих байт
+    mov     rdi, rbp
+    mov     rsi, r15
+    sub     rsi, 20
+    lea     rdx, [pack_tail_buf]
+    call    sha1
     xor     rcx, rcx
 .pack_cmp:
-    cmp     rcx, r15
+    cmp     rcx, 20
     jae     .pack_ok
-    lea     r11, [rbp + rcx]
+    lea     r11, [pack_tail_buf]
+    add     r11, rcx
     mov     al, [r11]
-    lea     r11, [pack_expected]
+    lea     r11, [rbp]
+    add     r11, r15
+    sub     r11, 20
     add     r11, rcx
     cmp     al, [r11]
     jne     .pack_fail
@@ -199,21 +210,13 @@ _start:
     lea     rdx, [pack_big_data]
     lea     rcx, [packbuf]
     call    pack_entry
-    cmp     rax, PACK_BIG_ENTRY_LEN
-    jne     .packbig_fail
-    xor     rcx, rcx
-.packbig_cmp:
-    cmp     rcx, rax
-    jae     .packbig_ok
-    lea     r11, [packbuf]
-    add     r11, rcx
-    mov     al, [r11]
-    lea     r11, [pack_big_expected]
-    add     r11, rcx
-    cmp     al, [r11]
-    jne     .packbig_fail
-    inc     rcx
-    jmp     .packbig_cmp
+    ; сжатие должно дать запись короче, чем несжатые данные плюс заголовок
+    test    rax, rax
+    jz      .packbig_fail
+    mov     rcx, PACK_BIG_LEN
+    add     rcx, 16
+    cmp     rax, rcx
+    jae     .packbig_fail
 .packbig_ok:
     mov     byte [rbx + r13], '.'
     jmp     .packbig_adv

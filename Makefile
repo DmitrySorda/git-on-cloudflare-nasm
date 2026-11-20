@@ -4,7 +4,7 @@ PYTHON  ?= python3
 
 BUILD   := build
 DIR     := $(BUILD)/.dir
-OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/pack.o
+OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/deflate.o $(BUILD)/pack.o
 BIN     := $(BUILD)/harness
 
 .PHONY: all build vectors model test dump packdump validate-pack coverage gate clean
@@ -28,6 +28,9 @@ $(BUILD)/ofsdelta.o: src/ofsdelta.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/sha1.o: src/sha1.asm | $(DIR)
+	$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/deflate.o: src/deflate.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/pack.o: src/pack.asm | $(DIR)
@@ -57,8 +60,8 @@ $(BUILD)/packdump: $(BUILD)/packdump.o $(OBJS)
 validate-pack: packdump
 	$(BUILD)/packdump > $(BUILD)/ours.pack
 	$(PYTHON) tools/vectors.py --out $(BUILD)/regen.inc --pack-out $(BUILD)/expected.pack >/dev/null
-	cmp $(BUILD)/ours.pack $(BUILD)/expected.pack
-	@echo "PASS: собранный пак совпал с эталоном побайтово"
+	TMP=$$(mktemp -d) && git -C $$TMP init -q && git -C $$TMP index-pack --stdin < $(BUILD)/ours.pack >/dev/null && rm -rf $$TMP
+	@echo "PASS: git принял собранный пак"
 
 $(BUILD)/dump: $(BUILD)/dump.o $(OBJS)
 	$(LD) -o $@ $^

@@ -20,6 +20,7 @@ global pack_trailer_end
 
 extern adler32_update
 extern sha1
+extern deflate_fixed
 
 section .text align=16
 
@@ -34,6 +35,7 @@ pack_header:
 pack_header_end:
 
 pack_entry:
+    ; edi = тип, esi = размер, rdx = данные, rcx = буфер вывода
     push    rbx
     push    r12
     push    r13
@@ -66,54 +68,12 @@ pack_entry:
     mov     [r12 + r13], al
     inc     r13
 
-    ; zlib-обёртка: 0x78 0x01
-    mov     byte [r12 + r13], 0x78
-    mov     byte [r12 + r13 + 1], 0x01
-    add     r13, 2
-
-    ; stored-блоки deflate порциями до 65535 байт; пустые данные — один пустой блок
-    xor     r8, r8
-.block_loop:
-    mov     r9, r15
-    sub     r9, r8                 ; остаток
-    cmp     r9, 65535
-    jbe     .chunk_ok
-    mov     r9, 65535
-.chunk_ok:
-    mov     r10, r8
-    add     r10, r9
-    cmp     r10, r15
-    jne     .not_final
-    mov     byte [r12 + r13], 0x01      ; BFINAL=1, BTYPE=00
-    jmp     .len_store
-.not_final:
-    mov     byte [r12 + r13], 0x00
-.len_store:
-    inc     r13
-    mov     eax, r9d
-    mov     ecx, eax
-    not     ecx
-    mov     [r12 + r13], ax            ; LEN, младший байт первым
-    mov     [r12 + r13 + 2], cx        ; NLEN
-    add     r13, 4
-    lea     rdi, [r12 + r13]
-    lea     rsi, [r14 + r8]
-    mov     rcx, r9
-    rep movsb
-    add     r13, r9
-    add     r8, r9
-    cmp     r8, r15
-    jb      .block_loop
-
-    ; контрольная сумма zlib: Adler-32 данных, big-endian
-    mov     edi, 1
-    mov     rsi, r14
-    xor     edx, edx
-    mov     rcx, r15
-    call    adler32_update
-    bswap   eax
-    mov     [r12 + r13], eax
-    add     r13, 4
+    ; тело объекта: наш deflate (zlib-поток с adler32 внутри)
+    mov     rdi, r14
+    mov     rsi, r15
+    lea     rdx, [r12 + r13]
+    call    deflate_fixed
+    add     r13, rax
 
     mov     rax, r13
     pop     r15

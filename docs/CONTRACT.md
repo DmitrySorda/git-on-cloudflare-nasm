@@ -12,6 +12,7 @@
 | `adler32_update` | RDI = adler, RSI = указатель, RDX = start, RCX = end | RAX = adler |
 | `ofs_delta_distance` | RDI = rel (младшие 32 бита), RSI = буфер не меньше 5 байт | RAX = число записанных байт; байты по RSI, старший первым; при rel = 0 пишется один байт 0x00 |
 | `sha1` | RDI = данные, RSI = длина, RDX = буфер на 20 байт | дайджест пишется в RDX, big-endian, как у git |
+| `deflate_fixed` | RDI = данные, RSI = длина, RDX = буфер | RAX = число байт; поток zlib целиком: 0x78 0x01, один блок фиксированного Хаффмана с LZ77, трейлер Adler-32 |
 | `pack_header` | EDI = число объектов, RSI = буфер | RAX = 12 записанных байт, сигнатура PACK версии 2 |
 | `pack_entry` | EDI = тип, ESI = размер, RDX = данные, RCX = буфер | RAX = записано байт; заголовок varint, zlib с блоками deflate «как есть», Adler-32 в конце |
 | `pack_trailer` | RDI = начало пака, RSI = длина, RDX = куда писать | 20 байт SHA-1 всего пака |
@@ -27,12 +28,12 @@
 
 ## Границы этапа
 
-Внутри: `crc32_update`, `crc32_finish`, `adler32_update`, `ofs_delta_distance`, `sha1`, `pack_header`, `pack_entry`, `pack_trailer`, таблица CRC-32.
+Внутри: `crc32_update`, `crc32_finish`, `adler32_update`, `ofs_delta_distance`, `sha1`, `deflate_fixed`, `pack_header`, `pack_entry`, `pack_trailer`, таблица CRC-32.
 Вне этапа: класс InflateCursor и pako, pack-индексер, Durable Objects, D1, R2, auth, React-клиент.
 
 ## Критерий приёмки
 
 - Сборка без ошибок и предупреждений.
 - Совпадение с эталоном zlib и binascii на всех векторах `tools/vectors.py`.
-- Покрытие 100 процентов машинных инструкций по каждой из восьми функций.
+- Покрытие 100 процентов машинных инструкций по каждой из девяти функций.
 - Список исключений пуст: недостижимых инструкций быть не должно.

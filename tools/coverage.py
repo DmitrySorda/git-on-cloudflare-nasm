@@ -208,7 +208,7 @@ def write_markdown(report, path):
 def main():
     parser = argparse.ArgumentParser(description="покрытие машинных инструкций")
     parser.add_argument("binary", help="исполняемый файл с символами")
-    parser.add_argument("--funcs", default="crc32_update,crc32_finish,adler32_update,ofs_delta_distance,sha1,pack_header,pack_entry,pack_trailer",
+    parser.add_argument("--funcs", default="crc32_update,crc32_finish,adler32_update,ofs_delta_distance,sha1,deflate_fixed,pack_header,pack_entry,pack_trailer",
                         help="список функций через запятую")
     parser.add_argument("--workdir", default="build", help="куда класть журнал gdb")
     parser.add_argument("--json-out", default="reports/coverage.json")

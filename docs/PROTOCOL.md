@@ -42,6 +42,27 @@ adler_probe              31       31   100.00%
 Это доказывает, что весь путь «readelf -sW -> objdump -d -> gdb по адресам -> отчёт -> гейт»
 работает и считает именно машинные инструкции внутри границ символов.
 
+### 1.3 Модель алгоритма против эталона (`python3 tools/model_check.py`)
+
+Модель повторяет пошаговую семантику, заложенную в ассемблер: таблица по полиному 0xEDB88320,
+одно вычитание 65521 на шаг, границы start и end. Дословный вывод:
+
+```
+empty                crc OK  adler OK  (crc=0x00000000 adler=0x00000001)
+one_a                crc OK  adler OK  (crc=0xE8B7BE43 adler=0x00620062)
+digits_123456789     crc OK  adler OK  (crc=0xCBF43926 adler=0x091E01DE)
+hello_world          crc OK  adler OK  (crc=0xEC4AC3D0 adler=0x1F9E046A)
+slice_abcdef_1_4     crc OK  adler OK  (crc=0xB01D5B79 adler=0x0253012A)
+ff_512               crc OK  adler OK  (crc=0xBD7BC39F adler=0x1EF1FE10)
+pattern_1024         crc OK  adler OK  (crc=0x5D3DE8ED adler=0x332EFE10)
+------------------------------------------------------------
+проверок: 14, провалов: 0
+код выхода: 0
+```
+
+Что это доказывает: сам алгоритм и границы start/end воспроизводят zlib и binascii.
+Что это НЕ доказывает: что написанный NASM-код делает то же самое — это покажет только сборка и прогон.
+
 ## 2. Что НЕ проверено (честно)
 
 - `make build` не запускался: `nasm` в системе отсутствует, каталог `/usr/bin/nasm` пуст,

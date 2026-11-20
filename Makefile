@@ -6,7 +6,7 @@ BUILD   := build
 OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o
 BIN     := $(BUILD)/harness
 
-.PHONY: all build vectors test coverage gate clean
+.PHONY: all build vectors model test coverage gate clean
 
 all: build
 
@@ -29,6 +29,9 @@ build: $(BIN)
 
 $(BIN): $(BUILD)/harness.o $(OBJS)
 	$(LD) -o $@ $^
+
+model:
+	$(PYTHON) tools/model_check.py
 
 test: build
 	@set -e; $(BIN); echo "векторы: все проверки совпали, код выхода 0"

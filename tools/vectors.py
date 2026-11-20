@@ -90,10 +90,56 @@ def main():
     args = parser.parse_args()
     rows = build_rows()
     print_table(rows)
+    ofs_rows = [(rel, encode_ofs_distance(rel)) for rel in OFS_VECTORS]
+    print("")
+    print("OFS_DELTA:")
+    for rel, encoded in ofs_rows:
+        print("  rel=%-12d len=%d bytes=%s" % (rel, len(encoded), " ".join("%02x" % b for b in encoded)))
     if args.out:
         emit_inc(rows, args.out)
+        emit_ofs(ofs_rows, args.out)
         print("")
         print("записано: %s" % args.out)
+
+
+def encode_ofs_distance(rel):
+    """Та же схема, что в проекте: varint с прибавлением единицы, старший байт первым."""
+    if rel <= 0:
+        return bytes([0])
+    current = rel & 0xFFFFFFFF
+    groups = []
+    while True:
+        group = current & 0x7F
+        groups.append(group)
+        current = ((current - group) >> 7) - 1
+        if current < 0:
+            break
+    groups.reverse()
+    for index in range(len(groups) - 1):
+        groups[index] |= 0x80
+    return bytes(groups)
+
+
+OFS_VECTORS = [0, 1, 127, 128, 129, 255, 256, 16511, 16512, 0x7FFFFF, 0xFFFFFFFF]
+
+
+def emit_ofs(rows, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- OFS_DELTA ---")
+    lines.append("%%define OFS_COUNT %d" % len(rows))
+    lines.append("")
+    lines.append("align 16")
+    lines.append("ofs_table:")
+    for rel, encoded in rows:
+        lines.append("    dd %d" % rel)
+        lines.append("    dd %d" % len(encoded))
+        padded = list(encoded) + [0] * (5 - len(encoded))
+        lines.append("    db " + ", ".join("0x%02X" % byte for byte in padded))
+        lines.append("    db 0, 0, 0")
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
 
 
 if __name__ == "__main__":

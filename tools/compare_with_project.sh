@@ -1,35 +1,40 @@
 #!/usr/bin/env bash
 # Сверка ассемблерного модуля с функциями самого проекта git-on-cloudflare.
-# Наша сборка считает значения сама (build/dump), проект считает свои (tsx).
-# Совпадение вывода доказывает тождественность на одних и тех же векторах.
+#
+# Проверяется двумя путями:
+#   1) значения CRC-32 и Adler-32 — нашей сборкой (build/dump) против функций проекта;
+#   2) кодирование OFS_DELTA — нашей сборкой (харнесс против векторов из tools/vectors.py)
+#      и отдельно векторы против функции проекта encodeOfsDeltaDistance.
+# Совпадение обоих выводов и даёт тождественность на этих входах.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROJECT="${PROJECT:-$HOME/Projects/git-on-cloudflare}"
 SRC="$PROJECT/src/worker/git/pack/indexer/inflateCursor.ts"
+OFS_SRC="$PROJECT/src/worker/git/pack/packMeta.ts"
 TSX="$PROJECT/node_modules/.bin/tsx"
 
-if [ ! -f "$SRC" ]; then echo "нет исходника проекта: $SRC" >&2; exit 1; fi
-if [ ! -x "$TSX" ]; then echo "нет tsx в проекте: $TSX" >&2; exit 1; fi
+[ -f "$SRC" ] || { echo "нет исходника проекта: $SRC" >&2; exit 1; }
+[ -f "$OFS_SRC" ] || { echo "нет исходника проекта: $OFS_SRC" >&2; exit 1; }
+[ -x "$TSX" ] || { echo "нет tsx в проекте: $TSX" >&2; exit 1; }
 
 PATCHED="$PROJECT/.oracle-patched-inflate.ts"
 CHECK="$PROJECT/.oracle-check.mts"
 ASM_OUT="$(mktemp)"
 PROJ_OUT="$(mktemp)"
-cleanup() { rm -f "$PATCHED" "$CHECK" "$ASM_OUT" "$PROJ_OUT"; }
+PY_OFS="$(mktemp)"
+TS_OFS="$(mktemp)"
+cleanup() { rm -f "$PATCHED" "$CHECK" "$ASM_OUT" "$PROJ_OUT" "$PY_OFS" "$TS_OFS"; }
 trap cleanup EXIT
 
-# В проекте adler32Update приватная. Копия отличается одной механической правкой:
-# добавлено слово export. Логика функции не изменена.
+# В проекте adler32Update приватная: копия отличается одним словом export, логика не меняется.
 sed 's/^function adler32Update/export function adler32Update/' "$SRC" > "$PATCHED"
-if ! grep -q '^export function adler32Update' "$PATCHED"; then
-  echo "не удалось подготовить копию модуля проекта" >&2
-  exit 1
-fi
+grep -q '^export function adler32Update' "$PATCHED" || { echo "не удалось подготовить копию модуля проекта" >&2; exit 1; }
 
 cat > "$CHECK" <<'TS'
 import { crc32Update, crc32Finish, CRC32_INIT } from "./src/worker/git/pack/indexer/inflateCursor.ts";
 import { adler32Update } from "./.oracle-patched-inflate.ts";
+import { encodeOfsDeltaDistance } from "./src/worker/git/pack/packMeta.ts";
 
 function hex32(value: number): string {
   return (value >>> 0).toString(16).padStart(8, "0");
@@ -55,6 +60,13 @@ for (const [, data, start, end] of vectors) {
   const adler = adler32Update(1, data, start, end);
   console.log(hex32(crc) + " " + hex32(adler));
 }
+
+const distances = [0, 1, 127, 128, 129, 255, 256, 16511, 16512, 0x7fffff, 0xffffffff];
+for (const rel of distances) {
+  const encoded = encodeOfsDeltaDistance(rel);
+  const bytes = Array.from(encoded).map((byte) => byte.toString(16).padStart(2, "0")).join(" ");
+  console.log("  rel=" + String(rel).padEnd(12) + " len=" + encoded.length + " bytes=" + bytes);
+}
 TS
 
 cd "$ROOT"
@@ -62,17 +74,38 @@ make -s dump >/dev/null
 "$ROOT/build/dump" > "$ASM_OUT"
 ( cd "$PROJECT" && "$TSX" ./.oracle-check.mts ) > "$PROJ_OUT"
 
-echo "--- значения ассемблерного модуля ---"
+echo "--- CRC и Adler: значения сборки ---"
 cat "$ASM_OUT"
-echo "--- значения функций проекта ---"
-cat "$PROJ_OUT"
-echo "--- сверка ---"
-if diff -u "$PROJ_OUT" "$ASM_OUT" > /tmp/oracle-diff.txt; then
+echo "--- CRC и Adler: значения функций проекта ---"
+head -7 "$PROJ_OUT"
+echo "--- сверка CRC и Adler ---"
+FAILED=0
+if diff -u <(cat "$ASM_OUT") <(head -7 "$PROJ_OUT") > /tmp/oracle-diff.txt; then
   echo "строк сверено: $(grep -c '' "$ASM_OUT")"
-  echo "ВЕРДИКТ: совпало полностью"
-  exit 0
+  echo "ВЕРДИКТ CRC и Adler: совпало полностью"
 else
   cat /tmp/oracle-diff.txt
-  echo "ВЕРДИКТ: расхождение"
-  exit 1
+  echo "ВЕРДИКТ CRC и Adler: расхождение"
+  FAILED=1
 fi
+
+# OFS_DELTA: векторы из tools/vectors.py против функции проекта.
+python3 tools/vectors.py | awk '/^OFS_DELTA:/{flag=1; next} flag' > "$PY_OFS"
+tail -n +8 "$PROJ_OUT" > "$TS_OFS"
+echo "--- OFS_DELTA: векторы проекта (python) ---"
+cat "$PY_OFS"
+echo "--- OFS_DELTA: функция проекта ---"
+cat "$TS_OFS"
+echo "--- сверка OFS_DELTA ---"
+if diff -u "$PY_OFS" "$TS_OFS" > /tmp/oracle-ofs-diff.txt; then
+  echo "строк сверено: $(grep -c '' "$PY_OFS")"
+  echo "ВЕРДИКТ OFS_DELTA: совпало полностью"
+else
+  cat /tmp/oracle-ofs-diff.txt
+  echo "ВЕРДИКТ OFS_DELTA: расхождение"
+  FAILED=1
+fi
+
+echo "--- сверка ассемблера с векторами ---"
+"$ROOT/build/harness" >/dev/null && echo "харнесс: все проверки совпали, код 0" || { echo "харнесс: провал"; FAILED=1; }
+exit "$FAILED"

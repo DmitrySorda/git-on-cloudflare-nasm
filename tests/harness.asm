@@ -8,11 +8,13 @@ global _start
 extern crc32_update
 extern crc32_finish
 extern adler32_update
+extern ofs_delta_distance
 
 %include "vectors.inc"
 
 section .bss
-outbuf: resb 128
+outbuf:  resb 128
+ofs_out: resb 8
 
 section .text
 _start:
@@ -23,7 +25,7 @@ _start:
     xor     r14d, r14d
 .next_vector:
     cmp     r12d, VECTOR_COUNT
-    jae     .finish
+    jae     .ofs_start
     mov     r15, rsi
     mov     rsi, [r15]
     mov     edx, [r15 + 8]
@@ -58,6 +60,43 @@ _start:
     lea     rsi, [r15 + 24]
     inc     r12d
     jmp     .next_vector
+
+; --- OFS_DELTA: длина и байты против эталона ---
+.ofs_start:
+    lea     rsi, [ofs_table]
+    xor     r12d, r12d
+.ofs_next:
+    cmp     r12d, OFS_COUNT
+    jae     .finish
+    mov     r15, rsi
+    mov     edi, [r15]
+    lea     rsi, [ofs_out]
+    call    ofs_delta_distance
+    cmp     eax, [r15 + 4]
+    jne     .ofs_fail
+    lea     rdi, [ofs_out]
+    lea     r10, [r15 + 8]
+    xor     ecx, ecx
+.ofs_cmp:
+    cmp     ecx, eax
+    jae     .ofs_ok
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [r10 + rcx]
+    jne     .ofs_fail
+    inc     ecx
+    jmp     .ofs_cmp
+.ofs_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .ofs_advance
+.ofs_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.ofs_advance:
+    inc     r13d
+    lea     rsi, [r15 + 16]
+    inc     r12d
+    jmp     .ofs_next
+
 .finish:
     mov     byte [rbx + r13], 10
     inc     r13d

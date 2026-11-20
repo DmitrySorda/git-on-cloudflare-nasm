@@ -4,7 +4,7 @@ PYTHON  ?= python3
 
 BUILD   := build
 DIR     := $(BUILD)/.dir
-OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o
+OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o
 BIN     := $(BUILD)/harness
 
 .PHONY: all build vectors model test dump coverage gate clean
@@ -22,6 +22,9 @@ $(BUILD)/crc32.o: src/crc32.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/adler32.o: src/adler32.asm | $(DIR)
+	$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/ofsdelta.o: src/ofsdelta.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/dump.o: tests/dump.asm vectors | $(DIR)

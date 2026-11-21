@@ -13,6 +13,14 @@ extern sha1
 extern pack_header
 extern pack_entry
 extern pack_trailer
+extern delta_varint
+extern delta_insert_instr
+extern delta_copy_instr
+extern delta_emit_copies
+extern delta_flush_literals
+extern delta_match_len
+extern delta_hash4
+extern delta_create
 
 %include "vectors.inc"
 
@@ -22,6 +30,10 @@ ofs_out: resb 8
 sha1_out: resb 24
 pack_tail_buf: resb 24
 packbuf: resb 200000
+delta_out: resb 65536
+delta_buf: resb 65536
+delta_pos: resq 1
+delta_len: resq 1
 
 section .text
 _start:
@@ -225,9 +237,322 @@ _start:
     inc     r14d
 .packbig_adv:
     inc     r13d
-    jmp     .finish
 
-.finish:
+; --- DELTA varint: значение против эталонных байт ---
+.delta_varint_start:
+    lea     rsi, [delta_varint_table]
+    xor     r12d, r12d
+.dv_next:
+    cmp     r12d, DELTA_VARINT_COUNT
+    jae     .delta_copy_start
+    mov     r15, rsi
+    mov     edi, [r15]
+    lea     rsi, [delta_out]
+    call    delta_varint
+    cmp     eax, [r15 + 8]
+    jne     .dv_fail
+    lea     rdi, [delta_out]
+    lea     r10, [r15 + 12]
+    xor     ecx, ecx
+.dv_cmp:
+    cmp     ecx, eax
+    jae     .dv_ok
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [r10 + rcx]
+    jne     .dv_fail
+    inc     ecx
+    jmp     .dv_cmp
+.dv_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .dv_adv
+.dv_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dv_adv:
+    inc     r13d
+    lea     rsi, [r15 + 24]
+    inc     r12d
+    jmp     .dv_next
+
+; --- DELTA copy: запись инструкции копирования ---
+.delta_copy_start:
+    lea     rsi, [delta_copy_table]
+    xor     r12d, r12d
+.dcop_next:
+    cmp     r12d, DELTA_COPY_COUNT
+    jae     .delta_emit_start
+    mov     r15, rsi
+    mov     edi, [r15]
+    mov     esi, [r15 + 4]
+    lea     rdx, [delta_out]
+    call    delta_copy_instr
+    cmp     eax, [r15 + 8]
+    jne     .dcop_fail
+    lea     rdi, [delta_out]
+    lea     r10, [r15 + 12]
+    xor     ecx, ecx
+.dcop_cmp:
+    cmp     ecx, eax
+    jae     .dcop_ok
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [r10 + rcx]
+    jne     .dcop_fail
+    inc     ecx
+    jmp     .dcop_cmp
+.dcop_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .dcop_adv
+.dcop_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dcop_adv:
+    inc     r13d
+    lea     rsi, [r15 + 28]
+    inc     r12d
+    jmp     .dcop_next
+
+; --- DELTA emit_copies: разрезание длинного совпадения ---
+.delta_emit_start:
+    lea     rsi, [delta_emit_table]
+    xor     r12d, r12d
+.de_next:
+    cmp     r12d, DELTA_EMIT_COUNT
+    jae     .delta_insert_start
+    mov     r15, rsi
+    mov     edi, [r15]
+    mov     esi, [r15 + 4]
+    lea     rdx, [delta_out]
+    call    delta_emit_copies
+    cmp     eax, [r15 + 8]
+    jne     .de_fail
+    lea     rdi, [delta_out]
+    lea     r10, [r15 + 12]
+    xor     ecx, ecx
+.de_cmp:
+    cmp     ecx, eax
+    jae     .de_ok
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [r10 + rcx]
+    jne     .de_fail
+    inc     ecx
+    jmp     .de_cmp
+.de_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .de_adv
+.de_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.de_adv:
+    inc     r13d
+    lea     rsi, [r15 + 28]
+    inc     r12d
+    jmp     .de_next
+
+; --- DELTA insert: блок литералов не длиннее 127 байт ---
+.delta_insert_start:
+    lea     rsi, [delta_insert_table]
+    xor     r12d, r12d
+.di_next:
+    cmp     r12d, DELTA_INSERT_COUNT
+    jae     .delta_flush_start
+    mov     r15, rsi
+    mov     rsi, [r15]
+    mov     edi, [r15 + 8]
+    lea     rdx, [delta_out]
+    call    delta_insert_instr
+    call    verify_out
+    test    eax, eax
+    jnz     .di_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .di_adv
+.di_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.di_adv:
+    inc     r13d
+    lea     rsi, [r15 + 24]
+    inc     r12d
+    jmp     .di_next
+
+; --- DELTA flush_literals: разрезание литералов по 127 байт ---
+.delta_flush_start:
+    lea     rsi, [delta_flush_table]
+    xor     r12d, r12d
+.df_next:
+    cmp     r12d, DELTA_FLUSH_COUNT
+    jae     .delta_match_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    lea     rdx, [delta_out]
+    call    delta_flush_literals
+    call    verify_out
+    test    eax, eax
+    jnz     .df_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .df_adv
+.df_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.df_adv:
+    inc     r13d
+    lea     rsi, [r15 + 24]
+    inc     r12d
+    jmp     .df_next
+
+; --- DELTA match_len: сколько байт совпало ---
+.delta_match_start:
+    lea     rsi, [delta_match_table]
+    xor     r12d, r12d
+.dm_next:
+    cmp     r12d, DELTA_MATCH_COUNT
+    jae     .delta_hash_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     rsi, [r15 + 8]
+    mov     edx, [r15 + 16]
+    call    delta_match_len
+    cmp     eax, [r15 + 20]
+    jne     .dm_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .dm_adv
+.dm_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dm_adv:
+    inc     r13d
+    lea     rsi, [r15 + 24]
+    inc     r12d
+    jmp     .dm_next
+
+; --- DELTA hash4: номер гнезда ---
+.delta_hash_start:
+    lea     rsi, [delta_hash_table]
+    xor     r12d, r12d
+.dh_next:
+    cmp     r12d, DELTA_HASH_COUNT
+    jae     .delta_create_start
+    mov     r15, rsi
+    mov     edi, [r15]
+    call    delta_hash4
+    cmp     eax, [r15 + 4]
+    jne     .dh_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .dh_adv
+.dh_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dh_adv:
+    inc     r13d
+    lea     rsi, [r15 + 8]
+    inc     r12d
+    jmp     .dh_next
+
+; --- DELTA create: дельта строится, размеры в заголовке совпадают ---
+.delta_create_start:
+    lea     rsi, [delta_table]
+    xor     r12d, r12d
+.dcr_next:
+    cmp     r12d, DELTA_CASE_COUNT
+    jae     .delta_limit_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]
+    mov     ecx, [r15 + 24]
+    lea     r8, [delta_buf]
+    call    delta_create
+    test    rax, rax
+    jz      .dcr_fail
+    mov     [delta_len], rax
+    mov     qword [delta_pos], 0
+    lea     rdi, [delta_buf]
+    lea     rsi, [delta_pos]
+    call    parse_varint
+    cmp     eax, [r15 + 8]
+    jne     .dcr_fail
+    lea     rdi, [delta_buf]
+    lea     rsi, [delta_pos]
+    call    parse_varint
+    cmp     eax, [r15 + 24]
+    jne     .dcr_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .dcr_adv
+.dcr_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dcr_adv:
+    inc     r13d
+    lea     rsi, [r15 + 32]
+    inc     r12d
+    jmp     .dcr_next
+
+; --- DELTA: база длиннее предела, дельту не строим ---
+.delta_limit_start:
+    lea     rdi, [delta_buf]
+    mov     esi, DELTA_MAX_BASE + 1
+    lea     rdx, [delta_buf]
+    mov     ecx, 4
+    lea     r8, [delta_buf]
+    call    delta_create
+    test    rax, rax
+    jnz     .dl_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .dl_adv
+.dl_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dl_adv:
+    inc     r13d
+    jmp     finish
+
+; verify_out: RAX = полученная длина, R15 = запись таблицы;
+; ожидаемая длина в [r15 + 12], ожидаемые байты по [r15 + 16].
+; Результат: EAX = 0 — совпало, 1 — нет. Меняет rax, rcx, rdi, r10, r11.
+verify_out:
+    cmp     eax, [r15 + 12]
+    jne     .vo_bad
+    lea     rdi, [delta_out]
+    mov     r10, [r15 + 16]
+    xor     ecx, ecx
+.vo_cmp:
+    cmp     ecx, eax
+    jae     .vo_good
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [r10 + rcx]
+    jne     .vo_bad
+    inc     ecx
+    jmp     .vo_cmp
+.vo_good:
+    xor     eax, eax
+    ret
+.vo_bad:
+    mov     eax, 1
+    ret
+
+; parse_varint: RDI = указатель, RSI = указатель на позицию -> EAX = значение.
+; Меняет rax, rcx, rdx, r8.
+parse_varint:
+    xor     eax, eax
+    xor     ecx, ecx
+.pv_loop:
+    mov     r8, [rsi]
+    movzx   edx, byte [rdi + r8]
+    inc     r8
+    mov     [rsi], r8
+    test    edx, 0x80
+    and     edx, 0x7F
+    shl     edx, cl
+    or      eax, edx
+    add     ecx, 7
+    mov     r8, [rsi]
+    dec     r8
+    movzx   edx, byte [rdi + r8]
+    test    edx, 0x80
+    jnz     .pv_loop
+    ret
+
+finish:
     mov     byte [rbx + r13], 10
     inc     r13d
     mov     eax, 1

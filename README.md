@@ -1,9 +1,9 @@
 # git-on-cloudflare-nasm
 
-Ассемблерная часть проекта git-on-cloudflare. Этап 1: CRC-32 и Adler-32 на NASM (x86-64)
-с покрытием 100 процентов машинных инструкций, проверяемым через objdump и gdb.
+Ассемблерная часть проекта git-on-cloudflare: ядро сборки packfile и дельт на NASM
+(x86-64) с покрытием 100 процентов машинных инструкций, проверяемым через objdump и gdb.
 
-Границы и контракт: `docs/CONTRACT.md`.
+Границы и контракт: `docs/CONTRACT.md`. Дословные выводы и дефекты по ходу: `docs/PROTOCOL.md`.
 
 ## Что внутри
 
@@ -11,23 +11,32 @@
 | --- | --- |
 | `src/crc32.asm` | таблица CRC-32 в .rodata, `crc32_update`, `crc32_finish` |
 | `src/adler32.asm` | `adler32_update` с приведением по модулю 65521 |
+| `src/ofsdelta.asm` | `ofs_delta_distance`: расстояние до базового объекта в паке |
+| `src/sha1.asm` | `sha1`: контрольная сумма пака |
+| `src/deflate.asm` | `deflate_fixed`: zlib с фиксированным Хаффманом и LZ77 на цепочках хешей |
+| `src/pack.asm` | `pack_header`, `pack_entry`, `pack_trailer` |
+| `src/delta.asm` | `delta_create` и примитивы: varint, insert, copy, поиск совпадений |
 | `tests/harness.asm` | харнесс без libc: только системные вызовы write и exit |
-| `tools/vectors.py` | эталонные значения через zlib и binascii, генератор `build/vectors.inc` |
+| `tests/deltadump.asm` | сброс дельт в файл для независимой проверки на Python |
+| `tools/vectors.py` | эталоны через zlib, binascii, hashlib и модель дельты, генератор `build/vectors.inc` |
+| `tools/check_delta.py` | применение дельты по спецификации git и сверка с моделью |
 | `tools/coverage.py` | знаменатель из readelf и objdump, покрытие из gdb, отчёт и гейт |
 
 ## Как проверять
 
-    make vectors     # эталонные значения (считаются скриптом)
-    make build       # nasm -f elf64 и ld
-    make test        # харнесс: точка на совпадение, F на провал, код выхода = число провалов
-    make coverage    # отчёт покрытия инструкций в reports/
-    make gate        # то же, но с порогом 100 процентов и вердиктом PASS/FAIL
+    make vectors          # эталонные значения (считаются скриптом)
+    make build            # nasm -f elf64 и ld
+    make test             # харнесс: точка на совпадение, F на провал, код выхода = число провалов
+    make validate-pack    # git index-pack принимает собранный нами пак
+    make validate-deltas  # дельта применяется к цели и совпадает с моделью
+    make coverage         # отчёт покрытия инструкций в reports/
+    make gate             # то же, но с порогом 100 процентов и вердиктом PASS/FAIL
 
-## Состояние на 2026-11-19
+## Состояние на 2026-11-20
 
 - Модуль собран: `nasm -f elf64` плюс `ld`, код выхода 0.
-- Векторы: `make test` печатает четырнадцать точек, провалов ноль.
-- Покрытие: `make gate` даёт 37 из 37 инструкций, вердикт PASS, код 0.
+- Векторы: `make test` печатает 83 точки, провалов ноль.
+- Покрытие: `make gate` даёт 707 из 707 инструкций (17 функций), вердикт PASS, код 0.
+- Дельта git: применяется к цели и совпадает байт в байт с моделью (`make validate-deltas`).
 - Гейт проверен негативным контролем: на урезанном наборе векторов даёт FAIL и код 1.
-- Не сделано: подключение к проекту git-on-cloudflare и зеркало в Cloudflare.
-- Дословные выводы и дефекты по ходу: `docs/PROTOCOL.md`.
+- Не сделано: запись OFS_DELTA в пак и подключение к серверу — следующий этап.

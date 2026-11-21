@@ -298,6 +298,14 @@ MATCH_CASES = [
 HASH_CASES = [b"abcd", b"0123", b"AAAA", bytes([0, 0, 0, 0])]
 
 
+def delta_pack_objects():
+    """Пара объектов для проверки записи OFS_DELTA в паке."""
+    lines = [b"line %03d: delta check payload\n" % number for number in range(1, 41)]
+    base = b"".join(lines)
+    target = b"".join(lines[:20]) + b"inserted line\n" + b"".join(lines[25:])
+    return base, target
+
+
 def delta_vectors():
     """Все векторы дельты: примитивы и сквозные случаи."""
     cases = delta_cases()
@@ -328,6 +336,32 @@ def print_delta(vectors):
         applied = "да" if delta is not None and apply_delta(base, delta) == target else "нет"
         print("    %-14s база=%-4d цель=%-4d дельта=%-4s применяется: %s" % (
             name, len(base), len(target), "не строим" if delta is None else len(delta), applied))
+
+
+def emit_delta_pack(path):
+    base, target = delta_pack_objects()
+    delta = delta_model(base, target)
+    if delta is None:
+        raise SystemExit("модель не построила дельту для пары объектов")
+    lines = []
+    lines.append("")
+    lines.append("; --- PACK с OFS_DELTA ---")
+    lines.append("%%define DP_BASE_LEN %d" % len(base))
+    lines.append("%%define DP_TARGET_LEN %d" % len(target))
+    lines.append("%%define DP_DELTA_LEN %d" % len(delta))
+    lines.append("section .rodata align=16")
+    lines.append("dp_base:")
+    for offset in range(0, len(base), 16):
+        chunk = base[offset:offset + 16]
+        lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+    lines.append("dp_target:")
+    for offset in range(0, len(target), 16):
+        chunk = target[offset:offset + 16]
+        lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+    return base, target, delta
 
 
 def emit_delta(vectors, path):
@@ -475,6 +509,10 @@ def main():
         emit_sha1(args.out)
         expected_pack = emit_pack(args.out)
         emit_delta(deltas, args.out)
+        base, target, delta = emit_delta_pack(args.out)
+        print("")
+        print("ПАК С ДЕЛЬТОЙ: база %d байт, цель %d байт, дельта %d байт" % (
+            len(base), len(target), len(delta)))
         if args.pack_out:
             with open(args.pack_out, "wb") as handle:
                 handle.write(expected_pack)

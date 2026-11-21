@@ -12,6 +12,7 @@ extern ofs_delta_distance
 extern sha1
 extern pack_header
 extern pack_entry
+extern pack_entry_delta
 extern pack_trailer
 extern delta_varint
 extern delta_insert_instr
@@ -34,6 +35,7 @@ delta_out: resb 65536
 delta_buf: resb 65536
 delta_pos: resq 1
 delta_len: resq 1
+pack_tmp: resq 1
 
 section .text
 _start:
@@ -503,6 +505,92 @@ _start:
     mov     byte [rbx + r13], 'F'
     inc     r14d
 .dl_adv:
+    inc     r13d
+
+; --- PACK: запись OFS_DELTA для реальной пары объектов ---
+.delta_pack_start:
+    lea     rdi, [dp_base]
+    mov     esi, DP_BASE_LEN
+    lea     rdx, [dp_target]
+    mov     ecx, DP_TARGET_LEN
+    lea     r8, [delta_buf]
+    call    delta_create
+    test    rax, rax
+    jz      .dpack_fail
+    mov     [delta_len], rax
+
+    lea     rbp, [packbuf]
+    mov     edi, 2
+    mov     rsi, rbp
+    call    pack_header
+    mov     r15, rax
+
+    mov     edi, 3
+    mov     esi, DP_BASE_LEN
+    lea     rdx, [dp_base]
+    lea     rcx, [rbp + r15]
+    call    pack_entry
+    mov     [pack_tmp], rax
+    add     r15, rax
+
+    mov     [delta_pos], r15            ; начало записи дельты
+    mov     edi, [delta_len]
+    mov     esi, [pack_tmp]             ; расстояние до базового объекта
+    lea     rdx, [delta_buf]
+    lea     rcx, [rbp + r15]
+    call    pack_entry_delta
+    add     r15, rax
+
+    mov     rdi, rbp
+    mov     rsi, r15
+    lea     rdx, [rbp + r15]
+    call    pack_trailer
+    add     r15, 20
+
+    ; тип записи дельты должен быть 6
+    mov     r10, [delta_pos]
+    lea     r11, [rbp + r10]
+    movzx   eax, byte [r11]
+    shr     eax, 4
+    and     eax, 7
+    cmp     eax, 6
+    jne     .dpack_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .dpack_next
+.dpack_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dpack_next:
+    inc     r13d
+
+    ; трейлер пака должен совпасть с SHA-1 предыдущих байт
+    mov     rdi, rbp
+    mov     rsi, r15
+    sub     rsi, 20
+    lea     rdx, [pack_tail_buf]
+    call    sha1
+    xor     ecx, ecx
+.dpack_cmp:
+    cmp     rcx, 20
+    jae     .dpack_ok
+    lea     r11, [pack_tail_buf]
+    add     r11, rcx
+    mov     al, [r11]
+    lea     r11, [rbp]
+    add     r11, r15
+    sub     r11, 20
+    add     r11, rcx
+    cmp     al, [r11]
+    jne     .dpack_fail2
+    inc     rcx
+    jmp     .dpack_cmp
+.dpack_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .dpack_adv
+.dpack_fail2:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dpack_adv:
     inc     r13d
     jmp     finish
 

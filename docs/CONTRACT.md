@@ -14,7 +14,9 @@
 | `sha1` | RDI = данные, RSI = длина, RDX = буфер на 20 байт | дайджест пишется в RDX, big-endian, как у git |
 | `deflate_fixed` | RDI = данные, RSI = длина, RDX = буфер | RAX = число байт; поток zlib целиком: 0x78 0x01, один блок фиксированного Хаффмана с LZ77, трейлер Adler-32 |
 | `pack_header` | EDI = число объектов, RSI = буфер | RAX = 12 записанных байт, сигнатура PACK версии 2 |
-| `pack_entry` | EDI = тип, ESI = размер, RDX = данные, RCX = буфер | RAX = записано байт; заголовок varint, zlib с блоками deflate «как есть», Adler-32 в конце |
+| `pack_obj_header` | EDI = тип, ESI = размер, RDX = буфер | RAX = длина заголовка; `(тип << 4) | младшие 4 бита размера`, затем 7-битные группы |
+| `pack_entry` | EDI = тип, ESI = размер, RDX = данные, RCX = буфер | RAX = записано байт; заголовок varint, тело — наш deflate |
+| `pack_entry_delta` | EDI = размер дельты, ESI = расстояние до базового объекта, RDX = данные дельты, RCX = буфер | RAX = записано байт; тип записи 6 (OFS_DELTA), расстояние через `ofs_delta_distance`, тело — deflate дельты |
 | `pack_trailer` | RDI = начало пака, RSI = длина, RDX = куда писать | 20 байт SHA-1 всего пака |
 | `delta_varint` | RDI = значение (младшие 32 бита), RSI = буфер | RAX = длина 1..5; семь бит на байт, старший бит — продолжение |
 | `delta_insert_instr` | EDI = счётчик 1..127, RSI = байты, RDX = буфер | RAX = 1 + счётчик; байт-счётчик и сами байты |
@@ -43,7 +45,7 @@
 ## Границы этапа
 
 Внутри: `crc32_update`, `crc32_finish`, `adler32_update`, `ofs_delta_distance`,
-`sha1`, `deflate_fixed`, `pack_header`, `pack_entry`, `pack_trailer`,
+`sha1`, `deflate_fixed`, `pack_header`, `pack_obj_header`, `pack_entry`, `pack_entry_delta`, `pack_trailer`,
 `delta_varint`, `delta_insert_instr`, `delta_copy_instr`, `delta_emit_copies`,
 `delta_flush_literals`, `delta_match_len`, `delta_hash4`, `delta_create`,
 таблица CRC-32.
@@ -55,5 +57,6 @@
 - Совпадение с эталоном zlib и binascii на всех векторах `tools/vectors.py`.
 - Дельта на ассемблере применяется к цели и совпадает байт в байт с моделью на Python
   (`make validate-deltas`, `tools/check_delta.py`).
-- Покрытие 100 процентов машинных инструкций по каждой из семнадцати функций.
+- Запись OFS_DELTA принимается git: `make validate-pack-delta` (index-pack плюс сверка обоих объектов).
+- Покрытие 100 процентов машинных инструкций по каждой из девятнадцати функций.
 - Список исключений пуст: недостижимых инструкций быть не должно.

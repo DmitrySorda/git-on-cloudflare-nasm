@@ -7,7 +7,7 @@ DIR     := $(BUILD)/.dir
 OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/pack.o
 BIN     := $(BUILD)/harness
 
-.PHONY: all build vectors model test dump packdump deltadump validate-pack validate-deltas coverage gate clean
+.PHONY: all build vectors model test dump packdump deltadump validate-pack validate-pack-delta validate-deltas coverage gate clean
 
 all: build
 
@@ -67,6 +67,16 @@ $(BUILD)/deltadump: $(BUILD)/deltadump.o $(OBJS)
 	$(LD) -o $@ $^
 
 deltadump: $(BUILD)/deltadump
+
+$(BUILD)/deltapackdump.o: tests/deltapackdump.asm vectors | $(DIR)
+	$(NASM) -I$(BUILD)/ -f elf64 -o $@ $<
+
+$(BUILD)/deltapackdump: $(BUILD)/deltapackdump.o $(OBJS)
+	$(LD) -o $@ $^
+
+validate-pack-delta: $(BUILD)/deltapackdump
+	$(BUILD)/deltapackdump > $(BUILD)/delta.pack
+	$(PYTHON) tools/check_pack_delta.py --in $(BUILD)/delta.pack
 
 validate-deltas: deltadump
 	$(BUILD)/deltadump > $(BUILD)/deltas.bin

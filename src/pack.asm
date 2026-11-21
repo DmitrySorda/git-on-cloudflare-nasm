@@ -10,7 +10,7 @@
 ;                      RAX = записано байт. Тип записи — 6 (OFS_DELTA).
 ;   pack_trailer:      RDI = начало пака, RSI = длина пака, RDX = буфер 20 байт под SHA-1.
 ;
-; Тела объектов упаковываются нашим deflate (фиксированный Хаффман плюс LZ77),
+; Тела объектов упаковываются нашим deflate (динамический Хаффман, откат на фиксированный),
 ; дельта — тоже deflate: по формату git тело записи всегда zlib-поток.
 
 default rel
@@ -28,7 +28,7 @@ global pack_trailer_end
 
 extern adler32_update
 extern sha1
-extern deflate_fixed
+extern deflate_dyn
 extern ofs_delta_distance
 
 section .text align=16
@@ -93,7 +93,7 @@ pack_entry:
     mov     rdi, r14
     mov     rsi, r15
     lea     rdx, [r12 + rbx]
-    call    deflate_fixed
+    call    deflate_dyn
     add     rbx, rax
 
     mov     rax, rbx
@@ -133,7 +133,7 @@ pack_entry_delta:
     mov     rdi, r14
     mov     rsi, r15
     lea     rdx, [r12 + rbx]
-    call    deflate_fixed
+    call    deflate_dyn
     add     rbx, rax
 
     mov     rax, rbx

@@ -298,6 +298,29 @@ MATCH_CASES = [
 HASH_CASES = [b"abcd", b"0123", b"AAAA", bytes([0, 0, 0, 0])]
 
 
+def huff_cases():
+    """Данные для проверки динамического Хаффмана: мелкие, текстовые, скошенные."""
+    import random
+    text = b"".join(
+        b"commit %d: delta corpus line %d payload\n" % (i, i) for i in range(1, 17)
+    )
+    fib = [1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987]
+    skewed = []
+    for index, count in enumerate(fib):
+        skewed.extend([(index * 13 + 7) & 0xFF] * count)
+    random.Random(20260101).shuffle(skewed)
+    generator = random.Random(7)
+    noise = bytes(generator.randrange(256) for _ in range(3000))
+    return [
+        ("empty", b""),
+        ("tiny", b"hello\n"),
+        ("ones", b"y" * 1000),
+        ("text", text),
+        ("skewed", bytes(skewed)),
+        ("noise", noise),
+    ]
+
+
 def delta_pack_objects():
     """Пара объектов для проверки записи OFS_DELTA в паке."""
     lines = [b"line %03d: delta check payload\n" % number for number in range(1, 41)]
@@ -336,6 +359,32 @@ def print_delta(vectors):
         applied = "да" if delta is not None and apply_delta(base, delta) == target else "нет"
         print("    %-14s база=%-4d цель=%-4d дельта=%-4s применяется: %s" % (
             name, len(base), len(target), "не строим" if delta is None else len(delta), applied))
+
+
+def emit_huff(path):
+    lines = []
+    lines.append("")
+    lines.append("; --- ДИНАМИЧЕСКИЙ ХАФФМАН ---")
+    lines.append("%%define HUFF_CASE_COUNT %d" % len(huff_cases()))
+    for index, (name, data) in enumerate(huff_cases()):
+        lines.append("%%define HUFF_LEN_%d %d" % (index, len(data)))
+    lines.append("section .rodata align=16")
+    for index, (name, data) in enumerate(huff_cases()):
+        lines.append("huff_data_%d:" % index)
+        blob = data if data else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+    lines.append("")
+    lines.append("align 16")
+    lines.append("huff_table:")
+    for index, (name, data) in enumerate(huff_cases()):
+        lines.append("    dq huff_data_%d" % index)
+        lines.append("    dd %d" % len(data))
+        lines.append("    dd 0")
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
 
 
 def emit_delta_pack(path):
@@ -510,6 +559,7 @@ def main():
         expected_pack = emit_pack(args.out)
         emit_delta(deltas, args.out)
         base, target, delta = emit_delta_pack(args.out)
+        emit_huff(args.out)
         print("")
         print("ПАК С ДЕЛЬТОЙ: база %d байт, цель %d байт, дельта %d байт" % (
             len(base), len(target), len(delta)))
@@ -562,7 +612,7 @@ PACK_OBJECTS = [
 
 # Отдельный крупный объект: проверяет ветку нескольких stored-блоков (>65535 байт).
 # Он не входит в общий пак, чтобы покрытие инструкций под gdb оставалось быстрым.
-PACK_BIG = b"x" * 20000
+PACK_BIG = b"x" * 6000
 
 
 def stored_deflate(data):

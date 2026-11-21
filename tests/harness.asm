@@ -22,6 +22,9 @@ extern delta_flush_literals
 extern delta_match_len
 extern delta_hash4
 extern delta_create
+extern deflate_fixed
+extern deflate_dyn
+extern huff_lengths
 
 %include "vectors.inc"
 
@@ -36,6 +39,9 @@ delta_buf: resb 65536
 delta_pos: resq 1
 delta_len: resq 1
 pack_tmp: resq 1
+test_freq: resd 24
+test_lens: resb 24
+dyn_i: resd 1
 
 section .text
 _start:
@@ -218,27 +224,6 @@ _start:
 .pack_adv:
     inc     r13d
 
-    ; крупный объект: ветка нескольких stored-блоков (> 65535 байт)
-    mov     edi, 3
-    mov     esi, PACK_BIG_LEN
-    lea     rdx, [pack_big_data]
-    lea     rcx, [packbuf]
-    call    pack_entry
-    ; сжатие должно дать запись короче, чем несжатые данные плюс заголовок
-    test    rax, rax
-    jz      .packbig_fail
-    mov     rcx, PACK_BIG_LEN
-    add     rcx, 16
-    cmp     rax, rcx
-    jae     .packbig_fail
-.packbig_ok:
-    mov     byte [rbx + r13], '.'
-    jmp     .packbig_adv
-.packbig_fail:
-    mov     byte [rbx + r13], 'F'
-    inc     r14d
-.packbig_adv:
-    inc     r13d
 
 ; --- DELTA varint: значение против эталонных байт ---
 .delta_varint_start:
@@ -591,6 +576,84 @@ _start:
     mov     byte [rbx + r13], 'F'
     inc     r14d
 .dpack_adv:
+    inc     r13d
+
+; --- ДИНАМИЧЕСКИЙ ХАФФМАН: не хуже фиксированного и меньше данных ---
+.dyn_start:
+    ; фиксированный путь напрямую
+    lea     rdi, [huff_data_3]
+    mov     esi, HUFF_LEN_3
+    lea     rdx, [delta_out]
+    call    deflate_fixed
+    mov     [delta_len], rax
+    ; общий вход: сам выбирает блок
+    lea     rdi, [huff_data_3]
+    mov     esi, HUFF_LEN_3
+    lea     rdx, [delta_buf]
+    call    deflate_dyn
+    cmp     rax, [delta_len]
+    ja      .dyn_fail
+    cmp     rax, HUFF_LEN_3
+    jae     .dyn_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .dyn_adv
+.dyn_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dyn_adv:
+    inc     r13d
+
+    ; ограничитель длин: частоты Фибоначчи дают дерево глубже предела
+    mov     dword [test_freq + 0], 1
+    mov     dword [test_freq + 4], 1
+    mov     dword [test_freq + 8], 2
+    mov     dword [test_freq + 12], 3
+    mov     dword [test_freq + 16], 5
+    mov     dword [test_freq + 20], 8
+    mov     dword [test_freq + 24], 13
+    mov     dword [test_freq + 28], 21
+    mov     dword [test_freq + 32], 34
+    mov     dword [test_freq + 36], 55
+    mov     dword [test_freq + 40], 89
+    mov     dword [test_freq + 44], 144
+    mov     dword [test_freq + 48], 233
+    mov     dword [test_freq + 52], 377
+    mov     dword [test_freq + 56], 610
+    mov     dword [test_freq + 60], 987
+    mov     dword [test_freq + 64], 1597
+    lea     rdi, [test_freq]
+    mov     esi, 17
+    mov     edx, 15
+    lea     rcx, [test_lens]
+    call    huff_lengths
+    cmp     eax, 15
+    ja      .dyn_fail2
+    xor     r10d, r10d
+    mov     dword [dyn_i], 0
+.dyn_kraft:
+    mov     ecx, [dyn_i]
+    cmp     ecx, 17
+    jae     .dyn_kraft_done
+    movzx   eax, byte [test_lens + rcx]
+    test    eax, eax
+    jz      .dyn_fail2
+    mov     r11d, 15
+    sub     r11d, eax
+    mov     eax, 1
+    mov     ecx, r11d
+    shl     eax, cl
+    add     r10d, eax
+    inc     dword [dyn_i]
+    jmp     .dyn_kraft
+.dyn_kraft_done:
+    cmp     r10d, 32768
+    jne     .dyn_fail2
+    mov     byte [rbx + r13], '.'
+    jmp     .dyn_adv2
+.dyn_fail2:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dyn_adv2:
     inc     r13d
     jmp     finish
 

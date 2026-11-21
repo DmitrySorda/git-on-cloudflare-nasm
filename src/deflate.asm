@@ -19,6 +19,18 @@ default rel
 
 global deflate_fixed
 global deflate_fixed_end
+global put_bits
+global put_huff
+global put_bits_end
+global put_huff_end
+global len_base
+global len_extra
+global dist_base
+global dist_extra
+global chain_reset
+global chain_reset_end
+global best_len
+global best_dist
 global hash_at
 global hash_at_end
 global chain_insert
@@ -86,6 +98,7 @@ put_bits:
     jmp     .pb_flush
 .pb_done:
     ret
+put_bits_end:
 
 ; Пишет код Хаффмана EDI длиной ESI бит (старший бит кода первым).
 put_huff:
@@ -102,6 +115,7 @@ put_huff:
     mov     edi, edx
     call    put_bits
     ret
+put_huff_end:
 
 ; Литерал EDI по фиксированному коду.
 put_literal:
@@ -198,6 +212,19 @@ put_match:
     pop     rbp
     pop     rbx
     ret
+
+; Очистка таблицы хешей перед новым потоком. Меняет rax, rcx, rdi.
+chain_reset:
+    lea     rdi, [hash_tab]
+    xor     eax, eax
+    mov     ecx, 8192
+.cr_loop:
+    mov     [rdi], eax
+    add     rdi, 4
+    dec     ecx
+    jnz     .cr_loop
+    ret
+chain_reset_end:
 
 ; Хеш трёх байт по позиции RDI: EAX = 13 бит. Меняет rax, rcx, rsi.
 hash_at:
@@ -312,14 +339,7 @@ deflate_fixed:
     mov     byte [r12 + 1], 0x01
     add     r12, 2
 
-    lea     rdi, [hash_tab]
-    xor     eax, eax
-    mov     ecx, 8192
-.df_clear:
-    mov     [rdi], eax
-    add     rdi, 4
-    dec     ecx
-    jnz     .df_clear
+    call    chain_reset
 
     mov     edi, 1
     mov     esi, 1

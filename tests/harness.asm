@@ -761,7 +761,7 @@ _start:
     xor     r12d, r12d
 .inf_rt_next:
     cmp     r12d, 4
-    jae     finish
+    jae     .inf_rt_dyn_start
     mov     rax, r12
     shl     rax, 4
     lea     r10, [huff_table]
@@ -804,6 +804,95 @@ _start:
     inc     r13d
     inc     r12d
     jmp     .inf_rt_next
+
+; --- INFLATE: круг deflate_dyn -> inflate на скошенных частотах и шуме ---
+.inf_rt_dyn_start:
+    mov     r12d, 4
+.inf_rt_dyn_next:
+    cmp     r12d, 6
+    jae     .inf_rt_multi_start
+    mov     rax, r12
+    shl     rax, 4
+    lea     r10, [huff_table]
+    add     r10, rax
+    mov     rdi, [r10]
+    mov     esi, [r10 + 8]
+    lea     rdx, [delta_out]
+    call    deflate_dyn
+    mov     r15, rax
+    lea     rdi, [delta_out]
+    mov     rsi, r15
+    lea     rdx, [inf_outbuf]
+    call    inflate
+    mov     r9, rax
+    mov     rax, r12
+    shl     rax, 4
+    lea     r10, [huff_table]
+    add     r10, rax
+    mov     rdi, [r10]
+    mov     edx, [r10 + 8]
+    call    inf_rt_check
+    test    eax, eax
+    jnz     .inf_rt_dyn_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .inf_rt_dyn_adv
+.inf_rt_dyn_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.inf_rt_dyn_adv:
+    inc     r13d
+    inc     r12d
+    jmp     .inf_rt_dyn_next
+
+; --- INFLATE: несколько динамических блоков (предел 300) с переносом битов ---
+.inf_rt_multi_start:
+    lea     rdi, [huff_data_3]
+    mov     esi, HUFF_LEN_3
+    lea     rdx, [delta_out]
+    mov     ecx, 300
+    call    deflate_multi
+    mov     r15, rax
+    lea     rdi, [delta_out]
+    mov     rsi, r15
+    lea     rdx, [inf_outbuf]
+    call    inflate
+    mov     r9, rax
+    lea     rdi, [huff_data_3]
+    mov     edx, HUFF_LEN_3
+    call    inf_rt_check
+    test    eax, eax
+    jnz     .inf_rt_multi_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .inf_rt_multi_adv
+.inf_rt_multi_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.inf_rt_multi_adv:
+    inc     r13d
+    jmp     finish
+
+; inf_rt_check: RDI = исходные байты, EDX = ожидаемая длина, R9 = полученная.
+; EAX = 0 — содержимое inf_outbuf совпало, 1 — нет. Меняет rax, rcx, r8, r10.
+inf_rt_check:
+    cmp     r9, rdx
+    jne     .irc_bad
+    lea     r10, [inf_outbuf]
+    xor     ecx, ecx
+.irc_cmp:
+    cmp     ecx, edx
+    jae     .irc_good
+    movzx   r8d, byte [r10 + rcx]
+    movzx   eax, byte [rdi + rcx]
+    cmp     r8d, eax
+    jne     .irc_bad
+    inc     ecx
+    jmp     .irc_cmp
+.irc_good:
+    xor     eax, eax
+    ret
+.irc_bad:
+    mov     eax, 1
+    ret
 
 ; verify_out: RAX = полученная длина, R15 = запись таблицы;
 ; ожидаемая длина в [r15 + 12], ожидаемые байты по [r15 + 16].

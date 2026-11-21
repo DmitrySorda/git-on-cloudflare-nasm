@@ -4,10 +4,11 @@
 Драйвер tests/inffuzz.asm читает поток из stdin и пишет разжатое в stdout;
 код выхода — код ошибки inf_err. Здесь генерируется корпус: границы stored
 (0/1/65535/65536/70000), фиксированные блоки с байтами >= 144, длина 258,
-перекрытия, смешанные последовательности блоков, случайные потоки уровней
-0/1 (должны разжиматься) и 9 (динамические — должны отвергаться кодом 8).
-Расхождение с zlib.decompress или неверный код выхода — провал с номером
-случая. Выход: ноль — все случаи сошлись.
+перекрытия, смешанные последовательности блоков, случайные потоки всех
+уровней (stored, фиксированные и динамические блоки) и крупный мультиблочный
+поток. После шага 2 контракт: всякий поток, принимаемый zlib.decompress,
+разжимается нашим кодом байт в байт. Расхождение или ненулевой код выхода —
+провал с номером случая. Выход: ноль — все случаи сошлись.
 """
 import random
 import struct
@@ -65,18 +66,17 @@ def case_list():
                 data = bytes(rng.randrange(256) for _ in range(size))
             add("stored_%d_%s" % (size, pattern), zlib.compress(data, 0), 0)
 
-    # фиксированные блоки: высокий байт, длина 258, перекрытие.
-    # zlib может выбрать и динамический блок — классифицируем по факту:
-    # ожидание зависит от BTYPE первого блока (2 — динамический, код 8).
+    # фиксированные и динамические блоки: высокий байт, длина 258, перекрытие;
+    # после шага 2 всякий поток zlib обязан разжиматься байт в байт
     def zlib_case(name, data, level):
-        stream = zlib.compress(data, level)
-        btype = (stream[2] >> 1) & 3
-        add(name, stream, 8 if btype == 2 else 0)
+        add(name, zlib.compress(data, level), 0)
 
     high = bytes((144 + (i * 13) % 112) & 0xFF for i in range(400)) * 3
     zlib_case("fixed_high", high, 1)
     zlib_case("fixed_run258", b"\xfa" * 258 + b"\xfb" * 300, 1)
     zlib_case("fixed_overlap", bytes((i * 37) & 0xFF for i in range(64)) * 9, 1)
+    zlib_case("dyn_high_6", high, 6)
+    zlib_case("dyn_high_9", high, 9)
 
     # смешанная последовательность: stored, затем фиксированный, в одном потоке
     writer = vectors._BitWriter()
@@ -90,7 +90,7 @@ def case_list():
     add("mixed_blocks",
         writer.stream(adler_of=b"MIXED-STORED-" + b"\x90\x91\xfe\xff high" + b"highhighh"), 0)
 
-    # случайные потоки уровней 0 и 1 (уровень 0 всегда stored), 9 — как даст zlib
+    # случайные потоки всех уровней — stored, фиксированные и динамические
     for index in range(30):
         size = rng.choice((0, 1, 7, 50, 300, 1500))
         spread = rng.choice(("any", "high", "low"))
@@ -103,6 +103,12 @@ def case_list():
         add("rand%02d_l0" % index, zlib.compress(data, 0), 0)
         zlib_case("rand%02d_l1" % index, data, 1)
         zlib_case("rand%02d_l9" % index, data, 9)
+
+    # крупный мультиблочный поток: много динамических блоков с переносом битов
+    big = bytearray()
+    for number in range(4000):
+        big += b"record %04d: payload " % number + b"x" * (number % 37) + b"\n"
+    zlib_case("big_multiblock", bytes(big), 9)
     return cases
 
 

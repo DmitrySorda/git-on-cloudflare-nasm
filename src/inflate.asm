@@ -1,6 +1,6 @@
-; inflate: разжатие потоков zlib (RFC 1950/1951), шаг 1.
-; Поддержаны блоки «как есть» (BTYPE=00) и фиксированные (BTYPE=01);
-; динамические (BTYPE=10) пока отвергаются кодом 8.
+; inflate: разжатие потоков zlib (RFC 1950/1951).
+; Поддержаны блоки «как есть» (BTYPE=00), фиксированные (BTYPE=01) и
+; динамические (BTYPE=10).
 ;
 ; Контракты (docs/CONTRACT.md):
 ;   inflate:        RDI = сжатый поток, RSI = длина потока, RDX = буфер вывода.
@@ -12,6 +12,9 @@
 ;                   RSI = символы в каноническом порядке -> EAX = символ.
 ;                   Меняет rax, rcx, rdx, rsi, rdi, r8-r11.
 ;   inf_fixed_tables: строит таблицы фиксированного блока в .bss.
+;   inf_dynamic_tables: читает заголовок динамического блока (HLIT, HDIST,
+;                   HCLEN, алфавит кодов длин, длины) и строит таблицы
+;                   литералов/длин и расстояний в .bss.
 ;   inf_stored:     разжимает блок BTYPE=00 от текущей битовой позиции.
 ;   inf_copy_match: EDI = длина, ESI = расстояние; копирование с перекрытием.
 ;
@@ -21,7 +24,8 @@
 ;
 ; Коды ошибок inf_err: 1 — заголовок zlib, 2 — BTYPE=3, 3 — NLEN не равен
 ; ~LEN, 4 — вход исчерпан, 5 — неверный код Хаффмана, 6 — расстояние дальше
-; начала вывода, 7 — не совпал Adler-32, 8 — динамический блок не поддерживается.
+; начала вывода, 7 — не совпал Adler-32, 8 — сломанный заголовок
+; динамического блока.
 
 default rel
 
@@ -33,6 +37,8 @@ global huff_decode
 global huff_decode_end
 global inf_fixed_tables
 global inf_fixed_tables_end
+global inf_dynamic_tables
+global inf_dynamic_tables_end
 global inf_stored
 global inf_stored_end
 global inf_copy_match
@@ -60,8 +66,18 @@ inf_dist_counts: resd 16
 inf_lit_sym:    resd 288
 inf_dist_sym:   resd 30
 inf_lens:       resb 288
+inf_dyn_lens:   resb 320
 inf_idx:        resd 17
+inf_cl_counts:  resd 16
+inf_cl_sym:     resd 19
+inf_cl_lens:    resb 19
+inf_ncl:        resd 1
 fx_len:         resd 1
+
+; Порядок полей алфавита кодов длин (RFC 1951, раздел 3.2.7).
+section .rodata align=16
+inf_cl_order:
+    db 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
 
 section .text align=16
 
@@ -229,6 +245,213 @@ inf_fixed_tables:
     ret
 inf_fixed_tables_end:
 
+; Динамический блок (BTYPE=10): заголовок по RFC 1951, раздел 3.2.7.
+; Читает HLIT, HDIST, HCLEN, алфавит кодов длин, затем длины литералов/длин
+; и расстояний; строит канонические таблицы в .bss. Нулевые длины в таблицу
+; символов не попадают: huff_decode начинает индексацию с длины 1.
+; Коды ошибок: 8 — сломанный заголовок динамического блока, 5 — неверный код
+; Хаффмана, 4 — вход исчерпан (ставит get_bits).
+inf_dynamic_tables:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
+    mov     esi, 5
+    call    get_bits
+    cmp     dword [inf_err], 0
+    jne     .idt_done
+    add     eax, 257
+    cmp     eax, 286
+    ja      .idt_hdr
+    mov     r12d, eax                ; число литералов/длин
+
+    mov     esi, 5
+    call    get_bits
+    cmp     dword [inf_err], 0
+    jne     .idt_done
+    add     eax, 1
+    cmp     eax, 30
+    ja      .idt_hdr
+    mov     r13d, eax                ; число расстояний
+
+    mov     esi, 4
+    call    get_bits
+    cmp     dword [inf_err], 0
+    jne     .idt_done
+    add     eax, 4
+    mov     [inf_ncl], eax
+
+    ; длины алфавита кодов длин: HCLEN+4 трёхбитных значений в порядке cl_order
+    xor     eax, eax
+    lea     rdi, [inf_cl_lens]
+    mov     ecx, 19
+.idt_cl_zero:
+    mov     [rdi], al
+    inc     rdi
+    dec     ecx
+    jnz     .idt_cl_zero
+    xor     r14d, r14d
+.idt_cl_read:
+    cmp     r14d, [inf_ncl]
+    jae     .idt_cl_build
+    cmp     dword [inf_err], 0
+    jne     .idt_done
+    mov     esi, 3
+    call    get_bits
+    lea     rcx, [inf_cl_order]
+    movzx   ecx, byte [rcx + r14]
+    mov     [inf_cl_lens + rcx], al
+    inc     r14d
+    jmp     .idt_cl_read
+.idt_cl_build:
+    cmp     dword [inf_err], 0
+    jne     .idt_done
+    lea     rdi, [inf_cl_counts]
+    lea     rsi, [inf_cl_sym]
+    lea     rdx, [inf_cl_lens]
+    mov     ecx, 19
+    call    inf_dyn_table
+
+    ; длины литералов и расстояний: HLIT+257+HDIST+1 значений
+    mov     r15d, r12d
+    add     r15d, r13d
+    xor     r14d, r14d
+.idt_len_loop:
+    cmp     r14d, r15d
+    jae     .idt_lens_done
+    cmp     dword [inf_err], 0
+    jne     .idt_done
+    lea     rdi, [inf_cl_counts]
+    lea     rsi, [inf_cl_sym]
+    call    huff_decode
+    cmp     dword [inf_err], 0
+    jne     .idt_done
+    cmp     eax, 15
+    ja      .idt_repeat
+    mov     [inf_dyn_lens + r14], al
+    inc     r14d
+    jmp     .idt_len_loop
+.idt_repeat:
+    cmp     eax, 16
+    je      .idt_rep16
+    cmp     eax, 17
+    je      .idt_rep17
+    mov     esi, 7                   ; 18: нули, 11..138 раз
+    call    get_bits
+    cmp     dword [inf_err], 0
+    jne     .idt_done
+    add     eax, 11
+    jmp     .idt_fill_zero
+.idt_rep17:
+    mov     esi, 3                   ; 17: нули, 3..10 раз
+    call    get_bits
+    cmp     dword [inf_err], 0
+    jne     .idt_done
+    add     eax, 3
+.idt_fill_zero:
+    mov     ecx, eax
+    mov     eax, r14d
+    add     eax, ecx
+    cmp     eax, r15d
+    ja      .idt_hdr
+    xor     eax, eax
+.idt_zero_loop:
+    test    ecx, ecx
+    jz      .idt_len_loop
+    mov     [inf_dyn_lens + r14], al
+    inc     r14d
+    dec     ecx
+    jmp     .idt_zero_loop
+.idt_rep16:
+    test    r14d, r14d
+    jz      .idt_hdr
+    movzx   eax, byte [inf_dyn_lens + r14 - 1]
+    push    rax
+    mov     esi, 2
+    call    get_bits
+    pop     rdx                     ; предыдущая длина
+    cmp     dword [inf_err], 0
+    jne     .idt_done
+    add     eax, 3                   ; повтор предыдущей длины 3..6 раз
+    mov     ecx, eax
+    mov     eax, r14d
+    add     eax, ecx
+    cmp     eax, r15d
+    ja      .idt_hdr
+.idt_rep_loop:
+    test    ecx, ecx
+    jz      .idt_len_loop
+    mov     [inf_dyn_lens + r14], dl
+    inc     r14d
+    dec     ecx
+    jmp     .idt_rep_loop
+.idt_lens_done:
+    ; таблицы литералов/длин и расстояний по общему массиву длин
+    lea     rdi, [inf_lit_counts]
+    lea     rsi, [inf_lit_sym]
+    lea     rdx, [inf_dyn_lens]
+    mov     ecx, r12d
+    call    inf_dyn_table
+    lea     rdi, [inf_dist_counts]
+    lea     rsi, [inf_dist_sym]
+    lea     rdx, [inf_dyn_lens]
+    add     rdx, r12
+    mov     ecx, r13d
+    call    inf_dyn_table
+    jmp     .idt_done
+.idt_hdr:
+    mov     dword [inf_err], 8
+.idt_done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; inf_dyn_table: каноническая таблица из массива длин.
+; RDI = счётчики (16 dword), RSI = символы (dword), RDX = длины (byte),
+; ECX = число длин. Меняет rax, rcx, rdx, rsi, rdi, r8-r11.
+inf_dyn_table:
+    mov     r9, rdi
+    xor     eax, eax
+    mov     r10d, 16
+.idtb_zero:
+    mov     [r9], eax
+    add     r9, 4
+    dec     r10d
+    jnz     .idtb_zero
+    xor     r8d, r8d
+.idtb_count:
+    movzx   eax, byte [rdx + r8]
+    inc     dword [rdi + rax * 4]
+    inc     r8d
+    cmp     r8d, ecx
+    jb      .idtb_count
+    xor     eax, eax
+    mov     r11d, 1
+.idtb_index:
+    mov     [inf_idx + r11 * 4], eax
+    add     eax, [rdi + r11 * 4]
+    inc     r11d
+    cmp     r11d, 16
+    jbe     .idtb_index
+    xor     r8d, r8d
+.idtb_place:
+    movzx   eax, byte [rdx + r8]
+    test    eax, eax
+    jz      .idtb_skip
+    mov     r10d, [inf_idx + rax * 4]
+    mov     [rsi + r10 * 4], r8d
+    inc     r10d
+    mov     [inf_idx + rax * 4], r10d
+.idtb_skip:
+    inc     r8d
+    cmp     r8d, ecx
+    jb      .idtb_place
+    ret
+inf_dynamic_tables_end:
+
 ; Блок «как есть»: выравнивание к границе байта, LEN, NLEN, LEN байт данных.
 inf_stored:
     mov     rcx, [inf_cnt]
@@ -379,8 +602,8 @@ inflate:
     inc     qword [inf_out]
     jmp     .if_sym
 .if_dyn:
-    mov     dword [inf_err], 8
-    jmp     .if_bad
+    call    inf_dynamic_tables
+    jmp     .if_sym
 .if_lit_bad:
     mov     dword [inf_err], 5
     jmp     .if_bad

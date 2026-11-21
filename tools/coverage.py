@@ -129,12 +129,35 @@ def collect_hits(binary, addresses, workdir):
         handle.write("\n".join(lines) + "\n")
     completed = subprocess.run(
         ["gdb", "-batch", "-nx", "-x", script_path],
-        capture_output=True, text=True, check=False, timeout=1800,
+        capture_output=True, text=True, check=False, timeout=3600,
     )
     if not os.path.exists(hits_path):
         raise SystemExit("gdb не записал %s: прогон не состоялся\n%s" % (hits_path, completed.stderr[-2000:]))
     with open(hits_path, encoding="utf-8") as handle:
         return set(json.load(handle))
+
+
+def chunk_by_count(instructions, limit):
+    """Делит функции на последовательные группы по числу инструкций.
+
+    Один gdb-прогон со всеми адресами упирается в таймаут: цена останова
+    растёт с числом установленных breakpoint-объектов. Прогоны по группам
+    дают то же множество попаданий — бинарник детерминирован.
+    """
+    ordered = sorted(instructions.items(), key=lambda item: len(item[1]))
+    chunks = []
+    current = []
+    current_size = 0
+    for name, addresses in ordered:
+        if current and current_size + len(addresses) > limit:
+            chunks.append(current)
+            current = []
+            current_size = 0
+        current.append(name)
+        current_size += len(addresses)
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def build_report(binary, ranges, instructions, hits):
@@ -208,9 +231,11 @@ def write_markdown(report, path):
 def main():
     parser = argparse.ArgumentParser(description="покрытие машинных инструкций")
     parser.add_argument("binary", help="исполняемый файл с символами")
-    parser.add_argument("--funcs", default="crc32_update,crc32_finish,adler32_update,ofs_delta_distance,sha1,deflate_fixed,hash_at,chain_insert,chain_find,chain_reset,lz_tokenize,lz_token_body,count_tokens,huff_lengths,huff_pick_min,huff_codes,build_clc,cost_fixed,cost_dynamic,emit_dynamic,emit_block,deflate_multi,deflate_dyn,deflate_dyn_lim,pack_header,pack_obj_header,pack_entry,pack_entry_delta,pack_trailer,delta_varint,delta_insert_instr,delta_copy_instr,delta_emit_copies,delta_flush_literals,delta_match_len,delta_hash4,delta_create,inflate,get_bits,huff_decode,inf_fixed_tables,inf_stored,inf_copy_match",
+    parser.add_argument("--funcs", default="crc32_update,crc32_finish,adler32_update,ofs_delta_distance,sha1,deflate_fixed,hash_at,chain_insert,chain_find,chain_reset,lz_tokenize,lz_token_body,count_tokens,huff_lengths,huff_pick_min,huff_codes,build_clc,cost_fixed,cost_dynamic,emit_dynamic,emit_block,deflate_multi,deflate_dyn,deflate_dyn_lim,pack_header,pack_obj_header,pack_entry,pack_entry_delta,pack_trailer,delta_varint,delta_insert_instr,delta_copy_instr,delta_emit_copies,delta_flush_literals,delta_match_len,delta_hash4,delta_create,inflate,get_bits,huff_decode,inf_fixed_tables,inf_stored,inf_copy_match,inf_dynamic_tables",
                         help="список функций через запятую")
     parser.add_argument("--workdir", default="build", help="куда класть журнал gdb")
+    parser.add_argument("--chunk", type=int, default=800,
+                        help="инструкций на один gdb-прогон; 0 — всё одним прогоном")
     parser.add_argument("--json-out", default="reports/coverage.json")
     parser.add_argument("--md-out", default="reports/coverage.md")
     parser.add_argument("--gate", action="store_true", help="код выхода 1 при покрытии ниже 100 процентов")
@@ -221,7 +246,19 @@ def main():
     instructions = read_instructions(args.binary, ranges)
     addresses = sorted({address for values in instructions.values() for address in values})
     print("адресов под наблюдением: %d" % len(addresses))
-    hits = collect_hits(args.binary, addresses, args.workdir)
+    if args.chunk and len(addresses) > args.chunk:
+        chunks = chunk_by_count(instructions, args.chunk)
+        print("прогонов gdb: %d (чанк не больше %d инструкций)" % (len(chunks), args.chunk))
+        hits = set()
+        for index, chunk in enumerate(chunks, 1):
+            chunk_addresses = sorted(
+                {address for name in chunk for address in instructions[name]})
+            print("прогон %d из %d: %d функций, %d адресов" % (
+                index, len(chunks), len(chunk), len(chunk_addresses)))
+            hits |= collect_hits(args.binary, chunk_addresses,
+                                 os.path.join(args.workdir, "chunk%02d" % index))
+    else:
+        hits = collect_hits(args.binary, addresses, args.workdir)
     report = build_report(args.binary, ranges, instructions, hits)
     print_report(report)
 

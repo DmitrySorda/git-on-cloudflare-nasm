@@ -50,6 +50,9 @@ def check_names(vectors):
         "roundtrip:tiny",
         "roundtrip:ones",
         "roundtrip:text",
+        "roundtrip:skewed_dyn",
+        "roundtrip:noise_dyn",
+        "roundtrip:multi_dyn_text",
     ])
     return names
 

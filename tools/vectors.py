@@ -491,7 +491,7 @@ def _check_inflate_ok(ok):
 
 
 def inflate_cases():
-    """Потоки для inflate: stored и фиксированные блоки, ошибки формата."""
+    """Потоки для inflate: stored, фиксированные и динамические блоки, ошибки."""
     stored_empty = zlib.compress(b"", 0)
     stored_text = zlib.compress(INFLATE_TEXT, 0)
     stored_700 = zlib.compress(INFLATE_PATTERN, 0)
@@ -567,12 +567,89 @@ def inflate_cases():
     _fixed_emit_match(writer, 3, 1)
     dist_far = writer.stream()
 
+    # Динамические блоки (BTYPE=10) от zlib: текст, скошенные частоты и
+    # записи с числовыми полями — три разных класса распределений.
+    import random
     dyn_text = b"".join(
         b"line %03d: some payload for dynamic huffman check\n" % number
         for number in range(10))
-    dyn = zlib.compress(dyn_text, 6)
-    if (dyn[2] >> 1) & 3 != 2:
-        raise SystemExit("zlib уровень 6 не дал динамический блок")
+    fib = [1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987]
+    dyn_skewed = []
+    for index, count in enumerate(fib):
+        dyn_skewed.extend([(index * 13 + 7) & 0xFF] * count)
+    random.Random(20260102).shuffle(dyn_skewed)
+    dyn_records = b"".join(
+        b"%08d|%s|%d\n" % (
+            number,
+            b"alpha beta gamma delta epsilon"[
+                number % 30:number % 30 + 12],
+            number * 7 % 1000)
+        for number in range(150))
+    dyn_ok = []
+    for name, data, level in (
+            ("zlib_dyn_text", dyn_text, 6),
+            ("zlib_dyn_skewed", bytes(dyn_skewed), 6),
+            ("zlib_dyn_records", dyn_records, 9)):
+        stream = zlib.compress(data, level)
+        if (stream[2] >> 1) & 3 != 2:
+            raise SystemExit("zlib уровень %d не дал динамический блок" % level)
+        dyn_ok.append((name, stream, data, 0))
+
+    # Сломанные динамические заголовки, собранные вручную. Каждый поток обязан
+    # отвергаться zlib: иначе вектор «скрафчен» и ничего не проверяет.
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(2, 2)
+    writer.lsb(30, 5)               # HLIT=30: 287 литералов при пределе 286
+    writer.lsb(0, 32)               # zlib читает все поля заголовка до проверки
+    dyn_hlit_bad = writer.stream()
+
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(2, 2)
+    writer.lsb(0, 5)                # HLIT=0: 257 литералов
+    writer.lsb(31, 5)               # HDIST=31: 32 расстояния при пределе 30
+    writer.lsb(0, 32)
+    dyn_hdist_bad = writer.stream()
+
+    # Алфавит кодов длин из символов 0 и 16 (по одному коду длиной 1):
+    # первым идёт повтор 16, а предыдущей длины ещё нет.
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(2, 2)
+    writer.lsb(0, 5)
+    writer.lsb(0, 5)
+    writer.lsb(0, 4)                # HCLEN=0: четыре поля длин
+    for length in (1, 0, 0, 1):     # 16, 17, 18, 0
+        writer.lsb(length, 3)
+    writer.code(1, 1)               # символ 16 в каноническом коде
+    dyn_rep16_bad = writer.stream()
+
+    # Алфавит кодов длин с единственным кодом «00»: биты «01» кода не образуют.
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(2, 2)
+    writer.lsb(0, 5)
+    writer.lsb(0, 5)
+    writer.lsb(0, 4)
+    for length in (0, 0, 0, 2):     # 16, 17, 18, 0
+        writer.lsb(length, 3)
+    writer.code(1, 2)               # биты 01
+    writer.lsb(0, 32)               # huff_decode дочитывает до длины 15
+    dyn_cl_code_bad = writer.stream()
+
+    dyn_bad = [
+        ("dyn_hlit_bad", dyn_hlit_bad, 8),
+        ("dyn_hdist_bad", dyn_hdist_bad, 8),
+        ("dyn_rep16_bad", dyn_rep16_bad, 8),
+        ("dyn_cl_code_bad", dyn_cl_code_bad, 5),
+    ]
+    for name, stream, _err in dyn_bad:
+        try:
+            zlib.decompress(stream)
+        except zlib.error:
+            continue
+        raise SystemExit("inflate-вектор %s: zlib принял скрафченный поток" % name)
 
     ok = [
         ("zlib_stored_empty", stored_empty, b"", 0),
@@ -581,7 +658,7 @@ def inflate_cases():
         ("hand_fixed", hand_fixed, hand_expected, 0),
         ("hand_two_blocks", two_blocks, b"abcd", 0),
         ("zlib_fixed_ab", zlib_fixed, b"ab" * 16, 0),
-    ]
+    ] + dyn_ok
     _check_inflate_ok(ok)
     bad = [
         ("hdr_short", b"\x78", 1),
@@ -599,8 +676,7 @@ def inflate_cases():
         ("bad_lit_code", bad_lit, 5),
         ("bad_dist_code", bad_dist, 5),
         ("dist_far", dist_far, 6),
-        ("dyn_unsupported", dyn, 8),
-    ]
+    ] + dyn_bad
     return ok + [(name, stream, b"", err) for name, stream, err in bad]
 
 

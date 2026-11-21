@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Карта провалов харнесса: позиция символа F в выводе build/harness -> имя проверки.
+
+Назначение: харнесс печатает только точки и F без имён; этот скрипт строит
+ту же последовательность имён, что печатает харнесс, и называет провалы вслух.
+Используется при разборе провалов и при постановке задач исполнителю.
+"""
+import importlib.util
+import subprocess
+import sys
+
+ROOT = __file__.rsplit("/", 2)[0]
+
+
+def load_vectors():
+    spec = importlib.util.spec_from_file_location("vectors", ROOT + "/tools/vectors.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_names(vectors):
+    names = []
+    for group, count in (("crc", 7), ("adler", 7)):
+        names.extend("%s:%s" % (group, name) for name, *_ in vectors.VECTORS)
+    names.extend("ofs:%d" % rel for rel in vectors.OFS_VECTORS)
+    names.extend("sha1:%s" % name for name, _ in vectors.SHA1_VECTORS)
+    names.append("pack:assembly")
+    names.extend("varint:%d" % value for value, _ in vectors.delta_vectors()["varint"])
+    names.extend("copy:%d,%d" % (case[0], case[1]) for case in vectors.delta_vectors()["copy"])
+    names.extend("emit:%d,%d" % (case[0], case[1]) for case in vectors.delta_vectors()["emit"])
+    names.extend("insert:%d" % index for index in range(len(vectors.INSERT_CASES)))
+    names.extend("flush:%d" % index for index in range(len(vectors.FLUSH_CASES)))
+    names.extend("match:%d" % index for index in range(len(vectors.MATCH_CASES)))
+    names.extend("hash:%d" % index for index in range(len(vectors.HASH_CASES)))
+    names.extend("create:%s" % name for name, *_ in vectors.delta_cases())
+    names.extend([
+        "delta:limit",
+        "delta:pack_entry",
+        "delta:pack_trailer",
+        "dyn:not_worse",
+        "dyn:limit15",
+        "dyn:multi300",
+        "dyn:lim300",
+        "dyn:multi_empty",
+    ])
+    names.extend("inf:%s" % name for name, *_ in vectors.inflate_cases())
+    names.extend([
+        "roundtrip:empty",
+        "roundtrip:tiny",
+        "roundtrip:ones",
+        "roundtrip:text",
+    ])
+    return names
+
+
+def main():
+    vectors = load_vectors()
+    names = check_names(vectors)
+    completed = subprocess.run([ROOT + "/build/harness"], capture_output=True)
+    line = completed.stdout.decode(errors="replace").strip()
+    if completed.returncode != len([ch for ch in line if ch == "F"]):
+        print("ВНИМАНИЕ: код выхода %d не равен числу F" % completed.returncode)
+    if len(line) != len(names):
+        print("ВНИМАНИЕ: проверок в выводе %d, имён %d — карта сдвинута" % (len(line), len(names)))
+    print("всего проверок: %d, провалов: %d, код выхода: %d" % (
+        len(line), len([ch for ch in line if ch == "F"]), completed.returncode))
+    for index, ch in enumerate(line):
+        if ch == "F":
+            print("  FAIL позиция %d: %s" % (index, names[index] if index < len(names) else "?"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

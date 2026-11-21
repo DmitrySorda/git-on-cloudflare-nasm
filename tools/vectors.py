@@ -387,6 +387,263 @@ def emit_huff(path):
         handle.write("\n".join(lines))
 
 
+# --- inflate: разжатие ---
+
+INFLATE_TEXT = b"Hello, World! " * 6
+INFLATE_PATTERN = bytes([(i * 11 + 5) & 0xFF for i in range(700)])
+
+
+class _BitWriter:
+    """Поток битов DEFLATE: значения — младшим битом первым, коды — старшим."""
+
+    def __init__(self):
+        self.bits = []
+
+    def bit(self, value):
+        self.bits.append(value & 1)
+
+    def lsb(self, value, count):
+        for index in range(count):
+            self.bit((value >> index) & 1)
+
+    def code(self, value, count):
+        for index in range(count - 1, -1, -1):
+            self.bit((value >> index) & 1)
+
+    def align(self):
+        while len(self.bits) % 8:
+            self.bit(0)
+
+    def stream(self, adler_of=None):
+        out = bytearray(b"\x78\x01")
+        acc = 0
+        cnt = 0
+        for bit in self.bits:
+            acc |= bit << cnt
+            cnt += 1
+            if cnt == 8:
+                out.append(acc)
+                acc = 0
+                cnt = 0
+        if cnt:
+            out.append(acc)
+        if adler_of is not None:
+            out += struct.pack(">I", zlib.adler32(adler_of) & 0xFFFFFFFF)
+        return bytes(out)
+
+
+def _fixed_lit_code(sym):
+    """Код литерала/длины фиксированного блока по RFC 1951, раздел 3.2.6."""
+    if sym <= 143:
+        return sym + 0x30, 8
+    if sym <= 255:
+        return sym - 144 + 0x190, 9
+    if sym <= 279:
+        return sym - 256, 7
+    return sym - 280 + 0xC0, 8
+
+
+_FIXED_LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35,
+                   43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+_FIXED_LEN_EXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+                    4, 4, 4, 4, 5, 5, 5, 5, 0]
+_FIXED_DIST_BASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+                    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+                    8193, 12289, 16385, 24577]
+_FIXED_DIST_EXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
+                     9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+
+def _fixed_emit_literal(writer, sym):
+    code, width = _fixed_lit_code(sym)
+    writer.code(code, width)
+
+
+def _fixed_emit_match(writer, length, dist):
+    for idx in range(len(_FIXED_LEN_BASE) - 1, -1, -1):
+        if _FIXED_LEN_BASE[idx] <= length:
+            break
+    _fixed_emit_literal(writer, 257 + idx)
+    extra = _FIXED_LEN_EXTRA[idx]
+    if extra:
+        writer.lsb(length - _FIXED_LEN_BASE[idx], extra)
+    for idx in range(len(_FIXED_DIST_BASE) - 1, -1, -1):
+        if _FIXED_DIST_BASE[idx] <= dist:
+            break
+    writer.code(idx, 5)
+    extra = _FIXED_DIST_EXTRA[idx]
+    if extra:
+        writer.lsb(dist - _FIXED_DIST_BASE[idx], extra)
+
+
+def _check_inflate_ok(ok):
+    """Самопроверка: каждый позитивный вектор обязан разжиматься стандартным zlib."""
+    for name, stream, expected, _err in ok:
+        try:
+            got = zlib.decompress(stream)
+        except zlib.error as error:
+            raise SystemExit(
+                "inflate-вектор %s: zlib.decompress отверг поток: %s" % (name, error))
+        if got != expected:
+            raise SystemExit(
+                "inflate-вектор %s: zlib.decompress дал %r, а ожидается %r" % (
+                    name, got, expected))
+
+
+def inflate_cases():
+    """Потоки для inflate: stored и фиксированные блоки, ошибки формата."""
+    stored_empty = zlib.compress(b"", 0)
+    stored_text = zlib.compress(INFLATE_TEXT, 0)
+    stored_700 = zlib.compress(INFLATE_PATTERN, 0)
+
+    # Фиксированный блок, собранный вручную: литералы, два совпадения
+    # (второе — с перекрытием), конец блока. Независим от нашего кодировщика.
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(1, 2)
+    for byte in b"fixed!":
+        _fixed_emit_literal(writer, byte)
+    _fixed_emit_match(writer, 6, 6)
+    _fixed_emit_match(writer, 10, 3)
+    _fixed_emit_literal(writer, 256)
+    hand_expected = b"fixed!" * 2 + b"ed!ed!ed!e"
+    hand_fixed = writer.stream(adler_of=hand_expected)
+
+    # Два stored-блока: проверка возврата к чтению заголовка блока.
+    writer = _BitWriter()
+    writer.bit(0)
+    writer.lsb(0, 2)
+    writer.align()
+    writer.lsb(2, 16)
+    writer.lsb((~2) & 0xFFFF, 16)
+    writer.lsb(ord("a"), 8)
+    writer.lsb(ord("b"), 8)
+    writer.bit(1)
+    writer.lsb(0, 2)
+    writer.align()
+    writer.lsb(2, 16)
+    writer.lsb((~2) & 0xFFFF, 16)
+    writer.lsb(ord("c"), 8)
+    writer.lsb(ord("d"), 8)
+    two_blocks = writer.stream(adler_of=b"abcd")
+
+    zlib_fixed = zlib.compress(b"ab" * 16, 1)
+    if (zlib_fixed[2] >> 1) & 3 != 1:
+        raise SystemExit("zlib уровень 1 не дал фиксированный блок")
+
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(3, 2)
+    btype3 = writer.stream()
+
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(0, 2)
+    writer.align()
+    writer.lsb(4, 16)
+    writer.lsb(0xFFFC, 16)
+    nlen_bad = writer.stream()
+
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(1, 2)
+    # Символ 286: по RFC 1951 у него есть восьмибитный код 0xC6, но в
+    # корректных потоках он не встречается и zlib такой поток отвергает.
+    writer.code(0xC6, 8)
+    bad_lit = writer.stream()
+
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(1, 2)
+    _fixed_emit_literal(writer, ord("A"))
+    _fixed_emit_literal(writer, 257)
+    writer.code(30, 5)              # недопустимый код расстояния
+    writer.lsb(0, 16)               # добивка: huff_decode дочитывает длины 5..15
+    bad_dist = writer.stream()
+
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(1, 2)
+    _fixed_emit_match(writer, 3, 1)
+    dist_far = writer.stream()
+
+    dyn_text = b"".join(
+        b"line %03d: some payload for dynamic huffman check\n" % number
+        for number in range(10))
+    dyn = zlib.compress(dyn_text, 6)
+    if (dyn[2] >> 1) & 3 != 2:
+        raise SystemExit("zlib уровень 6 не дал динамический блок")
+
+    ok = [
+        ("zlib_stored_empty", stored_empty, b"", 0),
+        ("zlib_stored_text", stored_text, INFLATE_TEXT, 0),
+        ("zlib_stored_700", stored_700, INFLATE_PATTERN, 0),
+        ("hand_fixed", hand_fixed, hand_expected, 0),
+        ("hand_two_blocks", two_blocks, b"abcd", 0),
+        ("zlib_fixed_ab", zlib_fixed, b"ab" * 16, 0),
+    ]
+    _check_inflate_ok(ok)
+    bad = [
+        ("hdr_short", b"\x78", 1),
+        ("hdr_fcheck", b"\x78\x00", 1),
+        ("hdr_method", b"\x79\x01", 1),
+        ("hdr_cinfo", b"\x88\x1C", 1),
+        ("hdr_fdict", b"\x78\x20", 1),
+        ("hdr_only", b"\x78\x01", 4),
+        ("btype3", btype3, 2),
+        ("nlen_bad", nlen_bad, 3),
+        ("trunc_stored", stored_text[:-5], 4),
+        ("trunc_fixed", hand_fixed[:-5], 4),
+        ("trunc_adler", hand_fixed[:-2], 4),
+        ("adler_bad", hand_fixed[:-1] + bytes([hand_fixed[-1] ^ 0xFF]), 7),
+        ("bad_lit_code", bad_lit, 5),
+        ("bad_dist_code", bad_dist, 5),
+        ("dist_far", dist_far, 6),
+        ("dyn_unsupported", dyn, 8),
+    ]
+    return ok + [(name, stream, b"", err) for name, stream, err in bad]
+
+
+def print_inflate(cases):
+    print("")
+    print("INFLATE:")
+    for name, stream, expected, err in cases:
+        tail = "ошибка %d" % err if err else "разжимается в %d байт" % len(expected)
+        print("  %-18s поток=%-6d %s" % (name, len(stream), tail))
+
+
+def emit_inflate(path):
+    cases = inflate_cases()
+    lines = []
+    lines.append("")
+    lines.append("; --- INFLATE ---")
+    lines.append("%%define INF_COUNT %d" % len(cases))
+    lines.append("section .rodata align=16")
+    for index, (name, stream, expected, err) in enumerate(cases):
+        lines.append("inf_stream_%d:" % index)
+        for offset in range(0, len(stream), 16):
+            chunk = stream[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+        lines.append("inf_expected_%d:" % index)
+        blob = expected if expected else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+    lines.append("")
+    lines.append("align 16")
+    lines.append("inf_table:")
+    for index, (name, stream, expected, err) in enumerate(cases):
+        lines.append("    dq inf_stream_%d" % index)
+        lines.append("    dd %d" % len(stream))
+        lines.append("    dd %d" % err)
+        lines.append("    dq inf_expected_%d" % index)
+        lines.append("    dd %d" % len(expected))
+        lines.append("    dd 0")
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
 def emit_delta_pack(path):
     base, target = delta_pack_objects()
     delta = delta_model(base, target)
@@ -552,6 +809,7 @@ def main():
         print("  %-12s len=%-5d %s" % (name, len(data), hashlib.sha1(data).hexdigest()))
     deltas = delta_vectors()
     print_delta(deltas)
+    print_inflate(inflate_cases())
     if args.out:
         emit_inc(rows, args.out)
         emit_ofs(ofs_rows, args.out)
@@ -560,6 +818,7 @@ def main():
         emit_delta(deltas, args.out)
         base, target, delta = emit_delta_pack(args.out)
         emit_huff(args.out)
+        emit_inflate(args.out)
         print("")
         print("ПАК С ДЕЛЬТОЙ: база %d байт, цель %d байт, дельта %d байт" % (
             len(base), len(target), len(delta)))

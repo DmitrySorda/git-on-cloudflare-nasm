@@ -27,6 +27,8 @@ extern deflate_dyn
 extern huff_lengths
 extern deflate_multi
 extern deflate_dyn_lim
+extern inflate
+extern inf_err
 
 %include "vectors.inc"
 
@@ -44,6 +46,7 @@ pack_tmp: resq 1
 test_freq: resd 24
 test_lens: resb 24
 dyn_i: resd 1
+inf_outbuf: resb 300000
 
 section .text
 _start:
@@ -705,7 +708,102 @@ _start:
     inc     r14d
 .dyn_adv5:
     inc     r13d
-    jmp     finish
+
+; --- INFLATE: разжатие потоков zlib против эталонов и кодов ошибок ---
+.inf_start:
+    lea     rsi, [inf_table]
+    xor     r12d, r12d
+.inf_next:
+    cmp     r12d, INF_COUNT
+    jae     .inf_rt_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    lea     rdx, [inf_outbuf]
+    call    inflate
+    cmp     dword [r15 + 12], 0
+    jne     .inf_err_case
+    cmp     eax, [r15 + 24]
+    jne     .inf_fail
+    mov     rcx, [r15 + 16]
+    xor     edx, edx
+.inf_cmp:
+    cmp     edx, eax
+    jae     .inf_ok
+    movzx   r11d, byte [inf_outbuf + rdx]
+    movzx   r10d, byte [rcx + rdx]
+    cmp     r11d, r10d
+    jne     .inf_fail
+    inc     edx
+    jmp     .inf_cmp
+.inf_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .inf_adv
+.inf_err_case:
+    cmp     rax, -1
+    jne     .inf_fail
+    mov     eax, [inf_err]
+    cmp     eax, [r15 + 12]
+    jne     .inf_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .inf_adv
+.inf_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.inf_adv:
+    inc     r13d
+    lea     rsi, [r15 + 32]
+    inc     r12d
+    jmp     .inf_next
+
+; --- INFLATE: сквозной круг deflate_fixed -> inflate -> исходные данные ---
+.inf_rt_start:
+    xor     r12d, r12d
+.inf_rt_next:
+    cmp     r12d, 4
+    jae     finish
+    mov     rax, r12
+    shl     rax, 4
+    lea     r10, [huff_table]
+    add     r10, rax
+    mov     rdi, [r10]
+    mov     esi, [r10 + 8]
+    lea     rdx, [delta_out]
+    call    deflate_fixed
+    mov     r15, rax
+    lea     rdi, [delta_out]
+    mov     rsi, r15
+    lea     rdx, [inf_outbuf]
+    call    inflate
+    mov     r9, rax
+    mov     rax, r12
+    shl     rax, 4
+    lea     r10, [huff_table]
+    add     r10, rax
+    mov     r11, [r10]
+    mov     edx, [r10 + 8]
+    cmp     r9, rdx
+    jne     .inf_rt_fail
+    xor     ecx, ecx
+.inf_rt_cmp:
+    cmp     ecx, edx
+    jae     .inf_rt_ok
+    movzx   r8d, byte [inf_outbuf + rcx]
+    movzx   r9d, byte [r11 + rcx]
+    cmp     r8d, r9d
+    jne     .inf_rt_fail
+    inc     ecx
+    jmp     .inf_rt_cmp
+.inf_rt_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .inf_rt_adv
+.inf_rt_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.inf_rt_adv:
+    inc     r13d
+    inc     r12d
+    jmp     .inf_rt_next
 
 ; verify_out: RAX = полученная длина, R15 = запись таблицы;
 ; ожидаемая длина в [r15 + 12], ожидаемые байты по [r15 + 16].

@@ -4,10 +4,10 @@ PYTHON  ?= python3
 
 BUILD   := build
 DIR     := $(BUILD)/.dir
-OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/huff.o $(BUILD)/pack.o
+OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/huff.o $(BUILD)/pack.o $(BUILD)/inflate.o
 BIN     := $(BUILD)/harness
 
-.PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff coverage gate clean
+.PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate clean
 
 all: build
 
@@ -40,6 +40,9 @@ $(BUILD)/huff.o: src/huff.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/pack.o: src/pack.asm | $(DIR)
+	$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/inflate.o: src/inflate.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/dump.o: tests/dump.asm vectors | $(DIR)
@@ -92,6 +95,15 @@ huffdump: $(BUILD)/huffdump
 validate-huff: huffdump
 	$(BUILD)/huffdump > $(BUILD)/huff.bin
 	$(PYTHON) tools/check_huff.py --in $(BUILD)/huff.bin
+
+$(BUILD)/inffuzz.o: tests/inffuzz.asm | $(DIR)
+	$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/inffuzz: $(BUILD)/inffuzz.o $(OBJS)
+	$(LD) -o $@ $^
+
+fuzz: $(BUILD)/inffuzz
+	$(PYTHON) tools/fuzz_inflate.py
 
 validate-deltas: deltadump
 	$(BUILD)/deltadump > $(BUILD)/deltas.bin

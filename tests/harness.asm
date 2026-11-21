@@ -583,6 +583,52 @@ _start:
 .dpack_adv:
     inc     r13d
 
+; --- DELTA: переполнение поколения — после 8200 вызовов дельта та же ---
+; Пара 0 таблицы delta_table: база и цель — «hello world, git!\n» (18 байт).
+; Модель tools/vectors.py:delta_model даёт для неё дельту 12 12 90 12.
+; До цикла харнесс зовёт delta_create 13 раз (11 случаев create, предел базы,
+; пак с дельтой), поэтому 8192-й вызов — ветка .gen_ready в src/delta.asm —
+; приходится на 8179-ю итерацию цикла: ветка сброса поколения исполняется,
+; а последняя дельта обязана побайтово совпасть с моделью.
+%define DELTA_GEN_CALLS 8200
+%define DELTA_GEN_MODEL_LEN 4
+.delta_gen_start:
+    lea     r15, [delta_table]     ; запись 0: одна и та же маленькая пара
+    mov     ebp, DELTA_GEN_CALLS   ; граница цикла: 8200 вызовов подряд
+.dgen_loop:
+    mov     rdi, [r15]             ; база
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]        ; цель
+    mov     ecx, [r15 + 24]
+    lea     r8, [delta_buf]
+    call    delta_create
+    dec     ebp                    ; ebp == 0 на последней итерации
+    jnz     .dgen_loop
+    ; результат последнего вызова сверяем с моделью: длина и байты
+    test    rax, rax
+    jz      .dgen_fail
+    cmp     eax, DELTA_GEN_MODEL_LEN
+    jne     .dgen_fail
+    lea     rdi, [delta_buf]
+    lea     r10, [delta_gen_model]
+    xor     ecx, ecx
+.dgen_cmp:
+    cmp     ecx, eax
+    jae     .dgen_ok
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [r10 + rcx]
+    jne     .dgen_fail
+    inc     ecx
+    jmp     .dgen_cmp
+.dgen_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .dgen_adv
+.dgen_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dgen_adv:
+    inc     r13d
+
 ; --- ДИНАМИЧЕСКИЙ ХАФФМАН: не хуже фиксированного и меньше данных ---
 .dyn_start:
     ; фиксированный путь напрямую
@@ -951,3 +997,7 @@ finish:
     mov     eax, 60
     mov     edi, r14d
     syscall
+
+; Модель дельты пары 0 таблицы delta_table (tools/vectors.py, delta_model):
+; varint(18) varint(18) copy(смещение 0, длина 18). Данные, за кодом.
+delta_gen_model: db 0x12, 0x12, 0x90, 0x12

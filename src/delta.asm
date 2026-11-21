@@ -24,6 +24,10 @@
 ;
 ; Жадный поиск совпадений: индекс окон по четыре байта (хеш-таблица на 65536
 ; гнёзд плюс цепочки предыдущих позиций), просмотр не более DEPTH кандидатов.
+; Хеш-таблица между вызовами не чистится: у каждого вызова своё поколение, и
+; оно лежит в самом гнезде рядом с позицией (старшие 13 бит слова). Гнездо
+; считается пустым, если его поколение не равно текущему. Цепочкам поколение
+; не нужно: каждая вставка переписывает delta_next своей позиции.
 ; Регистры, которые функции вправе менять, перечислены в комментарии каждой из них.
 
 default rel
@@ -50,12 +54,23 @@ DELTA_MIN_MATCH equ 4          ; короче этого совпадение н
 DELTA_DEPTH     equ 8          ; сколько кандидатов цепочки смотрим
 DELTA_HASH_MUL  equ 0x9E3779B1
 
+; Слово гнезда: старшие 13 бит — номер поколения, младшие 19 — позиция + 1.
+; DELTA_MAX_BASE + 1 = 262145 укладывается в 19 бит, поколений — 8191.
+DELTA_GEN_BITS  equ 19
+DELTA_POS_MASK  equ (1 << DELTA_GEN_BITS) - 1
+DELTA_GEN_LIMIT equ 1 << (32 - DELTA_GEN_BITS)
+
+%if (DELTA_MAX_BASE + 1) > DELTA_POS_MASK
+    %error "позиция + 1 не помещается в младшие биты слова гнезда"
+%endif
+
 section .bss
 
 align 64
-delta_head: resd 65536         ; 256 КБ: хеш -> позиция в базе + 1 (0 — пусто)
+delta_head: resd 65536         ; 256 КБ: поколение << 19 | позиция в базе + 1
 align 64
 delta_next: resd DELTA_MAX_BASE ; 1 МБ: предыдущая позиция с тем же хешем + 1
+delta_gen: resd 1              ; поколение текущего вызова delta_create (1..8191)
 
 section .text align=16
 
@@ -253,6 +268,23 @@ delta_create:
     mov     r14d, esi             ; длина базы
     mov     r15d, ecx             ; длина цели
 
+    ; поколение вызова: чужие гнёзда становятся пустыми, таблица не чистится.
+    ; В r8d живёт поколение, уже сдвинутое в старшие биты слова гнезда
+    ; (r8d = поколение << DELTA_GEN_BITS); слова всех прошлых поколений строго
+    ; меньше r8d, слова текущего — строго больше.
+    mov     r8d, [delta_gen]
+    inc     r8d
+    cmp     r8d, DELTA_GEN_LIMIT
+    jb      .gen_ready
+    lea     rdi, [delta_head]      ; 13 бит исчерпаны: один полный сброс
+    xor     eax, eax
+    mov     ecx, 65536
+    rep     stosd
+    mov     r8d, 1
+.gen_ready:
+    mov     [delta_gen], r8d
+    shl     r8d, DELTA_GEN_BITS
+
     cmp     r14d, DELTA_MAX_BASE
     ja      .too_big
 
@@ -272,12 +304,7 @@ delta_create:
     cmp     r14d, DELTA_MIN_MATCH
     jb      .tail                 ; короткая база: индексировать нечего
 
-    ; индекс базы: чистим гнёзда, затем цепочки по позициям
-    lea     rdi, [delta_head]
-    xor     eax, eax
-    mov     ecx, 65536
-    rep     stosd
-
+    ; индекс базы: гнёзда помечаются текущим поколением, затем цепочки позиций
     xor     r9d, r9d
 .build:
     lea     rax, [r9 + DELTA_MIN_MATCH]
@@ -288,10 +315,17 @@ delta_create:
     mov     edi, [rcx]
     call    delta_hash4
     lea     rcx, [delta_head]
-    mov     edx, [rcx + rax * 4]
+    mov     edx, [rcx + rax * 4]   ; слово гнезда: поколение | позиция + 1
+    xor     r10d, r10d
+    cmp     edx, r8d
+    jbe     .stale_slot
+    mov     r10d, edx
+    and     r10d, DELTA_POS_MASK
+.stale_slot:
     lea     rcx, [delta_next]
-    mov     [rcx + r9 * 4], edx
+    mov     [rcx + r9 * 4], r10d   ; цепочка чужого поколения не продолжается
     lea     edx, [r9 + 1]
+    or      edx, r8d               ; новое слово гнезда
     lea     rcx, [delta_head]
     mov     [rcx + rax * 4], edx
     inc     r9d
@@ -308,7 +342,14 @@ delta_create:
     mov     edi, [rcx]
     call    delta_hash4
     lea     rcx, [delta_head]
-    mov     r11d, [rcx + rax * 4]  ; кандидат: позиция в базе + 1
+    mov     r11d, [rcx + rax * 4]  ; слово гнезда: поколение | позиция + 1
+    cmp     r11d, r8d
+    ja      .head_live
+    xor     r11d, r11d             ; гнездо прошлого поколения — пусто
+    jmp     .head_done
+.head_live:
+    sub     r11d, r8d              ; кандидат: позиция в базе + 1
+.head_done:
     mov     qword [rsp + 16], 0
     mov     qword [rsp + 24], 0
     mov     r10d, DELTA_DEPTH
@@ -361,6 +402,8 @@ delta_create:
     lea     rdx, [rbp + rbx]
     call    delta_emit_copies
     add     rbx, rax
+    mov     r8d, [delta_gen]      ; вызовы копирования r8 портят: вернуть метку
+    shl     r8d, DELTA_GEN_BITS
     mov     rax, [rsp + 16]
     add     [rsp + 0], rax
     mov     rax, [rsp + 0]

@@ -12,7 +12,10 @@
 | `adler32_update` | RDI = adler, RSI = указатель, RDX = start, RCX = end | RAX = adler |
 | `ofs_delta_distance` | RDI = rel (младшие 32 бита), RSI = буфер не меньше 5 байт | RAX = число записанных байт; байты по RSI, старший первым; при rel = 0 пишется один байт 0x00 |
 | `sha1` | RDI = данные, RSI = длина, RDX = буфер на 20 байт | дайджест пишется в RDX, big-endian, как у git |
-| `deflate_fixed` | RDI = данные, RSI = длина, RDX = буфер | RAX = число байт; поток zlib целиком: 0x78 0x01, один блок фиксированного Хаффмана с LZ77, трейлер Adler-32 |
+| `deflate_fixed` | RDI = данные, RSI = длина, RDX = буфер | RAX = число байт; поток zlib целиком: 0x78 0x01, один блок фиксированного Хаффмана с LZ77 и отложенными совпадениями, трейлер Adler-32 |
+| `hash_at` | RDI = позиция в данных | EAX = хеш трёх байт (13 бит) |
+| `chain_insert` | RDI = позиция | вставляет позицию в цепочку её хеша; ничего не возвращает |
+| `chain_find` | RDI = позиция | ищет лучшее совпадение среди уже вставленных: best_len (0 — нет) и best_dist, не больше 16 кандидатов |
 | `pack_header` | EDI = число объектов, RSI = буфер | RAX = 12 записанных байт, сигнатура PACK версии 2 |
 | `pack_obj_header` | EDI = тип, ESI = размер, RDX = буфер | RAX = длина заголовка; `(тип << 4) | младшие 4 бита размера`, затем 7-битные группы |
 | `pack_entry` | EDI = тип, ESI = размер, RDX = данные, RCX = буфер | RAX = записано байт; заголовок varint, тело — наш deflate |
@@ -45,7 +48,7 @@
 ## Границы этапа
 
 Внутри: `crc32_update`, `crc32_finish`, `adler32_update`, `ofs_delta_distance`,
-`sha1`, `deflate_fixed`, `pack_header`, `pack_obj_header`, `pack_entry`, `pack_entry_delta`, `pack_trailer`,
+`sha1`, `deflate_fixed`, `hash_at`, `chain_insert`, `chain_find`, `pack_header`, `pack_obj_header`, `pack_entry`, `pack_entry_delta`, `pack_trailer`,
 `delta_varint`, `delta_insert_instr`, `delta_copy_instr`, `delta_emit_copies`,
 `delta_flush_literals`, `delta_match_len`, `delta_hash4`, `delta_create`,
 таблица CRC-32.
@@ -58,5 +61,5 @@
 - Дельта на ассемблере применяется к цели и совпадает байт в байт с моделью на Python
   (`make validate-deltas`, `tools/check_delta.py`).
 - Запись OFS_DELTA принимается git: `make validate-pack-delta` (index-pack плюс сверка обоих объектов).
-- Покрытие 100 процентов машинных инструкций по каждой из девятнадцати функций.
+- Покрытие 100 процентов машинных инструкций по каждой из двадцати двух функций.
 - Список исключений пуст: недостижимых инструкций быть не должно.

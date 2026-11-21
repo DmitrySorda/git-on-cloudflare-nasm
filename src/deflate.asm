@@ -1,17 +1,36 @@
-; deflate с фиксированным кодом Хаффмана и жадным LZ77: сжатие для packfile.
+; deflate с фиксированным кодом Хаффмана и LZ77 с отложенными совпадениями.
 ;
 ; Контракт:
 ;   deflate_fixed: RDI = данные, RSI = длина, RDX = буфер вывода (не меньше длины + запас).
 ;                  RAX = число записанных байт. Поток zlib целиком: заголовок,
 ;                  один блок с BFINAL=1 и BTYPE=01, трейлер Adler-32.
-; Используется внутренняя таблица хешей, стек не нужен.
+;
+; Поиск совпадений вынесен в функции:
+;   hash_at:      RDI = позиция, EAX = хеш трёх байт (13 бит).
+;   chain_insert: RDI = позиция; вставляет позицию в цепочку своего хеша.
+;   chain_find:   RDI = позиция; ищет лучшее совпадение среди уже вставленных,
+;                 результат в best_len и best_dist, не больше 16 кандидатов.
+;
+; Отложенное совпадение: если на текущей позиции найдено совпадение короче 258,
+; проверяется следующая позиция; когда она даёт более длинное, здесь пишется
+; литерал. Так не теряются длинные совпадения, начинающиеся на байт позже.
 
 default rel
 
 global deflate_fixed
 global deflate_fixed_end
+global hash_at
+global hash_at_end
+global chain_insert
+global chain_insert_end
+global chain_find
+global chain_find_end
 
 extern adler32_update
+
+%define CHAIN_MAX 16                 ; сколько кандидатов цепочки смотрим
+%define LAZY_MAX  258                ; при такой длине откладывать нечего
+%define WINDOW    32768
 
 section .bss
 hash_tab: resd 8192
@@ -19,6 +38,8 @@ hprev: resd 32768
 best_len: resd 1
 best_dist: resd 1
 chain_left: resd 1
+saved_len: resd 1
+saved_dist: resd 1
 defl_out_start: resq 1
 
 section .rodata
@@ -40,7 +61,6 @@ put_bits:
     and     rdx, 1
     mov     r8, r14
     mov     r9, rdx
-    ; rdx << r14
     mov     rcx, r8
 .pb_shift:
     test    rcx, rcx
@@ -132,7 +152,7 @@ put_match:
     push    r9
     push    rbx
     push    rbp
-    call    put_literal            ; код символа длины берётся из фиксированной таблицы
+    call    put_literal
     pop     rbp
     pop     rbx
     pop     r9
@@ -179,6 +199,101 @@ put_match:
     pop     rbx
     ret
 
+; Хеш трёх байт по позиции RDI: EAX = 13 бит. Меняет rax, rcx, rsi.
+hash_at:
+    lea     rsi, [rbx + rdi]
+    movzx   eax, byte [rsi]
+    shl     eax, 8
+    movzx   ecx, byte [rsi + 1]
+    shl     ecx, 4
+    xor     eax, ecx
+    movzx   ecx, byte [rsi + 2]
+    xor     eax, ecx
+    and     eax, 8191
+    ret
+hash_at_end:
+
+; Вставляет позицию RDI в цепочку её хеша. Меняет rax, rcx, rdx, rsi, r10, r11.
+chain_insert:
+    push    rdi
+    call    hash_at
+    pop     rdi
+    mov     ecx, eax
+    lea     r10, [hash_tab]
+    mov     eax, [r10 + rcx * 4]      ; прежняя голова цепочки
+    mov     edx, edi
+    and     edx, 32767
+    lea     r11, [hprev]
+    mov     [r11 + rdx * 4], eax
+    mov     edx, edi
+    inc     edx
+    mov     [r10 + rcx * 4], edx
+    ret
+chain_insert_end:
+
+; Ищет лучшее совпадение для позиции RDI среди уже вставленных позиций.
+; Результат: best_len (0 — совпадения нет) и best_dist.
+; Меняет rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11.
+chain_find:
+    push    rdi
+    call    hash_at
+    pop     rdi
+    mov     dword [best_len], 0
+    mov     dword [best_dist], 0
+    mov     ecx, eax
+    lea     r10, [hash_tab]
+    mov     eax, [r10 + rcx * 4]      ; голова цепочки (позиция+1)
+    test    eax, eax
+    jz      .cf_done
+    dec     eax
+    mov     dword [chain_left], CHAIN_MAX
+.cf_chain:
+    mov     r9d, eax                   ; кандидат
+    mov     ecx, edi
+    sub     ecx, r9d                   ; расстояние
+    cmp     ecx, WINDOW
+    ja      .cf_done
+    mov     r8, rbp
+    sub     r8, rdi                    ; сколько осталось до конца данных
+    cmp     r8, 258
+    jbe     .cf_max
+    mov     r8, 258
+.cf_max:
+    xor     edx, edx
+    lea     rsi, [rbx + rdi]
+.cf_cmp:
+    cmp     rdx, r8
+    jae     .cf_cmp_done
+    mov     al, [rsi + rdx]
+    lea     r11, [rbx + r9]
+    cmp     al, [r11 + rdx]
+    jne     .cf_cmp_done
+    inc     rdx
+    jmp     .cf_cmp
+.cf_cmp_done:
+    cmp     edx, [best_len]
+    jbe     .cf_next
+    mov     [best_len], edx
+    mov     [best_dist], ecx
+    cmp     edx, 258
+    je      .cf_done
+.cf_next:
+    dec     dword [chain_left]
+    jz      .cf_done
+    mov     r11d, r9d
+    and     r11d, 32767
+    lea     r10, [hprev]
+    mov     eax, [r10 + r11 * 4]
+    test    eax, eax
+    jz      .cf_done
+    dec     eax
+    cmp     eax, r9d
+    jae     .cf_done
+    jmp     .cf_chain
+.cf_done:
+    ret
+chain_find_end:
+
 deflate_fixed:
     push    rbx
     push    r12
@@ -222,116 +337,63 @@ deflate_fixed:
     cmp     rax, 3
     jb      .df_literal
 
-    movzx   eax, byte [rbx + r15]
-    shl     eax, 8
-    movzx   ecx, byte [rbx + r15 + 1]
-    shl     ecx, 4
-    xor     eax, ecx
-    movzx   ecx, byte [rbx + r15 + 2]
-    xor     eax, ecx
-    and     eax, 8191
-mov     ecx, eax
-    lea     r10, [hash_tab]
-    mov     eax, [r10 + rcx * 4]        ; старая голова цепочки (позиция+1)
-    mov     edx, r15d
-    and     edx, 32767
-    lea     rdi, [hprev]
-    mov     [rdi + rdx * 4], eax        ; ссылка цепочки для текущей позиции
-    mov     edx, r15d
-    inc     edx
-    mov     [r10 + rcx * 4], edx        ; новая голова
-    test    eax, eax
-    jz      .df_literal
-    dec     eax                         ; позиция кандидата
-    mov     [chain_left], 16
-    mov     dword [best_len], 0
-    mov     dword [best_dist], 0
-.df_chain:
-    mov     r9d, eax                   ; кандидат
-    mov     ecx, r15d
-    sub     ecx, r9d
-    cmp     ecx, 32768
-    ja      .df_chain_done
-    mov     r8, rbp
-    sub     r8, r15
-    cmp     r8, 258
-    jbe     .df_max
-    mov     r8, 258
-.df_max:
-    xor     edx, edx
-.df_cmp:
-    cmp     rdx, r8
-    jae     .df_cmp_done
-    lea     rdi, [rbx + r15]
-    mov     al, [rdi + rdx]
-    lea     rsi, [rbx + r9]
-    cmp     al, [rsi + rdx]
-    jne     .df_cmp_done
-    inc     rdx
-    jmp     .df_cmp
-.df_cmp_done:
-    cmp     edx, [best_len]
-    jbe     .df_chain_next
+    mov     rdi, r15
+    call    chain_find
+    mov     eax, [best_len]
+    cmp     eax, 3
+    jb      .df_literal_ins
+
+    ; отложенное совпадение: смотрим, не длиннее ли оно на следующей позиции
+    mov     edx, eax
+    cmp     edx, LAZY_MAX
+    jae     .df_have_match
+    mov     rax, rbp
+    sub     rax, r15
+    cmp     rax, 4
+    jb      .df_have_match
+    mov     eax, [best_dist]
+    mov     [saved_dist], eax
+    mov     [saved_len], edx
+    mov     rdi, r15
+    inc     rdi
+    call    chain_find
+    mov     eax, [best_len]
+    mov     edx, [saved_len]
+    mov     ecx, [saved_dist]
     mov     [best_len], edx
     mov     [best_dist], ecx
-    cmp     edx, 258
-    je      .df_chain_done
-.df_chain_next:
-    dec     dword [chain_left]
-    jz      .df_chain_done
-    mov     r11d, r9d
-    and     r11d, 32767
-    lea     rdi, [hprev]
-    mov     eax, [rdi + r11 * 4]
-    test    eax, eax
-    jz      .df_chain_done
-    dec     eax
-    cmp     eax, r9d
-    jae     .df_chain_done
-    jmp     .df_chain
-.df_chain_done:
-    mov     edx, [best_len]
-    cmp     edx, 3
-    jb      .df_literal
-    mov     edi, edx
+    cmp     eax, edx
+    ja      .df_literal_ins           ; следующая позиция длиннее: литерал здесь
+
+.df_have_match:
+    mov     rdi, r15
+    call    chain_insert
+    mov     edi, [best_len]
     mov     esi, [best_dist]
-    push    rdx
     call    put_match
-    pop     rdx
     ; позиции внутри совпадения тоже заносим в цепочки
     mov     r8, 1
 .df_fill:
-    cmp     r8, rdx
+    mov     eax, [best_len]
+    cmp     r8, rax
     jae     .df_fill_done
-    mov     rax, r15
-    add     rax, r8
-    add     rax, 3
-    cmp     rax, rbp
-    ja      .df_fill_done
-    mov     r9, r15
-    add     r9, r8
-    movzx   eax, byte [rbx + r9]
-    shl     eax, 8
-    movzx   ecx, byte [rbx + r9 + 1]
-    shl     ecx, 4
-    xor     eax, ecx
-    movzx   ecx, byte [rbx + r9 + 2]
-    xor     eax, ecx
-    and     eax, 8191
-    lea     r10, [hash_tab]
-    mov     r11d, [r10 + rax * 4]
-    mov     ecx, r9d
-    and     ecx, 32767
-    lea     rdi, [hprev]
-    mov     [rdi + rcx * 4], r11d
-    mov     ecx, r9d
-    inc     ecx
-    mov     [r10 + rax * 4], ecx
+    mov     rdi, r15
+    add     rdi, r8
+    mov     rax, rbp
+    sub     rax, rdi
+    cmp     rax, 3
+    jb      .df_fill_done
+    call    chain_insert
     inc     r8
     jmp     .df_fill
 .df_fill_done:
-    add     r15, rdx
+    mov     eax, [best_len]
+    add     r15, rax
     jmp     .df_loop
+
+.df_literal_ins:
+    mov     rdi, r15
+    call    chain_insert
 .df_literal:
     movzx   edi, byte [rbx + r15]
     call    put_literal

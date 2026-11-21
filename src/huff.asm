@@ -27,6 +27,11 @@ global count_tokens
 global count_tokens_end
 global deflate_dyn
 global deflate_dyn_end
+global deflate_dyn_lim
+global deflate_dyn_lim_end
+global deflate_multi
+global deflate_multi_end
+global emit_block
 global huff_pick_min
 global huff_pick_min_end
 global build_clc
@@ -40,6 +45,7 @@ global tok_count
 
 extern put_bits
 extern put_huff
+extern put_literal
 extern chain_find
 extern chain_insert
 extern chain_reset
@@ -97,6 +103,9 @@ hdist:     resd 1
 hclen:     resd 1
 cost_fix:  resd 1
 huff_out_start: resq 1
+blk_final:     resd 1
+blk_limit:     resd 1
+blk_size:      resd 1
 saved_len2:    resd 1
 saved_dist2:   resd 1
 
@@ -106,18 +115,30 @@ cl_order:  db 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
 section .text align=16
 
 lz_tokenize:
+    push    rdi
+    push    rsi
+    push    rdx
+    call    chain_reset
+    pop     rdx
+    pop     rsi
+    pop     rdi
+    xor     ecx, ecx
+    jmp     lz_token_body
+lz_tokenize_end:
+
+; Тело токенизации без сброса цепочек: нужно для блоков после первого.
+lz_token_body:
     push    rbx
     push    rbp
     push    r12
     push    r13
     push    r14
     push    r15
-    mov     rbx, rdi
-    mov     rbp, rsi
-    mov     r12, rdx
+    mov     rbx, rdi               ; начало всех данных
+    mov     rbp, rsi               ; конец блока (абсолютная позиция)
+    mov     r12, rdx               ; массив токенов
+    mov     r15d, ecx              ; начало блока
     xor     r13d, r13d
-    xor     r15d, r15d
-    call    chain_reset
 .lzt_loop:
     cmp     r15, rbp
     jae     .lzt_done
@@ -196,7 +217,9 @@ lz_tokenize:
     pop     rbp
     pop     rbx
     ret
-lz_tokenize_end:
+global lz_token_body
+global lz_token_body_end
+lz_token_body_end:
 
 count_tokens:
     push    rbx
@@ -801,7 +824,39 @@ emit_dynamic:
     mov     byte [r12], 0x78
     mov     byte [r12 + 1], 0x01
     add     r12, 2
+    mov     eax, 1
+    mov     [blk_final], eax
+    call    emit_block
+    ; остаток бит — в последний байт, это конец потока
+    test    r14, r14
+    jz      .ed_no_pad
+    mov     [r12], r13b
+    inc     r12
+.ed_no_pad:
+    ; трейлер zlib
     mov     edi, 1
+    mov     rsi, [huff_data]
+    xor     edx, edx
+    mov     rcx, [huff_len]
+    call    adler32_update
+    bswap   eax
+    mov     [r12], eax
+    add     r12, 4
+    mov     rax, r12
+    sub     rax, [huff_out_start]
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; Вывод одного блока без заголовка zlib и без трейлера.
+; Вход: blk_final — последний ли блок; r12 = вывод, r13/r14 — битовое состояние.
+; Меняет rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11.
+emit_block:
+    mov     edi, [blk_final]
     mov     esi, 1
     call    put_bits
     mov     edi, 2
@@ -935,11 +990,106 @@ emit_dynamic:
     mov     edi, [code_lit + 256 * 4]
     movzx   esi, byte [lens_lit + 256]
     call    put_huff
+    ret
+
+; Сжатие крупных данных: несколько динамических блоков по ECX байт.
+; RDI = данные, RSI = длина, RDX = буфер, ECX = предел блока в байтах.
+; RAX = число записанных байт. Трейлер zlib — общий, в конце.
+deflate_multi:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, rdi
+    mov     rbp, rsi
+    mov     r12, rdx
+    mov     [blk_limit], ecx
+    mov     [huff_out_start], rdx
+    mov     [huff_data], rdi
+    mov     [huff_len], rsi
+    mov     byte [r12], 0x78
+    mov     byte [r12 + 1], 0x01
+    add     r12, 2
+    xor     r13, r13
+    xor     r14, r14
+    call    chain_reset
+    xor     r15, r15
+    mov     dword [blk_final], 0
+    test    rbp, rbp
+    jnz     .dm_loop
+    ; пустые данные: один последний блок с концом блока
+    mov     edi, 1
+    mov     esi, 1
+    call    put_bits
+    mov     edi, 1
+    mov     esi, 2
+    call    put_bits
+    mov     edi, 256
+    call    put_literal
+    jmp     .dm_tail
+.dm_loop:
+    mov     rax, rbp
+    sub     rax, r15
+    jz      .dm_tail
+    mov     ecx, [blk_limit]
+    cmp     rax, rcx
+    jbe     .dm_chunk
+    mov     eax, ecx
+.dm_chunk:
+    mov     [blk_size], eax
+    mov     ecx, r15d
+    add     ecx, eax
+    cmp     rcx, rbp
+    jb      .dm_not_last
+    mov     dword [blk_final], 1
+.dm_not_last:
+    mov     rdi, rbx
+    mov     esi, r15d
+    add     esi, [blk_size]        ; конец блока
+    lea     rdx, [tok_buf]
+    mov     ecx, r15d              ; начало блока
+    call    lz_token_body
+    mov     [tok_count], eax
+    lea     rdi, [tok_buf]
+    mov     esi, [tok_count]
+    call    count_tokens
+    lea     rdi, [freq_lit]
+    mov     esi, LIT_N
+    mov     edx, MAX_BITS
+    lea     rcx, [lens_lit]
+    call    huff_lengths
+    lea     rdi, [lens_lit]
+    mov     esi, LIT_N
+    lea     rdx, [code_lit]
+    lea     rcx, [bl_count]
+    call    huff_codes
+    lea     rdi, [freq_dist]
+    mov     esi, DIST_N
+    mov     edx, MAX_BITS
+    lea     rcx, [lens_dist]
+    call    huff_lengths
+    lea     rdi, [lens_dist]
+    mov     esi, DIST_N
+    lea     rdx, [code_dist]
+    lea     rcx, [bl_count]
+    call    huff_codes
+    call    build_clc
+    mov     rdi, rbx
+    add     rdi, r15
+    mov     esi, [blk_size]
+    mov     rdx, r12
+    call    emit_block
+    mov     eax, [blk_size]
+    add     r15, rax
+    jmp     .dm_loop
+.dm_tail:
     test    r14, r14
-    jz      .ed_adler
+    jz      .dm_adler
     mov     [r12], r13b
     inc     r12
-.ed_adler:
+.dm_adler:
     mov     edi, 1
     mov     rsi, [huff_data]
     xor     edx, edx
@@ -957,9 +1107,16 @@ emit_dynamic:
     pop     rbp
     pop     rbx
     ret
+deflate_multi_end:
 
 ; --- выбор блока: динамический, если короче фиксированного ---
 deflate_dyn:
+    mov     ecx, TOK_MAX
+    jmp     deflate_dyn_lim
+deflate_dyn_end:
+
+; RDI = данные, RSI = длина, RDX = буфер, ECX = предел блока в байтах.
+deflate_dyn_lim:
     push    rbx
     push    rbp
     push    r12
@@ -967,8 +1124,19 @@ deflate_dyn:
     mov     rbx, rdi
     mov     rbp, rsi
     mov     r12, rdx
-    cmp     rbp, TOK_MAX
-    ja      .dd_fixed
+    mov     r13d, ecx
+    test    rbp, rbp
+    jz      .dd_fixed
+    cmp     rbp, r13
+    jbe     .dd_single
+    ; крупные данные: несколько динамических блоков
+    mov     rdi, rbx
+    mov     rsi, rbp
+    mov     rdx, r12
+    mov     ecx, r13d
+    call    deflate_multi
+    jmp     .dd_ret
+.dd_single:
     mov     rdi, rbx
     mov     rsi, rbp
     lea     rdx, [tok_buf]
@@ -1021,4 +1189,4 @@ deflate_dyn:
     pop     rbp
     pop     rbx
     ret
-deflate_dyn_end:
+deflate_dyn_lim_end:

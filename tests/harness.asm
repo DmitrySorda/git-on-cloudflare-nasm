@@ -25,6 +25,8 @@ extern delta_create
 extern deflate_fixed
 extern deflate_dyn
 extern huff_lengths
+extern deflate_multi
+extern deflate_dyn_lim
 
 %include "vectors.inc"
 
@@ -654,6 +656,54 @@ _start:
     mov     byte [rbx + r13], 'F'
     inc     r14d
 .dyn_adv2:
+    inc     r13d
+
+    ; несколько блоков: предел 300 байт на том же текстовом векторе
+    lea     rdi, [huff_data_3]
+    mov     esi, HUFF_LEN_3
+    lea     rdx, [delta_buf]
+    mov     ecx, 300
+    call    deflate_multi
+    cmp     rax, HUFF_LEN_3
+    jae     .dyn_fail3
+    mov     byte [rbx + r13], '.'
+    jmp     .dyn_adv3
+.dyn_fail3:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dyn_adv3:
+    inc     r13d
+
+    ; тот же вход, но с малым пределом блока: путь нескольких блоков
+    lea     rdi, [huff_data_3]
+    mov     esi, HUFF_LEN_3
+    lea     rdx, [delta_buf]
+    mov     ecx, 300
+    call    deflate_dyn_lim
+    cmp     rax, HUFF_LEN_3
+    jae     .dyn_fail4
+    mov     byte [rbx + r13], '.'
+    jmp     .dyn_adv4
+.dyn_fail4:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dyn_adv4:
+    inc     r13d
+
+    ; пустой вход через путь нескольких блоков
+    lea     rdi, [huff_data_0]
+    xor     esi, esi
+    lea     rdx, [delta_buf]
+    mov     ecx, 300
+    call    deflate_multi
+    test    rax, rax
+    jz      .dyn_fail5
+    mov     byte [rbx + r13], '.'
+    jmp     .dyn_adv5
+.dyn_fail5:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dyn_adv5:
     inc     r13d
     jmp     finish
 

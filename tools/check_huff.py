@@ -39,15 +39,19 @@ def main():
 
     cases = vectors.huff_cases()
     frames = read_frames(args.source)
-    if len(frames) != len(cases):
-        raise SystemExit("кадров %d, ожидалось %d" % (len(frames), len(cases)))
+    expected = len(cases) * 3
+    if len(frames) != expected:
+        raise SystemExit("кадров %d, ожидалось %d" % (len(frames), expected))
 
     failures = 0
-    header = "%-8s %8s %10s %10s %8s %8s" % ("случай", "байт", "наш поток", "zlib -9", "доля", "итог")
+    header = "%-8s %-8s %8s %10s %10s %8s %8s" % ("случай", "блок", "байт", "наш поток", "zlib -9", "доля", "итог")
     print(header)
     print("-" * len(header))
     for index, (name, data) in enumerate(cases):
-        orig_len, comp = frames[index]
+      for half in range(3):
+        frame_index = index + half * len(cases)
+        orig_len, comp = frames[frame_index]
+        variant = {0: "один", 1: "много", 2: "крупный"}[half]
         problems = []
         if orig_len != len(data):
             problems.append("длина исходных в кадре %d, ожидалась %d" % (orig_len, len(data)))
@@ -62,14 +66,15 @@ def main():
         share = 100.0 * len(comp) / reference if reference else 0.0
         if problems:
             failures += 1
-            print("%-8s %8d %10d %10d %7.1f%% %8s" % (name, len(data), len(comp), reference, share, "ПРОВАЛ"))
+            print("%-8s %-8s %8d %10d %10d %7.1f%% %8s" % (name, variant, len(data), len(comp), reference, share, "ПРОВАЛ"))
             for problem in problems:
                 print("    %s" % problem)
         else:
-            print("%-8s %8d %10d %10d %7.1f%% %8s" % (name, len(data), len(comp), reference, share, "совпало"))
+            print("%-8s %-8s %8d %10d %10d %7.1f%% %8s" % (name, variant, len(data), len(comp), reference, share, "совпало"))
 
     print("")
-    print("итого: %d из %d случаев без расхождений" % (len(cases) - failures, len(cases)))
+    total = len(cases) * 3
+    print("итого: %d из %d случаев без расхождений" % (total - failures, total))
     print("вердикт: %s" % ("PASS" if failures == 0 else "FAIL"))
     return 0 if failures == 0 else 1
 

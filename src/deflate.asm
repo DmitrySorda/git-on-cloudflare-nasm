@@ -21,6 +21,7 @@ global deflate_fixed
 global deflate_fixed_end
 global put_bits
 global put_huff
+global put_literal
 global put_bits_end
 global put_huff_end
 global len_base
@@ -278,6 +279,7 @@ chain_find:
     mov     r9d, eax                   ; кандидат
     mov     ecx, edi
     sub     ecx, r9d                   ; расстояние
+    jz      .cf_done                   ; нулевая дистанция недопустима
     cmp     ecx, WINDOW
     ja      .cf_done
     mov     r8, rbp

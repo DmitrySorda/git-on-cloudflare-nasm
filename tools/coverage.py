@@ -7,15 +7,42 @@
 от gcc (STT_FUNC с размером), и объекты от NASM (NOTYPE без размера).
 Числитель: адреса инструкций, на которых сработал gdb во время прогона.
 Порог: 100 процентов по каждой функции, иначе вердикт FAIL и код выхода 1.
+
+Куски (--chunk, по умолчанию 800 инструкций на прогон) запускаются
+одновременно: у каждого свой workdir (chunkNN), попадания объединяются.
+Число одновременных прогонов — --jobs, по умолчанию min(ядер, 3): серия из
+трёх gdb укладывается в лимит памяти 2400 МБ (замер в отчёте задачи).
+
+Кэш покрытия (build/covcache.json рядом с бинарником, каталог build/ в
+.gitignore):
+
+- ключ функции — sha256 от байт её диапазона в бинарнике, её границ (адрес и
+  размер входят в ключ: попадания — это адреса, после сдвига раскладки старый
+  список непокрытых адресов недействителен), пути бинарника, sha256
+  build/vectors.inc и sha256 build/harness.o;
+- кэш действителен только для того же самого бинарника: другой путь бинарника
+  даёт другие ключи, любое изменение любого слагаемого ключа — перевычисление;
+- у функции хранится несколько ключей, поэтому откат правки снова попадает в
+  кэш;
+- при попадании ключа функция не попадает ни в один gdb-прогон, её покрытие
+  берётся из кэша, в отчёте — пометка «из кэша»;
+- --no-cache игнорирует существующий кэш и стирает файл, после прогона кэш
+  пишется заново.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 DISASM_RE = re.compile(r"^\s*([0-9a-f]+):\t")
+
+CACHE_VERSION = 1
+CACHE_NAME = "covcache.json"
+DEFAULT_JOBS_MAX = 3
 
 
 def read_symbols(binary):
@@ -160,7 +187,174 @@ def chunk_by_count(instructions, limit):
     return chunks
 
 
-def build_report(binary, ranges, instructions, hits):
+def run_chunks(binary, plan, workdir, jobs):
+    """Запускает куски параллельно, у каждого свой каталог chunkNN.
+
+    Возвращает объединение попаданий. Ошибка любого куска прерывает серию:
+    остальные прогоны дожидаются завершения (gdb укладывается в свой
+    таймаут), затем исключение первого сбойного куска поднимается наверх.
+    """
+    results = {}
+    errors = []
+
+    def worker(index, chunk_addresses):
+        return index, collect_hits(
+            binary, chunk_addresses, os.path.join(workdir, "chunk%02d" % index))
+
+    with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(plan)))) as pool:
+        futures = [pool.submit(worker, index, chunk_addresses)
+                   for index, chunk_addresses in plan]
+        for future in as_completed(futures):
+            try:
+                index, chunk_hits = future.result()
+            except BaseException as exc:  # SystemExit из collect_hits тоже
+                errors.append(exc)
+                continue
+            results[index] = chunk_hits
+    if errors:
+        raise errors[0]
+    hits = set()
+    for index in sorted(results):
+        hits |= results[index]
+    return hits
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def read_load_segments(binary):
+    """Возвращает [(виртуальный адрес, смещение в файле, размер)] для LOAD."""
+    output = subprocess.run(
+        ["readelf", "-lW", binary], capture_output=True, text=True, check=True,
+    ).stdout
+    segments = []
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 6 or fields[0] != "LOAD":
+            continue
+        try:
+            offset = int(fields[1], 16)
+            address = int(fields[2], 16)
+            filesize = int(fields[4], 16)
+        except ValueError:
+            continue
+        if filesize > 0:
+            segments.append((address, offset, filesize))
+    if not segments:
+        raise SystemExit("в %s не найдено ни одного LOAD-сегмента" % binary)
+    return segments
+
+
+def read_range_bytes(binary, segments, start, size):
+    """Читает байты диапазона [start, start+size) по адресам из файла."""
+    data = bytearray()
+    cursor = start
+    remaining = size
+    with open(binary, "rb") as handle:
+        while remaining > 0:
+            for address, offset, filesize in segments:
+                if address <= cursor < address + filesize:
+                    take = min(remaining, address + filesize - cursor)
+                    handle.seek(offset + (cursor - address))
+                    block = handle.read(take)
+                    if len(block) != take:
+                        raise SystemExit("не удалось прочитать %d байт по адресу 0x%x из %s" % (
+                            take, cursor, binary))
+                    data.extend(block)
+                    cursor += take
+                    remaining -= take
+                    break
+            else:
+                raise SystemExit("адрес 0x%x не отображён на файл %s" % (cursor, binary))
+    return bytes(data)
+
+
+def function_key(binary, segments, start, size, vectors_sha, harness_sha):
+    """Ключ кэша функции: диапазон, границы, бинарник, векторы, харнесс."""
+    digest = hashlib.sha256()
+    digest.update(b"coverage-key-1\0")
+    digest.update(os.path.realpath(binary).encode("utf-8") + b"\0")
+    digest.update(vectors_sha.encode("ascii") + b"\0")
+    digest.update(harness_sha.encode("ascii") + b"\0")
+    digest.update(("0x%x %d\0" % (start, size)).encode("ascii"))
+    digest.update(read_range_bytes(binary, segments, start, size))
+    return digest.hexdigest()
+
+
+def load_cache(path):
+    """Читает кэш; при любой порче возвращает пустой (кэш — не критерий)."""
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError) as exc:
+        print("кэш %s не прочитан (%s): перевычисление" % (path, exc), file=sys.stderr)
+        return {}
+    if payload.get("version") != CACHE_VERSION or not isinstance(payload.get("entries"), dict):
+        print("кэш %s устарел или испорчен: перевычисление" % path, file=sys.stderr)
+        return {}
+    return payload["entries"]
+
+
+def cache_lookup(entries, name, key, instruction_addresses):
+    """Попадание кэша для функции или None.
+
+    Запись принимается, только если инструкций столько же, сколько было, и
+    все сохранённые покрытые адреса входят в текущий список адресов функции.
+    """
+    per_name = entries.get(name)
+    if not isinstance(per_name, dict):
+        return None
+    entry = per_name.get(key)
+    if not isinstance(entry, dict):
+        return None
+    covered = entry.get("covered")
+    if entry.get("instructions_total") != len(instruction_addresses):
+        return None
+    if not isinstance(covered, list):
+        return None
+    try:
+        addresses = {int(value, 16) for value in covered}
+    except (TypeError, ValueError):
+        return None
+    if len(addresses) != len(covered):
+        return None
+    if not addresses <= set(instruction_addresses):
+        return None
+    return addresses
+
+
+def store_cache_entry(entries, name, key, start, size, total, covered):
+    per_name = entries.setdefault(name, {})
+    per_name[key] = {
+        "start": "0x%x" % start,
+        "size": size,
+        "instructions_total": total,
+        "covered": ["0x%x" % address for address in sorted(covered)],
+    }
+
+
+def write_cache(path, entries):
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    payload = {"version": CACHE_VERSION, "entries": entries}
+    temp_path = path + ".tmp"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=1)
+        os.replace(temp_path, path)
+    except OSError as exc:
+        print("кэш %s не записан (%s)" % (path, exc), file=sys.stderr)
+
+
+def build_report(binary, ranges, instructions, hits, cached_names=()):
     functions = []
     total_all = 0
     covered_all = 0
@@ -171,7 +365,7 @@ def build_report(binary, ranges, instructions, hits):
         covered = total - len(uncovered)
         total_all += total
         covered_all += covered
-        functions.append({
+        item = {
             "name": name,
             "start": "0x%x" % ranges[name][0],
             "size": ranges[name][1],
@@ -179,7 +373,10 @@ def build_report(binary, ranges, instructions, hits):
             "instructions_covered": covered,
             "percent": round(100.0 * covered / total, 4),
             "uncovered": ["0x%x" % address for address in uncovered],
-        })
+        }
+        if name in cached_names:
+            item["cached"] = True
+        functions.append(item)
     percent_all = round(100.0 * covered_all / total_all, 4)
     failed = [item["name"] for item in functions if item["instructions_covered"] != item["instructions_total"]]
     return {
@@ -198,8 +395,9 @@ def print_report(report):
     print("%-18s %8s %8s %9s" % ("функция", "всего", "покрыто", "процент"))
     print("-" * 46)
     for item in report["functions"]:
-        print("%-18s %8d %8d %8.2f%%" % (
-            item["name"], item["instructions_total"], item["instructions_covered"], item["percent"]))
+        mark = "  (из кэша)" if item.get("cached") else ""
+        print("%-18s %8d %8d %8.2f%%%s" % (
+            item["name"], item["instructions_total"], item["instructions_covered"], item["percent"], mark))
         for address in item["uncovered"]:
             print("    непокрытый адрес: %s" % address)
     print("-" * 46)
@@ -218,8 +416,9 @@ def write_markdown(report, path):
     lines.append("| --- | ---: | ---: | ---: | --- |")
     for item in report["functions"]:
         uncovered = ", ".join(item["uncovered"]) if item["uncovered"] else "нет"
+        name = item["name"] + (" (из кэша)" if item.get("cached") else "")
         lines.append("| `%s` | %d | %d | %.2f | %s |" % (
-            item["name"], item["instructions_total"], item["instructions_covered"], item["percent"], uncovered))
+            name, item["instructions_total"], item["instructions_covered"], item["percent"], uncovered))
     lines.append("")
     lines.append("Итого: %d из %d инструкций, %.2f процента. Вердикт: **%s**." % (
         report["instructions_covered"], report["instructions_total"], report["percent"], report["verdict"]))
@@ -236,6 +435,10 @@ def main():
     parser.add_argument("--workdir", default="build", help="куда класть журнал gdb")
     parser.add_argument("--chunk", type=int, default=800,
                         help="инструкций на один gdb-прогон; 0 — всё одним прогоном")
+    parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, DEFAULT_JOBS_MAX),
+                        help="сколько кусков запускать одновременно (по умолчанию min(ядер, %d))" % DEFAULT_JOBS_MAX)
+    parser.add_argument("--no-cache", action="store_true",
+                        help="игнорировать и стереть кэш покрытия, перевычислить всё")
     parser.add_argument("--json-out", default="reports/coverage.json")
     parser.add_argument("--md-out", default="reports/coverage.md")
     parser.add_argument("--gate", action="store_true", help="код выхода 1 при покрытии ниже 100 процентов")
@@ -246,20 +449,71 @@ def main():
     instructions = read_instructions(args.binary, ranges)
     addresses = sorted({address for values in instructions.values() for address in values})
     print("адресов под наблюдением: %d" % len(addresses))
-    if args.chunk and len(addresses) > args.chunk:
-        chunks = chunk_by_count(instructions, args.chunk)
-        print("прогонов gdb: %d (чанк не больше %d инструкций)" % (len(chunks), args.chunk))
-        hits = set()
-        for index, chunk in enumerate(chunks, 1):
-            chunk_addresses = sorted(
-                {address for name in chunk for address in instructions[name]})
-            print("прогон %d из %d: %d функций, %d адресов" % (
-                index, len(chunks), len(chunk), len(chunk_addresses)))
-            hits |= collect_hits(args.binary, chunk_addresses,
-                                 os.path.join(args.workdir, "chunk%02d" % index))
+
+    binary_dir = os.path.dirname(os.path.normpath(args.binary)) or "."
+    cache_path = os.path.join(binary_dir, CACHE_NAME)
+    vectors_path = os.path.join(binary_dir, "vectors.inc")
+    harness_path = os.path.join(binary_dir, "harness.o")
+
+    cache_available = os.path.exists(vectors_path) and os.path.exists(harness_path)
+    entries = {}
+    if args.no_cache:
+        if os.path.exists(cache_path):
+            os.remove(cache_path)
+        print("кэш отключён (--no-cache), файл %s стёрт" % cache_path)
+    elif cache_available:
+        entries = load_cache(cache_path)
+    if not cache_available:
+        print("кэш не используется: нет %s или %s" % (vectors_path, harness_path), file=sys.stderr)
+    keys = {}
+    cached = {}
+    uncached = []
+    if cache_available:
+        segments = read_load_segments(args.binary)
+        vectors_sha = sha256_file(vectors_path)
+        harness_sha = sha256_file(harness_path)
+        for name in wanted:
+            start, size = ranges[name]
+            key = function_key(args.binary, segments, start, size, vectors_sha, harness_sha)
+            keys[name] = key
+            covered = None if args.no_cache else cache_lookup(entries, name, key, instructions[name])
+            if covered is None:
+                uncached.append(name)
+            else:
+                cached[name] = covered
     else:
-        hits = collect_hits(args.binary, addresses, args.workdir)
-    report = build_report(args.binary, ranges, instructions, hits)
+        uncached = list(wanted)
+
+    hits = set()
+    for covered in cached.values():
+        hits |= covered
+    cached_address_count = sum(len(covered) for covered in cached.values())
+    uncached_address_count = sum(len(instructions[name]) for name in uncached)
+    if cached:
+        print("из кэша: %d функций (%d покрытых адресов)" % (len(cached), cached_address_count))
+        print("пересчёт: %d функций (%d адресов)" % (len(uncached), uncached_address_count))
+
+    if not uncached:
+        print("все функции из кэша: gdb не запускался")
+    else:
+        uncached_addresses = sorted(
+            {address for name in uncached for address in instructions[name]})
+        subset = {name: instructions[name] for name in uncached}
+        if args.chunk and len(uncached_addresses) > args.chunk:
+            chunks = chunk_by_count(subset, args.chunk)
+            print("прогонов gdb: %d (чанк не больше %d инструкций)" % (len(chunks), args.chunk))
+            plan = []
+            for index, chunk in enumerate(chunks, 1):
+                chunk_addresses = sorted(
+                    {address for name in chunk for address in instructions[name]})
+                print("прогон %d из %d: %d функций, %d адресов" % (
+                    index, len(chunks), len(chunk), len(chunk_addresses)))
+                plan.append((index, chunk_addresses))
+            hits |= run_chunks(args.binary, plan, args.workdir, args.jobs)
+        else:
+            hits |= collect_hits(args.binary, uncached_addresses, args.workdir)
+
+    report = build_report(args.binary, ranges, instructions, hits, cached)
     print_report(report)
 
     for path in (args.json_out, args.md_out):
@@ -269,6 +523,13 @@ def main():
     with open(args.json_out, "w", encoding="utf-8") as handle:
         json.dump(report, handle, ensure_ascii=False, indent=2)
     write_markdown(report, args.md_out)
+
+    if cache_available:
+        for name in wanted:
+            covered = {address for address in instructions[name] if address in hits}
+            store_cache_entry(entries, name, keys[name], ranges[name][0], ranges[name][1],
+                              len(instructions[name]), covered)
+        write_cache(cache_path, entries)
 
     if args.gate and report["verdict"] != "PASS":
         return 1

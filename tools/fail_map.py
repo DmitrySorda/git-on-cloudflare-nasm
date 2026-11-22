@@ -39,6 +39,7 @@ def check_names(vectors):
         "delta:pack_entry",
         "delta:pack_trailer",
         "delta:gen_wrap",
+        "delta:reuse_same_base",
         "dyn:not_worse",
         "dyn:limit15",
         "dyn:multi300",

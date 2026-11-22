@@ -22,6 +22,9 @@ extern delta_flush_literals
 extern delta_match_len
 extern delta_hash4
 extern delta_create
+extern delta_index_builds
+extern delta_index_reuses
+extern delta_gen_resets
 extern deflate_fixed
 extern deflate_dyn
 extern huff_lengths
@@ -42,6 +45,10 @@ delta_out: resb 65536
 delta_buf: resb 65536
 delta_pos: resq 1
 delta_len: resq 1
+gen_fail: resd 1
+gen_resets0: resd 1
+reuse_builds: resd 1
+reuse_reuses: resd 1
 pack_tmp: resq 1
 test_freq: resd 24
 test_lens: resb 24
@@ -583,50 +590,149 @@ _start:
 .dpack_adv:
     inc     r13d
 
-; --- DELTA: переполнение поколения — после 8200 вызовов дельта та же ---
-; Пара 0 таблицы delta_table: база и цель — «hello world, git!\n» (18 байт).
-; Модель tools/vectors.py:delta_model даёт для неё дельту 12 12 90 12.
+; --- DELTA: переполнение поколения на чередовании двух баз ---
+; Кэш последней базы (src/delta.asm) не даёт растить поколение на повторе
+; одной и той же пары, поэтому цикл чередует две разные пары delta_table:
+; пара 0 («same») и пара 1 («empty_target»). Каждый вызов приходит с другой
+; базой, поколение растёт на каждый вызов, и за 8200 вызовов полный сброс
+; таблицы гарантированно исполняется. Дельта каждого вызова сверяется с
+; моделью tools/vectors.py:delta_model, поэтому обе пары проверены и после
+; сброса (все итерации после него). Счётчик delta_gen_resets подтверждает,
+; что ветка сброса действительно была пройдена.
 ; До цикла харнесс зовёт delta_create 13 раз (11 случаев create, предел базы,
-; пак с дельтой), поэтому 8192-й вызов — ветка .gen_ready в src/delta.asm —
-; приходится на 8179-ю итерацию цикла: ветка сброса поколения исполняется,
-; а последняя дельта обязана побайтово совпасть с моделью.
+; пак с дельтой) — у каждого своя база, поэтому на входе в цикл поколение 13,
+; а сброс приходится на 8179-ю итерацию.
 %define DELTA_GEN_CALLS 8200
-%define DELTA_GEN_MODEL_LEN 4
+%define DELTA_GEN_MODEL_A_LEN 4
+%define DELTA_GEN_MODEL_B_LEN 2
 .delta_gen_start:
-    lea     r15, [delta_table]     ; запись 0: одна и та же маленькая пара
+    mov     eax, [delta_gen_resets]
+    mov     [gen_resets0], eax
+    mov     dword [gen_fail], 0
+    xor     r12d, r12d             ; 0 — пара 0, 1 — пара 1
     mov     ebp, DELTA_GEN_CALLS   ; граница цикла: 8200 вызовов подряд
 .dgen_loop:
+    lea     r15, [delta_table]
+    test    r12d, r12d
+    jz      .dgen_pair
+    add     r15, 32                ; следующая запись таблицы (32 байта)
+.dgen_pair:
     mov     rdi, [r15]             ; база
     mov     esi, [r15 + 8]
     mov     rdx, [r15 + 16]        ; цель
     mov     ecx, [r15 + 24]
     lea     r8, [delta_buf]
     call    delta_create
-    dec     ebp                    ; ebp == 0 на последней итерации
-    jnz     .dgen_loop
-    ; результат последнего вызова сверяем с моделью: длина и байты
+    ; ожидаемая модель пары
+    test    r12d, r12d
+    jnz     .dgen_model_b
+    lea     r10, [delta_gen_model_a]
+    mov     edx, DELTA_GEN_MODEL_A_LEN
+    jmp     .dgen_check
+.dgen_model_b:
+    lea     r10, [delta_gen_model_b]
+    mov     edx, DELTA_GEN_MODEL_B_LEN
+.dgen_check:
     test    rax, rax
-    jz      .dgen_fail
-    cmp     eax, DELTA_GEN_MODEL_LEN
-    jne     .dgen_fail
+    jz      .dgen_bad
+    cmp     eax, edx
+    jne     .dgen_bad
     lea     rdi, [delta_buf]
-    lea     r10, [delta_gen_model]
     xor     ecx, ecx
 .dgen_cmp:
     cmp     ecx, eax
     jae     .dgen_ok
     mov     r11b, [rdi + rcx]
     cmp     r11b, [r10 + rcx]
-    jne     .dgen_fail
+    jne     .dgen_bad
     inc     ecx
     jmp     .dgen_cmp
+.dgen_bad:
+    mov     dword [gen_fail], 1    ; цикл продолжается: сброс должен случиться
 .dgen_ok:
+    xor     r12d, 1                ; чередуем пары
+    dec     ebp                    ; ebp == 0 на последней итерации
+    jnz     .dgen_loop
+    ; весь цикл: ни одного расхождения с моделью и ни одного сбоя вызова
+    cmp     dword [gen_fail], 0
+    jne     .dgen_fail
+    ; сброс обязан был случиться хотя бы раз: 8200 инкрементов от 13
+    ; переполняют 13-битный счётчик поколений (8191 значение)
+    mov     eax, [delta_gen_resets]
+    sub     eax, [gen_resets0]
+    test    eax, eax
+    jz      .dgen_fail
     mov     byte [rbx + r13], '.'
     jmp     .dgen_adv
 .dgen_fail:
     mov     byte [rbx + r13], 'F'
     inc     r14d
 .dgen_adv:
+    inc     r13d
+
+; --- DELTA: повтор базы — индекс переиспользуется, дельта та же ---
+; Две последовательные пары вызовов с одной базой. Первый вызов строит
+; индекс, второй обязан пойти путём кэша: дельта побайтово та же, счётчик
+; построений не растёт, счётчик переиспользований растёт на единицу.
+.delta_reuse_start:
+    mov     eax, [delta_index_builds]
+    mov     [reuse_builds], eax
+    mov     eax, [delta_index_reuses]
+    mov     [reuse_reuses], eax
+    lea     r15, [delta_table]     ; пара 0: база и цель «hello world, git!\n»
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]
+    mov     ecx, [r15 + 24]
+    lea     r8, [delta_out]        ; первая дельта — в отдельный буфер
+    call    delta_create
+    test    rax, rax
+    jz      .dru_fail
+    mov     [delta_len], rax
+    ; первый вызов обязан построить индекс ровно один раз
+    mov     eax, [delta_index_builds]
+    sub     eax, [reuse_builds]
+    cmp     eax, 1
+    jne     .dru_fail
+    ; второй вызов с той же парой — во второй буфер
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]
+    mov     ecx, [r15 + 24]
+    lea     r8, [delta_buf]
+    call    delta_create
+    test    rax, rax
+    jz      .dru_fail
+    cmp     eax, [delta_len]
+    jne     .dru_fail
+    ; байты обеих дельт обязаны совпасть
+    lea     rdi, [delta_out]
+    lea     rsi, [delta_buf]
+    xor     ecx, ecx
+.dru_cmp:
+    cmp     ecx, eax
+    jae     .dru_counters
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [rsi + rcx]
+    jne     .dru_fail
+    inc     ecx
+    jmp     .dru_cmp
+.dru_counters:
+    ; индекс не перестраивался (построений по-прежнему одно), кэш сработал
+    mov     eax, [delta_index_builds]
+    sub     eax, [reuse_builds]
+    cmp     eax, 1
+    jne     .dru_fail
+    mov     eax, [delta_index_reuses]
+    sub     eax, [reuse_reuses]
+    cmp     eax, 1
+    jne     .dru_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .dru_adv
+.dru_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.dru_adv:
     inc     r13d
 
 ; --- ДИНАМИЧЕСКИЙ ХАФФМАН: не хуже фиксированного и меньше данных ---
@@ -998,6 +1104,8 @@ finish:
     mov     edi, r14d
     syscall
 
-; Модель дельты пары 0 таблицы delta_table (tools/vectors.py, delta_model):
-; varint(18) varint(18) copy(смещение 0, длина 18). Данные, за кодом.
-delta_gen_model: db 0x12, 0x12, 0x90, 0x12
+; Модели дельт двух пар таблицы delta_table (tools/vectors.py:delta_model).
+; Пара 0: «hello world, git!» -> varint(18) varint(18) copy(0, 18).
+; Пара 1: база «0123456789», цель пустая -> varint(10) varint(0), инструкций нет.
+delta_gen_model_a: db 0x12, 0x12, 0x90, 0x12
+delta_gen_model_b: db 0x0A, 0x00

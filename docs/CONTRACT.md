@@ -12,6 +12,8 @@
 | `adler32_update` | RDI = adler, RSI = указатель, RDX = start, RCX = end | RAX = adler |
 | `ofs_delta_distance` | RDI = rel (младшие 32 бита), RSI = буфер не меньше 5 байт | RAX = число записанных байт; байты по RSI, старший первым; при rel = 0 пишется один байт 0x00 |
 | `sha1` | RDI = данные, RSI = длина, RDX = буфер на 20 байт | дайджест пишется в RDX, big-endian, как у git |
+| `sha256` | RDI = данные, RSI = длина, RDX = буфер на 32 байта | дайджест big-endian, как у hashlib.sha256().digest(); константы K и H выводятся арифметикой в генераторе векторов |
+| `b64_decode` | RDI = вход base64, RSI = длина, RDX = буфер | RAX = число байт; -1 при недопустимом символе или длине не кратной 4; padding только в конце |
 | `deflate_fixed` | RDI = данные, RSI = длина, RDX = буфер | RAX = число байт; поток zlib целиком: 0x78 0x01, один блок фиксированного Хаффмана с LZ77 и отложенными совпадениями, трейлер Adler-32 |
 | `hash_at` | RDI = позиция в данных | EAX = хеш трёх байт (13 бит) |
 | `chain_reset` | нет | очищает таблицу хешей перед новым потоком |
@@ -78,7 +80,7 @@
 `delta_varint`, `delta_insert_instr`, `delta_copy_instr`, `delta_emit_copies`,
 `delta_flush_literals`, `delta_match_len`, `delta_hash4`, `delta_create`,
 `inflate`, `get_bits`, `huff_decode`, `inf_fixed_tables`, `inf_stored`,
-`inf_copy_match`, `inf_dynamic_tables`, таблица CRC-32.
+`inf_copy_match`, `inf_dynamic_tables`, `sha256`, `b64_decode`, таблица CRC-32.
 Вне этапа: pack-индексер, Durable Objects, D1, R2, auth, React-клиент.
 
 ## Критерий приёмки
@@ -96,5 +98,5 @@
   zlib, негативные — отвергаются zlib (иначе генератор останавливается);
   дифференциальный фаззинг — `tools/fuzz_inflate.py` (драйвер `tests/inffuzz.asm`).
 - Объект крупнее 262 144 байт сжимается несколькими блоками, git принимает пак (проверка сервера).
-- Покрытие 100 процентов машинных инструкций по каждой из сорока четырёх функций.
+- Покрытие 100 процентов машинных инструкций по каждой из сорока шести функций.
 - Список исключений пуст: недостижимых инструкций быть не должно.

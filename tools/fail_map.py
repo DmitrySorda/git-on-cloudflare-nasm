@@ -25,6 +25,7 @@ def check_names(vectors):
         names.extend("%s:%s" % (group, name) for name, *_ in vectors.VECTORS)
     names.extend("ofs:%d" % rel for rel in vectors.OFS_VECTORS)
     names.extend("sha1:%s" % name for name, _ in vectors.SHA1_VECTORS)
+    names.extend("sha256:%s" % name for name, _ in vectors.SHA256_VECTORS)
     names.append("pack:assembly")
     names.extend("varint:%d" % value for value, _ in vectors.delta_vectors()["varint"])
     names.extend("copy:%d,%d" % (case[0], case[1]) for case in vectors.delta_vectors()["copy"])
@@ -55,6 +56,13 @@ def check_names(vectors):
         "roundtrip:skewed_dyn",
         "roundtrip:noise_dyn",
         "roundtrip:multi_dyn_text",
+        "b64:empty",
+        "b64:pad2",
+        "b64:pad1",
+        "b64:plain",
+        "b64:long",
+        "b64:bad_char",
+        "b64:bad_len",
     ])
     return names
 

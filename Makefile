@@ -4,7 +4,7 @@ PYTHON  ?= python3
 
 BUILD   := build
 DIR     := $(BUILD)/.dir
-OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/huff.o $(BUILD)/pack.o $(BUILD)/inflate.o
+OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/sha256.o $(BUILD)/b64.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/huff.o $(BUILD)/pack.o $(BUILD)/inflate.o
 BIN     := $(BUILD)/harness
 
 .PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate clean
@@ -28,6 +28,12 @@ $(BUILD)/ofsdelta.o: src/ofsdelta.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/sha1.o: src/sha1.asm | $(DIR)
+	$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/sha256.o: src/sha256.asm | $(DIR)
+	$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/b64.o: src/b64.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/deflate.o: src/deflate.asm | $(DIR)

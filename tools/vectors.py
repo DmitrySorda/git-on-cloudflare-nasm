@@ -6,6 +6,7 @@
 генерируется NASM-включаемый файл.
 """
 import argparse
+import base64
 import binascii
 import hashlib
 import struct
@@ -872,6 +873,8 @@ def main():
     parser.add_argument("--out", default=None, help="путь к сгенерированному vectors.inc")
     parser.add_argument("--pack-out", default=None, help="куда положить эталонный packfile")
     args = parser.parse_args()
+    check_sha256_reference()
+    check_b64_reference()
     rows = build_rows()
     print_table(rows)
     ofs_rows = [(rel, encode_ofs_distance(rel)) for rel in OFS_VECTORS]
@@ -883,6 +886,18 @@ def main():
     print("SHA1:")
     for name, data in SHA1_VECTORS:
         print("  %-12s len=%-5d %s" % (name, len(data), hashlib.sha1(data).hexdigest()))
+    print("")
+    print("SHA256:")
+    for name, data in SHA256_VECTORS:
+        print("  %-12s len=%-5d %s" % (name, len(data), hashlib.sha256(data).hexdigest()))
+    print("")
+    print("BASE64:")
+    for name, encoded, expected in B64_CASES:
+        if expected is None:
+            print("  %-12s len=%-5d ОТКАЗ" % (name, len(encoded)))
+        else:
+            print("  %-12s len=%-5d байт=%d %s" % (
+                name, len(encoded), len(expected), expected[:8].hex()))
     deltas = delta_vectors()
     print_delta(deltas)
     print_inflate(inflate_cases())
@@ -890,6 +905,8 @@ def main():
         emit_inc(rows, args.out)
         emit_ofs(ofs_rows, args.out)
         emit_sha1(args.out)
+        emit_sha256(args.out)
+        emit_b64(args.out)
         expected_pack = emit_pack(args.out)
         emit_delta(deltas, args.out)
         base, target, delta = emit_delta_pack(args.out)
@@ -937,6 +954,61 @@ SHA1_VECTORS = [
     ("fox", b"The quick brown fox jumps over the lazy dog"),
     ("a1000", b"a" * 1000),
 ]
+
+SHA256_VECTORS = [
+    ("empty", b""),
+    ("abc", b"abc"),
+    ("a55", b"a" * 55),
+    ("a56", b"a" * 56),
+    ("a64", b"a" * 64),
+    ("a1000", b"a" * 1000),
+]
+
+# Опубликованные эталоны FIPS 180-4 / RFC 6234: ими проверяется, что hashlib
+# в этой среде считает то же самое. Расхождение останавливает генерацию.
+SHA256_KNOWN = [
+    (b"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+    (b"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+    (b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+     "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
+]
+
+
+def check_sha256_reference():
+    """Сверка hashlib.sha256 с опубликованными эталонами перед генерацией."""
+    for data, expected in SHA256_KNOWN:
+        got = hashlib.sha256(data).hexdigest()
+        assert got == expected, "SHA-256: hashlib не совпал с эталоном RFC 6234 на %r" % (data,)
+
+
+# Base64: вход, эталонный выход и None для строк, которые b64decode отвергает.
+# Длинный случай — 100 байт: 136 символов, хвост "==", в алфавите встречается '/'.
+B64_LONG_DATA = bytes(range(1, 101))
+B64_CASES = [
+    ("empty", b"", b""),
+    ("pad2", b"QQ==", b"A"),
+    ("pad1", b"QUI=", b"AB"),
+    ("plain", b"QUJD", b"ABC"),
+    ("long", base64.b64encode(B64_LONG_DATA), B64_LONG_DATA),
+    ("bad_char", b"QQ@=", None),
+    ("bad_len", b"QUJ", None),
+]
+
+
+def check_b64_reference():
+    """Сверка эталонов с base64.b64decode: валидные декодируются,
+    невалидные отвергаются, каноничность валидных подтверждается b64encode."""
+    for name, encoded, expected in B64_CASES:
+        if expected is None:
+            try:
+                base64.b64decode(encoded, validate=True)
+            except binascii.Error:
+                continue
+            raise AssertionError("base64: эталон %s принят b64decode" % name)
+        assert base64.b64decode(encoded, validate=True) == expected, \
+            "base64: эталон %s разошёлся с base64.b64decode" % name
+        assert base64.b64encode(expected) == encoded, \
+            "base64: эталон %s не каноничен (b64encode не возвращает вход)" % name
 
 
 PACK_OBJECTS = [
@@ -1056,6 +1128,61 @@ def emit_sha1(path):
         lines.append("    dq sha1_data_%d" % index)
         lines.append("    dd %d" % len(data))
         lines.append("    db " + ", ".join("0x%02X" % byte for byte in digest))
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
+def emit_sha256(path):
+    lines = []
+    lines.append("")
+    lines.append("; --- SHA-256 ---")
+    lines.append("%%define SHA256_COUNT %d" % len(SHA256_VECTORS))
+    lines.append("section .rodata align=16")
+    for index, (name, data) in enumerate(SHA256_VECTORS):
+        lines.append("sha256_data_%d:" % index)
+        blob = data if data else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("sha256_table:")
+    for index, (name, data) in enumerate(SHA256_VECTORS):
+        digest = hashlib.sha256(data).digest()
+        lines.append("    dq sha256_data_%d" % index)
+        lines.append("    dd %d" % len(data))
+        lines.append("    db " + ", ".join("0x%02X" % byte for byte in digest))
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
+def emit_b64(path):
+    lines = []
+    lines.append("")
+    lines.append("; --- BASE64 ---")
+    lines.append("%%define B64_COUNT %d" % len(B64_CASES))
+    lines.append("section .rodata align=16")
+    for index, (name, encoded, expected) in enumerate(B64_CASES):
+        lines.append("b64_in_%d:" % index)
+        blob = encoded if encoded else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+        if expected:
+            lines.append("b64_exp_%d:" % index)
+            for offset in range(0, len(expected), 16):
+                chunk = expected[offset:offset + 16]
+                lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("b64_table:")
+    for index, (name, encoded, expected) in enumerate(B64_CASES):
+        lines.append("    dq b64_in_%d" % index)
+        lines.append("    dd %d" % len(encoded))
+        lines.append("    dd %d" % (-1 if expected is None else len(expected)))
+        lines.append("    dq %s" % ("0" if not expected else "b64_exp_%d" % index))
     lines.append("")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines))

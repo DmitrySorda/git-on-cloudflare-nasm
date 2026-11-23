@@ -10,6 +10,8 @@ extern crc32_finish
 extern adler32_update
 extern ofs_delta_distance
 extern sha1
+extern sha256
+extern b64_decode
 extern pack_header
 extern pack_entry
 extern pack_entry_delta
@@ -36,9 +38,11 @@ extern inf_err
 %include "vectors.inc"
 
 section .bss
-outbuf:  resb 128
+outbuf:  resb 512
 ofs_out: resb 8
 sha1_out: resb 24
+sha256_out: resb 32
+b64_out: resb 256
 pack_tail_buf: resb 24
 packbuf: resb 200000
 delta_out: resb 65536
@@ -142,7 +146,7 @@ _start:
     xor     r12d, r12d
 .sha1_next:
     cmp     r12d, SHA1_COUNT
-    jae     .pack_start
+    jae     .sha256_start
     mov     r15, rsi
     mov     rdi, [r15]
     mov     esi, [r15 + 8]
@@ -172,6 +176,43 @@ _start:
     lea     rsi, [r15 + 32]
     inc     r12d
     jmp     .sha1_next
+
+; --- SHA-256: дайджест против эталона hashlib ---
+.sha256_start:
+    lea     rsi, [sha256_table]
+    xor     r12d, r12d
+.sha256_next:
+    cmp     r12d, SHA256_COUNT
+    jae     .pack_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    lea     rdx, [sha256_out]
+    call    sha256
+    lea     rdi, [sha256_out]
+    lea     r10, [r15 + 12]
+    xor     ecx, ecx
+.sha256_cmp:
+    cmp     ecx, 32
+    jae     .sha256_ok
+    lea     r11, [rdi + rcx]
+    mov     al, [r11]
+    lea     r11, [r10 + rcx]
+    cmp     al, [r11]
+    jne     .sha256_fail
+    inc     ecx
+    jmp     .sha256_cmp
+.sha256_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .sha256_adv
+.sha256_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.sha256_adv:
+    inc     r13d
+    lea     rsi, [r15 + 44]
+    inc     r12d
+    jmp     .sha256_next
 
 ; --- PACK: сборка пака нашими функциями и побайтовая сверка с эталоном ---
 .pack_start:
@@ -1021,7 +1062,49 @@ _start:
     inc     r14d
 .inf_rt_multi_adv:
     inc     r13d
-    jmp     finish
+    jmp     .b64_start
+
+; --- BASE64: декодирование против эталона base64.b64decode ---
+.b64_start:
+    lea     rsi, [b64_table]
+    xor     r12d, r12d
+.b64_next:
+    cmp     r12d, B64_COUNT
+    jae     finish
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    lea     rdx, [b64_out]
+    call    b64_decode
+    cmp     dword [r15 + 12], -1
+    je      .b64_bad_case
+    cmp     eax, [r15 + 12]
+    jne     .b64_fail
+    lea     rdi, [b64_out]
+    mov     r10, [r15 + 16]
+    xor     ecx, ecx
+.b64_cmp:
+    cmp     ecx, eax
+    jae     .b64_ok
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [r10 + rcx]
+    jne     .b64_fail
+    inc     ecx
+    jmp     .b64_cmp
+.b64_bad_case:
+    cmp     rax, -1                ; недопустимый вход обязан дать -1
+    jne     .b64_fail
+.b64_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .b64_adv
+.b64_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.b64_adv:
+    inc     r13d
+    lea     rsi, [r15 + 24]
+    inc     r12d
+    jmp     .b64_next
 
 ; inf_rt_check: RDI = исходные байты, EDX = ожидаемая длина, R9 = полученная.
 ; EAX = 0 — содержимое inf_outbuf совпало, 1 — нет. Меняет rax, rcx, r8, r10.

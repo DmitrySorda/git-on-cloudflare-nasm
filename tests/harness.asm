@@ -49,6 +49,9 @@ delta_out: resb 65536
 delta_buf: resb 65536
 delta_pos: resq 1
 delta_len: resq 1
+; Буферы проверок границ delta_match_len и delta_insert_instr.
+dm_buf1: resb 64
+dm_buf2: resb 64
 gen_fail: resd 1
 gen_resets0: resd 1
 reuse_builds: resd 1
@@ -446,7 +449,7 @@ _start:
     xor     r12d, r12d
 .dm_next:
     cmp     r12d, DELTA_MATCH_COUNT
-    jae     .delta_hash_start
+    jae     .mr_block_start
     mov     r15, rsi
     mov     rdi, [r15]
     mov     rsi, [r15 + 8]
@@ -464,6 +467,184 @@ _start:
     lea     rsi, [r15 + 24]
     inc     r12d
     jmp     .dm_next
+
+; --- DELTA match_len: блочное сравнение SSE2 и границы буферов ---
+; Блочный путь (предел >= 16 байт) и защита от чтения за концом: буферы
+; упираются в страницу PROT_NONE, любое чтение за край роняет харнесс.
+%macro MATCH_CHECK 4
+    lea     rdi, [%1]
+    lea     rsi, [%2]
+    mov     edx, %3
+    mov     ecx, %4
+    call    check_match
+%endmacro
+
+.mr_block_start:
+    ; dm_buf1[i] = (i * 7 + 1) & 0xFF; dm_buf2 = копия
+    lea     rdi, [dm_buf1]
+    xor     ecx, ecx
+.mr_fill:
+    mov     eax, ecx
+    imul    eax, eax, 7
+    inc     eax
+    mov     [rdi + rcx], al
+    inc     ecx
+    cmp     ecx, 64
+    jb      .mr_fill
+    lea     rsi, [dm_buf1]
+    lea     rdi, [dm_buf2]
+    mov     ecx, 64
+    rep     movsb
+
+    MATCH_CHECK dm_buf1, dm_buf2, 0, 0
+    MATCH_CHECK dm_buf1, dm_buf2, 15, 15
+    MATCH_CHECK dm_buf1, dm_buf2, 16, 16
+    MATCH_CHECK dm_buf1, dm_buf2, 32, 32
+    MATCH_CHECK dm_buf1, dm_buf2, 33, 33
+    MATCH_CHECK dm_buf1, dm_buf2, 64, 64
+
+    ; несовпадения в разных байтах блока и в хвосте
+    mov     al, [dm_buf1 + 0]
+    xor     al, 0xFF
+    mov     [dm_buf2 + 0], al
+    MATCH_CHECK dm_buf1, dm_buf2, 16, 0
+    mov     al, [dm_buf1 + 0]
+    mov     [dm_buf2 + 0], al
+
+    mov     al, [dm_buf1 + 5]
+    xor     al, 0xFF
+    mov     [dm_buf2 + 5], al
+    MATCH_CHECK dm_buf1, dm_buf2, 16, 5
+    mov     al, [dm_buf1 + 5]
+    mov     [dm_buf2 + 5], al
+
+    mov     al, [dm_buf1 + 15]
+    xor     al, 0xFF
+    mov     [dm_buf2 + 15], al
+    MATCH_CHECK dm_buf1, dm_buf2, 16, 15
+    mov     al, [dm_buf1 + 15]
+    mov     [dm_buf2 + 15], al
+
+    mov     al, [dm_buf1 + 16]
+    xor     al, 0xFF
+    mov     [dm_buf2 + 16], al
+    MATCH_CHECK dm_buf1, dm_buf2, 17, 16
+    MATCH_CHECK dm_buf1, dm_buf2, 20, 16
+    mov     al, [dm_buf1 + 16]
+    mov     [dm_buf2 + 16], al
+
+    mov     al, [dm_buf1 + 19]
+    xor     al, 0xFF
+    mov     [dm_buf2 + 19], al
+    MATCH_CHECK dm_buf1, dm_buf2, 20, 19
+    mov     al, [dm_buf1 + 19]
+    mov     [dm_buf2 + 19], al
+
+    mov     al, [dm_buf1 + 31]
+    xor     al, 0xFF
+    mov     [dm_buf2 + 31], al
+    MATCH_CHECK dm_buf1, dm_buf2, 32, 31
+    mov     al, [dm_buf1 + 31]
+    mov     [dm_buf2 + 31], al
+
+    mov     al, [dm_buf1 + 32]
+    xor     al, 0xFF
+    mov     [dm_buf2 + 32], al
+    MATCH_CHECK dm_buf1, dm_buf2, 33, 32
+    mov     al, [dm_buf1 + 32]
+    mov     [dm_buf2 + 32], al
+
+    ; --- граница: 4 страницы [rw][none][rw][none] ---
+.mr_guard_start:
+    mov     rax, 9                ; mmap
+    xor     edi, edi
+    mov     esi, 16384
+    mov     edx, 3                ; PROT_READ|PROT_WRITE
+    mov     r10d, 0x22            ; MAP_PRIVATE|MAP_ANONYMOUS
+    mov     r8, -1
+    xor     r9d, r9d
+    syscall
+    test    rax, rax
+    js      .mr_guard_setup_fail
+    mov     rbp, rax
+    xor     ecx, ecx
+.mr_guard_fill:
+    mov     [rbp + rcx], cl
+    lea     rdx, [rcx + 8192]
+    mov     [rbp + rdx], cl
+    inc     ecx
+    cmp     ecx, 4096
+    jb      .mr_guard_fill
+    mov     rax, 10               ; mprotect: вторая страница PROT_NONE
+    lea     rdi, [rbp + 4096]
+    mov     esi, 4096
+    xor     edx, edx
+    syscall
+    test    rax, rax
+    js      .mr_guard_setup_fail
+    mov     rax, 10               ; и четвёртая
+    lea     rdi, [rbp + 12288]
+    mov     esi, 4096
+    xor     edx, edx
+    syscall
+    test    rax, rax
+    js      .mr_guard_setup_fail
+
+    ; 16 байт ровно до края: блочное чтение не выходит за страницу
+    lea     rdi, [rbp + 4096 - 16]
+    lea     rsi, [rbp + 12288 - 16]
+    mov     edx, 16
+    mov     ecx, 16
+    call    check_match
+    ; 15 байт: блок запрещён — 16-байтное чтение попало бы в PROT_NONE
+    lea     rdi, [rbp + 4096 - 15]
+    lea     rsi, [rbp + 12288 - 15]
+    mov     edx, 15
+    mov     ecx, 15
+    call    check_match
+    ; 8 байт у края
+    lea     rdi, [rbp + 4096 - 8]
+    lea     rsi, [rbp + 12288 - 8]
+    mov     edx, 8
+    mov     ecx, 8
+    call    check_match
+    ; несовпадение в последнем байте блока у края
+    mov     al, [rbp + 12288 - 1]
+    xor     al, 0xFF
+    mov     [rbp + 12288 - 1], al
+    lea     rdi, [rbp + 4096 - 16]
+    lea     rsi, [rbp + 12288 - 16]
+    mov     edx, 16
+    mov     ecx, 15
+    call    check_match
+    mov     al, [rbp + 12288 - 1]
+    xor     al, 0xFF
+    mov     [rbp + 12288 - 1], al
+
+    ; insert: источник упирается в край, чтение за край недопустимо
+    lea     rdi, [rbp + 4096 - 1]
+    mov     esi, 1
+    lea     rdx, [delta_out]
+    call    check_insert
+    lea     rdi, [rbp + 4096 - 8]
+    mov     esi, 8
+    lea     rdx, [delta_out]
+    call    check_insert
+    lea     rdi, [rbp + 4096 - 9]
+    mov     esi, 9
+    lea     rdx, [delta_out]
+    call    check_insert
+    lea     rdi, [rbp + 4096 - 16]
+    mov     esi, 16
+    lea     rdx, [delta_out]
+    call    check_insert
+    jmp     .delta_hash_start
+
+.mr_guard_setup_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+    inc     r13d
+    jmp     .delta_hash_start
 
 ; --- DELTA hash4: номер гнезда ---
 .delta_hash_start:
@@ -1173,6 +1354,65 @@ parse_varint:
     movzx   edx, byte [rdi + r8]
     test    edx, 0x80
     jnz     .pv_loop
+    ret
+
+; check_match: RDI = A, RSI = B, EDX = предел, ECX = ожидание.
+; Ставит точку/F; callee-saved регистры харнесса не трогает.
+check_match:
+    push    rcx
+    call    delta_match_len
+    pop     rcx
+    cmp     eax, ecx
+    jne     .cm_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .cm_adv
+.cm_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.cm_adv:
+    inc     r13d
+    ret
+
+; check_insert: RDI = источник, ESI = счётчик 1..127, RDX = буфер.
+; Проверяет RAX = 1 + счётчик, байт-счётчик и сами байты; ставит точку/F.
+; Меняет rax, rcx, rdi, rsi, rdx; сохраняет rbx, rbp, r12-r15.
+check_insert:
+    push    rbp
+    push    r12
+    push    r15
+    mov     rbp, rdi
+    mov     r12d, esi
+    mov     r15, rdx
+    mov     edi, r12d
+    mov     rsi, rbp
+    mov     rdx, r15
+    call    delta_insert_instr
+    mov     r10d, r12d
+    inc     r10d
+    cmp     eax, r10d
+    jne     .ci_fail
+    cmp     byte [r15], r12b
+    jne     .ci_fail
+    xor     ecx, ecx
+.ci_cmp:
+    cmp     ecx, r12d
+    jae     .ci_ok
+    mov     al, [rbp + rcx]
+    cmp     al, [r15 + rcx + 1]
+    jne     .ci_fail
+    inc     ecx
+    jmp     .ci_cmp
+.ci_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .ci_adv
+.ci_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.ci_adv:
+    inc     r13d
+    pop     r15
+    pop     r12
+    pop     rbp
     ret
 
 finish:

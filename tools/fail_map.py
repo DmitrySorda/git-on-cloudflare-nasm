@@ -33,6 +33,13 @@ def check_names(vectors):
     names.extend("insert:%d" % index for index in range(len(vectors.INSERT_CASES)))
     names.extend("flush:%d" % index for index in range(len(vectors.FLUSH_CASES)))
     names.extend("match:%d" % index for index in range(len(vectors.MATCH_CASES)))
+    names.extend("match:block_%s" % limit for limit in (0, 15, 16, 32, 33, 64))
+    names.extend("match:block_diff%d" % pos for pos in (0, 5, 15, 16, 17, 19, 31, 32))
+    names.extend(["match:guard_edge16"])
+    names.extend(["match:guard_edge15"])
+    names.extend(["match:guard_edge8"])
+    names.extend(["match:guard_edge15_lastbyte"])
+    names.extend("insert:guard_%s" % n for n in (1, 8, 9, 16))
     names.extend("hash:%d" % index for index in range(len(vectors.HASH_CASES)))
     names.extend("create:%s" % name for name, *_ in vectors.delta_cases())
     names.extend([

@@ -115,17 +115,31 @@ delta_varint:
     ret
 delta_varint_end:
 
-; --- insert: байт-счётчик и сами байты; меняет rax, rcx, r9 ---
+; --- insert: байт-счётчик и сами байты; меняет rax, rcx, r9, r10 ---
+; Копирование — кусками по 8 байт, хвост побайтово. И источник, и приёмник
+; остаются в пределах [0, счётчик): полная восьмёрка берётся только когда до
+; конца счётчика остаётся не меньше 8 байт (обязательство 3 контракта).
 delta_insert_instr:
     mov     [rdx], dil
-    mov     eax, edi
-    xor     ecx, ecx
-.loop:
-    mov     r9b, [rsi + rcx]
-    mov     [rdx + rcx + 1], r9b
-    inc     ecx
-    cmp     ecx, eax
-    jb      .loop
+    mov     eax, edi              ; счётчик 1..127
+    mov     ecx, eax
+    xor     r9d, r9d              ; сдвиг в источнике и приёмнике
+    shr     ecx, 3                ; полных восьмёрок
+    jz      .tail
+.chunk:
+    mov     r10, [rsi + r9]
+    mov     [rdx + r9 + 1], r10
+    add     r9, 8
+    dec     ecx
+    jnz     .chunk
+.tail:
+    cmp     r9d, eax
+    jae     .done
+    mov     r10b, [rsi + r9]
+    mov     [rdx + r9 + 1], r10b
+    inc     r9d
+    jmp     .tail
+.done:
     inc     rax
     ret
 delta_insert_instr_end:
@@ -243,17 +257,38 @@ delta_flush_literals:
 delta_flush_literals_end:
 
 ; --- match_len: сколько байт совпало, не больше предела ---
-; Меняет rax, rcx.
+; Блок по 16 байт (SSE2: movdqu/pcmpeqb/pmovmskb/bsf) сравнивается только
+; когда до предела остаётся не меньше 16 байт; иначе и в хвосте — побайтово.
+; За предел не читается ни один байт (обязательство 3 контракта).
+; Меняет rax, rcx, xmm0, xmm1.
 delta_match_len:
     xor     eax, eax
-.loop:
+.block:
+    mov     ecx, edx
+    sub     ecx, eax              ; сколько байт осталось до предела
+    cmp     ecx, 16
+    jb      .tail
+    movdqu  xmm0, [rdi + rax]
+    movdqu  xmm1, [rsi + rax]
+    pcmpeqb xmm0, xmm1
+    pmovmskb ecx, xmm0
+    cmp     ecx, 0xFFFF
+    jne     .diff
+    add     eax, 16
+    jmp     .block
+.diff:
+    xor     ecx, 0xFFFF           ; единицы — несовпавшие байты
+    bsf     ecx, ecx              ; первый несовпавший; он всегда есть
+    add     eax, ecx
+    ret
+.tail:
     cmp     eax, edx
     jae     .done
     mov     cl, [rdi + rax]
     cmp     cl, [rsi + rax]
     jne     .done
     inc     eax
-    jmp     .loop
+    jmp     .tail
 .done:
     ret
 delta_match_len_end:

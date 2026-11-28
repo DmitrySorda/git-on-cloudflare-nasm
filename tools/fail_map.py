@@ -35,6 +35,13 @@ def check_names(vectors):
     names.extend("match:%d" % index for index in range(len(vectors.MATCH_CASES)))
     names.extend("match:block_%s" % limit for limit in (0, 15, 16, 32, 33, 64))
     names.extend("match:block_diff%d" % pos for pos in (0, 5, 15, 16, 17, 19, 31, 32))
+    names.extend("chain:%s" % tag for tag in (
+        "eq100", "eq258", "eq258b", "eq16", "eq15", "eq17", "eq20",
+        "diff3", "diff5", "diff15", "diff16", "diff100", "diff257",
+        "diff99", "diff19", "diff15b", "diff256", "nohash",
+        "win32768", "win32769",
+        "guard16", "guard15", "guard20", "guard_lastbyte",
+        "guard258", "guard100"))
     names.extend(["match:guard_edge16"])
     names.extend(["match:guard_edge15"])
     names.extend(["match:guard_edge8"])

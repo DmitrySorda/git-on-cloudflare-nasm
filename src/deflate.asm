@@ -288,17 +288,40 @@ chain_find:
     jbe     .cf_max
     mov     r8, 258
 .cf_max:
+    ; Сравнение блоками по 16 байт (SSE2: movdqu/pcmpeqb/pmovmskb, bsf
+    ; первого несовпавшего), как в delta_match_len. Блок читается только
+    ; когда до предела r8 остаётся не меньше 16 байт; r8 = min(258, rbp-rdi),
+    ; поэтому и текущая, и кандидатная сторона остаются внутри данных.
+    ; Хвост (меньше 16 байт) — побайтово.
     xor     edx, edx
     lea     rsi, [rbx + rdi]
-.cf_cmp:
+    lea     r11, [rbx + r9]
+.cf_block:
+    mov     rax, r8
+    sub     rax, rdx                ; сколько осталось до предела
+    cmp     rax, 16
+    jb      .cf_tail
+    movdqu  xmm0, [rsi + rdx]
+    movdqu  xmm1, [r11 + rdx]
+    pcmpeqb xmm0, xmm1
+    pmovmskb eax, xmm0
+    cmp     eax, 0xFFFF
+    jne     .cf_diff
+    add     rdx, 16
+    jmp     .cf_block
+.cf_diff:
+    xor     eax, 0xFFFF             ; единицы — несовпавшие байты
+    bsf     eax, eax                ; первый несовпавший; он всегда есть
+    add     edx, eax
+    jmp     .cf_cmp_done
+.cf_tail:
     cmp     rdx, r8
     jae     .cf_cmp_done
     mov     al, [rsi + rdx]
-    lea     r11, [rbx + r9]
     cmp     al, [r11 + rdx]
     jne     .cf_cmp_done
     inc     rdx
-    jmp     .cf_cmp
+    jmp     .cf_tail
 .cf_cmp_done:
     cmp     edx, [best_len]
     jbe     .cf_next

@@ -29,6 +29,11 @@ extern delta_index_reuses
 extern delta_gen_resets
 extern deflate_fixed
 extern deflate_dyn
+extern chain_reset
+extern chain_insert
+extern chain_find
+extern best_len
+extern best_dist
 extern huff_lengths
 extern deflate_multi
 extern deflate_dyn_lim
@@ -61,6 +66,12 @@ test_freq: resd 24
 test_lens: resb 24
 dyn_i: resd 1
 inf_outbuf: resb 300000
+; Буфер и ожидания проверок chain_find: границы блочного сравнения.
+cf_buf:      resb 40960
+cf_guard_base: resq 1
+cf_exp_len:  resd 1
+cf_exp_dist: resd 1
+cf_ok:       resd 1
 
 section .text
 _start:
@@ -1243,6 +1254,199 @@ _start:
     inc     r14d
 .inf_rt_multi_adv:
     inc     r13d
+    jmp     .cf_start
+
+; --- CHAIN_FIND: блочное сравнение SSE2 и границы ---
+; Кандидат в позиции 1024, поиск в 2048, первые 264 байта копируются из
+; кандидата; несовпадение — XOR байта в копии. Предел сравнения
+; r8 = min(258, конец - позиция) задаётся концом данных. Проверяются:
+; блок целиком, несовпадение в блоке и в хвосте, ровно 16/15/17/20 байт,
+; перебор 258, упор в конец данных и граница окна 32768.
+%macro CF_COPY 0
+    lea     rsi, [cf_buf + 1024]
+    lea     rdi, [cf_buf + 2048]
+    mov     ecx, 264
+    rep     movsb
+%endmacro
+
+%macro CF_FLIP 1
+    mov     al, [cf_buf + 2048 + %1]
+    xor     al, 0xFF
+    mov     [cf_buf + 2048 + %1], al
+%endmacro
+
+; CF_CASE конец, кандидат, позиция поиска, ожидаемая длина, ожидаемая дистанция
+%macro CF_CASE 5
+    lea     rdi, [cf_buf]
+    mov     esi, %1
+    mov     edx, %2
+    mov     ecx, %3
+    mov     dword [cf_exp_len], %4
+    mov     dword [cf_exp_dist], %5
+    call    check_chain
+%endmacro
+
+; CF_GCASE — то же в буфере с guard-страницей: база из cf_guard_base.
+%macro CF_GCASE 5
+    mov     rdi, [cf_guard_base]
+    mov     esi, %1
+    mov     edx, %2
+    mov     ecx, %3
+    mov     dword [cf_exp_len], %4
+    mov     dword [cf_exp_dist], %5
+    call    check_chain
+%endmacro
+
+%macro CF_GCOPY 2              ; смещение назначения, длина
+    mov     rax, [cf_guard_base]
+    lea     rsi, [rax + 1000]
+    lea     rdi, [rax + %1]
+    mov     ecx, %2
+    rep     movsb
+%endmacro
+
+%macro CF_GFLIP 1              ; XOR байта по смещению в guard-буфере
+    mov     rax, [cf_guard_base]
+    mov     dl, [rax + %1]
+    xor     dl, 0xFF
+    mov     [rax + %1], dl
+%endmacro
+
+.cf_start:
+    ; cf_buf[i] = псевдослучайный байт (LCG)
+    lea     rdi, [cf_buf]
+    xor     ecx, ecx
+    mov     eax, 2463534242
+.cf_fill:
+    imul    eax, eax, 1664525
+    add     eax, 1013904223
+    mov     edx, eax
+    shr     edx, 13
+    mov     [rdi + rcx], dl
+    inc     ecx
+    cmp     ecx, 40960
+    jb      .cf_fill
+
+    CF_COPY
+    ; равные байты: блоки 16, хвост, ровно 16, меньше 16, 17 и 20
+    CF_CASE 2148, 1024, 2048, 100, 1024
+    CF_CASE 2306, 1024, 2048, 258, 1024
+    CF_CASE 3048, 1024, 2048, 258, 1024
+    CF_CASE 2064, 1024, 2048, 16, 1024
+    CF_CASE 2063, 1024, 2048, 15, 1024
+    CF_CASE 2065, 1024, 2048, 17, 1024
+    CF_CASE 2068, 1024, 2048, 20, 1024
+
+    ; несовпадение внутри блока: первый байт, последний байт блока, второй блок
+    CF_COPY
+    CF_FLIP 3
+    CF_CASE 3048, 1024, 2048, 3, 1024
+    CF_COPY
+    CF_FLIP 5
+    CF_CASE 3048, 1024, 2048, 5, 1024
+    CF_COPY
+    CF_FLIP 15
+    CF_CASE 3048, 1024, 2048, 15, 1024
+    CF_COPY
+    CF_FLIP 16
+    CF_CASE 3048, 1024, 2048, 16, 1024
+    CF_COPY
+    CF_FLIP 100
+    CF_CASE 3048, 1024, 2048, 100, 1024
+    CF_COPY
+    CF_FLIP 257
+    CF_CASE 3048, 1024, 2048, 257, 1024
+
+    ; несовпадение в хвосте и у самого конца данных
+    CF_COPY
+    CF_FLIP 99
+    CF_CASE 2148, 1024, 2048, 99, 1024
+    CF_COPY
+    CF_FLIP 19
+    CF_CASE 2068, 1024, 2048, 19, 1024
+    CF_COPY
+    CF_FLIP 15
+    CF_CASE 2064, 1024, 2048, 15, 1024
+    CF_COPY
+    CF_FLIP 256
+    CF_CASE 2306, 1024, 2048, 256, 1024
+
+    ; хеш первых трёх байт не совпал: кандидат не найден
+    CF_COPY
+    CF_FLIP 0
+    CF_CASE 3048, 1024, 2048, 0, 0
+
+    ; окно: ровно 32768 допустимо, 32769 — уже нет
+    lea     rsi, [cf_buf + 1024]
+    lea     rdi, [cf_buf + 33792]
+    mov     ecx, 264
+    rep     movsb
+    CF_CASE 33892, 1024, 33792, 100, 32768
+    lea     rsi, [cf_buf + 1024]
+    lea     rdi, [cf_buf + 33793]
+    mov     ecx, 264
+    rep     movsb
+    CF_CASE 33893, 1024, 33793, 0, 0
+
+    ; --- guard-страницы: данные кончаются на границе rw-страницы, за ней
+    ; PROT_NONE. Любое чтение за концом данных роняет харнесс (SIGSEGV) ---
+    mov     rax, 9                  ; mmap: две страницы
+    xor     edi, edi
+    mov     esi, 8192
+    mov     edx, 3                  ; PROT_READ|PROT_WRITE
+    mov     r10d, 0x22              ; MAP_PRIVATE|MAP_ANONYMOUS
+    mov     r8, -1
+    xor     r9d, r9d
+    syscall
+    test    rax, rax
+    js      .cf_guard_fail
+    mov     [cf_guard_base], rax
+    mov     rdi, rax
+    xor     ecx, ecx
+    mov     eax, 777777
+.cfg_fill:
+    imul    eax, eax, 1664525
+    add     eax, 1013904223
+    mov     edx, eax
+    shr     edx, 13
+    mov     [rdi + rcx], dl
+    inc     ecx
+    cmp     ecx, 4096
+    jb      .cfg_fill
+    mov     rax, 10                 ; mprotect: вторая страница PROT_NONE
+    mov     rdi, [cf_guard_base]
+    add     rdi, 4096
+    mov     esi, 4096
+    xor     edx, edx
+    syscall
+    test    rax, rax
+    js      .cf_guard_fail
+
+    ; 16 байт ровно до края: блок читает последние 16 байт страницы
+    CF_GCOPY 4080, 16
+    CF_GCASE 4096, 1000, 4080, 16, 3080
+    ; 15 байт: блок запрещён, иначе чтение упало бы в PROT_NONE
+    CF_GCOPY 4081, 15
+    CF_GCASE 4096, 1000, 4081, 15, 3081
+    ; 20 байт: блок 16 и хвост 4
+    CF_GCOPY 4076, 20
+    CF_GCASE 4096, 1000, 4076, 20, 3076
+    ; несовпадение в последнем байте блока у края
+    CF_GCOPY 4080, 16
+    CF_GFLIP 4095
+    CF_GCASE 4096, 1000, 4080, 15, 3080
+    ; 258 байт вплотную к краю данных
+    CF_GCOPY 3838, 258
+    CF_GCASE 4096, 1000, 3838, 258, 2838
+    ; 100 байт у края
+    CF_GCOPY 3996, 100
+    CF_GCASE 4096, 1000, 3996, 100, 2996
+    jmp     .b64_start
+
+.cf_guard_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+    inc     r13d
     jmp     .b64_start
 
 ; --- BASE64: декодирование против эталона base64.b64decode ---
@@ -1432,3 +1636,50 @@ finish:
 ; Пара 1: база «0123456789», цель пустая -> varint(10) varint(0), инструкций нет.
 delta_gen_model_a: db 0x12, 0x12, 0x90, 0x12
 delta_gen_model_b: db 0x0A, 0x00
+
+; check_chain: RDI = база данных, RSI = конец данных (абсолютная позиция),
+; RDX = позиция кандидата, RCX = позиция поиска. Ожидания — в cf_exp_len и
+; cf_exp_dist. Вставляет кандидата, ищет совпадение и ставит точку/F.
+; Сохраняет rbx, rbp, r12-r15 (r13/r14 — счётчики харнесса).
+check_chain:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, rdi                ; база для hash_at/chain_find
+    mov     r12, rsi                ; конец данных
+    mov     r13, rdx                ; кандидат
+    mov     r14, rcx                ; позиция поиска
+    call    chain_reset
+    mov     rdi, r13
+    call    chain_insert
+    mov     rbp, r12
+    mov     rdi, r14
+    call    chain_find
+    mov     dword [cf_ok], 0
+    mov     eax, [best_len]
+    cmp     eax, [cf_exp_len]
+    jne     .cfc_adv
+    mov     eax, [best_dist]
+    cmp     eax, [cf_exp_dist]
+    jne     .cfc_adv
+    mov     dword [cf_ok], 1
+.cfc_adv:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    cmp     dword [cf_ok], 1
+    jne     .cfc_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .cfc_done
+.cfc_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.cfc_done:
+    inc     r13d
+    ret

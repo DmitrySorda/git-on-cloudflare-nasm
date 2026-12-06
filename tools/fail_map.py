@@ -114,6 +114,17 @@ def check_names(vectors):
     names.extend("tagcase:%d:%s" % (index, case["keyword"].decode("ascii", "replace"))
                  for index, case in enumerate(odb["tag_cases"]))
     names.extend("idxfind:%d" % index for index in range(29))
+    # чтение пака: порядок как в секции PACK READ харнесса
+    pack = vectors.packread_vectors()
+    names.extend("packhdr:%s" % case["note"] for case in pack["header_cases"])
+    for item in pack["packs"]:
+        for index, entry in enumerate(item["entries"]):
+            names.append("pack:%s:hdr:%d:@%d" % (item["label"], index, entry["offset"]))
+            if entry["base_kind"]:
+                names.append("pack:%s:base:%d:@%d" % (item["label"], index, entry["offset"]))
+    names.extend("packrec:%s" % case["note"] for case in pack["rec_cases"])
+    names.extend("packofs:%s" % case["note"] for case in pack["ofs_cases"])
+    names.extend("packref:%s" % case["note"] for case in pack["ref_cases"])
     return names
 
 

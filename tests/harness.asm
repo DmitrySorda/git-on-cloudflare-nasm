@@ -54,6 +54,10 @@ extern tree_next_entry
 extern tree_find_entry
 extern tag_field
 extern odb_idx_find
+extern pack_read_header
+extern pack_next_header
+extern pack_read_ofs
+extern pack_read_ref_delta
 
 %include "vectors.inc"
 
@@ -101,6 +105,10 @@ ref_rec_idx:   resd 1
 ; Счётчики слоя odb: номер записи дерева и номер ключевого слова тега.
 odb_entry_idx: resd 1
 odb_kw_idx:    resd 1
+; Проход по паку: конец данных, текущая запись и её номер.
+pr_end: resq 1
+pr_ent: resq 1
+pr_idx: resd 1
 
 section .text
 _start:
@@ -2320,7 +2328,7 @@ _start:
     xor     r12d, r12d
 .odb_find_next:
     cmp     r12d, ODB_FIND_COUNT
-    jae     finish
+    jae     .packread_start
     mov     r15, rsi
     mov     rdi, [r15]
     mov     esi, [r15 + 8]
@@ -2352,6 +2360,282 @@ _start:
     lea     rsi, [r15 + 56]
     inc     r12d
     jmp     .odb_find_next
+
+; --- PACK READ: заголовки пака, записей и база дельты ---
+; Заголовок пака — для каждого пака и всех отрицаний; записи — на смещениях
+; из verify-pack, с проверкой типа, размера и курсора за заголовком; у
+; OFS_DELTA — расстояние, у REF_DELTA — 20 байт SHA базы из verify-pack.
+; Отказ в петле всегда ведёт к следующей записи/вектору (одна F и выход из
+; итерации), поэтому бесконечных F нет.
+.packread_start:
+    lea     rsi, [packread_hdr_table]
+    xor     r12d, r12d
+.pr_hdr_next:
+    cmp     r12d, PACKREAD_HDR_COUNT
+    jae     .pr_pack_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    call    pack_read_header
+    cmp     dword [r15 + 12], 0
+    je      .pr_hdr_none
+    cmp     rax, 1
+    jne     .o_pkh_fail
+    mov     r11d, [r15 + 16]
+    cmp     edx, r11d               ; версия из заголовка
+    jne     .o_pkh_fail
+    mov     r11d, [r15 + 20]
+    cmp     ecx, r11d               ; число объектов из заголовка
+    jne     .o_pkh_fail
+    jmp     .pr_hdr_pass
+.pr_hdr_none:
+    test    rax, rax                ; отрицание обязано дать 0
+    jnz     .o_pkh_fail
+.pr_hdr_pass:
+    OCHECK pkh
+    lea     rsi, [r15 + 32]
+    inc     r12d
+    jmp     .pr_hdr_next
+
+.pr_pack_start:
+    lea     rsi, [packread_pack_table]
+    xor     r12d, r12d
+.pr_pack_next:
+    cmp     r12d, PACKREAD_PACK_COUNT
+    jae     .pr_rec_start
+    mov     r15, rsi
+    mov     rbp, [r15]              ; данные пака
+    mov     eax, [r15 + 8]
+    add     rax, rbp
+    mov     [pr_end], rax           ; конец данных
+    mov     dword [pr_idx], 0
+.pr_ent_loop:
+    mov     ecx, [pr_idx]
+    cmp     ecx, [r15 + 20]         ; число записей
+    jae     .pr_ent_done
+    imul    rcx, rcx, 40
+    add     rcx, [r15 + 32]         ; таблица записей пака
+    mov     [pr_ent], rcx
+    mov     rdi, rbp
+    mov     rsi, [pr_end]
+    mov     rdx, rbp
+    mov     eax, [rcx]              ; смещение записи
+    add     rdx, rax
+    call    pack_next_header
+    mov     r11d, 1
+    cmp     rax, 1
+    jne     .pr_ent_bad
+    mov     r10, [pr_ent]
+    cmp     r8d, [r10 + 4]          ; тип записи
+    jne     .pr_ent_bad
+    mov     eax, [r10 + 8]
+    cmp     ecx, eax                ; размер из заголовка
+    jne     .pr_ent_bad
+    mov     r9, rbp                 ; ожидаемый курсор за заголовком
+    mov     eax, [r10]
+    add     r9, rax
+    mov     eax, [r10 + 12]
+    add     r9, rax
+    cmp     rdx, r9
+    jne     .pr_ent_bad
+    jmp     .pr_ent_check
+.pr_ent_bad:
+    xor     r11d, r11d
+.pr_ent_check:
+    cmp     r11d, 0
+    je      .o_pke_fail
+    OCHECK pke
+    test    r11d, r11d
+    jz      .pr_ent_advance         ; заголовок не прочитан — базу не трогаем
+    mov     r10, [pr_ent]
+    mov     eax, [r10 + 16]         ; вид базы: 0, 6 или 7
+    test    eax, eax
+    jz      .pr_ent_advance
+    cmp     eax, 6
+    jne     .pr_base_ref
+    mov     rdi, rbp
+    mov     rsi, [pr_end]
+    call    pack_read_ofs
+    mov     r10, [pr_ent]
+    mov     r11d, 1
+    cmp     rax, 1
+    jne     .pr_base_bad
+    mov     r9, [r10 + 24]          ; расстояние из verify-pack
+    cmp     rcx, r9
+    jne     .pr_base_bad
+    mov     r8, rbp                 ; ожидаемый курсор за расстоянием
+    mov     eax, [r10]
+    add     r8, rax
+    mov     eax, [r10 + 12]
+    add     r8, rax
+    mov     eax, [r10 + 20]
+    add     r8, rax
+    cmp     rdx, r8
+    jne     .pr_base_bad
+    jmp     .pr_base_done
+.pr_base_ref:
+    mov     rdi, rbp
+    mov     rsi, [pr_end]
+    call    pack_read_ref_delta
+    mov     r10, [pr_ent]
+    mov     r11d, 1
+    cmp     rax, 1
+    jne     .pr_base_bad
+    mov     r11, [r10 + 32]         ; 20 байт SHA базы из verify-pack
+    xor     ecx, ecx
+.pr_ref_sha:
+    cmp     ecx, 20
+    jae     .pr_ref_sha_ok
+    mov     al, [r9 + rcx]
+    cmp     al, [r11 + rcx]
+    jne     .pr_base_bad
+    inc     ecx
+    jmp     .pr_ref_sha
+.pr_ref_sha_ok:
+    mov     r11d, 1                 ; r11 выше был указателем на SHA
+    mov     r8, rbp                 ; ожидаемый курсор за SHA
+    mov     eax, [r10]
+    add     r8, rax
+    mov     eax, [r10 + 12]
+    add     r8, rax
+    mov     eax, [r10 + 20]
+    add     r8, rax
+    cmp     rdx, r8
+    jne     .pr_base_bad
+    jmp     .pr_base_done
+.pr_base_bad:
+    xor     r11d, r11d
+.pr_base_done:
+    cmp     r11d, 0
+    je      .o_pkb_fail
+    OCHECK pkb
+.pr_ent_advance:
+    inc     dword [pr_idx]
+    jmp     .pr_ent_loop
+.pr_ent_done:
+    lea     rsi, [r15 + 40]
+    inc     r12d
+    jmp     .pr_pack_next
+
+; Заголовок записи в 1, 2, 3 и 8 байт и отрицания (синтетика).
+.pr_rec_start:
+    lea     rsi, [packread_rec_table]
+    xor     r12d, r12d
+.pr_rec_next:
+    cmp     r12d, PACKREAD_REC_COUNT
+    jae     .pr_ofs_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     rsi, rdi
+    mov     eax, [r15 + 8]
+    add     rsi, rax                ; конец данных
+    mov     rdx, rdi
+    call    pack_next_header
+    cmp     dword [r15 + 12], 0
+    je      .pr_rec_none
+    cmp     rax, 1
+    jne     .o_pkr_fail
+    cmp     r8d, [r15 + 16]
+    jne     .o_pkr_fail
+    mov     r11, [r15 + 24]         ; размер: старшие группы до 8 байт
+    cmp     rcx, r11
+    jne     .o_pkr_fail
+    mov     r11, [r15]
+    mov     eax, [r15 + 8]
+    add     r11, rax
+    cmp     rdx, r11                ; курсор за всем заголовком
+    jne     .o_pkr_fail
+    jmp     .pr_rec_pass
+.pr_rec_none:
+    test    rax, rax
+    jnz     .o_pkr_fail
+.pr_rec_pass:
+    OCHECK pkr
+    lea     rsi, [r15 + 32]
+    inc     r12d
+    jmp     .pr_rec_next
+
+; Расстояние OFS_DELTA на границах групп и обрезанные числа.
+.pr_ofs_start:
+    lea     rsi, [packread_ofs_table]
+    xor     r12d, r12d
+.pr_ofs_next:
+    cmp     r12d, PACKREAD_OFS_COUNT
+    jae     .pr_ref_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     rsi, rdi
+    mov     eax, [r15 + 8]
+    add     rsi, rax
+    mov     rdx, rdi
+    call    pack_read_ofs
+    cmp     dword [r15 + 12], 0
+    je      .pr_ofs_none
+    cmp     rax, 1
+    jne     .o_pko_fail
+    mov     r11, [r15 + 16]
+    cmp     rcx, r11
+    jne     .o_pko_fail
+    mov     r11, [r15]
+    mov     eax, [r15 + 8]
+    add     r11, rax
+    cmp     rdx, r11
+    jne     .o_pko_fail
+    jmp     .pr_ofs_pass
+.pr_ofs_none:
+    test    rax, rax
+    jnz     .o_pko_fail
+.pr_ofs_pass:
+    OCHECK pko
+    lea     rsi, [r15 + 32]
+    inc     r12d
+    jmp     .pr_ofs_next
+
+; SHA базы REF_DELTA: 20 байт и обрезанный хвост.
+.pr_ref_start:
+    lea     rsi, [packread_ref_table]
+    xor     r12d, r12d
+.pr_ref_next:
+    cmp     r12d, PACKREAD_REF_COUNT
+    jae     finish
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     rsi, rdi
+    mov     eax, [r15 + 8]
+    add     rsi, rax
+    mov     rdx, rdi
+    mov     eax, [r15 + 24]
+    add     rdx, rax                ; курсор (для отрицания — за концом)
+    call    pack_read_ref_delta
+    cmp     dword [r15 + 12], 0
+    je      .pr_ref_none
+    cmp     rax, 1
+    jne     .o_pkf_fail
+    mov     r11, [r15 + 16]
+    xor     ecx, ecx
+.pr_ref_bytes:
+    cmp     ecx, 20
+    jae     .pr_ref_bytes_ok
+    mov     al, [r9 + rcx]
+    cmp     al, [r11 + rcx]
+    jne     .o_pkf_fail
+    inc     ecx
+    jmp     .pr_ref_bytes
+.pr_ref_bytes_ok:
+    mov     r11, [r15]
+    mov     eax, [r15 + 8]
+    add     r11, rax
+    cmp     rdx, r11                ; курсор за 20 байтами
+    jne     .o_pkf_fail
+    jmp     .pr_ref_pass
+.pr_ref_none:
+    test    rax, rax
+    jnz     .o_pkf_fail
+.pr_ref_pass:
+    OCHECK pkf
+    lea     rsi, [r15 + 32]
+    inc     r12d
+    jmp     .pr_ref_next
 
 ; inf_rt_check: RDI = исходные байты, EDX = ожидаемая длина, R9 = полученная.
 ; EAX = 0 — содержимое inf_outbuf совпало, 1 — нет. Меняет rax, rcx, r8, r10.

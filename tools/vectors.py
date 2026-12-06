@@ -947,6 +947,33 @@ def main():
         len(odb["tags"]), len(odb["tag_cases"])))
     print("  записей objects.idx: %d, проверок odb_idx_find: %d" % (
         len(odb["idx"]["records"]), len(odb["idx"]["finds"])))
+    packread = packread_vectors()
+    print("")
+    print("PACK READ:")
+    for pack in packread["packs"]:
+        print("  пак %-10s версия %d, объектов %d, %s" % (
+            pack["label"], pack["version"], pack["count"],
+            "синтетика" if pack["synthetic"] else "git"))
+        print("    записей: %d, из них OFS_DELTA %d, REF_DELTA %d" % (
+            len(pack["entries"]),
+            sum(1 for entry in pack["entries"] if entry["type"] == 6),
+            sum(1 for entry in pack["entries"] if entry["type"] == 7)))
+    print("  заголовков пака: %d (отрицаний %d)" % (
+        len(packread["header_cases"]),
+        sum(1 for case in packread["header_cases"]
+            if not case["expect"])))
+    print("  заголовков записей: %d (отрицаний %d)" % (
+        len(packread["rec_cases"]),
+        sum(1 for case in packread["rec_cases"]
+            if not case["expect"])))
+    print("  расстояний OFS: %d (отрицаний %d)" % (
+        len(packread["ofs_cases"]),
+        sum(1 for case in packread["ofs_cases"]
+            if not case["expect"])))
+    print("  SHA базы REF: %d (отрицаний %d)" % (
+        len(packread["ref_cases"]),
+        sum(1 for case in packread["ref_cases"]
+            if not case["expect"])))
     deltas = delta_vectors()
     print_delta(deltas)
     print_inflate(inflate_cases())
@@ -959,6 +986,7 @@ def main():
         emit_objmodel(obj_vectors, args.out)
         emit_refs(refnames, loose, shorts, packed_cases, idx_cases, args.out)
         emit_odb(odb, args.out)
+        emit_packread(packread, args.out)
         expected_pack = emit_pack(args.out)
         emit_delta(deltas, args.out)
         base, target, delta = emit_delta_pack(args.out)
@@ -2666,6 +2694,545 @@ def emit_odb(odb, path):
         lines.append("    dq %d" % find["type"])
         lines.append("    dq %d" % find["offset"])
         lines.append("    dq %d" % find["size"])
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
+# --- Чтение packfile: заголовок пака, заголовки записей и база дельты ---
+# Векторы строит настоящий git: rev-list --objects --all | pack-objects
+# дважды, с --delta-base-offset (OFS_DELTA) и без него (REF_DELTA),
+# ожидания — строки `git verify-pack -v`. Случаи с заголовком записи в 1, 2,
+# 3 и 8 байт и отрицания строятся вручную по pack-format (в комментарии
+# помечены «синтетика»); если git не создал дельту нужного типа, пак
+# собирается вручную и всё равно проверяется настоящим index-pack.
+
+PACKREAD_TYPES = {1: "commit", 2: "tree", 3: "blob", 4: "tag"}
+PACKREAD_TYPE_CODES = {"commit": 1, "tree": 2, "blob": 3, "tag": 4}
+
+
+def _packread_git(workdir, env, args, input=None):
+    done = subprocess.run(
+        ["git", "-C", workdir,
+         "-c", "commit.gpgsign=false",
+         "-c", "tag.gpgSign=false",
+         "-c", "core.autocrlf=false"] + list(args),
+        input=input, capture_output=True, env=env)
+    if done.returncode != 0:
+        raise RuntimeError("packread: git %s: %s" % (
+            " ".join(args), done.stderr.decode("utf-8", "replace")[:2000]))
+    return done.stdout
+
+
+def _packread_header_model(data, pos):
+    """Модель pack_next_header: (тип, размер, позиция за заголовком)."""
+    if pos >= len(data):
+        raise AssertionError("packread: заголовка записи нет")
+    byte = data[pos]
+    pos += 1
+    kind = (byte >> 4) & 7
+    size = byte & 0x0F
+    shift = 4
+    while byte & 0x80:
+        if pos >= len(data):
+            raise AssertionError("packread: заголовок записи обрезан")
+        byte = data[pos]
+        pos += 1
+        size |= (byte & 0x7F) << shift
+        shift += 7
+    if kind in (0, 5):
+        raise AssertionError("packread: тип записи %d недопустим" % kind)
+    return kind, size, pos
+
+
+def _packread_ofs_model(data, pos):
+    """Модель pack_read_ofs: расстояние OFS_DELTA по get_delta_base git."""
+    if pos >= len(data):
+        raise AssertionError("packread: расстояния OFS нет")
+    byte = data[pos]
+    pos += 1
+    value = byte & 0x7F
+    while byte & 0x80:
+        if pos >= len(data):
+            raise AssertionError("packread: расстояние OFS обрезано")
+        value += 1
+        value <<= 7
+        byte = data[pos]
+        pos += 1
+        value |= byte & 0x7F
+    return value, pos
+
+
+def _packread_verify_rows(workdir, env, pack, label):
+    """Строки объектов `git verify-pack -v` в порядке смещений."""
+    path = os.path.join(workdir, "packread_%s.pack" % label)
+    with open(path, "wb") as handle:
+        handle.write(pack)
+    _packread_git(workdir, env, ["index-pack", path])
+    idx_path = path[:-5] + ".idx"
+    output = _packread_git(workdir, env, ["verify-pack", "-v", idx_path])
+    rows = []
+    for line in output.decode("utf-8", "replace").splitlines():
+        fields = line.split()
+        if len(fields) < 5 or len(fields[0]) != 40:
+            continue
+        try:
+            int(fields[0], 16)
+        except ValueError:
+            continue
+        if fields[1] not in PACKREAD_TYPE_CODES:
+            continue
+        if not (fields[2].isdigit() and fields[3].isdigit()
+                and fields[4].isdigit()):
+            continue
+        rows.append({
+            "sha_hex": fields[0],
+            "type": fields[1],
+            "size": int(fields[2]),
+            "size_in_pack": int(fields[3]),
+            "offset": int(fields[4]),
+            "depth": int(fields[5]) if len(fields) > 5 else 0,
+            "base_hex": fields[6] if len(fields) > 6 else None,
+        })
+    if not rows:
+        raise AssertionError("packread: verify-pack не дал строк объектов")
+    rows.sort(key=lambda row: row["offset"])
+    return rows
+
+
+def _packread_expectations(workdir, env, pack, label, synthetic=False):
+    """Разбор пака по смещениям verify-pack: заголовки и база дельты.
+
+    Для каждой строки verify-pack проверяется: тип и размер заголовка,
+    длина заголовка (по распаковке тела), смещение (size-in-packfile
+    доводит запись ровно до следующей), база OFS (расстояние равно
+    разности смещений запись-база) и база REF (20 байт SHA из строки).
+    """
+    if len(pack) < 32:
+        raise AssertionError("packread: пак %s короче 32 байт" % label)
+    if pack[:4] != b"PACK":
+        raise AssertionError("packread: пак %s без сигнатуры PACK" % label)
+    version = int.from_bytes(pack[4:8], "big")
+    count = int.from_bytes(pack[8:12], "big")
+    if version not in (2, 3):
+        raise AssertionError("packread: пак %s версии %d" % (label, version))
+    if hashlib.sha1(pack[:-20]).digest() != pack[-20:]:
+        raise AssertionError("packread: трейлер пака %s не SHA-1" % label)
+    rows = _packread_verify_rows(workdir, env, pack, label)
+    if len(rows) != count:
+        raise AssertionError(
+            "packread: %s: в заголовке %d объектов, verify-pack дал %d" % (
+                label, count, len(rows)))
+    offsets = {row["sha_hex"]: row["offset"] for row in rows}
+    ends = [row["offset"] for row in rows] + [len(pack) - 20]
+    entries = []
+    for index, row in enumerate(rows):
+        offset = row["offset"]
+        if index and offset <= rows[index - 1]["offset"]:
+            raise AssertionError("packread: %s: смещения не растут" % label)
+        kind, size, pos = _packread_header_model(pack, offset)
+        hdr_len = pos - offset
+        base_kind = 0
+        base_len = 0
+        distance = 0
+        base_sha = b""
+        if kind == 6:
+            if row["depth"] <= 0:
+                raise AssertionError("packread: %s: у OFS_DELTA нет глубины" %
+                                     label)
+            distance, after = _packread_ofs_model(pack, pos)
+            base_kind = 6
+            base_len = after - pos
+            encoded = pack[pos:after]
+            pos = after
+            if encode_ofs_distance(distance) != encoded:
+                raise AssertionError("packread: %s: расстояние OFS не по git" %
+                                     label)
+            expected = offsets.get(row["base_hex"])
+            if expected is None or expected != offset - distance:
+                raise AssertionError(
+                    "packread: %s: база OFS %s не на смещении %d" % (
+                        label, row["base_hex"], offset - distance))
+            if distance <= 0:
+                raise AssertionError("packread: %s: расстояние OFS <= 0" %
+                                     label)
+        elif kind == 7:
+            if row["depth"] <= 0:
+                raise AssertionError("packread: %s: у REF_DELTA нет глубины" %
+                                     label)
+            if row["base_hex"] is None:
+                raise AssertionError("packread: %s: у REF_DELTA нет базы" %
+                                     label)
+            base_sha = bytes.fromhex(row["base_hex"])
+            if pack[pos:pos + 20] != base_sha:
+                raise AssertionError("packread: %s: SHA базы REF не совпал" %
+                                     label)
+            base_kind = 7
+            base_len = 20
+            pos += 20
+        elif kind in PACKREAD_TYPES:
+            if row["depth"]:
+                raise AssertionError("packread: %s: у полной записи глубина" %
+                                     label)
+            if PACKREAD_TYPES[kind] != row["type"]:
+                raise AssertionError(
+                    "packread: %s: тип записи %d не %s" % (
+                        label, kind, row["type"]))
+        else:
+            raise AssertionError("packread: %s: тип записи %d" % (label, kind))
+        # Для дельты verify-pack печатает размер несжатой дельты — то же
+        # значение, что стоит в заголовке записи пака.
+        if row["size"] != size:
+            raise AssertionError(
+                "packread: %s: размер заголовка %d, verify-pack %d" % (
+                    label, size, row["size"]))
+        if offset + row["size_in_pack"] != ends[index + 1]:
+            raise AssertionError(
+                "packread: %s: size-in-packfile %d не до следующей записи" % (
+                    label, row["size_in_pack"]))
+        raw = zlib.decompress(pack[pos:ends[index + 1]])
+        if len(raw) != size:
+            raise AssertionError(
+                "packread: %s: распакованное тело %d, заголовок %d" % (
+                    label, len(raw), size))
+        entries.append({
+            "offset": offset,
+            "type": kind,
+            "size": size,
+            "hdr_len": hdr_len,
+            "base_kind": base_kind,
+            "base_len": base_len,
+            "distance": distance,
+            "base_sha": base_sha,
+        })
+    return {
+        "label": label,
+        "synthetic": synthetic,
+        "data": pack,
+        "version": version,
+        "count": count,
+        "entries": entries,
+    }
+
+
+def _packread_synthetic_delta_pack(kind):
+    """Пак из базы и одной дельты, если git не дал дельту нужного типа.
+
+    Тело дельты — delta_model (та же модель, что у остальных векторов),
+    тело записи — zlib.compress. Пак проверяется настоящим index-pack.
+    """
+    base = b"base object for packread\n" * 20
+    target = base + b"tail\n"
+    delta = delta_model(base, target)
+    header = b"PACK" + struct.pack(">I", 2) + struct.pack(">I", 2)
+    body = bytearray(header)
+    body += pack_varlen(3, len(base)) + zlib.compress(base, 9)
+    delta_offset = len(body)
+    if kind == 6:
+        distance = delta_offset - len(header)
+        body += pack_varlen(6, len(delta))
+        body += encode_ofs_distance(distance)
+    else:
+        base_sha = hashlib.sha1(
+            b"blob %d\0" % len(base) + base).digest()
+        body += pack_varlen(7, len(delta)) + base_sha
+    body += zlib.compress(delta, 9)
+    body += hashlib.sha1(bytes(body)).digest()
+    return bytes(body)
+
+
+def packread_vectors():
+    """Паки настоящего git и синтетические случаи для функций packread."""
+    with tempfile.TemporaryDirectory(prefix="packread-") as workdir:
+        env = os.environ.copy()
+        env.update(OBJMODEL_IDENTITY)
+        env["HOME"] = workdir
+
+        def git(*args, input=None):
+            return _packread_git(workdir, env, args, input)
+
+        git("init", "-q")
+        # Несколько версий одного файла: git делает из них дельты. Каталог
+        # добавляет объект-дерево, annotated tag — объект типа tag.
+        for version in range(5):
+            lines = ["common line %d\n" % index for index in range(400)]
+            lines.insert(7 * version + 20, "version %d unique\n" % version)
+            with open(os.path.join(workdir, "f.txt"), "w",
+                      encoding="ascii", newline="") as handle:
+                handle.write("".join(lines))
+            if version == 2:
+                os.mkdir(os.path.join(workdir, "sub"))
+                with open(os.path.join(workdir, "sub", "g.txt"), "w",
+                          encoding="ascii", newline="") as handle:
+                    handle.write("sub file\n")
+            git("add", "-A")
+            git("commit", "-qm", "packread c%d" % version)
+        git("tag", "-a", "v1", "-m", "packread tag")
+        revs = git("rev-list", "--objects", "--all")
+
+        def pack_objects(extra):
+            done = subprocess.run(
+                ["git", "-C", workdir, "pack-objects", "--stdout"]
+                + list(extra),
+                input=revs, capture_output=True, env=env)
+            if done.returncode != 0:
+                raise RuntimeError("packread: git pack-objects %s: %s" % (
+                    " ".join(extra),
+                    done.stderr.decode("utf-8", "replace")[:2000]))
+            return done.stdout
+
+        # Два прогона одного списка объектов: --delta-base-offset даёт
+        # OFS_DELTA, без него git пишет REF_DELTA.
+        packs = [
+            _packread_expectations(
+                workdir, env, pack_objects(["--delta-base-offset"]), "ofs"),
+            _packread_expectations(
+                workdir, env, pack_objects([]), "ref"),
+        ]
+
+        def delta_count(kind):
+            return sum(1 for pack in packs for entry in pack["entries"]
+                       if entry["type"] == kind)
+
+        # Если git не сделал дельту нужного типа, пак собирается вручную по
+        # pack-format; эталоном всё равно остаётся index-pack/verify-pack.
+        for index, kind in ((0, 6), (1, 7)):
+            if delta_count(kind):
+                continue
+            packs[index] = _packread_expectations(
+                workdir, env, _packread_synthetic_delta_pack(kind),
+                "synthetic_%d" % kind, synthetic=True)
+        if not delta_count(6) or not delta_count(7):
+            raise AssertionError(
+                "packread: нет дельт обоих типов: OFS %d, REF %d" % (
+                    delta_count(6), delta_count(7)))
+
+        # Заголовки пака: два пака git и отрицания. Версия 3 — синтетика:
+        # git её принимает, но сам пишет только версию 2.
+        header_cases = []
+        for pack in packs:
+            header_cases.append({
+                "data": pack["data"],
+                "expect": 1,
+                "version": pack["version"],
+                "count": pack["count"],
+                "note": "пак %s: %s" % (
+                    pack["label"],
+                    "синтетика" if pack["synthetic"] else "git"),
+            })
+        zero_trailer = b"\x00" * 20
+        header_cases.append({
+            "data": b"PACK" + struct.pack(">I", 3) + struct.pack(">I", 0)
+                    + zero_trailer,
+            "expect": 1,
+            "version": 3,
+            "count": 0,
+            "note": "синтетика: версия 3",
+        })
+        valid = b"PACK" + struct.pack(">I", 2) + struct.pack(">I", 3) \
+            + zero_trailer
+        header_cases.extend([
+            {"data": b"PACC" + valid[4:], "expect": 0,
+             "note": "синтетика: сигнатура не PACK"},
+            {"data": b"PACK" + struct.pack(">I", 1) + valid[8:],
+             "expect": 0, "note": "синтетика: версия 1"},
+            {"data": b"PACK" + struct.pack(">I", 4) + valid[8:],
+             "expect": 0, "note": "синтетика: версия 4"},
+            {"data": valid[:31], "expect": 0,
+             "note": "синтетика: длина 31 байт"},
+        ])
+
+        # Заголовок записи в 1, 2, 3 и 8 байт: старшие группы размера.
+        rec_cases = []
+        for kind, size in ((3, 5), (4, 0x123), (1, 0x12345), (2, 1 << 47)):
+            data = pack_varlen(kind, size)
+            if len(data) not in (1, 2, 3, 8):
+                raise AssertionError("packread: длина заголовка %d" % len(data))
+            rec_cases.append({
+                "data": data, "expect": 1, "type": kind, "size": size,
+                "note": "синтетика: заголовок %d байт" % len(data),
+            })
+        rec_cases.extend([
+            {"data": bytes([0x00]), "expect": 0,
+             "note": "синтетика: тип 0"},
+            {"data": pack_varlen(5, 0), "expect": 0,
+             "note": "синтетика: тип 5"},
+            {"data": bytes([0x90]), "expect": 0,
+             "note": "синтетика: заголовок обрезан (нет байта без 0x80)"},
+            {"data": b"", "expect": 0,
+             "note": "синтетика: курсор на конце данных"},
+        ])
+
+        # Расстояние OFS: границы групп и обрезанные числа.
+        ofs_cases = []
+        for distance in (1, 127, 128, 129, 256, 691, 16511, 16512,
+                         0x7FFFFF, 0xFFFFFFFF):
+            ofs_cases.append({
+                "data": encode_ofs_distance(distance), "expect": 1,
+                "distance": distance,
+                "note": "синтетика: расстояние %d" % distance,
+            })
+        ofs_cases.extend([
+            {"data": bytes([0x80]), "expect": 0,
+             "note": "синтетика: расстояние обрезано"},
+            {"data": bytes([0x80, 0x80]), "expect": 0,
+             "note": "синтетика: расстояние обрезано на второй группе"},
+            {"data": b"", "expect": 0,
+             "note": "синтетика: расстояния нет"},
+        ])
+
+        # SHA базы REF_DELTA: 20 байт и обрезанный хвост.
+        ref_sha = bytes(range(20))
+        ref_cases = [
+            {"data": ref_sha, "expect": 1, "sha": ref_sha, "cursor": 0,
+             "note": "синтетика: 20 байт SHA"},
+            {"data": ref_sha[:19], "expect": 0, "cursor": 0,
+             "note": "синтетика: 19 байт SHA"},
+            {"data": b"", "expect": 0, "cursor": 0,
+             "note": "синтетика: SHA нет"},
+            {"data": b"", "expect": 0, "cursor": 1,
+             "note": "синтетика: курсор за концом данных"},
+        ]
+        return {
+            "packs": packs,
+            "header_cases": header_cases,
+            "rec_cases": rec_cases,
+            "ofs_cases": ofs_cases,
+            "ref_cases": ref_cases,
+            "delta_counts": {6: delta_count(6), 7: delta_count(7)},
+            "synthetic_packs": [pack["label"] for pack in packs
+                                if pack["synthetic"]],
+        }
+
+
+def emit_packread(packread, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- PACK READ: заголовки пака, записей и база дельты ---")
+    lines.append("%%define PACKREAD_PACK_COUNT %d" % len(packread["packs"]))
+    lines.append("%%define PACKREAD_HDR_COUNT %d" %
+                 len(packread["header_cases"]))
+    lines.append("%%define PACKREAD_REC_COUNT %d" %
+                 len(packread["rec_cases"]))
+    lines.append("%%define PACKREAD_OFS_COUNT %d" %
+                 len(packread["ofs_cases"]))
+    lines.append("%%define PACKREAD_REF_COUNT %d" %
+                 len(packread["ref_cases"]))
+    lines.append("section .rodata align=16")
+    lines.append("")
+
+    def add_bytes(label, data):
+        lines.append(label + ":")
+        blob = data if data else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join(
+                "0x%02X" % byte for byte in chunk))
+
+    for index, pack in enumerate(packread["packs"]):
+        lines.append("; пак %s: %s" % (
+            pack["label"],
+            "синтетика" if pack["synthetic"] else "git"))
+        add_bytes("packread_data_%d" % index, pack["data"])
+        for entry_index, entry in enumerate(pack["entries"]):
+            if entry["base_sha"]:
+                add_bytes("packread_base_sha_%d_%d" % (index, entry_index),
+                          entry["base_sha"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("packread_pack_table:")
+    for index, pack in enumerate(packread["packs"]):
+        lines.append("    dq packread_data_%d" % index)
+        lines.append("    dd %d" % len(pack["data"]))
+        lines.append("    dd %d" % pack["version"])
+        lines.append("    dd %d" % pack["count"])
+        lines.append("    dd %d" % len(pack["entries"]))
+        lines.append("    dd 0")
+        lines.append("    dd 0")
+        lines.append("    dq packread_entries_%d" % index)
+    lines.append("")
+
+    for index, pack in enumerate(packread["packs"]):
+        lines.append("packread_entries_%d:" % index)
+        for entry_index, entry in enumerate(pack["entries"]):
+            lines.append("    dd %d" % entry["offset"])
+            lines.append("    dd %d" % entry["type"])
+            lines.append("    dd %d" % entry["size"])
+            lines.append("    dd %d" % entry["hdr_len"])
+            lines.append("    dd %d" % entry["base_kind"])
+            lines.append("    dd %d" % entry["base_len"])
+            lines.append("    dq %d" % entry["distance"])
+            if entry["base_sha"]:
+                lines.append("    dq packread_base_sha_%d_%d" % (
+                    index, entry_index))
+            else:
+                lines.append("    dq 0")
+        lines.append("")
+
+    for index, case in enumerate(packread["header_cases"]):
+        lines.append("; %s" % case["note"])
+        add_bytes("packread_hdr_data_%d" % index, case["data"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("packread_hdr_table:")
+    for index, case in enumerate(packread["header_cases"]):
+        lines.append("    dq packread_hdr_data_%d" % index)
+        lines.append("    dd %d" % len(case["data"]))
+        lines.append("    dd %d" % case["expect"])
+        lines.append("    dd %d" % case.get("version", 0))
+        lines.append("    dd %d" % case.get("count", 0))
+        lines.append("    dd 0")
+        lines.append("    dd 0")
+    lines.append("")
+
+    for index, case in enumerate(packread["rec_cases"]):
+        lines.append("; %s" % case["note"])
+        add_bytes("packread_rec_data_%d" % index, case["data"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("packread_rec_table:")
+    for index, case in enumerate(packread["rec_cases"]):
+        lines.append("    dq packread_rec_data_%d" % index)
+        lines.append("    dd %d" % len(case["data"]))
+        lines.append("    dd %d" % case["expect"])
+        lines.append("    dd %d" % case.get("type", 0))
+        lines.append("    dd 0")
+        lines.append("    dq %d" % case.get("size", 0))
+    lines.append("")
+
+    for index, case in enumerate(packread["ofs_cases"]):
+        lines.append("; %s" % case["note"])
+        add_bytes("packread_ofs_data_%d" % index, case["data"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("packread_ofs_table:")
+    for index, case in enumerate(packread["ofs_cases"]):
+        lines.append("    dq packread_ofs_data_%d" % index)
+        lines.append("    dd %d" % len(case["data"]))
+        lines.append("    dd %d" % case["expect"])
+        lines.append("    dq %d" % case.get("distance", 0))
+        lines.append("    dd 0")
+        lines.append("    dd 0")
+    lines.append("")
+
+    for index, case in enumerate(packread["ref_cases"]):
+        lines.append("; %s" % case["note"])
+        add_bytes("packread_ref_data_%d" % index, case["data"])
+        if case["expect"]:
+            add_bytes("packread_ref_sha_%d" % index, case["sha"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("packread_ref_table:")
+    for index, case in enumerate(packread["ref_cases"]):
+        lines.append("    dq packread_ref_data_%d" % index)
+        lines.append("    dd %d" % len(case["data"]))
+        lines.append("    dd %d" % case["expect"])
+        if case["expect"]:
+            lines.append("    dq packread_ref_sha_%d" % index)
+        else:
+            lines.append("    dq 0")
+        lines.append("    dd %d" % case.get("cursor", 0))
+        lines.append("    dd 0")
     lines.append("")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines))

@@ -23,6 +23,7 @@
 | `src/objmodel.asm` | объектная модель git: `obj_parse_header`, `obj_header_encode`, `sha_hex_to_bin`, `sha_bin_to_hex`, `commit_next_sha`, `commit_tree_sha` — только буферы, без системных вызовов |
 | `src/refs.asm` | слой ссылок: `ref_name_valid`, `ref_parse_loose`, `ref_short_name`, `refs_next_packed`, `odb_idx_parse_line` — без состояния и системных вызовов |
 | `src/odb.asm` | `tree_next_entry`, `tree_find_entry`, `tag_field`, `odb_idx_find`: деревья, annotated tag, поиск в objects.idx |
+| `src/packread.asm` | чтение пака: `pack_read_header`, `pack_next_header`, `pack_read_ofs`, `pack_read_ref_delta` |
 | `tests/harness.asm` | харнесс без libc: только системные вызовы write и exit |
 | `tests/deltadump.asm` | сброс дельт в файл для независимой проверки на Python |
 | `tests/inffuzz.asm` | драйвер фаззинга: поток из stdin, разжатое в stdout, код выхода = `inf_err` |
@@ -47,10 +48,10 @@
 
 ## Состояние на 2026-12-06
 
-- 61 функция, 2907 инструкций, покрытие 100 процентов по каждой (гейт
+- 65 функций, 2990 инструкций, покрытие 100 процентов по каждой (гейт
   `make gate`; кэш по функциям: правка одной ~минуты, тёплый прогон <1 c,
   холодный ~30 минут).
-- Векторы: `make test` — 931 точек (эталоны zlib/hashlib/binascii и настоящий
+- Векторы: `make test` — 1009 точек (эталоны zlib/hashlib/binascii и настоящий
   git для объектной модели, ссылок и деревьев — нужна установленная команда git; харнесс
   с guard-страницами против чтений за границей).
 - Разжатие: весь zlib (stored, фиксированные, динамические блоки);

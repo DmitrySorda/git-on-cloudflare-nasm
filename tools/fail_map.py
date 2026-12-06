@@ -85,6 +85,17 @@ def check_names(vectors):
     names.extend(["obj:ht0", "obj:ht5"])
     names.extend("obj:neg:%d" % index for index in range(len(vectors.OBJMODEL_BAD_HEADERS)))
     names.extend(["obj:badhex", "obj:upper", "obj:uctree", "obj:ucpar", "obj:ucend"])
+    # ссылки: порядок как в секции REFS харнесса
+    names.extend("refname:%d:%s" % (index, name.decode("ascii", "replace"))
+                 for index, (name, _) in enumerate(vectors.refname_cases()))
+    names.extend("loose:%s" % case["label"] for case in vectors.loose_ref_vectors())
+    names.extend("short:%s" % name.decode("ascii", "replace")
+                 for name, *_ in vectors.shortname_vectors())
+    for case in vectors.packed_refs_vectors():
+        names.extend("packed:%s:%d" % (case["label"], index)
+                     for index in range(len(case["records"])))
+        names.append("packed:%s:end" % case["label"])
+    names.extend("idx:%s" % case["label"] for case in vectors.odb_idx_vectors())
     return names
 
 

@@ -12,6 +12,7 @@ import hashlib
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import zlib
 
@@ -908,6 +909,26 @@ def main():
         print("  %-14s тип=%d тело=%-4d полей=%d sha=%s" % (
             vector["name"], vector["type"], len(vector["body"]),
             len(vector["marks"]), vector["sha_hex"]))
+    refnames = refname_cases()
+    loose = loose_ref_vectors()
+    shorts = shortname_vectors()
+    packed_cases = packed_refs_vectors()
+    idx_cases = odb_idx_vectors()
+    print("")
+    print("REFS:")
+    print("  имён: %d (корректных %d)" % (
+        len(refnames), sum(1 for _name, valid in refnames if valid)))
+    print("  свободных ссылок: %d (sha %d, символических %d, отказ %d)" % (
+        len(loose),
+        sum(1 for vector in loose if vector["kind"] == 1),
+        sum(1 for vector in loose if vector["kind"] == 2),
+        sum(1 for vector in loose if vector["kind"] == 0)))
+    print("  коротких имён: %d" % len(shorts))
+    print("  packed-refs: %d наборов, записей %d" % (
+        len(packed_cases),
+        sum(len(case["records"]) for case in packed_cases)))
+    print("  строк objects.idx: %d (верных %d)" % (
+        len(idx_cases), sum(1 for case in idx_cases if case["valid"])))
     deltas = delta_vectors()
     print_delta(deltas)
     print_inflate(inflate_cases())
@@ -918,6 +939,7 @@ def main():
         emit_sha256(args.out)
         emit_b64(args.out)
         emit_objmodel(obj_vectors, args.out)
+        emit_refs(refnames, loose, shorts, packed_cases, idx_cases, args.out)
         expected_pack = emit_pack(args.out)
         emit_delta(deltas, args.out)
         base, target, delta = emit_delta_pack(args.out)
@@ -1457,6 +1479,659 @@ def emit_ofs(rows, path):
         padded = list(encoded) + [0] * (5 - len(encoded))
         lines.append("    db " + ", ".join("0x%02X" % byte for byte in padded))
         lines.append("    db 0, 0, 0")
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
+# --- Ссылки git: имена, свободные файлы, packed-refs, строка objects.idx ---
+# Векторы строит настоящий git: код выхода check-ref-format, update-ref и
+# symbolic-ref во временном репозитории, pack-refs --all и for-each-ref,
+# objects.idx собирает tools/make_store.py из соседнего дерева сервера.
+
+# Явные имена: по одному на каждое правило check-ref-format.
+REFNAME_EXPLICIT = [
+    b"", b"@", b"a", b"a.b", b"a/b", b"refs", b"refs/", b"HEAD",
+    b"refs/heads/main", b"refs/tags/v1", b"refs/heads/a/b", b"refs/heads/x/y/z",
+    b"refs/stash", b"refs/heads/a-b", b"refs/heads/UP",
+    # '.' в начале компонента, "..", хвостовая точка
+    b"refs/heads/.a", b"refs/heads/a/.b", b"refs/heads/.", b"refs/heads/..",
+    b"refs/heads/..a", b"refs/heads/a..b", b"refs/heads/a...b",
+    b"refs/heads/x.", b"refs/heads/x./y", b"refs/heads/x.y.", b"refs/heads/a.",
+    # ".lock" на конце компонента
+    b"refs/heads/x.lock", b"refs/heads/x.lock/y", b"refs/heads/.lock",
+    b"refs/heads/x.lock.lock", b"refs/heads/x.LOCK", b"refs/heads/x.lockx",
+    # '/' в недопустимых местах
+    b"/refs/heads/x", b"refs/heads/x/", b"refs//heads", b"refs/heads//x",
+    b"refs/heads/a//b",
+    # запрещённые символы
+    b"refs/heads/a b", b"refs/heads/a\tb", b"refs/heads/a\nb",
+    b"refs/heads/a~b", b"refs/heads/a^b", b"refs/heads/a:b",
+    b"refs/heads/a?b", b"refs/heads/a*b", b"refs/heads/a[b",
+    b"refs/heads/a\\b", b"refs/heads/a\x01b", b"refs/heads/a\x1fb",
+    b"refs/heads/a\x7fb", b"refs/heads/a\rb",
+    # "@{" и одиночные фигурные скобки
+    b"refs/heads/a@{b", b"refs/heads/@{", b"refs/heads/x@{",
+    b"refs/heads/a{b", b"refs/heads/a}b", b"refs/heads/a|b",
+    b"refs/heads/a]b", b"refs/heads/a@b", b"refs/heads/@a",
+    # байты 128..255 разрешены
+    b"refs/heads/a\x80b", b"refs/heads/a\xffb", b"refs/heads/\xc3\xa9",
+]
+
+# Детерминированные комбинации: префикс каталога и компонент.
+REFNAME_PREFIXES = [
+    b"", b"refs/", b"refs/heads/", b"refs/tags/", b"refs/heads/x/",
+    b"refs/heads/a.b/", b"refs//", b"/",
+]
+
+REFNAME_PARTS = [
+    b"x", b"main", b"a.b", b"a..b", b".a", b"a.", b".", b"..",
+    b"@", b"@{", b"a@b", b"{", b"a{b", b"a}b", b"a b", b"a\tb",
+    b"a~b", b"a^b", b"a:b", b"a?b", b"a*b", b"a[b", b"a\\b",
+    b"a\x01b", b"a\x7fb", b"a\x80b", b"a\xffb", b"a.lock",
+    b"a.LOCK", b"x.lock.lock", b"a/b", b"a//b", b"a/", b"/a",
+]
+
+
+def check_refname(name):
+    """Код выхода git check-ref-format: 0 — имя корректно."""
+    completed = subprocess.run(
+        [b"git", b"check-ref-format", name],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 1 if completed.returncode == 0 else 0
+
+
+def refname_cases():
+    """Пары (имя, 1/0): ожидание — код выхода git check-ref-format.
+
+    Имена, начинающиеся с '-', не берём: git разбирает их как опции и
+    возвращает 129 ещё до проверки имени, поэтому код выхода перестаёт быть
+    ответом check_refname_format.
+    """
+    names = []
+    seen = set()
+
+    def add(name):
+        if name in seen or name.startswith(b"-"):
+            return
+        seen.add(name)
+        names.append(name)
+
+    for name in REFNAME_EXPLICIT:
+        add(name)
+    for prefix in REFNAME_PREFIXES:
+        for part in REFNAME_PARTS:
+            add(prefix + part)
+    for prefix in (b"refs/heads/", b"refs/tags/", b"refs/"):
+        for first in (b"a", b"x.y", b"x..y", b"x.lock", b"x."):
+            for second in (b"b", b"y.z", b"y..z", b"y.lock"):
+                for sep in (b"/", b"//", b"/x/.."):
+                    add(prefix + first + sep + second)
+    return [(name, check_refname(name)) for name in names]
+
+
+# Свободные ссылки: те же правила разбора, что в refs/files-backend.c git:
+# rtrim всего файла, затем "ref:" и пробелы или 40 hex.
+
+def _refs_isspace(value):
+    # isspace git: только \t, \n, \r и пробел (\v и \f — управляющие).
+    return value in (0x09, 0x0A, 0x0D, 0x20)
+
+
+def _refs_is_hex(byte):
+    return (0x30 <= byte <= 0x39 or 0x41 <= byte <= 0x46 or
+            0x61 <= byte <= 0x66)
+
+
+def loose_model(content):
+    """Модель ref_parse_loose: (вид, цель, двоичный sha)."""
+    end = len(content)
+    while end and _refs_isspace(content[end - 1]):
+        end -= 1
+    trimmed = content[:end]
+    if trimmed.startswith(b"ref:"):
+        pos = 4
+        while pos < len(trimmed) and _refs_isspace(trimmed[pos]):
+            pos += 1
+        return 2, trimmed[pos:], None
+    if end == 40 and all(_refs_is_hex(byte) for byte in trimmed):
+        return 1, None, bytes.fromhex(trimmed.decode("ascii"))
+    return 0, None, None
+
+
+def loose_ref_vectors():
+    """Файлы ссылок, созданные git update-ref и symbolic-ref, и их варианты.
+
+    Для каждого варианта статус берётся у git: symbolic-ref или rev-parse
+    --verify. Варианты, где наш разбор расходится с этими командами, в векторы
+    не попадают: генератор останавливается.
+    """
+    identity = os.environ.copy()
+    identity.update(OBJMODEL_IDENTITY)
+    cases = []
+    with tempfile.TemporaryDirectory(prefix="refs-loose-") as workdir:
+        identity["HOME"] = workdir
+
+        def git(*args, input=None):
+            return subprocess.run(
+                ["git", "-C", workdir,
+                 "-c", "commit.gpgsign=false",
+                 "-c", "tag.gpgSign=false"] + list(args),
+                input=input, capture_output=True, env=identity)
+
+        def git_ok(*args):
+            completed = git(*args)
+            if completed.returncode != 0:
+                raise RuntimeError("git %s: %s" % (
+                    " ".join(args),
+                    completed.stderr.decode("utf-8", "replace")[:2000]))
+            return completed.stdout
+
+        git_ok("init", "-q")
+        with open(os.path.join(workdir, "a.txt"), "wb") as handle:
+            handle.write(b"refs\n")
+        git_ok("add", "a.txt")
+        tree = git_ok("write-tree").strip().decode("ascii")
+        sha = git_ok("commit-tree", tree, "-m", "root").strip().decode("ascii")
+        git_ok("update-ref", "refs/heads/canonical", sha)
+        with open(os.path.join(workdir, ".git", "refs", "heads", "canonical"),
+                  "rb") as handle:
+            if handle.read() != (sha + "\n").encode("ascii"):
+                raise RuntimeError("refs-loose: update-ref записал не sha и перевод строки")
+        git_ok("symbolic-ref", "refs/heads/symbolic", "refs/heads/canonical")
+        with open(os.path.join(workdir, ".git", "refs", "heads", "symbolic"),
+                  "rb") as handle:
+            if handle.read() != b"ref: refs/heads/canonical\n":
+                raise RuntimeError("refs-loose: symbolic-ref записал неожиданное содержимое")
+
+        variants = [
+            ("sha_nl", (sha + "\n").encode("ascii")),
+            ("sha_nonl", sha.encode("ascii")),
+            ("sha_spaces", (sha + "   \n").encode("ascii")),
+            ("sha_tabs", (sha + "\t \n\n").encode("ascii")),
+            ("sha_space_kinds", (sha + "\t\r \n").encode("ascii")),
+            ("sha_crlf", (sha + "\r\n").encode("ascii")),
+            ("sha_upper", (sha.upper() + "\n").encode("ascii")),
+            ("sym_space", b"ref: refs/heads/canonical\n"),
+            ("sym_nospace", b"ref:refs/heads/canonical\n"),
+            ("sym_many", b"ref:    refs/heads/canonical\n"),
+            ("sym_tab", b"ref:\trefs/heads/canonical\n"),
+            ("sym_nonl", b"ref: refs/heads/canonical"),
+            ("sym_trail", b"ref: refs/heads/canonical   \n"),
+            ("sym_missing", b"ref: refs/heads/missing\n"),
+            ("sym_onelevel", b"ref: x\n"),
+            ("sym_hex", b"ref:" + sha.encode("ascii") + b"\n"),
+            ("neg_short", (sha[:-1] + "\n").encode("ascii")),
+            ("neg_badhex", (sha[:-1] + "z\n").encode("ascii")),
+            ("neg_empty", b""),
+            ("neg_space_only", b"  \t\n\r"),
+            ("neg_vtab_formfeed", (sha + "\v\f\n").encode("ascii")),
+            ("neg_leading", (" " + sha + "\n").encode("ascii")),
+            ("neg_no_colon", b"ref refs/heads/canonical\n"),
+            ("neg_upper_ref", b"REF: refs/heads/canonical\n"),
+            ("neg_garbage", b"garbage"),
+            ("neg_control_tail", b"refs/heads/x\x01"),
+            ("neg_short3", b"ab"),
+            ("neg_not_sha", b"refs/heads/canonical\n"),
+            ("neg_41hex", (sha + "a\n").encode("ascii")),
+        ]
+        refdir = os.path.join(workdir, ".git", "refs", "heads")
+        for index, (label, content) in enumerate(variants):
+            refname = "case%02d" % index
+            with open(os.path.join(refdir, refname), "wb") as handle:
+                handle.write(content)
+            model_kind, model_target, model_sha = loose_model(content)
+            symbolic = git("symbolic-ref", "refs/heads/" + refname)
+            if symbolic.returncode == 0:
+                target = symbolic.stdout
+                if target.endswith(b"\n"):
+                    target = target[:-1]
+                git_kind, git_target, git_sha = 2, target, None
+            else:
+                resolved = git("rev-parse", "--verify", "refs/heads/" + refname)
+                if resolved.returncode == 0:
+                    git_kind = 1
+                    git_target = None
+                    git_sha = bytes.fromhex(resolved.stdout.strip().decode("ascii"))
+                else:
+                    git_kind, git_target, git_sha = 0, None, None
+            if model_kind != git_kind:
+                raise AssertionError(
+                    "refs-loose: %s: модель %d, git %d" % (label, model_kind, git_kind))
+            if model_kind == 2 and model_target != git_target:
+                raise AssertionError(
+                    "refs-loose: %s: цель %r, git %r" % (label, model_target, git_target))
+            if model_kind == 1 and model_sha != git_sha:
+                raise AssertionError("refs-loose: %s: sha разошёлся с git" % label)
+            if model_kind == 1:
+                sha_hex = content[:40].decode("ascii")
+                sha_bin = bytes.fromhex(sha_hex)
+                if sha_bin != git_sha:
+                    raise AssertionError("refs-loose: %s: sha не равен rev-parse" % label)
+            else:
+                sha_hex = None
+                sha_bin = None
+            cases.append({
+                "label": label,
+                "content": content,
+                "kind": model_kind,
+                "target": model_target,
+                "sha_hex": sha_hex,
+                "sha_bin": sha_bin,
+            })
+    return cases
+
+
+def shortname_vectors():
+    """Полные имена refs/heads и refs/tags и %(refname:short) от git.
+
+    Ветки и теги здесь одноуровневые: у вложенного refs/heads/feature/nest
+    git печатает %(refname:short) = "feature/nest", а контракт
+    ref_short_name требует последний компонент. Одноуровневые имена дают
+    однозначное сравнение с git; равенство short последнему компоненту
+    проверяется здесь же.
+    """
+    identity = os.environ.copy()
+    identity.update(OBJMODEL_IDENTITY)
+    cases = []
+    with tempfile.TemporaryDirectory(prefix="refs-short-") as workdir:
+        identity["HOME"] = workdir
+
+        def git_ok(*args):
+            completed = subprocess.run(
+                ["git", "-C", workdir,
+                 "-c", "commit.gpgsign=false",
+                 "-c", "tag.gpgSign=false"] + list(args),
+                capture_output=True, env=identity)
+            if completed.returncode != 0:
+                raise RuntimeError("git %s: %s" % (
+                    " ".join(args),
+                    completed.stderr.decode("utf-8", "replace")[:2000]))
+            return completed.stdout
+
+        git_ok("init", "-q")
+        with open(os.path.join(workdir, "a.txt"), "wb") as handle:
+            handle.write(b"short\n")
+        git_ok("add", "a.txt")
+        tree = git_ok("write-tree").strip().decode("ascii")
+        sha = git_ok("commit-tree", tree, "-m", "root").strip().decode("ascii")
+        for name in ("main", "master", "x.y", "a-b"):
+            git_ok("update-ref", "refs/heads/" + name, sha)
+        for name in ("v1", "v2.0"):
+            git_ok("update-ref", "refs/tags/" + name, sha)
+        listing = git_ok(
+            "for-each-ref", "--format=%(refname) %(refname:short)",
+            "refs/heads", "refs/tags")
+        for line in listing.split(b"\n"):
+            if not line:
+                continue
+            full, short = line.split(b" ", 1)
+            if short != full.rsplit(b"/", 1)[1]:
+                raise AssertionError(
+                    "refs-short: %r: %(refname:short) не последний компонент" % full)
+            cases.append((full, short))
+    if not cases:
+        raise AssertionError("refs-short: git for-each-ref не дал имён")
+    # Имена вне refs/heads и refs/tags и заведомо неверные: RAX = 0.
+    for name in (b"HEAD", b"refs/heads/", b"refs//x", b"refs/heads/.x", b"@x"):
+        cases.append((name, None))
+    return cases
+
+
+def packed_refs_vectors():
+    """Содержимое packed-refs от git pack-refs --all и записи for-each-ref."""
+    identity = os.environ.copy()
+    identity.update(OBJMODEL_IDENTITY)
+    cases = []
+    with tempfile.TemporaryDirectory(prefix="refs-packed-") as workdir:
+        identity["HOME"] = workdir
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", workdir,
+                 "-c", "commit.gpgsign=false",
+                 "-c", "tag.gpgSign=false"] + list(args),
+                capture_output=True, env=identity)
+
+        def git_ok(*args):
+            completed = git(*args)
+            if completed.returncode != 0:
+                raise RuntimeError("git %s: %s" % (
+                    " ".join(args),
+                    completed.stderr.decode("utf-8", "replace")[:2000]))
+            return completed.stdout
+
+        git_ok("init", "-q")
+        with open(os.path.join(workdir, "a.txt"), "wb") as handle:
+            handle.write(b"one\n")
+        git_ok("add", "a.txt")
+        tree_one = git_ok("write-tree").strip().decode("ascii")
+        one = git_ok("commit-tree", tree_one, "-m", "one").strip().decode("ascii")
+        with open(os.path.join(workdir, "a.txt"), "wb") as handle:
+            handle.write(b"two\n")
+        git_ok("add", "a.txt")
+        tree_two = git_ok("write-tree").strip().decode("ascii")
+        two = git_ok("commit-tree", tree_two, "-p", one, "-m", "two").strip().decode("ascii")
+        git_ok("update-ref", "refs/heads/main", two)
+        git_ok("update-ref", "refs/heads/master", one)
+        git_ok("update-ref", "refs/heads/feature/nest", two)
+        git_ok("update-ref", "refs/heads/x.y", one)
+        git_ok("tag", "-a", "v1", "-m", "annotated tag", one)
+        git_ok("tag", "light", two)
+        git_ok("pack-refs", "--all")
+        with open(os.path.join(workdir, ".git", "packed-refs"), "rb") as handle:
+            content = handle.read()
+        if not content.startswith(b"# pack-refs with:"):
+            raise AssertionError("refs-packed: нет заголовка packed-refs")
+        if b"\n^" not in content:
+            raise AssertionError("refs-packed: нет строки '^' от annotated tag")
+        listing = git_ok(
+            "for-each-ref", "--format=%(objectname) %(refname)",
+            "refs/heads", "refs/tags")
+        expected = []
+        for line in listing.split(b"\n"):
+            if not line:
+                continue
+            object_name, name = line.split(b" ", 1)
+            expected.append((object_name, name))
+        file_records = []
+        for line in content.split(b"\n"):
+            if not line or line.startswith(b"#") or line.startswith(b"^"):
+                continue
+            if line[40:41] != b" ":
+                raise AssertionError("refs-packed: строка без пробела после sha: %r" % line)
+            file_records.append((line[:40], line[41:]))
+        if file_records != expected:
+            raise AssertionError("refs-packed: порядок файла разошёлся с for-each-ref")
+        cases.append({"label": "real", "content": content, "records": expected})
+        if content.endswith(b"\n"):
+            cases.append({"label": "no_final_newline",
+                          "content": content[:-1], "records": expected})
+        sha_a = expected[0][0]
+        sha_b = expected[1][0]
+        synthetic = (
+            b"# synthetic packed-refs\n"
+            b"\n"
+            b"^" + sha_a + b"\n"
+            b"short line\n" +
+            b"z" * 40 + b" refs/heads/badhex\n" +
+            b"\x80" * 40 + b" refs/heads/high\n" +
+            sha_a + b"\trefs/heads/tabbed\n" +
+            sha_a + b" refs/heads/good\n" +
+            sha_b.upper() + b" refs/heads/upper\n" +
+            sha_b + b" refs/heads/final")
+        cases.append({
+            "label": "synthetic",
+            "content": synthetic,
+            "records": [
+                (sha_a, b"refs/heads/good"),
+                (sha_b.upper(), b"refs/heads/upper"),
+                (sha_b, b"refs/heads/final"),
+            ],
+        })
+    return cases
+
+
+def odb_idx_vectors():
+    """Строки objects.idx от make_store.py и битые варианты."""
+    script = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..",
+        "git-on-cloudflare-native", "tools", "make_store.py")
+    if not os.path.exists(script):
+        raise RuntimeError(
+            "refs-векторы: не найден %s (нужно соседнее дерево "
+            "git-on-cloudflare-native)" % script)
+    identity = os.environ.copy()
+    identity.update(OBJMODEL_IDENTITY)
+    cases = []
+    with tempfile.TemporaryDirectory(prefix="refs-idx-") as workdir:
+        identity["HOME"] = workdir
+        store = os.path.join(workdir, "store")
+
+        def git_ok(*args):
+            completed = subprocess.run(
+                ["git", "-C", workdir,
+                 "-c", "commit.gpgsign=false",
+                 "-c", "tag.gpgSign=false"] + list(args),
+                capture_output=True, env=identity)
+            if completed.returncode != 0:
+                raise RuntimeError("git %s: %s" % (
+                    " ".join(args),
+                    completed.stderr.decode("utf-8", "replace")[:2000]))
+            return completed.stdout
+
+        git_ok("init", "-q")
+        with open(os.path.join(workdir, "a.txt"), "wb") as handle:
+            handle.write(b"idx one\n")
+        git_ok("add", "a.txt")
+        tree = git_ok("write-tree").strip().decode("ascii")
+        one = git_ok("commit-tree", tree, "-m", "one").strip().decode("ascii")
+        with open(os.path.join(workdir, "a.txt"), "wb") as handle:
+            handle.write(b"idx two\n")
+        git_ok("add", "a.txt")
+        tree_two = git_ok("write-tree").strip().decode("ascii")
+        git_ok("commit-tree", tree_two, "-p", one, "-m", "two")
+        git_ok("tag", "-a", "v1", "-m", "annotated tag", one)
+        git_ok("repack", "-adq")
+        completed = subprocess.run(
+            [sys.executable, script, workdir, store],
+            capture_output=True, env=identity)
+        if completed.returncode != 0:
+            raise RuntimeError("make_store.py: %s" % (
+                completed.stderr.decode("utf-8", "replace")[:2000]))
+        with open(os.path.join(store, "objects.idx"), "rb") as handle:
+            data = handle.read()
+        if not data.endswith(b"\n"):
+            raise AssertionError("refs-idx: objects.idx без перевода строки в конце")
+        types = set()
+        for line in data[:-1].split(b"\n"):
+            parts = line.split(b" ")
+            if len(parts) != 4:
+                raise AssertionError("refs-idx: не 4 поля: %r" % line)
+            sha_hex, type_text, offset_text, size_text = parts
+            if len(sha_hex) != 40 or not all(_refs_is_hex(byte) for byte in sha_hex):
+                raise AssertionError("refs-idx: sha не 40 hex: %r" % line)
+            if not (type_text.isdigit() and offset_text.isdigit() and
+                    size_text.isdigit()):
+                raise AssertionError("refs-idx: числа не десятичные: %r" % line)
+            kind = int(type_text)
+            if kind not in (1, 2, 3, 4):
+                raise AssertionError("refs-idx: тип вне 1..4: %r" % line)
+            types.add(kind)
+            cases.append({
+                "label": "store",
+                "line": line + b"\n",
+                "valid": True,
+                "sha_hex": sha_hex,
+                "type": kind,
+                "offset": int(offset_text),
+                "size": int(size_text),
+            })
+        if types != {1, 2, 3, 4}:
+            raise AssertionError("refs-idx: make_store не дал все типы 1..4: %r" % types)
+
+    sha40 = b"0123456789abcdef" * 2 + b"01234567"
+    good = [
+        ("no_newline", sha40 + b" 2 4294967296 9223372036854775808",
+         sha40, 2, 4294967296, 9223372036854775808),
+        ("max_u64", sha40 + b" 4 18446744073709551615 18446744073709551615\n",
+         sha40, 4, 18446744073709551615, 18446744073709551615),
+        ("leading_zeros", sha40 + b" 0002 007 0000000000000005\n",
+         sha40, 2, 7, 5),
+        ("next_line", sha40 + b" 1 10 20\nsecond line\n",
+         sha40, 1, 10, 20),
+    ]
+    for label, line, sha_hex, kind, offset, size in good:
+        cases.append({"label": label, "line": line, "valid": True,
+                      "sha_hex": sha_hex, "type": kind,
+                      "offset": offset, "size": size})
+    bad_lines = [
+        ("short_sha", b"a" * 39 + b" 1 0 5\n"),
+        ("long_sha", b"a" * 41 + b" 1 0 5\n"),
+        ("bad_hex", b"z" * 40 + b" 1 0 5\n"),
+        ("high_byte_sha", b"\x80" * 40 + b" 1 0 5\n"),
+        ("short_line", b"abc\n"),
+        ("sha_only", b"a" * 40),
+        ("no_space_after_sha", b"a" * 40 + b"1 0 5\n"),
+        ("tab_after_sha", b"a" * 40 + b"\t1 0 5\n"),
+        ("type_zero", sha40 + b" 0 0 5\n"),
+        ("type_five", sha40 + b" 5 0 5\n"),
+        ("type_x", sha40 + b" x 0 5\n"),
+        ("type_huge", sha40 + b" 1844674407370955161 0 5\n"),
+        ("type_threshold", sha40 + b" 18446744073709551610 0 5\n"),
+        ("no_space_after_type", sha40 + b" 10 5\n"),
+        ("empty_offset", sha40 + b" 1  0 5\n"),
+        ("offset_x", sha40 + b" 1 x 5\n"),
+        ("offset_negative", sha40 + b" 1 -1 5\n"),
+        ("offset_plus", sha40 + b" 1 +1 5\n"),
+        ("offset_overflow", sha40 + b" 1 18446744073709551616 5\n"),
+        ("offset_huge", sha40 + b" 1 99999999999999999999999 5\n"),
+        ("size_overflow", sha40 + b" 1 0 18446744073709551616\n"),
+        ("trailing_space", sha40 + b" 1 0 5 \n"),
+        ("extra_field", sha40 + b" 1 0 5 6\n"),
+        ("crlf", sha40 + b" 1 0 5\r\n"),
+        ("empty_line", b"\n"),
+        ("empty_data", b""),
+        ("extra_char", sha40 + b" 1 0 5x"),
+    ]
+    for label, line in bad_lines:
+        cases.append({"label": label, "line": line, "valid": False,
+                      "sha_hex": None, "type": None,
+                      "offset": None, "size": None})
+    return cases
+
+
+def emit_refs(refnames, loose, shorts, packed_cases, idx_cases, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- REFS: имена, свободные ссылки, packed-refs, objects.idx ---")
+    lines.append("%%define REFNAME_COUNT %d" % len(refnames))
+    lines.append("%%define REF_LOOSE_COUNT %d" % len(loose))
+    lines.append("%%define REF_SHORT_COUNT %d" % len(shorts))
+    lines.append("%%define PACKED_CASE_COUNT %d" % len(packed_cases))
+    lines.append("%%define IDX_COUNT %d" % len(idx_cases))
+    lines.append("section .rodata align=16")
+    lines.append("")
+
+    def add_bytes(label, data):
+        lines.append(label + ":")
+        blob = data if data else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+
+    for index, (name, _expected) in enumerate(refnames):
+        add_bytes("refname_data_%d" % index, name)
+    lines.append("")
+    lines.append("align 8")
+    lines.append("refname_table:")
+    for index, (name, expected) in enumerate(refnames):
+        lines.append("    dq refname_data_%d" % index)
+        lines.append("    dd %d" % len(name))
+        lines.append("    dd %d" % expected)
+    lines.append("")
+
+    for index, vector in enumerate(loose):
+        add_bytes("ref_loose_data_%d" % index, vector["content"])
+        if vector["kind"] == 2:
+            add_bytes("ref_loose_target_%d" % index, vector["target"])
+        if vector["kind"] == 1:
+            add_bytes("ref_loose_hex_%d" % index,
+                      vector["sha_hex"].encode("ascii"))
+            add_bytes("ref_loose_bin_%d" % index, vector["sha_bin"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("ref_loose_table:")
+    for index, vector in enumerate(loose):
+        lines.append("    dq ref_loose_data_%d" % index)
+        lines.append("    dd %d" % len(vector["content"]))
+        lines.append("    dd %d" % vector["kind"])
+        if vector["kind"] == 2:
+            lines.append("    dq ref_loose_target_%d" % index)
+            lines.append("    dd %d" % len(vector["target"]))
+            lines.append("    dd 0")
+            lines.append("    dq 0")
+            lines.append("    times 20 db 0")
+        elif vector["kind"] == 1:
+            lines.append("    dq 0")
+            lines.append("    dd 0")
+            lines.append("    dd 0")
+            lines.append("    dq ref_loose_hex_%d" % index)
+            lines.append("    db " + ", ".join(
+                "0x%02X" % byte for byte in vector["sha_bin"]))
+        else:
+            lines.append("    dq 0")
+            lines.append("    dd 0")
+            lines.append("    dd 0")
+            lines.append("    dq 0")
+            lines.append("    times 20 db 0")
+        lines.append("    dd 0")
+    lines.append("")
+
+    for index, (full, expected) in enumerate(shorts):
+        add_bytes("ref_short_data_%d" % index, full)
+        if expected is not None:
+            add_bytes("ref_short_exp_%d" % index, expected)
+    lines.append("")
+    lines.append("align 8")
+    lines.append("ref_short_table:")
+    for index, (full, expected) in enumerate(shorts):
+        lines.append("    dq ref_short_data_%d" % index)
+        lines.append("    dd %d" % len(full))
+        lines.append("    dd %d" % (0 if expected is None else len(expected)))
+        if expected is None:
+            lines.append("    dq 0")
+        else:
+            lines.append("    dq ref_short_exp_%d" % index)
+        lines.append("    dq 0")
+    lines.append("")
+
+    for index, case in enumerate(packed_cases):
+        add_bytes("packed_data_%d" % index, case["content"])
+        for record_index, (sha_hex, name) in enumerate(case["records"]):
+            add_bytes("packed_sha_%d_%d" % (index, record_index), sha_hex)
+            add_bytes("packed_name_%d_%d" % (index, record_index), name)
+    lines.append("")
+    lines.append("align 8")
+    for index, case in enumerate(packed_cases):
+        lines.append("packed_recs_%d:" % index)
+        for record_index, (sha_hex, name) in enumerate(case["records"]):
+            lines.append("    dq packed_sha_%d_%d" % (index, record_index))
+            lines.append("    dq packed_name_%d_%d" % (index, record_index))
+            lines.append("    dd %d" % len(name))
+            lines.append("    dd 0")
+    lines.append("")
+    lines.append("align 8")
+    lines.append("packed_case_table:")
+    for index, case in enumerate(packed_cases):
+        lines.append("    dq packed_data_%d" % index)
+        lines.append("    dd %d" % len(case["content"]))
+        lines.append("    dd %d" % len(case["records"]))
+        lines.append("    dq packed_recs_%d" % index)
+    lines.append("")
+
+    for index, case in enumerate(idx_cases):
+        add_bytes("idx_line_%d" % index, case["line"])
+        if case["valid"]:
+            add_bytes("idx_sha_%d" % index, case["sha_hex"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("idx_table:")
+    for index, case in enumerate(idx_cases):
+        lines.append("    dq idx_line_%d" % index)
+        lines.append("    dd %d" % len(case["line"]))
+        lines.append("    dd %d" % (1 if case["valid"] else 0))
+        if case["valid"]:
+            lines.append("    dq idx_sha_%d" % index)
+            lines.append("    dq %d" % case["type"])
+            lines.append("    dq %d" % case["offset"])
+            lines.append("    dq %d" % case["size"])
+        else:
+            lines.append("    dq 0")
+            lines.append("    dq 0")
+            lines.append("    dq 0")
+            lines.append("    dq 0")
+        lines.append("    dq 0")
     lines.append("")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines))

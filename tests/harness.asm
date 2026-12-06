@@ -45,11 +45,16 @@ extern sha_hex_to_bin
 extern sha_bin_to_hex
 extern commit_next_sha
 extern commit_tree_sha
+extern ref_name_valid
+extern ref_parse_loose
+extern ref_short_name
+extern refs_next_packed
+extern odb_idx_parse_line
 
 %include "vectors.inc"
 
 section .bss
-outbuf:  resb 512
+outbuf:  resb 8192
 ofs_out: resb 8
 sha1_out: resb 24
 sha256_out: resb 32
@@ -85,6 +90,10 @@ obj_hexbuf:  resb 64
 obj_binbuf:  resb 64
 obj_sha_out: resb 24
 obj_mark_idx: resd 1
+; Буферы слоя ссылок: sha из ref_parse_loose, sha из hex и индекс записи.
+ref_loose_bin: resb 20
+ref_hex_bin:   resb 20
+ref_rec_idx:   resd 1
 
 section .text
 _start:
@@ -1802,7 +1811,237 @@ _start:
     jnz     .o_ucend_fail
     OCHECK ucend
 
-    jmp     finish
+    jmp     .ref_start
+
+; --- REFS: имена по правилам git check-ref-format ---
+.ref_start:
+    lea     rsi, [refname_table]
+    xor     r12d, r12d
+.refname_next:
+    cmp     r12d, REFNAME_COUNT
+    jae     .ref_loose_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    call    ref_name_valid
+    cmp     eax, [r15 + 12]
+    jne     .o_rn_fail
+    OCHECK rn
+    lea     rsi, [r15 + 16]
+    inc     r12d
+    jmp     .refname_next
+
+; --- REFS: свободные файлы ссылок против update-ref/symbolic-ref ---
+.ref_loose_start:
+    lea     rsi, [ref_loose_table]
+    xor     r12d, r12d
+.ref_loose_next:
+    cmp     r12d, REF_LOOSE_COUNT
+    jae     .ref_short_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    lea     rdx, [ref_loose_bin]
+    call    ref_parse_loose
+    mov     r10, rcx               ; цель символической ссылки
+    mov     r9d, r8d               ; её длина
+    mov     ecx, [r15 + 12]
+    cmp     eax, ecx
+    jne     .o_rl_fail
+    cmp     ecx, 2
+    je      .rl_sym
+    cmp     ecx, 1
+    je      .rl_sha
+    jmp     .rl_pass               ; вид 0: полезной нагрузки нет
+.rl_sha:
+    mov     rdi, [r15 + 32]        ; ожидаемые 40 hex от git
+    lea     rsi, [ref_hex_bin]
+    call    sha_hex_to_bin
+    cmp     eax, 1
+    jne     .o_rl_fail
+    lea     rdi, [ref_loose_bin]
+    lea     rsi, [ref_hex_bin]
+    xor     ecx, ecx
+.rl_sha_cmp:
+    cmp     ecx, 20
+    jae     .rl_pass
+    mov     al, [rdi + rcx]
+    cmp     al, [rsi + rcx]
+    jne     .o_rl_fail
+    inc     ecx
+    jmp     .rl_sha_cmp
+.rl_sym:
+    mov     r11, [r15 + 16]
+    mov     ecx, [r15 + 24]
+    cmp     r9d, ecx
+    jne     .o_rl_fail
+    xor     edx, edx
+.rl_sym_cmp:
+    cmp     edx, ecx
+    jae     .rl_pass
+    mov     al, [r10 + rdx]
+    cmp     al, [r11 + rdx]
+    jne     .o_rl_fail
+    inc     edx
+    jmp     .rl_sym_cmp
+.rl_pass:
+    OCHECK rl
+    lea     rsi, [r15 + 64]
+    inc     r12d
+    jmp     .ref_loose_next
+
+; --- REFS: последний компонент против %(refname:short) ---
+.ref_short_start:
+    lea     rsi, [ref_short_table]
+    xor     r12d, r12d
+.ref_short_next:
+    cmp     r12d, REF_SHORT_COUNT
+    jae     .ref_packed_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    call    ref_short_name
+    mov     r10, [r15 + 16]        ; 0 — имени быть не должно
+    test    r10, r10
+    jz      .rs_expect_bad
+    test    rax, rax
+    jz      .o_rs_fail
+    mov     ecx, [r15 + 12]
+    cmp     edx, ecx
+    jne     .o_rs_fail
+    mov     r11, rax
+    xor     edx, edx
+.rs_cmp:
+    cmp     edx, ecx
+    jae     .rs_pass
+    mov     al, [r11 + rdx]
+    cmp     al, [r10 + rdx]
+    jne     .o_rs_fail
+    inc     edx
+    jmp     .rs_cmp
+.rs_expect_bad:
+    test    rax, rax
+    jnz     .o_rs_fail
+.rs_pass:
+    OCHECK rs
+    lea     rsi, [r15 + 32]
+    inc     r12d
+    jmp     .ref_short_next
+
+; --- REFS: packed-refs против for-each-ref, порядок файла ---
+.ref_packed_start:
+    lea     rsi, [packed_case_table]
+    xor     r12d, r12d
+.pc_case_next:
+    cmp     r12d, PACKED_CASE_COUNT
+    jae     .idx_start
+    mov     r15, rsi
+    mov     dword [ref_rec_idx], 0
+    xor     ebp, ebp               ; курсор: 0 — первый вызов
+.pc_rec:
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, rbp
+    call    refs_next_packed
+    mov     rbp, rdx               ; курсор следующего вызова
+    test    rax, rax
+    jz      .pc_end
+    mov     r11, rax               ; 40 hex записи
+    mov     r10, r8                ; имя записи
+    mov     ecx, [ref_rec_idx]
+    cmp     ecx, [r15 + 12]
+    jae     .pc_extra
+    imul    r8, rcx, 24
+    add     r8, [r15 + 16]         ; ожидаемая запись
+    mov     rdi, [r8]
+    xor     edx, edx
+.pc_sha_cmp:
+    cmp     edx, 40
+    jae     .pc_name_cmp
+    mov     al, [r11 + rdx]
+    cmp     al, [rdi + rdx]
+    jne     .o_rp_fail
+    inc     edx
+    jmp     .pc_sha_cmp
+.pc_name_cmp:
+    cmp     r9d, [r8 + 16]
+    jne     .o_rp_fail
+    mov     rdi, [r8 + 8]
+    xor     edx, edx
+.pc_name_loop:
+    cmp     edx, r9d
+    jae     .pc_pass
+    mov     al, [r10 + rdx]
+    cmp     al, [rdi + rdx]
+    jne     .o_rp_fail
+    inc     edx
+    jmp     .pc_name_loop
+.pc_pass:
+    OCHECK rp
+    inc     dword [ref_rec_idx]
+    jmp     .pc_rec
+.pc_extra:
+    ; записей больше, чем у for-each-ref: F и продолжаем перечисление
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+    inc     r13d
+    inc     dword [ref_rec_idx]
+    jmp     .pc_rec
+.pc_end:
+    mov     ecx, [ref_rec_idx]
+    cmp     ecx, [r15 + 12]
+    jne     .o_rp_end_fail
+    OCHECK rp_end
+    lea     rsi, [r15 + 24]
+    inc     r12d
+    jmp     .pc_case_next
+
+; --- REFS: строки objects.idx против make_store.py ---
+.idx_start:
+    lea     rsi, [idx_table]
+    xor     r12d, r12d
+.idx_next:
+    cmp     r12d, IDX_COUNT
+    jae     finish
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    add     rsi, rdi               ; конец данных
+    call    odb_idx_parse_line
+    mov     r9, rcx                ; смещение
+    cmp     dword [r15 + 12], 0
+    je      .idx_expect_bad
+    test    rax, rax
+    jz      .o_idx_fail
+    cmp     rax, [r15]
+    jne     .o_idx_fail
+    mov     r11, rax
+    mov     r10, [r15 + 16]
+    xor     ecx, ecx
+.idx_sha_cmp:
+    cmp     ecx, 40
+    jae     .idx_fields
+    mov     al, [r11 + rcx]
+    cmp     al, [r10 + rcx]
+    jne     .o_idx_fail
+    inc     ecx
+    jmp     .idx_sha_cmp
+.idx_fields:
+    cmp     rdx, [r15 + 24]
+    jne     .o_idx_fail
+    cmp     r9, [r15 + 32]
+    jne     .o_idx_fail
+    cmp     r8, [r15 + 40]
+    jne     .o_idx_fail
+    jmp     .idx_pass
+.idx_expect_bad:
+    test    rax, rax
+    jnz     .o_idx_fail
+.idx_pass:
+    OCHECK idx
+    lea     rsi, [r15 + 56]
+    inc     r12d
+    jmp     .idx_next
 
 ; inf_rt_check: RDI = исходные байты, EDX = ожидаемая длина, R9 = полученная.
 ; EAX = 0 — содержимое inf_outbuf совпало, 1 — нет. Меняет rax, rcx, r8, r10.

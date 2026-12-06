@@ -96,6 +96,24 @@ def check_names(vectors):
                      for index in range(len(case["records"])))
         names.append("packed:%s:end" % case["label"])
     names.extend("idx:%s" % case["label"] for case in vectors.odb_idx_vectors())
+    # деревья, теги, поиск: порядок как в секции ODB харнесса
+    odb = vectors.odb_slice_vectors()
+    for tree in odb["trees"]:
+        label = tree["label"]
+        names.extend("tree:%s:next:%s" % (label, entry["name"].decode("utf-8", "replace"))
+                     for entry in tree["entries"])
+        names.append("tree:%s:next_end" % label)
+        names.extend("tree:%s:find:%s" % (label, entry["name"].decode("utf-8", "replace"))
+                     for entry in tree["entries"])
+        names.extend(["tree:%s:absent_same_len" % label, "tree:%s:absent_long" % label])
+    for bad in odb["bad_trees"]:
+        names.extend(["tree_bad:%s:next" % bad["label"], "tree_bad:%s:find" % bad["label"]])
+    names.append("tree:truncated_tail")
+    for tag in odb["tags"]:
+        names.extend("tag:%s:%s" % (tag["name"], field) for field in ("object", "type", "tag"))
+    names.extend("tagcase:%d:%s" % (index, case["keyword"].decode("ascii", "replace"))
+                 for index, case in enumerate(odb["tag_cases"]))
+    names.extend("idxfind:%d" % index for index in range(29))
     return names
 
 

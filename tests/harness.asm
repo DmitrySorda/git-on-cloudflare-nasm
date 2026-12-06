@@ -50,6 +50,10 @@ extern ref_parse_loose
 extern ref_short_name
 extern refs_next_packed
 extern odb_idx_parse_line
+extern tree_next_entry
+extern tree_find_entry
+extern tag_field
+extern odb_idx_find
 
 %include "vectors.inc"
 
@@ -94,6 +98,9 @@ obj_mark_idx: resd 1
 ref_loose_bin: resb 20
 ref_hex_bin:   resb 20
 ref_rec_idx:   resd 1
+; Счётчики слоя odb: номер записи дерева и номер ключевого слова тега.
+odb_entry_idx: resd 1
+odb_kw_idx:    resd 1
 
 section .text
 _start:
@@ -2002,7 +2009,7 @@ _start:
     xor     r12d, r12d
 .idx_next:
     cmp     r12d, IDX_COUNT
-    jae     finish
+    jae     .odb_trees_start
     mov     r15, rsi
     mov     rdi, [r15]
     mov     esi, [r15 + 8]
@@ -2042,6 +2049,309 @@ _start:
     lea     rsi, [r15 + 56]
     inc     r12d
     jmp     .idx_next
+
+; --- ODB: деревья, записи, annotated tag и поиск по objects.idx ---
+.odb_trees_start:
+    lea     rsi, [odb_tree_table]
+    xor     r12d, r12d
+.odb_tree_next:
+    cmp     r12d, TREE_COUNT
+    jae     .odb_bad_start
+    mov     r15, rsi
+    mov     dword [odb_entry_idx], 0
+    xor     ebp, ebp               ; курсор перечисления: 0 — первый вызов
+.odb_ent_loop:
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, rbp
+    call    tree_next_entry
+    mov     rbp, rdx               ; курсор следующего вызова
+    test    rax, rax
+    jz      .odb_ent_end
+    cmp     rax, -1
+    je      .o_tn_break             ; векторное дерево обязано разбираться
+    mov     r11, rcx               ; длина имени из дерева
+    mov     ecx, [odb_entry_idx]
+    cmp     ecx, [r15 + 12]
+    jae     .o_tn_break             ; записей больше, чем у ls-tree
+    imul    r10, rcx, 24
+    add     r10, [r15 + 16]        ; ожидаемая запись: имя, длина, режим, sha
+    mov     ecx, [r10 + 12]
+    cmp     r8d, ecx               ; режим
+    jne     .o_tn_break
+    cmp     r11d, [r10 + 8]        ; длина имени
+    jne     .o_tn_break
+    mov     rcx, [r10]             ; имя из ls-tree
+    xor     edx, edx
+.odb_name_cmp:
+    cmp     rdx, r11
+    jae     .odb_name_ok
+    mov     r8b, [rax + rdx]
+    cmp     r8b, [rcx + rdx]
+    jne     .o_tn_break
+    inc     rdx
+    jmp     .odb_name_cmp
+.odb_name_ok:
+    mov     rcx, [r10 + 16]        ; 20 байт SHA из ls-tree
+    xor     edx, edx
+.odb_sha_cmp:
+    cmp     edx, 20
+    jae     .odb_ent_pass
+    mov     al, [r9 + rdx]
+    cmp     al, [rcx + rdx]
+    jne     .o_tn_break
+    inc     edx
+    jmp     .odb_sha_cmp
+.odb_ent_pass:
+    OCHECK tn
+    inc     dword [odb_entry_idx]
+    jmp     .odb_ent_loop
+; провал в перечислении: одна F и выход из петли (иначе бесконечный F)
+.o_tn_break:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+    inc     r13d
+.odb_ent_end:
+    mov     ecx, [odb_entry_idx]
+    cmp     ecx, [r15 + 12]
+    jne     .o_tne_fail            ; записей меньше, чем у ls-tree
+    OCHECK tne
+
+    ; tree_find_entry: каждая запись по имени и отсутствующее имя
+    mov     dword [odb_entry_idx], 0
+.odb_tf_loop:
+    mov     ecx, [odb_entry_idx]
+    cmp     ecx, [r15 + 12]
+    jae     .odb_tf_absent
+    imul    r10, rcx, 24
+    add     r10, [r15 + 16]
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r10]
+    mov     ecx, [r10 + 8]
+    call    tree_find_entry
+    cmp     eax, 1
+    jne     .o_tf_fail
+    mov     ecx, [odb_entry_idx]
+    imul    r10, rcx, 24
+    add     r10, [r15 + 16]
+    mov     ecx, [r10 + 12]
+    cmp     r8d, ecx               ; режим найденной записи
+    jne     .o_tf_fail
+    mov     rcx, [r10 + 16]
+    xor     edx, edx
+.odb_tf_sha:
+    cmp     edx, 20
+    jae     .odb_tf_pass
+    mov     al, [r9 + rdx]
+    cmp     al, [rcx + rdx]
+    jne     .o_tf_fail
+    inc     edx
+    jmp     .odb_tf_sha
+.odb_tf_pass:
+    OCHECK tf
+    inc     dword [odb_entry_idx]
+    jmp     .odb_tf_loop
+.odb_tf_absent:
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 24]        ; имя той же длины, которого в дереве нет
+    mov     ecx, [r15 + 32]
+    call    tree_find_entry
+    test    eax, eax
+    jnz     .o_tf0_fail
+    OCHECK tf0
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    lea     rdx, [odb_absent_long]
+    mov     ecx, ODB_ABSENT_LONG_LEN
+    call    tree_find_entry
+    test    eax, eax
+    jnz     .o_tf1_fail
+    OCHECK tf1
+    lea     rsi, [r15 + 40]
+    inc     r12d
+    jmp     .odb_tree_next
+
+; --- ODB: битые тела деревьев дают -1 ---
+.odb_bad_start:
+    lea     rsi, [odb_bad_tree_table]
+    xor     r12d, r12d
+.odb_bad_next:
+    cmp     r12d, TREE_BAD_COUNT
+    jae     .odb_tail_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    xor     edx, edx
+    call    tree_next_entry
+    cmp     rax, -1
+    jne     .o_tnb_fail
+    OCHECK tnb
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    lea     rdx, [odb_absent_long]
+    mov     ecx, ODB_ABSENT_LONG_LEN
+    call    tree_find_entry
+    cmp     rax, -1
+    jne     .o_tfb_fail
+    OCHECK tfb
+    lea     rsi, [r15 + 16]
+    inc     r12d
+    jmp     .odb_bad_next
+
+; --- ODB: обрезанный хвост настоящего дерева — целые записи и -1 ---
+.odb_tail_start:
+    xor     ebp, ebp               ; курсор
+    xor     r12d, r12d             ; целых записей до повреждения
+.odb_tail_loop:
+    lea     rdi, [odb_tail_body]
+    mov     esi, ODB_TAIL_LEN
+    mov     rdx, rbp
+    call    tree_next_entry
+    mov     rbp, rdx
+    cmp     rax, -1
+    je      .odb_tail_bad
+    test    rax, rax
+    jz      .odb_tail_fail         ; перечисление кончилось без -1
+    inc     r12d
+    jmp     .odb_tail_loop
+; перечисление кончилось без -1: одна F и выход (иначе бесконечный F)
+.odb_tail_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+    inc     r13d
+    jmp     .odb_tags_start
+.odb_tail_bad:
+    cmp     r12d, ODB_TAIL_ENTRIES
+    jne     .o_tbt_fail
+    OCHECK tbt
+
+; --- ODB: tag_field возвращает object/type/tag из настоящих тегов ---
+.odb_tags_start:
+    lea     rsi, [odb_tag_table]
+    xor     r12d, r12d
+.odb_tag_next:
+    cmp     r12d, TAG_COUNT
+    jae     .odb_tag_case_start
+    mov     r15, rsi
+    mov     dword [odb_kw_idx], 0
+.odb_tag_kw:
+    mov     ecx, [odb_kw_idx]
+    cmp     ecx, 3
+    jae     .odb_tag_kw_end
+    lea     r10, [odb_keywords]
+    imul    r11, rcx, 16
+    add     r10, r11
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r10]
+    mov     ecx, [r10 + 8]
+    call    tag_field
+    test    rax, rax
+    jz      .o_tg_fail
+    mov     ecx, [odb_kw_idx]
+    imul    rcx, rcx, 16
+    lea     r10, [r15 + rcx + 16]  ; значение, длина, 0 — по ключевому слову
+    cmp     r8, [r10 + 8]
+    jne     .o_tg_fail
+    mov     r11, r8
+    mov     rcx, [r10]
+    xor     edx, edx
+.odb_tag_cmp:
+    cmp     rdx, r11
+    jae     .odb_tag_pass
+    mov     r8b, [rax + rdx]
+    cmp     r8b, [rcx + rdx]
+    jne     .o_tg_fail
+    inc     rdx
+    jmp     .odb_tag_cmp
+.odb_tag_pass:
+    OCHECK tg
+    inc     dword [odb_kw_idx]
+    jmp     .odb_tag_kw
+.odb_tag_kw_end:
+    lea     rsi, [r15 + 64]
+    inc     r12d
+    jmp     .odb_tag_next
+
+; --- ODB: tag_field на синтетических телах и отрицаниях ---
+.odb_tag_case_start:
+    lea     rsi, [odb_tag_case_table]
+    xor     r12d, r12d
+.odb_tag_case_next:
+    cmp     r12d, TAG_CASE_COUNT
+    jae     .odb_find_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]
+    mov     ecx, [r15 + 24]
+    call    tag_field
+    cmp     dword [r15 + 32], 0
+    je      .odb_tag_case_none
+    test    rax, rax
+    jz      .o_tc_fail
+    cmp     r8, [r15 + 48]
+    jne     .o_tc_fail
+    mov     r11, r8
+    mov     rcx, [r15 + 40]
+    xor     edx, edx
+.odb_tag_case_cmp:
+    cmp     rdx, r11
+    jae     .odb_tag_case_pass
+    mov     r8b, [rax + rdx]
+    cmp     r8b, [rcx + rdx]
+    jne     .o_tc_fail
+    inc     rdx
+    jmp     .odb_tag_case_cmp
+.odb_tag_case_none:
+    test    rax, rax
+    jnz     .o_tc_fail
+.odb_tag_case_pass:
+    OCHECK tc
+    lea     rsi, [r15 + 56]
+    inc     r12d
+    jmp     .odb_tag_case_next
+
+; --- ODB: odb_idx_find находит каждый объект и не находит чужой ---
+.odb_find_start:
+    lea     rsi, [odb_find_table]
+    xor     r12d, r12d
+.odb_find_next:
+    cmp     r12d, ODB_FIND_COUNT
+    jae     finish
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]
+    call    odb_idx_find
+    mov     r11d, [r15 + 24]       ; ожидание: 1, 0 или -1
+    cmp     r11d, 1
+    je      .odb_find_want
+    test    r11d, r11d
+    jz      .odb_find_absent
+    cmp     rax, -1                ; ждали неверную строку
+    jne     .o_odf_fail
+    jmp     .odb_find_pass
+.odb_find_absent:
+    test    rax, rax
+    jnz     .o_odf_fail
+    jmp     .odb_find_pass
+.odb_find_want:
+    cmp     rax, 1
+    jne     .o_odf_fail
+    cmp     rdx, [r15 + 32]        ; тип
+    jne     .o_odf_fail
+    cmp     rcx, [r15 + 40]        ; смещение
+    jne     .o_odf_fail
+    cmp     r8, [r15 + 48]         ; размер
+    jne     .o_odf_fail
+.odb_find_pass:
+    OCHECK odf
+    lea     rsi, [r15 + 56]
+    inc     r12d
+    jmp     .odb_find_next
 
 ; inf_rt_check: RDI = исходные байты, EDX = ожидаемая длина, R9 = полученная.
 ; EAX = 0 — содержимое inf_outbuf совпало, 1 — нет. Меняет rax, rcx, r8, r10.
@@ -2235,3 +2545,4 @@ check_chain:
 .cfc_done:
     inc     r13d
     ret
+

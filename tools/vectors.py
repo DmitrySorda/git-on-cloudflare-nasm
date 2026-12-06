@@ -929,6 +929,24 @@ def main():
         sum(len(case["records"]) for case in packed_cases)))
     print("  строк objects.idx: %d (верных %d)" % (
         len(idx_cases), sum(1 for case in idx_cases if case["valid"])))
+    odb = odb_slice_vectors()
+    print("")
+    print("ODB:")
+    print("  деревьев: %d (записей %d), битых тел: %d, обрезанный хвост: "
+          "%d записей" % (
+              len(odb["trees"]),
+              sum(len(tree["entries"]) for tree in odb["trees"]),
+              len(odb["bad_trees"]), odb["tail"]["entries"]))
+    for tree in odb["trees"]:
+        print("    %-5s %s: %s" % (
+            tree["label"], tree["sha"][:12],
+            " ".join("%s %s" % (entry["mode_text"].decode("ascii"),
+                                entry["name"].decode("utf-8", "replace"))
+                     for entry in tree["entries"])))
+    print("  тегов: %d, случаев tag_field: %d" % (
+        len(odb["tags"]), len(odb["tag_cases"])))
+    print("  записей objects.idx: %d, проверок odb_idx_find: %d" % (
+        len(odb["idx"]["records"]), len(odb["idx"]["finds"])))
     deltas = delta_vectors()
     print_delta(deltas)
     print_inflate(inflate_cases())
@@ -940,6 +958,7 @@ def main():
         emit_b64(args.out)
         emit_objmodel(obj_vectors, args.out)
         emit_refs(refnames, loose, shorts, packed_cases, idx_cases, args.out)
+        emit_odb(odb, args.out)
         expected_pack = emit_pack(args.out)
         emit_delta(deltas, args.out)
         base, target, delta = emit_delta_pack(args.out)
@@ -1999,6 +2018,657 @@ def odb_idx_vectors():
                       "sha_hex": None, "type": None,
                       "offset": None, "size": None})
     return cases
+
+
+# --- Слой odb: деревья, annotated tag и поиск по objects.idx ---
+
+# Битые тела деревьев — кандидаты, которые git обязан отвергнуть разбором
+# дерева (fsck badTree в `git hash-object -t tree --stdin`): пустое имя,
+# невосьмеричный режим, обрезанное тело. Ожидание функции — -1.
+
+def tag_field_model(body, keyword):
+    """Модель tag_field: до первой пустой строки, слово в начале строки.
+
+    За ключевым словом — один пробел-разделитель, значение — остаток строки.
+    None — поля нет. Используется для синтетических тел тегов, которых
+    настоящий git не делает; для тегов из git ожидания берутся из
+    for-each-ref и сверяются с этой моделью.
+    """
+    prefix = keyword + b" "
+    for line in body.split(b"\n"):
+        if not line:
+            return None
+        if line.startswith(prefix):
+            return line[len(prefix):]
+    return None
+
+
+def _odb_run(workdir, env, args, input=None):
+    return subprocess.run(
+        ["git", "-C", workdir,
+         "-c", "commit.gpgsign=false",
+         "-c", "tag.gpgSign=false"] + list(args),
+        input=input, capture_output=True, env=env)
+
+
+def _odb_ls_tree(z_output):
+    """Записи `git ls-tree -z`: режим (число из восьмеричной записи), имя, sha."""
+    entries = []
+    for record in z_output.split(b"\x00"):
+        if not record:
+            continue
+        meta, name = record.split(b"\t", 1)
+        mode_text, kind, hex_sha = meta.split(b" ")
+        entries.append({
+            "mode": int(mode_text, 8),
+            "mode_text": mode_text,
+            "kind": kind,
+            "name": name,
+            "sha": bytes.fromhex(hex_sha.decode("ascii")),
+        })
+    return entries
+
+
+def _odb_tree_body(body):
+    """Разбор тела дерева "режим SP имя NUL 20 байт SHA" без предположений."""
+    entries = []
+    pos = 0
+    while pos < len(body):
+        space = body.find(b" ", pos)
+        if space < 0:
+            raise AssertionError("odb: в теле дерева нет пробела после режима")
+        nul = body.find(b"\x00", space)
+        if nul < 0 or nul + 21 > len(body):
+            raise AssertionError("odb: в теле дерева обрезанная запись")
+        entries.append({
+            "mode": int(body[pos:space], 8),
+            "mode_text": body[pos:space],
+            "name": body[space + 1:nul],
+            "sha": body[nul + 1:nul + 21],
+        })
+        pos = nul + 21
+    return entries
+
+
+def odb_slice_vectors():
+    """Деревья, annotated tag и objects.idx настоящего git для слоя odb.
+
+    Репозиторий один на все проверки: файлы 100644 и 100755, подкаталоги,
+    символическая ссылка, gitlink 160000, имя с пробелом и имя с не-ASCII
+    байтами; каталог "ad" и файлы "ad."/"adz" показывают порядок git (имя
+    каталога сравнивается как имя с добавленным '/', поэтому файл "ad." стоит
+    перед каталогом "ad", хотя алфавитный порядок дал бы "ad" первым).
+
+    Ожидания:
+      * записи дерева — `git ls-tree -z` (он же порядок файла), тело —
+        `git cat-file tree`; сборка тела сверяется с ls-tree;
+      * битые тела — те, на которых `git hash-object -t tree --stdin`
+        отказывает (fsck badTree: пустое имя, невосьмеричный режим,
+        обрезанное тело); mktree такой контроль не даёт (пустое имя он
+        принимает), поэтому эталон — разбор дерева в hash-object/fsck;
+      * поля тега — `git for-each-ref` с форматом
+        '%(objectname) %(objecttype) %(tag) %(*objectname) %(*objecttype)':
+        у ссылки на annotated tag objectname/objecttype — сам тег-объект,
+        а поля тела object/type описывают цель, то есть снятые значения;
+        тело — `git cat-file tag`;
+      * objects.idx — файл серверного `make_store.py` того же репозитория.
+    """
+    script = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..",
+        "git-on-cloudflare-native", "tools", "make_store.py")
+    if not os.path.exists(script):
+        raise RuntimeError(
+            "odb-векторы: не найден %s (нужно соседнее дерево "
+            "git-on-cloudflare-native)" % script)
+    env = os.environ.copy()
+    env.update(OBJMODEL_IDENTITY)
+    with tempfile.TemporaryDirectory(prefix="odb-slice-") as workdir:
+        env["HOME"] = workdir
+
+        def git(*args, input=None):
+            done = _odb_run(workdir, env, args, input)
+            if done.returncode != 0:
+                raise RuntimeError("git %s: %s" % (
+                    " ".join(args),
+                    done.stderr.decode("utf-8", "replace")[:2000]))
+            return done.stdout
+
+        def tree_verdict(body):
+            """Отвергает ли git тело дерева: (код, сообщение fsck)."""
+            done = _odb_run(workdir, env,
+                            ["hash-object", "-t", "tree", "--stdin"], body)
+            return done.returncode, done.stderr.decode(
+                "utf-8", "replace").strip()
+
+        def fsck_reason(message):
+            """Строка fsck о причине — она информативнее итогового fatal."""
+            for line in message.splitlines():
+                if line.startswith("error:"):
+                    return line
+            return message.splitlines()[-1]
+
+        git("init", "-q")
+        files = {
+            "a.txt": b"odb one\n",
+            "z.txt": b"odb z\n",
+            "run.sh": b"#!/bin/sh\necho odb\n",
+            "with space.txt": b"space name\n",
+            "\u0438\u043c\u044f.txt": b"utf8 name\n",
+            "ad.": b"dot name\n",
+            "adz": b"adz name\n",
+        }
+        for name, data in files.items():
+            with open(os.path.join(workdir, name), "wb") as handle:
+                handle.write(data)
+        os.mkdir(os.path.join(workdir, "sub"))
+        with open(os.path.join(workdir, "sub", "inner.txt"), "wb") as handle:
+            handle.write(b"inner\n")
+        os.mkdir(os.path.join(workdir, "ad"))
+        with open(os.path.join(workdir, "ad", "inside.txt"), "wb") as handle:
+            handle.write(b"inside\n")
+        git("add", "-A")
+        git("update-index", "--chmod=+x", "run.sh")
+        # gitlink: цель — произвольные 40 hex, объекта в репозитории нет.
+        git("update-index", "--add", "--cacheinfo",
+            "160000,1234567890123456789012345678901234567890,submod")
+        # Символическая ссылка: если ОС/ФС не умеет, тот же блоб кладём в
+        # индекс записью 120000 через update-index --cacheinfo.
+        symlink_note = ""
+        try:
+            os.symlink("a.txt", os.path.join(workdir, "link"))
+            git("add", "link")
+        except OSError as exc:
+            symlink_note = "символическая ссылка не создалась (%s); " % exc
+        tree = git("write-tree").strip().decode("ascii")
+
+        def ls_tree(sha):
+            return _odb_ls_tree(git("ls-tree", "-z", sha))
+
+        def find_entry(entries, name):
+            for entry in entries:
+                if entry["name"] == name:
+                    return entry
+            return None
+
+        link_entry = find_entry(ls_tree(tree), b"link")
+        if link_entry is None or link_entry["mode"] != 0o120000:
+            symlink_note += (
+                "режим 120000 ставится update-index --cacheinfo: "
+                "символическую ссылку ФС не сохранила")
+            blob_link = git("hash-object", "-w", "--stdin",
+                            input=b"a.txt").strip().decode("ascii")
+            git("update-index", "--add", "--cacheinfo",
+                "120000,%s,link" % blob_link)
+            tree = git("write-tree").strip().decode("ascii")
+        if symlink_note:
+            print("  odb: %s" % symlink_note)
+        sub_tree = git("rev-parse", tree + ":sub").strip().decode("ascii")
+
+        commit = git("commit-tree", tree,
+                     "-m", "odb slice").strip().decode("ascii")
+        git("tag", "-a", "v1", "-m", "tag on commit", commit)
+        git("tag", "-a", "vtree", "-m", "tag on tree", tree)
+        # Сообщение с ложными строками в начале строки: разбор полей обязан
+        # остановиться на первой пустой строке, иначе object/type/tag
+        # подменятся строками сообщения.
+        fake_message = (
+            "subject line\n"
+            "\n"
+            "object %s\n"
+            "type blob\n"
+            "tag fake\n"
+            "second line\n" % commit
+        ).encode("ascii")
+        message_path = os.path.join(workdir, "message.txt")
+        with open(message_path, "wb") as handle:
+            handle.write(fake_message)
+        git("tag", "-a", "vfake", "-F", message_path, tree)
+
+        trees = []
+        for label, sha in (("root", tree), ("sub", sub_tree)):
+            body = git("cat-file", "tree", sha)
+            entries = ls_tree(sha)
+            built = _odb_tree_body(body)
+            if [(entry["mode"], entry["name"], entry["sha"])
+                    for entry in built] != [
+                    (entry["mode"], entry["name"], entry["sha"])
+                    for entry in entries]:
+                raise AssertionError(
+                    "odb: %s: тело дерева разошлось с ls-tree: %r != %r" % (
+                        label, built, entries))
+            # В теле каталог записан как "40000", а ls-tree печатает "%06o",
+            # то есть "040000": число одно и то же (016384).
+            for built_entry, listed in zip(built, entries):
+                if listed["mode"] == 0o40000 and \
+                        built_entry["mode_text"] != b"40000":
+                    raise AssertionError(
+                        "odb: режим каталога в теле %r, ждали '40000'" %
+                        built_entry["mode_text"])
+            trees.append({"label": label, "sha": sha, "body": body,
+                          "entries": built})
+        empty_sha = git("hash-object", "-t", "tree", "--stdin",
+                        input=b"").strip().decode("ascii")
+        empty_body = git("cat-file", "tree", empty_sha)
+        if empty_body:
+            raise AssertionError("odb: у пустого дерева непустое тело")
+        trees.append({"label": "empty", "sha": empty_sha, "body": empty_body,
+                      "entries": []})
+
+        # Порядок дерева — как в файле: это base_name_compare git, у
+        # каталога имя сравнивается как имя с добавленным '/'.
+        root_names = [entry["name"] for entry in trees[0]["entries"]]
+        if root_names != sorted(
+                root_names,
+                key=lambda name: name + (b"/" if find_entry(
+                    trees[0]["entries"], name)["mode"] == 0o40000 else b"")):
+            raise AssertionError("odb: порядок записей не по base_name_compare")
+        if root_names == sorted(root_names):
+            raise AssertionError(
+                "odb: порядок дерева совпал с простым strcmp — правило "
+                "каталога с '/' не показано")
+        if not (root_names.index(b"ad.") < root_names.index(b"ad")
+                < root_names.index(b"adz")):
+            raise AssertionError("odb: ожидался порядок 'ad.', 'ad', 'adz'")
+        modes = set(entry["mode"] for entry in trees[0]["entries"])
+        for mode in (0o100644, 0o100755, 0o120000, 0o160000, 0o40000):
+            if mode not in modes:
+                raise AssertionError("odb: в дереве нет режима %o" % mode)
+        # Отсутствующее имя той же длины, что первая запись: другой первый
+        # байт, которого в дереве нет.
+        for tree_vector in trees:
+            names = [entry["name"] for entry in tree_vector["entries"]]
+            absent = None
+            if names:
+                for byte in range(1, 256):
+                    trial = bytes([byte]) + names[0][1:]
+                    if trial not in names:
+                        absent = trial
+                        break
+            if absent is None:
+                absent = b"absent"
+            tree_vector["absent"] = absent
+
+        # --- битые тела деревьев: эталон — отказ разбора дерева у git ---
+        first = trees[0]["entries"][0]
+        known_sha = first["sha"]
+        candidates = [
+            ("empty_name", b"100644 \x00" + known_sha),
+            ("no_space", b"100644a.txt\x00" + known_sha),
+            ("empty_mode", b" a.txt\x00" + known_sha),
+            ("mode_not_octal", b"100648 a.txt\x00" + known_sha),
+            ("mode_letter", b"10064a a.txt\x00" + known_sha),
+            ("mode_control", b"10\x00644 a.txt\x00" + known_sha),
+            ("mode_to_end", b"100644"),
+            ("no_nul", b"100644 a.txt" + known_sha),
+            ("short_sha", b"100644 a.txt\x00" + known_sha[:19]),
+            ("nul_first", b"\x00" + known_sha),
+        ]
+        bad_trees = []
+        for label, body in candidates:
+            code, message = tree_verdict(body)
+            if code == 0:
+                raise AssertionError(
+                    "odb: git принял битое тело %s" % label)
+            if not message:
+                raise AssertionError("odb: git молчит о битом теле %s" % label)
+            bad_trees.append({"label": label, "body": body,
+                              "git_message": fsck_reason(message)})
+        # Обрезанный хвост настоящего дерева: первые записи целы, последняя
+        # повреждена; git такое тело тоже отвергает целиком.
+        tail_body = trees[0]["body"][:-1]
+        code, message = tree_verdict(tail_body)
+        if code == 0:
+            raise AssertionError("odb: git принял обрезанный хвост дерева")
+        if not message:
+            raise AssertionError("odb: git молчит об обрезанном хвосте")
+        tail_entries = len(trees[0]["entries"]) - 1
+
+        # --- теги: тело cat-file tag, поля по for-each-ref ---
+        refs = git("for-each-ref",
+                   "--format=%(objectname) %(objecttype) %(tag) "
+                   "%(*objectname) %(*objecttype)",
+                   "refs/tags").decode("ascii").strip().split("\n")
+        tags = []
+        for line_ref in refs:
+            tag_hex, tag_kind, tag_name, obj_hex, obj_kind = line_ref.split(" ")
+            if tag_kind != "tag":
+                raise AssertionError("odb: %s — не annotated tag" % tag_name)
+            body_hex = git("rev-parse", tag_name).strip().decode("ascii")
+            if body_hex != tag_hex:
+                raise AssertionError("odb: %s: for-each-ref и rev-parse "
+                                     "разошлись" % tag_name)
+            body = git("cat-file", "tag", tag_hex)
+            header = body.split(b"\n")[:3]
+            if header != [b"object " + obj_hex.encode("ascii"),
+                          b"type " + obj_kind.encode("ascii"),
+                          b"tag " + tag_name.encode("ascii")]:
+                raise AssertionError(
+                    "odb: %s: шапка тела %r разошлась с for-each-ref" % (
+                        tag_name, header))
+            fields = {}
+            for keyword, expected in (("object", obj_hex), ("type", obj_kind),
+                                      ("tag", tag_name)):
+                value = tag_field_model(body, keyword.encode("ascii"))
+                if value != expected.encode("ascii"):
+                    raise AssertionError(
+                        "odb: %s: поле %s = %r, ждали %r" % (
+                            tag_name, keyword, value, expected))
+                fields[keyword] = expected.encode("ascii")
+            tags.append({"name": tag_name, "tag_hex": tag_hex,
+                         "obj_hex": obj_hex, "obj_kind": obj_kind,
+                         "body": body, "fields": fields})
+        if len(tags) < 3:
+            raise AssertionError("odb: тегов меньше трёх")
+        if len(set(tag["obj_kind"] for tag in tags)) < 2:
+            raise AssertionError("odb: цели тегов одного типа")
+
+        # --- tag_field: синтетические тела и отрицания ---
+        sha_hex = tags[0]["fields"]["object"]
+        tag_cases = []
+
+        def add_tag_case(body, keyword, expected, note):
+            """Ожидание задаётся явно, модель обязана с ним совпасть."""
+            value = tag_field_model(body, keyword)
+            if value != expected:
+                raise AssertionError(
+                    "odb: модель tag_field разошлась с ожиданием %r: %r != %r" % (
+                        note, value, expected))
+            tag_cases.append({
+                "body": body,
+                "keyword": keyword,
+                "expect": 0 if expected is None else 1,
+                "value": expected if expected is not None else b"",
+                "note": note,
+            })
+
+        # Строка tagger настоящего тега: значение целиком до конца строки.
+        tagger_line = [line for line in tags[0]["body"].split(b"\n")
+                       if line.startswith(b"tagger ")][0]
+        fake_tag = [tag for tag in tags if tag["name"] == "vfake"][0]
+        add_tag_case(tags[0]["body"], b"parent", None, "поля нет")
+        add_tag_case(tags[0]["body"], b"tagger", tagger_line[7:],
+                     "поле tagger первого тега")
+        add_tag_case(fake_tag["body"], b"object", fake_tag["fields"]["object"],
+                     "объект тега с ложной шапкой в сообщении")
+        add_tag_case(tags[0]["body"], b"tag", tags[0]["fields"]["tag"],
+                     "поле tag первого тега")
+        # Слова ниже есть только в сообщении тега vfake: разбор обязан
+        # остановиться на первой пустой строке, иначе они найдутся.
+        add_tag_case(fake_tag["body"], b"second", None,
+                     "слово только в сообщении vfake")
+        add_tag_case(fake_tag["body"], b"subject", None,
+                     "слово только в сообщении vfake")
+        add_tag_case(b"xobject " + sha_hex + b"\n\n", b"object", None,
+                     "слово не в начале строки")
+        add_tag_case(b"xobject " + sha_hex, b"object", None,
+                     "последняя строка без \\n не то слово")
+        add_tag_case(b"object\n\n", b"object", None, "слово без пробела")
+        add_tag_case(b"object\t" + sha_hex + b"\n\n", b"object", None,
+                     "после слова табуляция")
+        add_tag_case(b"\nobject " + sha_hex + b"\n", b"object", None,
+                     "первая строка пустая")
+        add_tag_case(b"object " + sha_hex, b"object", sha_hex,
+                     "значение до конца тела без \\n")
+        add_tag_case(b"", b"object", None, "пустое тело")
+        add_tag_case(b"tag \n\n", b"tag", b"", "пустое значение поля")
+
+        # --- objects.idx того же репозитория ---
+        git("repack", "-adq")
+        store = os.path.join(workdir, "store")
+        done = subprocess.run([sys.executable, script, workdir, store],
+                              capture_output=True, env=env)
+        if done.returncode != 0:
+            raise RuntimeError("make_store.py: %s" % (
+                done.stderr.decode("utf-8", "replace")[:2000]))
+        with open(os.path.join(store, "objects.idx"), "rb") as handle:
+            index_data = handle.read()
+        if not index_data.endswith(b"\n"):
+            raise AssertionError("odb-idx: objects.idx без перевода строки")
+        records = []
+        for line in index_data[:-1].split(b"\n"):
+            parts = line.split(b" ")
+            if len(parts) != 4:
+                raise AssertionError("odb-idx: не 4 поля: %r" % line)
+            sha_hex, type_text, offset_text, size_text = parts
+            if len(sha_hex) != 40 or not all(_refs_is_hex(byte)
+                                             for byte in sha_hex):
+                raise AssertionError("odb-idx: sha не 40 hex: %r" % line)
+            if not (type_text.isdigit() and offset_text.isdigit() and
+                    size_text.isdigit()):
+                raise AssertionError("odb-idx: числа не десятичные: %r" % line)
+            records.append({"sha_hex": sha_hex, "type": int(type_text),
+                            "offset": int(offset_text),
+                            "size": int(size_text)})
+        if len(records) < 10:
+            raise AssertionError("odb-idx: записей меньше десяти: %d" %
+                                 len(records))
+        types = set(record["type"] for record in records)
+        if types != {1, 2, 3, 4}:
+            raise AssertionError("odb-idx: make_store не дал все типы: %r" %
+                                 types)
+        known = set(record["sha_hex"] for record in records)
+        for expected_hex in (trees[0]["sha"].encode("ascii"),
+                             tags[0]["tag_hex"].encode("ascii")):
+            if expected_hex not in known:
+                raise AssertionError("odb-idx: объекта %s нет в objects.idx" %
+                                     expected_hex.decode("ascii"))
+        missing = [b"0" * 40, b"f" * 40,
+                   b"0123456789abcdef" * 2 + b"01234567"]
+        for sha_hex in missing:
+            if sha_hex in known:
+                raise AssertionError("odb-idx: «отсутствующий» %s есть в idx" %
+                                     sha_hex.decode("ascii"))
+
+        finds = []
+
+        def add_find(data, query, expect, record=None, note=""):
+            finds.append({
+                "data": data,
+                "query": query,
+                "expect": expect,
+                "type": record["type"] if record else 0,
+                "offset": record["offset"] if record else 0,
+                "size": record["size"] if record else 0,
+                "note": note,
+            })
+
+        for record in records:
+            add_find(index_data, record["sha_hex"], 1, record, "запись idx")
+        for sha_hex in missing:
+            add_find(index_data, sha_hex, 0, None, "отсутствующий объект")
+        # Последняя строка без '\n' в конце файла.
+        trimmed = index_data[:-1]
+        add_find(trimmed, records[-1]["sha_hex"], 1, records[-1],
+                 "без \\n в конце")
+        add_find(trimmed, records[0]["sha_hex"], 1, records[0],
+                 "без \\n в конце")
+        # Битая строка на месте cut: до неё поиск находит, с неё — -1.
+        lines = index_data[:-1].split(b"\n")
+        middle = len(lines) // 2
+        for cut in (0, middle, len(lines)):
+            mixed = b"\n".join(lines[:cut] + [b"zzz broken line"]
+                               + lines[cut:]) + b"\n"
+            expect_first = 1 if cut > 0 else -1
+            add_find(mixed, records[0]["sha_hex"], expect_first,
+                     records[0] if expect_first == 1 else None,
+                     "первая запись, битая строка на месте %d" % cut)
+            expect_last = 1 if cut == len(lines) else -1
+            add_find(mixed, records[-1]["sha_hex"], expect_last,
+                     records[-1] if expect_last == 1 else None,
+                     "последняя запись, битая строка на месте %d" % cut)
+        add_find(b"", missing[0], 0, None, "пустые данные")
+
+        return {
+            "trees": trees,
+            "bad_trees": bad_trees,
+            "tail": {"body": tail_body, "entries": tail_entries,
+                     "git_message": fsck_reason(message)},
+            "tags": tags,
+            "tag_cases": tag_cases,
+            "idx": {"data": index_data, "records": records, "finds": finds},
+            "absent_long": b"no such name in any tree",
+        }
+
+
+def emit_odb(odb, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- ODB: деревья, annotated tag и поиск по objects.idx ---")
+    lines.append("%%define TREE_COUNT %d" % len(odb["trees"]))
+    lines.append("%%define TREE_BAD_COUNT %d" % len(odb["bad_trees"]))
+    lines.append("%%define ODB_TAIL_LEN %d" % len(odb["tail"]["body"]))
+    lines.append("%%define ODB_TAIL_ENTRIES %d" % odb["tail"]["entries"])
+    lines.append("%%define TAG_COUNT %d" % len(odb["tags"]))
+    lines.append("%%define TAG_CASE_COUNT %d" % len(odb["tag_cases"]))
+    lines.append("%%define ODB_FIND_COUNT %d" % len(odb["idx"]["finds"]))
+    lines.append("%%define ODB_ABSENT_LONG_LEN %d" % len(odb["absent_long"]))
+    lines.append("section .rodata align=16")
+    lines.append("")
+
+    def add_bytes(label, data):
+        lines.append(label + ":")
+        blob = data if data else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+
+    for index, tree in enumerate(odb["trees"]):
+        add_bytes("odb_tree_body_%d" % index, tree["body"])
+        add_bytes("odb_tree_absent_%d" % index, tree["absent"])
+        for entry_index, entry in enumerate(tree["entries"]):
+            add_bytes("odb_tree_name_%d_%d" % (index, entry_index),
+                      entry["name"])
+            add_bytes("odb_tree_sha_%d_%d" % (index, entry_index), entry["sha"])
+    lines.append("")
+    lines.append("align 8")
+    for index, tree in enumerate(odb["trees"]):
+        if not tree["entries"]:
+            continue
+        lines.append("odb_tree_entries_%d:" % index)
+        for entry_index, entry in enumerate(tree["entries"]):
+            lines.append("    dq odb_tree_name_%d_%d" % (index, entry_index))
+            lines.append("    dd %d" % len(entry["name"]))
+            lines.append("    dd %d" % entry["mode"])
+            lines.append("    dq odb_tree_sha_%d_%d" % (index, entry_index))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("odb_tree_table:")
+    for index, tree in enumerate(odb["trees"]):
+        lines.append("    dq odb_tree_body_%d" % index)
+        lines.append("    dd %d" % len(tree["body"]))
+        lines.append("    dd %d" % len(tree["entries"]))
+        if tree["entries"]:
+            lines.append("    dq odb_tree_entries_%d" % index)
+        else:
+            lines.append("    dq 0")
+        lines.append("    dq odb_tree_absent_%d" % index)
+        lines.append("    dd %d" % len(tree["absent"]))
+        lines.append("    dd 0")
+    lines.append("")
+
+    for index, bad in enumerate(odb["bad_trees"]):
+        lines.append("; %s: git отвергает разбором дерева (%s)" % (
+            bad["label"], bad["git_message"]))
+        add_bytes("odb_bad_tree_%d" % index, bad["body"])
+    lines.append("; хвост настоящего дерева, обрезан на байт: git отвергает "
+                 "(%s)" % odb["tail"]["git_message"])
+    add_bytes("odb_tail_body", odb["tail"]["body"])
+    add_bytes("odb_absent_long", odb["absent_long"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("odb_bad_tree_table:")
+    for index, bad in enumerate(odb["bad_trees"]):
+        lines.append("    dq odb_bad_tree_%d" % index)
+        lines.append("    dd %d" % len(bad["body"]))
+        lines.append("    dd 0")
+    lines.append("")
+
+    for index, tag in enumerate(odb["tags"]):
+        add_bytes("odb_tag_body_%d" % index, tag["body"])
+        add_bytes("odb_tag_object_%d" % index, tag["fields"]["object"])
+        add_bytes("odb_tag_type_%d" % index, tag["fields"]["type"])
+        add_bytes("odb_tag_name_%d" % index, tag["fields"]["tag"])
+    add_bytes("odb_kw_object", b"object")
+    add_bytes("odb_kw_type", b"type")
+    add_bytes("odb_kw_tag", b"tag")
+    lines.append("")
+    lines.append("align 8")
+    lines.append("odb_keywords:")
+    for label, keyword in (("odb_kw_object", b"object"),
+                           ("odb_kw_type", b"type"),
+                           ("odb_kw_tag", b"tag")):
+        lines.append("    dq " + label)
+        lines.append("    dd %d" % len(keyword))
+        lines.append("    dd 0")
+    lines.append("")
+    lines.append("align 8")
+    lines.append("odb_tag_table:")
+    for index, tag in enumerate(odb["tags"]):
+        lines.append("    dq odb_tag_body_%d" % index)
+        lines.append("    dd %d" % len(tag["body"]))
+        lines.append("    dd 0")
+        for keyword, label in (("object", "odb_tag_object_%d" % index),
+                               ("type", "odb_tag_type_%d" % index),
+                               ("tag", "odb_tag_name_%d" % index)):
+            lines.append("    dq " + label)
+            lines.append("    dd %d" % len(tag["fields"][keyword]))
+            lines.append("    dd 0")
+    lines.append("")
+
+    for index, case in enumerate(odb["tag_cases"]):
+        add_bytes("odb_tag_case_body_%d" % index, case["body"])
+        add_bytes("odb_tag_case_kw_%d" % index, case["keyword"])
+        if case["expect"]:
+            add_bytes("odb_tag_case_val_%d" % index, case["value"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("odb_tag_case_table:")
+    for index, case in enumerate(odb["tag_cases"]):
+        lines.append("    dq odb_tag_case_body_%d" % index)
+        lines.append("    dd %d" % len(case["body"]))
+        lines.append("    dd 0")
+        lines.append("    dq odb_tag_case_kw_%d" % index)
+        lines.append("    dd %d" % len(case["keyword"]))
+        lines.append("    dd 0")
+        lines.append("    dd %d" % case["expect"])
+        lines.append("    dd 0")
+        if case["expect"]:
+            lines.append("    dq odb_tag_case_val_%d" % index)
+        else:
+            lines.append("    dq 0")
+        value_len = len(case["value"]) if case["expect"] else 0
+        lines.append("    dd %d" % value_len)
+        lines.append("    dd 0")
+    lines.append("")
+
+    # Одинаковые данные индекса не дублируем: байты эмитятся один раз.
+    datasets = []
+    dataset_index = {}
+    for find in odb["idx"]["finds"]:
+        data = find["data"]
+        if data not in dataset_index:
+            dataset_index[data] = len(datasets)
+            datasets.append(data)
+    for index, data in enumerate(datasets):
+        add_bytes("odb_idx_data_%d" % index, data)
+    for index, find in enumerate(odb["idx"]["finds"]):
+        add_bytes("odb_idx_query_%d" % index, find["query"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("odb_find_table:")
+    for index, find in enumerate(odb["idx"]["finds"]):
+        lines.append("    dq odb_idx_data_%d" % dataset_index[find["data"]])
+        lines.append("    dd %d" % len(find["data"]))
+        lines.append("    dd 0")
+        lines.append("    dq odb_idx_query_%d" % index)
+        lines.append("    dd %d" % find["expect"])
+        lines.append("    dd 0")
+        lines.append("    dq %d" % find["type"])
+        lines.append("    dq %d" % find["offset"])
+        lines.append("    dq %d" % find["size"])
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
 
 
 def emit_refs(refnames, loose, shorts, packed_cases, idx_cases, path):

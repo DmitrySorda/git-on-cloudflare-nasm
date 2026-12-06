@@ -39,6 +39,12 @@ extern deflate_multi
 extern deflate_dyn_lim
 extern inflate
 extern inf_err
+extern obj_parse_header
+extern obj_header_encode
+extern sha_hex_to_bin
+extern sha_bin_to_hex
+extern commit_next_sha
+extern commit_tree_sha
 
 %include "vectors.inc"
 
@@ -72,6 +78,13 @@ cf_guard_base: resq 1
 cf_exp_len:  resd 1
 cf_exp_dist: resd 1
 cf_ok:       resd 1
+; Буферы объектной модели: объект целиком, наш заголовок, hex и sha.
+obj_objbuf:  resb 8192
+obj_hdrbuf:  resb 64
+obj_hexbuf:  resb 64
+obj_binbuf:  resb 64
+obj_sha_out: resb 24
+obj_mark_idx: resd 1
 
 section .text
 _start:
@@ -1455,7 +1468,7 @@ _start:
     xor     r12d, r12d
 .b64_next:
     cmp     r12d, B64_COUNT
-    jae     finish
+    jae     .obj_start
     mov     r15, rsi
     mov     rdi, [r15]
     mov     esi, [r15 + 8]
@@ -1490,6 +1503,306 @@ _start:
     lea     rsi, [r15 + 24]
     inc     r12d
     jmp     .b64_next
+
+; --- OBJECT MODEL: заголовок объекта, sha и поля коммита ---
+; OCHECK <имя>: ставит точку или F; провал — переход на .o_<имя>_fail.
+%macro OCHECK 1
+    mov     byte [rbx + r13], '.'
+    jmp     .o_%1_adv
+.o_%1_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.o_%1_adv:
+    inc     r13d
+%endmacro
+
+.obj_start:
+    lea     rsi, [obj_table]
+    xor     r12d, r12d
+.obj_next:
+    cmp     r12d, OBJ_COUNT
+    jae     .obj_extra_start
+    mov     r15, rsi
+    ; заголовок + тело в одном буфере: по нему проверяются parse_header и sha1
+    lea     rdi, [obj_objbuf]
+    mov     rsi, [r15 + 16]
+    mov     ecx, [r15 + 24]
+    rep movsb
+    mov     rsi, [r15]
+    mov     ecx, [r15 + 8]
+    rep movsb
+    mov     ebp, [r15 + 24]
+    add     ebp, [r15 + 8]
+
+    ; 1. obj_parse_header: тип git и смещение тела
+    lea     rdi, [obj_objbuf]
+    mov     rsi, rbp
+    call    obj_parse_header
+    cmp     eax, [r15 + 12]
+    jne     .o_parse_fail
+    mov     ecx, [r15 + 24]
+    cmp     rdx, rcx
+    jne     .o_parse_fail
+    OCHECK parse
+
+    ; 2. obj_header_encode: байты заголовка дословно
+    mov     edi, [r15 + 12]
+    mov     esi, [r15 + 8]
+    lea     rdx, [obj_hdrbuf]
+    call    obj_header_encode
+    cmp     eax, [r15 + 24]
+    jne     .o_henc_fail
+    lea     r10, [obj_hdrbuf]
+    mov     r9, [r15 + 16]
+    xor     ecx, ecx
+.o_henc_cmp:
+    cmp     ecx, eax
+    jae     .o_henc_ok
+    mov     r11b, [r10 + rcx]
+    cmp     r11b, [r9 + rcx]
+    jne     .o_henc_fail
+    inc     ecx
+    jmp     .o_henc_cmp
+.o_henc_ok:
+    OCHECK henc
+
+    ; 3. sha1(заголовок + тело) равен SHA git
+    lea     rdi, [obj_objbuf]
+    mov     rsi, rbp
+    lea     rdx, [obj_sha_out]
+    call    sha1
+    mov     r10, [r15 + 32]
+    lea     rdi, [obj_sha_out]
+    xor     ecx, ecx
+.o_sha_cmp:
+    cmp     ecx, 20
+    jae     .o_sha_ok
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [r10 + rcx]
+    jne     .o_sha_fail
+    inc     ecx
+    jmp     .o_sha_cmp
+.o_sha_ok:
+    OCHECK sha
+
+    ; 4. commit_next_sha: ровно tree/parent из заголовка, в порядке файла
+    mov     dword [obj_mark_idx], 0
+    xor     edx, edx
+.o_marks_loop:
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    call    commit_next_sha
+    test    rax, rax
+    jz      .o_marks_end
+    mov     ecx, [obj_mark_idx]
+    cmp     ecx, [r15 + 28]
+    jae     .o_marks_fail
+    mov     r10, [r15 + 48]
+    mov     r11, rcx
+    shl     r11, 4
+    add     r10, r11
+    cmp     r8d, [r10]
+    jne     .o_marks_fail
+    mov     rdi, [r10 + 8]
+    xor     ecx, ecx
+.o_marks_cmp:
+    cmp     ecx, 40
+    jae     .o_marks_next
+    mov     r11b, [rax + rcx]
+    cmp     r11b, [rdi + rcx]
+    jne     .o_marks_fail
+    inc     ecx
+    jmp     .o_marks_cmp
+.o_marks_next:
+    inc     dword [obj_mark_idx]
+    jmp     .o_marks_loop
+.o_marks_end:
+    mov     ecx, [obj_mark_idx]
+    cmp     ecx, [r15 + 28]
+    jne     .o_marks_fail
+    OCHECK marks
+
+    ; 5. commit_tree_sha: двоичный SHA первого tree
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    lea     rdx, [obj_binbuf]
+    call    commit_tree_sha
+    mov     r10, [r15 + 40]
+    test    r10, r10
+    jz      .o_tree_expect_none
+    cmp     eax, 1
+    jne     .o_tree_fail
+    lea     rdi, [obj_binbuf]
+    xor     ecx, ecx
+.o_tree_cmp:
+    cmp     ecx, 20
+    jae     .o_tree_pass
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [r10 + rcx]
+    jne     .o_tree_fail
+    inc     ecx
+    jmp     .o_tree_cmp
+.o_tree_expect_none:
+    test    eax, eax
+    jnz     .o_tree_fail
+.o_tree_pass:
+    OCHECK tree
+
+    ; 6. sha_bin_to_hex: 40 строчных символов
+    mov     rdi, [r15 + 32]
+    lea     rsi, [obj_hexbuf]
+    call    sha_bin_to_hex
+    mov     r10, [r15 + 56]
+    lea     rdi, [obj_hexbuf]
+    xor     ecx, ecx
+.o_b2h_cmp:
+    cmp     ecx, 40
+    jae     .o_b2h_ok
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [r10 + rcx]
+    jne     .o_b2h_fail
+    inc     ecx
+    jmp     .o_b2h_cmp
+.o_b2h_ok:
+    OCHECK b2h
+
+    ; 7. sha_hex_to_bin: те же 20 байт обратно
+    mov     rdi, [r15 + 56]
+    lea     rsi, [obj_binbuf]
+    call    sha_hex_to_bin
+    cmp     eax, 1
+    jne     .o_h2b_fail
+    mov     r10, [r15 + 32]
+    lea     rdi, [obj_binbuf]
+    xor     ecx, ecx
+.o_h2b_cmp:
+    cmp     ecx, 20
+    jae     .o_h2b_ok
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [r10 + rcx]
+    jne     .o_h2b_fail
+    inc     ecx
+    jmp     .o_h2b_cmp
+.o_h2b_ok:
+    OCHECK h2b
+
+    lea     rsi, [r15 + 64]
+    inc     r12d
+    jmp     .obj_next
+
+.obj_extra_start:
+    ; header_encode с неверным типом возвращает 0
+    xor     edi, edi
+    xor     esi, esi
+    lea     rdx, [obj_hdrbuf]
+    call    obj_header_encode
+    test    eax, eax
+    jnz     .o_ht0_fail
+    OCHECK ht0
+    mov     edi, 5
+    xor     esi, esi
+    lea     rdx, [obj_hdrbuf]
+    call    obj_header_encode
+    test    eax, eax
+    jnz     .o_ht5_fail
+    OCHECK ht5
+
+    ; битые заголовки: parse_header обязан вернуть 0
+    lea     rsi, [obj_bad_table]
+    xor     r12d, r12d
+.o_neg_next:
+    cmp     r12d, OBJ_BAD_COUNT
+    jae     .obj_badhex_start
+    mov     r15, rsi
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    call    obj_parse_header
+    test    eax, eax
+    jnz     .o_neg_fail
+    OCHECK neg
+    lea     rsi, [r15 + 16]
+    inc     r12d
+    jmp     .o_neg_next
+
+.obj_badhex_start:
+    ; не-hex: sha_hex_to_bin обязан вернуть 0
+    lea     rdi, [obj_badhex]
+    lea     rsi, [obj_binbuf]
+    call    sha_hex_to_bin
+    test    eax, eax
+    jnz     .o_badhex_fail
+    OCHECK badhex
+
+    ; верхний регистр hex даёт те же 20 байт
+    lea     rdi, [obj_upperhex]
+    lea     rsi, [obj_binbuf]
+    call    sha_hex_to_bin
+    cmp     eax, 1
+    jne     .o_upper_fail
+    lea     rdi, [obj_upper_bin]
+    lea     rsi, [obj_binbuf]
+    xor     ecx, ecx
+.o_upper_cmp:
+    cmp     ecx, 20
+    jae     .o_upper_ok
+    mov     al, [rdi + rcx]
+    cmp     al, [rsi + rcx]
+    jne     .o_upper_fail
+    inc     ecx
+    jmp     .o_upper_cmp
+.o_upper_ok:
+    OCHECK upper
+
+    ; верхний регистр hex в строках tree/parent принимает commit_next_sha
+    lea     rdi, [obj_upper_body]
+    mov     esi, OBJ_UPPER_BODY_LEN
+    xor     edx, edx
+    call    commit_next_sha
+    test    rax, rax
+    jz      .o_uctree_fail
+    cmp     r8d, 1
+    jne     .o_uctree_fail
+    lea     rdi, [obj_upper_tree]
+    xor     ecx, ecx
+.o_uctree_cmp:
+    cmp     ecx, 40
+    jae     .o_uctree_ok
+    mov     r11b, [rax + rcx]
+    cmp     r11b, [rdi + rcx]
+    jne     .o_uctree_fail
+    inc     ecx
+    jmp     .o_uctree_cmp
+.o_uctree_ok:
+    OCHECK uctree
+
+    lea     rdi, [obj_upper_body]
+    mov     esi, OBJ_UPPER_BODY_LEN
+    call    commit_next_sha
+    test    rax, rax
+    jz      .o_ucpar_fail
+    cmp     r8d, 2
+    jne     .o_ucpar_fail
+    lea     rdi, [obj_upper_parent]
+    xor     ecx, ecx
+.o_ucpar_cmp:
+    cmp     ecx, 40
+    jae     .o_ucpar_ok
+    mov     r11b, [rax + rcx]
+    cmp     r11b, [rdi + rcx]
+    jne     .o_ucpar_fail
+    inc     ecx
+    jmp     .o_ucpar_cmp
+.o_ucpar_ok:
+    OCHECK ucpar
+
+    lea     rdi, [obj_upper_body]
+    mov     esi, OBJ_UPPER_BODY_LEN
+    call    commit_next_sha
+    test    rax, rax
+    jnz     .o_ucend_fail
+    OCHECK ucend
+
+    jmp     finish
 
 ; inf_rt_check: RDI = исходные байты, EDX = ожидаемая длина, R9 = полученная.
 ; EAX = 0 — содержимое inf_outbuf совпало, 1 — нет. Меняет rax, rcx, r8, r10.

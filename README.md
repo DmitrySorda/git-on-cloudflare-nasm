@@ -20,6 +20,7 @@
 | `src/pack.asm` | `pack_header`, `pack_entry`, `pack_trailer` |
 | `src/delta.asm` | `delta_create` и примитивы: varint, insert, copy, поиск совпадений |
 | `src/inflate.asm` | `inflate`: заголовок zlib, stored, фиксированные и динамические блоки, Adler-32, коды ошибок в `inf_err` |
+| `src/objmodel.asm` | объектная модель git: `obj_parse_header`, `obj_header_encode`, `sha_hex_to_bin`, `sha_bin_to_hex`, `commit_next_sha`, `commit_tree_sha` — только буферы, без системных вызовов |
 | `tests/harness.asm` | харнесс без libc: только системные вызовы write и exit |
 | `tests/deltadump.asm` | сброс дельт в файл для независимой проверки на Python |
 | `tests/inffuzz.asm` | драйвер фаззинга: поток из stdin, разжатое в stdout, код выхода = `inf_err` |
@@ -42,12 +43,13 @@
     make coverage         # отчёт покрытия инструкций в reports/
     make gate             # то же, но с порогом 100 процентов и вердиктом PASS/FAIL
 
-## Состояние на 2026-11-28
+## Состояние на 2026-12-06
 
-- 46 функций, 2180 инструкций, покрытие 100 процентов по каждой (гейт
+- 52 функции, 2459 инструкций, покрытие 100 процентов по каждой (гейт
   `make gate`; кэш по функциям: правка одной ~минуты, тёплый прогон <1 c,
   холодный ~30 минут).
-- Векторы: `make test` — 187 точек (эталоны zlib/hashlib/binascii; харнесс
+- Векторы: `make test` — 249 точек (эталоны zlib/hashlib/binascii и настоящий
+  git для объектной модели — нужна установленная команда git; харнесс
   с guard-страницами против чтений за границей).
 - Разжатие: весь zlib (stored, фиксированные, динамические блоки);
   фаззинг против zlib — 121 случай, 0 расхождений.

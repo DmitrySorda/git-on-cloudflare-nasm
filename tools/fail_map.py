@@ -78,6 +78,13 @@ def check_names(vectors):
         "b64:bad_char",
         "b64:bad_len",
     ])
+    # объектная модель: порядок как в секции OBJECT MODEL харнесса
+    for vector in vectors.objmodel_vectors():
+        names.extend("obj:%s:%s" % (vector["name"], check) for check in (
+            "parse", "henc", "sha", "marks", "tree", "b2h", "h2b"))
+    names.extend(["obj:ht0", "obj:ht5"])
+    names.extend("obj:neg:%d" % index for index in range(len(vectors.OBJMODEL_BAD_HEADERS)))
+    names.extend(["obj:badhex", "obj:upper", "obj:uctree", "obj:ucpar", "obj:ucend"])
     return names
 
 

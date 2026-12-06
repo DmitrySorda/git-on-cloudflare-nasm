@@ -9,7 +9,10 @@ import argparse
 import base64
 import binascii
 import hashlib
+import os
 import struct
+import subprocess
+import tempfile
 import zlib
 
 
@@ -898,6 +901,13 @@ def main():
         else:
             print("  %-12s len=%-5d байт=%d %s" % (
                 name, len(encoded), len(expected), expected[:8].hex()))
+    obj_vectors = objmodel_vectors()
+    print("")
+    print("OBJECT MODEL:")
+    for vector in obj_vectors:
+        print("  %-14s тип=%d тело=%-4d полей=%d sha=%s" % (
+            vector["name"], vector["type"], len(vector["body"]),
+            len(vector["marks"]), vector["sha_hex"]))
     deltas = delta_vectors()
     print_delta(deltas)
     print_inflate(inflate_cases())
@@ -907,6 +917,7 @@ def main():
         emit_sha1(args.out)
         emit_sha256(args.out)
         emit_b64(args.out)
+        emit_objmodel(obj_vectors, args.out)
         expected_pack = emit_pack(args.out)
         emit_delta(deltas, args.out)
         base, target, delta = emit_delta_pack(args.out)
@@ -1009,6 +1020,160 @@ def check_b64_reference():
             "base64: эталон %s разошёлся с base64.b64decode" % name
         assert base64.b64encode(expected) == encoded, \
             "base64: эталон %s не каноничен (b64encode не возвращает вход)" % name
+
+
+# --- Объектная модель git ---
+# Номера типов совпадают с контрактом obj_parse_header.
+OBJMODEL_TYPES = {1: "commit", 2: "tree", 3: "blob", 4: "tag"}
+
+# Фиксированные личность и даты: SHA объектов не зависят от машины, и
+# сгенерированный vectors.inc воспроизводится байт в байт.
+OBJMODEL_IDENTITY = {
+    "GIT_AUTHOR_NAME": "objmodel",
+    "GIT_AUTHOR_EMAIL": "objmodel@example.invalid",
+    "GIT_COMMITTER_NAME": "objmodel",
+    "GIT_COMMITTER_EMAIL": "objmodel@example.invalid",
+    "GIT_AUTHOR_DATE": "2000-01-01T00:00:00 +0000",
+    "GIT_COMMITTER_DATE": "2000-01-01T00:00:00 +0000",
+}
+
+# Битые заголовки: отрицательные векторы obj_parse_header.
+OBJMODEL_BAD_HEADERS = [
+    b"commit",
+    b"commit x\x00",
+    b"commit 007\x00",
+    b"blob -1\x00",
+    b"commit 5",
+    b"xommit 3\x00",
+]
+
+# 40 символов, последний — не hex: отрицательный вектор sha_hex_to_bin.
+OBJMODEL_BAD_HEX = b"0123456789abcdef" * 2 + b"0123456z"
+
+
+def objmodel_vectors():
+    """Объекты настоящего git: коммиты, дерево, блоб и тег.
+
+    Возвращает список словарей с сырым телом, ожидаемым заголовком, двоичным
+    SHA, списком tree/parent в порядке заголовка и первым tree. Ожидаемый SHA
+    берётся из git rev-parse и сверяется с hashlib.sha1("тип размер\\0" + тело).
+    """
+    identity = os.environ.copy()
+    identity.update(OBJMODEL_IDENTITY)
+    with tempfile.TemporaryDirectory(prefix="objmodel-") as workdir:
+        identity["HOME"] = workdir
+
+        def git(*args, input=None):
+            completed = subprocess.run(
+                ["git", "-C", workdir,
+                 "-c", "commit.gpgsign=false",
+                 "-c", "tag.gpgSign=false"] + list(args),
+                input=input, capture_output=True, env=identity)
+            if completed.returncode != 0:
+                raise RuntimeError("git %s: %s" % (
+                    " ".join(args),
+                    completed.stderr.decode("utf-8", "replace")[:2000]))
+            return completed.stdout
+
+        git("init", "-q")
+        with open(os.path.join(workdir, "a.txt"), "wb") as handle:
+            handle.write(b"hello objmodel\n")
+        git("add", "a.txt")
+        tree = git("write-tree").strip().decode("ascii")
+        tree = git("rev-parse", tree).strip().decode("ascii")
+
+        def commit(*args):
+            return git("commit-tree", tree, *args).strip().decode("ascii")
+
+        root = commit("-m", "root")
+        one = commit("-p", root, "-m", "one parent")
+        parent_a = commit("-p", root, "-m", "parent a")
+        parent_b = commit("-p", root, "-m", "parent b")
+        merge = commit("-p", parent_a, "-p", parent_b, "-p", one,
+                       "-m", "merge with three parents")
+
+        # Ложные строки в сообщении стоят в начале строки и имеют ровно
+        # 40 hex: без остановки на пустой строке они попали бы в разбор.
+        fake_message = (
+            "subject\n"
+            "\n"
+            "tree %s\n"
+            "parent %s\n"
+            "prefix tree %s suffix\n" % (tree, one, root)
+        ).encode("ascii")
+        message_path = os.path.join(workdir, "message.txt")
+        with open(message_path, "wb") as handle:
+            handle.write(fake_message)
+        fake = commit("-p", one, "-F", message_path)
+
+        git("tag", "-a", "v1", "-m", "annotated tag", root)
+        tag = git("rev-parse", "v1").strip().decode("ascii")
+        blob = git("rev-parse", tree + ":a.txt").strip().decode("ascii")
+        empty_blob = git("hash-object", "-w", "--stdin", input=b"").strip().decode("ascii")
+
+        objects = [
+            ("commit_one", 1, one),
+            ("commit_merge3", 1, merge),
+            ("commit_fake", 1, fake),
+            ("tree", 2, tree),
+            ("blob", 3, blob),
+            ("blob_empty", 3, empty_blob),
+            ("tag", 4, tag),
+        ]
+        vectors = []
+        for name, kind, reference in objects:
+            sha = git("rev-parse", reference).strip().decode("ascii")
+            body = git("cat-file", OBJMODEL_TYPES[kind], sha)
+            header = ("%s %d\0" % (OBJMODEL_TYPES[kind], len(body))).encode("ascii")
+            digest = hashlib.sha1(header + body).digest()
+            if digest.hex() != sha:
+                raise AssertionError(
+                    "objmodel: %s: sha1(заголовок + тело) %s не равен git %s" % (
+                        name, digest.hex(), sha))
+            marks = []
+            if kind == 1:
+                pretty = git("cat-file", "-p", sha)
+                if pretty != body:
+                    raise AssertionError("objmodel: %s: cat-file -p разошёлся с телом" % name)
+                header_block = body.split(b"\n\n", 1)[0]
+                for line in header_block.split(b"\n"):
+                    if line.startswith(b"tree "):
+                        marks.append((1, line[5:].decode("ascii")))
+                    elif line.startswith(b"parent "):
+                        marks.append((2, line[7:].decode("ascii")))
+                if not marks or marks[0][0] != 1:
+                    raise AssertionError("objmodel: %s: первое поле не tree" % name)
+                for mark_kind, hex_text in marks:
+                    if len(hex_text) != 40 or hex_text != hex_text.lower():
+                        raise AssertionError("objmodel: %s: не 40 строчных hex" % name)
+                    if any(ch not in "0123456789abcdef" for ch in hex_text):
+                        raise AssertionError("objmodel: %s: не hex" % name)
+            if name == "commit_one" and sum(1 for mark in marks if mark[0] == 2) != 1:
+                raise AssertionError("objmodel: commit_one: родителей не один")
+            if name == "commit_merge3" and sum(1 for mark in marks if mark[0] == 2) != 3:
+                raise AssertionError("objmodel: commit_merge3: родителей не три")
+            if name == "commit_fake":
+                message = body.split(b"\n\n", 1)[1]
+                if ("\ntree %s\n" % tree).encode("ascii") not in message:
+                    raise AssertionError("objmodel: commit_fake: нет ложного tree")
+                if ("\nparent %s\n" % one).encode("ascii") not in message:
+                    raise AssertionError("objmodel: commit_fake: нет ложного parent")
+                if len(marks) != 2:
+                    raise AssertionError("objmodel: commit_fake: ложные строки попали в заголовок")
+            first_tree = None
+            if marks:
+                first_tree = bytes.fromhex(marks[0][1])
+            vectors.append({
+                "name": name,
+                "type": kind,
+                "body": body,
+                "header": header,
+                "sha_hex": sha,
+                "sha_bin": digest,
+                "first_tree": first_tree,
+                "marks": marks,
+            })
+        return vectors
 
 
 PACK_OBJECTS = [
@@ -1183,6 +1348,96 @@ def emit_b64(path):
         lines.append("    dd %d" % len(encoded))
         lines.append("    dd %d" % (-1 if expected is None else len(expected)))
         lines.append("    dq %s" % ("0" if not expected else "b64_exp_%d" % index))
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
+def emit_objmodel(vectors, path):
+    # Синтетическое тело для верхнего регистра hex в строках tree/parent:
+    # git пишет строчные, а контракт commit_next_sha принимает любой hex.
+    # Третья строка — "tree " с 'g' в хвосте: строка той же длины, но не hex,
+    # она обязана быть пропущена.
+    upper_tree = vectors[0]["marks"][0][1].upper()
+    upper_parent = vectors[0]["marks"][1][1].upper()
+    upper_bad = upper_tree[:-1] + "g"
+    upper_body = (
+        "tree %s\n"
+        "parent %s\n"
+        "tree %s\n"
+        "author x <x@x> 0 +0000\n"
+        "\n"
+        "message\n" % (upper_tree, upper_parent, upper_bad)
+    ).encode("ascii")
+    lines = []
+    lines.append("")
+    lines.append("; --- OBJECT MODEL ---")
+    lines.append("%%define OBJ_COUNT %d" % len(vectors))
+    lines.append("%%define OBJ_BAD_COUNT %d" % len(OBJMODEL_BAD_HEADERS))
+    lines.append("%%define OBJ_UPPER_BODY_LEN %d" % len(upper_body))
+    lines.append("section .rodata align=16")
+
+    def add_bytes(label, data):
+        lines.append(label + ":")
+        blob = data if data else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+
+    for index, vector in enumerate(vectors):
+        add_bytes("obj_body_%d" % index, vector["body"])
+        add_bytes("obj_hdr_%d" % index, vector["header"])
+        add_bytes("obj_sha_%d" % index, vector["sha_bin"])
+        if vector["first_tree"] is not None:
+            add_bytes("obj_tree_%d" % index, vector["first_tree"])
+        add_bytes("obj_hex_%d" % index, vector["sha_hex"].encode("ascii"))
+        for mark_index, (kind, hex_text) in enumerate(vector["marks"]):
+            add_bytes("obj_mark_%d_%d" % (index, mark_index), hex_text.encode("ascii"))
+    add_bytes("obj_badhex", OBJMODEL_BAD_HEX)
+    add_bytes("obj_upperhex", vectors[0]["sha_hex"].upper().encode("ascii"))
+    add_bytes("obj_upper_bin", vectors[0]["sha_bin"])
+    add_bytes("obj_upper_body", upper_body)
+    add_bytes("obj_upper_tree", upper_tree.encode("ascii"))
+    add_bytes("obj_upper_parent", upper_parent.encode("ascii"))
+    for index, data in enumerate(OBJMODEL_BAD_HEADERS):
+        add_bytes("obj_bad_%d" % index, data)
+    lines.append("")
+    lines.append("align 8")
+    lines.append("obj_table:")
+    for index, vector in enumerate(vectors):
+        lines.append("    dq obj_body_%d" % index)
+        lines.append("    dd %d" % len(vector["body"]))
+        lines.append("    dd %d" % vector["type"])
+        lines.append("    dq obj_hdr_%d" % index)
+        lines.append("    dd %d" % len(vector["header"]))
+        lines.append("    dd %d" % len(vector["marks"]))
+        lines.append("    dq obj_sha_%d" % index)
+        if vector["first_tree"] is None:
+            lines.append("    dq 0")
+        else:
+            lines.append("    dq obj_tree_%d" % index)
+        if vector["marks"]:
+            lines.append("    dq obj_marks_%d" % index)
+        else:
+            lines.append("    dq 0")
+        lines.append("    dq obj_hex_%d" % index)
+    lines.append("")
+    lines.append("align 8")
+    for index, vector in enumerate(vectors):
+        if not vector["marks"]:
+            continue
+        lines.append("obj_marks_%d:" % index)
+        for mark_index, (kind, hex_text) in enumerate(vector["marks"]):
+            lines.append("    dd %d" % kind)
+            lines.append("    dd 0")
+            lines.append("    dq obj_mark_%d_%d" % (index, mark_index))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("obj_bad_table:")
+    for index, data in enumerate(OBJMODEL_BAD_HEADERS):
+        lines.append("    dq obj_bad_%d" % index)
+        lines.append("    dd %d" % len(data))
+        lines.append("    dd 0")
     lines.append("")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines))

@@ -4,7 +4,7 @@ PYTHON  ?= python3
 
 BUILD   := build
 DIR     := $(BUILD)/.dir
-OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/sha256.o $(BUILD)/b64.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/huff.o $(BUILD)/pack.o $(BUILD)/inflate.o
+OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/sha256.o $(BUILD)/b64.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/huff.o $(BUILD)/pack.o $(BUILD)/inflate.o $(BUILD)/objmodel.o
 BIN     := $(BUILD)/harness
 
 .PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate clean
@@ -49,6 +49,9 @@ $(BUILD)/pack.o: src/pack.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/inflate.o: src/inflate.asm | $(DIR)
+	$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/objmodel.o: src/objmodel.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/dump.o: tests/dump.asm vectors | $(DIR)

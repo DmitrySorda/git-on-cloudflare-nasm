@@ -974,6 +974,8 @@ def main():
         len(packread["ref_cases"]),
         sum(1 for case in packread["ref_cases"]
             if not case["expect"])))
+    packinflate = packinflate_vectors(packread)
+    print_packinflate(packinflate)
     deltas = delta_vectors()
     print_delta(deltas)
     print_inflate(inflate_cases())
@@ -987,6 +989,7 @@ def main():
         emit_refs(refnames, loose, shorts, packed_cases, idx_cases, args.out)
         emit_odb(odb, args.out)
         emit_packread(packread, args.out)
+        emit_packinflate(packinflate, args.out)
         expected_pack = emit_pack(args.out)
         emit_delta(deltas, args.out)
         base, target, delta = emit_delta_pack(args.out)
@@ -2904,7 +2907,60 @@ def _packread_expectations(workdir, env, pack, label, synthetic=False):
             "base_len": base_len,
             "distance": distance,
             "base_sha": base_sha,
+            "sha_hex": row["sha_hex"],
+            "obj_type": row["type"],
+            "depth": row["depth"],
+            "data_offset": pos,
+            "end": ends[index + 1],
+            "raw": raw,
         })
+
+    # База дельты обязана идти в паке раньше самой дельты: харнесс
+    # разворачивает цепочку в порядке записей.
+    by_sha = {entry["sha_hex"]: position
+              for position, entry in enumerate(entries)}
+    for index, entry in enumerate(entries):
+        if entry["base_kind"]:
+            base_index = by_sha.get(rows[index]["base_hex"])
+            if base_index is None:
+                raise AssertionError(
+                    "packread: %s: базы записи %d нет в паке" % (label, index))
+            if base_index >= index:
+                raise AssertionError(
+                    "packread: %s: база записи %d идёт позже неё" % (
+                        label, index))
+            entry["base_index"] = base_index
+        else:
+            entry["base_index"] = -1
+
+    # Тело объекта: у пака git — дословно `git cat-file <тип> <sha>`;
+    # у синтетического пака (в git таких объектов нет) — модель
+    # zlib + apply_delta по самому паку. Синтетический путь возможен только
+    # для пака, собранного вручную после проверки index-pack.
+    bodies = []
+    for index, entry in enumerate(entries):
+        base_index = entry["base_index"]
+        if base_index < 0:
+            model = entry["raw"]
+        else:
+            try:
+                model = apply_delta(bodies[base_index], entry["raw"])
+            except ValueError as error:
+                raise AssertionError(
+                    "packread: %s: дельта записи %d не применяется: %s" % (
+                        label, index, error))
+        if synthetic:
+            body = model
+        else:
+            body = _packread_git(
+                workdir, env,
+                ["cat-file", entry["obj_type"], entry["sha_hex"]])
+            if body != model:
+                raise AssertionError(
+                    "packread: %s: тело записи %d не совпало с моделью "
+                    "apply_delta" % (label, index))
+        bodies.append(body)
+        entry["body"] = body
     return {
         "label": label,
         "synthetic": synthetic,
@@ -2954,12 +3010,24 @@ def packread_vectors():
         git("init", "-q")
         # Несколько версий одного файла: git делает из них дельты. Каталог
         # добавляет объект-дерево, annotated tag — объект типа tag.
+        # chain.txt меняется накопительно, строка за строкой: лучшая база для
+        # версии N — версия N-1, поэтому git строит цепочку дельт глубиной
+        # больше одной (проверяется ниже и в харнессе).
+        chain_lines = ["common chain line %d %s\n" % (index, "x" * 30)
+                       for index in range(120)]
         for version in range(5):
             lines = ["common line %d\n" % index for index in range(400)]
             lines.insert(7 * version + 20, "version %d unique\n" % version)
             with open(os.path.join(workdir, "f.txt"), "w",
                       encoding="ascii", newline="") as handle:
                 handle.write("".join(lines))
+            chain = list(chain_lines)
+            for line_index in range(version * 10):
+                chain[line_index] = "changed %d: %s\n" % (
+                    line_index, "y" * 50)
+            with open(os.path.join(workdir, "chain.txt"), "w",
+                      encoding="ascii", newline="") as handle:
+                handle.write("".join(chain))
             if version == 2:
                 os.mkdir(os.path.join(workdir, "sub"))
                 with open(os.path.join(workdir, "sub", "g.txt"), "w",
@@ -3103,6 +3171,259 @@ def packread_vectors():
             "synthetic_packs": [pack["label"] for pack in packs
                                 if pack["synthetic"]],
         }
+
+
+# --- Разжатие записи пака и применение дельты ---
+# Паки — те же, что у packread_vectors; байты пака не дублируются: харнесс
+# ссылается на их метки packread_data_N. Ожидаемое тело каждой записи —
+# `git cat-file <тип> <sha>` (сверено с apply_delta в _packread_expectations).
+# Отрицательные потоки для inflate_lim берутся из inflate_cases (их уже
+# проверяет zlib и прежний харнесс); отрицательные дельты строятся по
+# спецификации и самопроверяются моделью apply_delta.
+
+
+def packinflate_vectors(packread):
+    """Векторы pack_inflate_entry, inflate_lim и delta_apply."""
+    cases = {name: (stream, expected, err)
+             for name, stream, expected, err in inflate_cases()}
+    hand_stream, hand_expected, _ = cases["hand_fixed"]
+    stored_stream, stored_expected, _ = cases["zlib_stored_text"]
+    dyn_stream, dyn_expected, _ = cases["zlib_dyn_text"]
+
+    # (имя, поток, разжатое, вместимость, код inflate_lim, inf_err lim,
+    #  код inflate, inf_err inflate)
+    lim_cases = [
+        # Обрезанный поток и испорченный Adler-32: формат не даёт тела.
+        ("truncated", cases["trunc_adler"][0], hand_expected,
+         len(hand_expected), -1, 4, -1, 4),
+        ("adler_bad", cases["adler_bad"][0], hand_expected,
+         len(hand_expected), -1, 7, -1, 7),
+        ("btype3", cases["btype3"][0], b"", 0, -1, 2, -1, 2),
+        # Вместимость меньше тела: -2 до записи за буфер.
+        ("stored_short", stored_stream, stored_expected,
+         len(stored_expected) - 1, -2, 0, len(stored_expected), 0),
+        ("stored_exact", stored_stream, stored_expected,
+         len(stored_expected), len(stored_expected), 0,
+         len(stored_expected), 0),
+        ("fixed_short", hand_stream, hand_expected,
+         len(hand_expected) - 1, -2, 0, len(hand_expected), 0),
+        ("fixed_literal", hand_stream, hand_expected,
+         3, -2, 0, len(hand_expected), 0),
+        ("dynamic_short", dyn_stream, dyn_expected,
+         len(dyn_expected) - 1, -2, 0, len(dyn_expected), 0),
+    ]
+
+    delta_base = b"0123456789abcdef"
+    good_delta = (varint_bytes(len(delta_base)) + varint_bytes(len(delta_base))
+                  + copy_instr(0, len(delta_base)))
+    delta_cases = [
+        # (имя, база, дельта, вместимость, ожидаемый код)
+        ("varint_truncated", delta_base, b"\x80", 16, -1),
+        ("base_size_mismatch", delta_base,
+         varint_bytes(len(delta_base) + 1) + varint_bytes(4)
+         + insert_instr(b"wxyz"), 16, -1),
+        ("copy_past_base", delta_base,
+         varint_bytes(len(delta_base)) + varint_bytes(8)
+         + copy_instr(12, 8), 16, -1),
+        ("copy_offset_far", delta_base,
+         varint_bytes(len(delta_base)) + varint_bytes(2)
+         + copy_instr(20, 2), 16, -1),
+        ("copy_operand_trunc", delta_base,
+         varint_bytes(len(delta_base)) + varint_bytes(16)
+         + bytes([0x80 | 0x01]), 16, -1),
+        ("insert_truncated", delta_base,
+         varint_bytes(len(delta_base)) + varint_bytes(5)
+         + bytes([5]) + b"abc", 16, -1),
+        ("result_short", delta_base,
+         varint_bytes(len(delta_base)) + varint_bytes(10)
+         + insert_instr(b"hello"), 16, -1),
+        ("trailing_byte", delta_base, good_delta + b"\x00", 16, -1),
+        # Все семь битов присутствия: разбор трёхбайтных смещения и размера,
+        # затем copy за пределами базы.
+        ("copy_all_fields", delta_base,
+         varint_bytes(len(delta_base)) + varint_bytes(4)
+         + bytes([0xFF]) + b"\xFF" * 7, 64, -1),
+        # Размер 0 означает 65536: copy(0, 65536) больше базы.
+        ("zero_size_default", delta_base,
+         varint_bytes(len(delta_base)) + varint_bytes(4)
+         + bytes([0x80]), 64, -1),
+        # Десятибайтный varint: значение в 64 бита помещается (15, а не 16).
+        ("varint_ten_bytes", delta_base,
+         bytes([0x8F]) + b"\x80" * 8 + b"\x00", 16, -1),
+        # Десятибайтный varint со значащим битом старше 64-го: отвергается.
+        ("varint_overflow", delta_base,
+         b"\x80" * 9 + bytes([0x02]), 16, -1),
+        ("capacity_short", delta_base, good_delta, len(delta_base) - 1, -2),
+    ]
+    for name, base, delta, _capacity, expect in delta_cases:
+        if expect == -2:
+            if apply_delta(base, delta) != base:
+                raise AssertionError(
+                    "delta_apply-вектор %s: apply_delta не дал базу" % name)
+            continue
+        try:
+            apply_delta(base, delta)
+        except (ValueError, IndexError):
+            continue
+        raise AssertionError(
+            "delta_apply-вектор %s: apply_delta его принял" % name)
+
+    packs = []
+    for pack in packread["packs"]:
+        entries = []
+        for entry in pack["entries"]:
+            entries.append({
+                "cursor": entry["data_offset"],
+                "boundary": entry["end"],
+                "type": entry["type"],
+                "size": entry["size"],
+                "base_index": entry["base_index"],
+                "depth": entry["depth"],
+                "body": entry["body"],
+            })
+        packs.append({"label": pack["label"], "data": pack["data"],
+                      "entries": entries})
+    depths = [entry["depth"] for pack in packs for entry in pack["entries"]]
+    if max(depths) < 2:
+        raise AssertionError(
+            "packinflate: в паках нет цепочки дельт глубины 2 (глубины %s)"
+            % sorted(set(depths)))
+
+    region = 0
+    for pack in packs:
+        for entry in pack["entries"]:
+            region = max(region, entry["boundary"] - entry["cursor"],
+                         entry["size"], len(entry["body"]))
+    for case in lim_cases:
+        region = max(region, len(case[1]), len(case[2]), case[3])
+    for case in delta_cases:
+        region = max(region, len(case[1]), len(case[2]), case[3])
+    arena = max(sum(len(entry["body"]) for entry in pack["entries"])
+                for pack in packs)
+    return {
+        "packs": packs,
+        "lim_cases": lim_cases,
+        "delta_cases": delta_cases,
+        "region": region + 64,
+        "arena": arena + 64,
+        "entry_max": max(len(pack["entries"]) for pack in packs),
+    }
+
+
+def print_packinflate(packinflate):
+    print("")
+    print("PACK INFLATE / DELTA APPLY:")
+    for pack in packinflate["packs"]:
+        entries = pack["entries"]
+        print("  пак %-10s записей %d, дельт %d, глубина до %d, "
+              "тела %d байт" % (
+                  pack["label"], len(entries),
+                  sum(1 for entry in entries if entry["base_index"] >= 0),
+                  max(entry["depth"] for entry in entries),
+                  sum(len(entry["body"]) for entry in entries)))
+    print("  отрицаний inflate_lim: %d, delta_apply: %d" % (
+        len(packinflate["lim_cases"]), len(packinflate["delta_cases"])))
+    print("  guard-область %d байт, арена %d байт" % (
+        packinflate["region"], packinflate["arena"]))
+
+
+def emit_packinflate(packinflate, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- PACK INFLATE / DELTA APPLY ---")
+    lines.append("%%define PACKINFLATE_PACK_COUNT %d"
+                 % len(packinflate["packs"]))
+    lines.append("%%define PACKINFLATE_ENTRY_MAX %d"
+                 % packinflate["entry_max"])
+    lines.append("%%define PACKINFLATE_ARENA %d" % packinflate["arena"])
+    lines.append("%%define PACKINFLATE_REGION %d" % packinflate["region"])
+    lines.append("%%define INFLATE_LIM_COUNT %d"
+                 % len(packinflate["lim_cases"]))
+    lines.append("%%define DELTA_APPLY_NEG_COUNT %d"
+                 % len(packinflate["delta_cases"]))
+    lines.append("section .rodata align=16")
+    lines.append("")
+
+    def add_bytes(label, blob):
+        lines.append(label + ":")
+        blob = blob if blob else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join(
+                "0x%02X" % byte for byte in chunk))
+
+    for pack_index, pack in enumerate(packinflate["packs"]):
+        for entry_index, entry in enumerate(pack["entries"]):
+            add_bytes("packinflate_body_%d_%d" % (pack_index, entry_index),
+                      entry["body"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("packinflate_pack_table:")
+    for pack_index, pack in enumerate(packinflate["packs"]):
+        lines.append("    dq packread_data_%d" % pack_index)
+        lines.append("    dd %d" % len(pack["data"]))
+        lines.append("    dd %d" % len(pack["entries"]))
+        lines.append("    dq packinflate_entries_%d" % pack_index)
+        lines.append("    dq 0")
+    lines.append("")
+    for pack_index, pack in enumerate(packinflate["packs"]):
+        lines.append("packinflate_entries_%d:" % pack_index)
+        for entry_index, entry in enumerate(pack["entries"]):
+            lines.append("    dd %d" % entry["cursor"])
+            lines.append("    dd %d" % entry["boundary"])
+            lines.append("    dd %d" % entry["type"])
+            lines.append("    dd %d" % entry["size"])
+            lines.append("    dd %d" % entry["base_index"])
+            lines.append("    dd %d" % entry["depth"])
+            lines.append("    dd %d" % len(entry["body"]))
+            lines.append("    dd 0")
+            lines.append("    dq packinflate_body_%d_%d" % (
+                pack_index, entry_index))
+        lines.append("")
+
+    for index, case in enumerate(packinflate["lim_cases"]):
+        name, stream, decoded, cap, lim_code, lim_err, old_code, old_err = case
+        lines.append("; inflate_lim: %s" % name)
+        add_bytes("inflate_lim_stream_%d" % index, stream)
+        add_bytes("inflate_lim_decoded_%d" % index, decoded)
+    lines.append("")
+    lines.append("align 8")
+    lines.append("inflate_lim_table:")
+    for index, case in enumerate(packinflate["lim_cases"]):
+        name, stream, decoded, cap, lim_code, lim_err, old_code, old_err = case
+        lines.append("    dq inflate_lim_stream_%d" % index)
+        lines.append("    dd %d" % len(stream))
+        lines.append("    dd %d" % len(decoded))
+        lines.append("    dd %d" % cap)
+        lines.append("    dd %d" % lim_code)
+        lines.append("    dd %d" % lim_err)
+        lines.append("    dd %d" % old_code)
+        lines.append("    dd %d" % old_err)
+        lines.append("    dd 0")
+        lines.append("    dq inflate_lim_decoded_%d" % index)
+    lines.append("")
+
+    for index, case in enumerate(packinflate["delta_cases"]):
+        name, base, delta, _cap, _expect = case
+        lines.append("; delta_apply: %s" % name)
+        add_bytes("delta_apply_base_%d" % index, base)
+        add_bytes("delta_apply_delta_%d" % index, delta)
+    lines.append("")
+    lines.append("align 8")
+    lines.append("delta_apply_neg_table:")
+    for index, case in enumerate(packinflate["delta_cases"]):
+        name, base, delta, cap, expect = case
+        lines.append("    dq delta_apply_base_%d" % index)
+        lines.append("    dq delta_apply_delta_%d" % index)
+        lines.append("    dd %d" % len(base))
+        lines.append("    dd %d" % len(delta))
+        lines.append("    dd %d" % cap)
+        lines.append("    dd %d" % expect)
+        lines.append("    dd 0")
+        lines.append("    dd 0")
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
 
 
 def emit_packread(packread, path):

@@ -1,4 +1,5 @@
-; Харнесс без libc: только системные вызовы write (1) и exit (60).
+; Харнесс без libc: системные вызовы write (1), exit (60), а также mmap (9)
+; и mprotect (10) — для guard-страниц под буферами проверок границ.
 ; На каждую проверку печатается символ: точка — совпало, F — провал.
 ; Код выхода равен числу провалов.
 
@@ -58,6 +59,9 @@ extern pack_read_header
 extern pack_next_header
 extern pack_read_ofs
 extern pack_read_ref_delta
+extern inflate_lim
+extern pack_inflate_entry
+extern delta_apply
 
 %include "vectors.inc"
 
@@ -109,6 +113,31 @@ odb_kw_idx:    resd 1
 pr_end: resq 1
 pr_ent: resq 1
 pr_idx: resd 1
+; --- PACK INFLATE: арена тел записей, guard-буферы, состояние прохода ---
+; Арена держит тела записей текущего пака: дельта применяется к телу базы,
+; уже развёрнутому цепочкой, поэтому тела копятся по номеру записи.
+pi_arena:     resb PACKINFLATE_ARENA
+pi_fallback:  resb PACKINFLATE_REGION * 3 + 4096   ; без guard: три области
+pi_fb_used:   resd 1
+pi_ptr:       resq PACKINFLATE_ENTRY_MAX
+pi_len:       resq PACKINFLATE_ENTRY_MAX
+pi_grd_in:    resq 1
+pi_grd_a:     resq 1
+pi_grd_o:     resq 1
+pi_used:      resq 1
+pi_ent:       resq 1
+pi_stream:    resq 1
+pi_ret:       resq 1
+pi_end:       resq 1
+pi_base_ptr:  resq 1
+pi_base_len:  resq 1
+pi_delta_ptr: resq 1
+pi_delta_len: resq 1
+pi_res_len:   resq 1
+pi_idx:       resd 1
+pil_stream:   resq 1
+dan_base:     resq 1
+dan_delta:    resq 1
 
 section .text
 _start:
@@ -2597,7 +2626,7 @@ _start:
     xor     r12d, r12d
 .pr_ref_next:
     cmp     r12d, PACKREAD_REF_COUNT
-    jae     finish
+    jae     .pi_start
     mov     r15, rsi
     mov     rdi, [r15]
     mov     rsi, rdi
@@ -2636,6 +2665,350 @@ _start:
     lea     rsi, [r15 + 32]
     inc     r12d
     jmp     .pr_ref_next
+
+; --- PACK INFLATE: разжатие записи пака, конец потока и цепочка дельт ---
+; Для каждой записи обоих паков сжатый поток [курсор, граница) копируется в
+; guard-область входа: данные кончаются ровно на PROT_NONE, поэтому чтение за
+; границей записи — падение, а не чтение соседних байт пака. Точки:
+;   pin — длина тела совпала с размером из заголовка записи;
+;   pie — конец zlib-потока (R9) совпал с границей записи из verify-pack:
+;         поток скопирован так, что его граница — адрес guard-страницы,
+;         значит R9 == guard и есть «первый байт за потоком == граница»;
+;   pic — тело полной записи дословно совпало с git cat-file;
+;   pid — тело дельты разжато, delta_apply к телу базы из арены дало тело
+;         цели из git cat-file; база берётся из арены, поэтому цепочка
+;         глубины 2 и глубже разворачивается по порядку записей.
+.pi_start:
+    mov     edi, PACKINFLATE_REGION
+    call    guard_map
+    mov     [pi_grd_in], rax
+    mov     edi, PACKINFLATE_REGION
+    call    guard_map
+    mov     [pi_grd_a], rax
+    mov     edi, PACKINFLATE_REGION
+    call    guard_map
+    mov     [pi_grd_o], rax
+
+    ; курсор за границей записи: pack_inflate_entry обязан вернуть -3
+    mov     rdi, [pi_grd_in]
+    mov     rsi, [pi_grd_in]        ; граница
+    lea     rdx, [rsi + 1]          ; курсор за границей
+    mov     rcx, [pi_grd_o]
+    xor     r8d, r8d
+    call    pack_inflate_entry
+    cmp     rax, -3
+    jne     .o_pib_fail
+    OCHECK pib
+
+    ; курсор на границе: потока нет — ошибка формата -1
+    mov     rdi, [pi_grd_in]
+    mov     rsi, [pi_grd_in]
+    mov     rdx, rsi                ; курсор равен границе
+    mov     rcx, [pi_grd_o]
+    xor     r8d, r8d
+    call    pack_inflate_entry
+    cmp     rax, -1
+    jne     .o_pie0_fail
+    OCHECK pie0
+
+    lea     rsi, [packinflate_pack_table]
+    xor     r12d, r12d
+.pi_pack:
+    cmp     r12d, PACKINFLATE_PACK_COUNT
+    jae     .pil_start
+    mov     r15, rsi
+    mov     rbp, [r15]              ; данные пака
+    mov     qword [pi_used], 0
+    mov     dword [pi_idx], 0
+    ; тела предыдущего пака не должны попасть в этот
+    lea     rdi, [pi_ptr]
+    lea     rsi, [pi_len]
+    lea     rax, [pi_arena]
+    mov     ecx, PACKINFLATE_ENTRY_MAX
+.pi_zero:
+    mov     [rdi], rax
+    mov     qword [rsi], 0
+    add     rdi, 8
+    add     rsi, 8
+    dec     ecx
+    jnz     .pi_zero
+.pi_entry:
+    mov     ecx, [pi_idx]
+    cmp     ecx, [r15 + 12]         ; число записей пака
+    jae     .pi_pack_next
+    imul    rcx, rcx, 40
+    add     rcx, [r15 + 16]         ; запись таблицы
+    mov     [pi_ent], rcx
+
+    ; 1. сжатый поток записи — копия к guard-странице входа
+    mov     eax, [rcx + 4]          ; граница записи (смещение)
+    mov     esi, [rcx]              ; курсор сжатого потока
+    sub     rax, rsi
+    lea     rdi, [rbp + rsi]
+    mov     rsi, rax
+    mov     rdx, [pi_grd_in]
+    call    pi_copy_in
+    mov     [pi_stream], rax
+
+    ; 2. разжатие с границей записи: R9 — первый байт за потоком
+    mov     rcx, [pi_ent]
+    mov     r11d, [rcx + 12]        ; размер тела из заголовка
+    mov     r9, [pi_grd_o]
+    sub     r9, r11                 ; буфер ровно на размер тела
+    mov     rdi, [pi_stream]
+    mov     rsi, [pi_grd_in]        ; граница записи = guard-страница
+    mov     rdx, [pi_stream]
+    mov     rcx, r9
+    mov     r8, r11
+    call    pack_inflate_entry
+    mov     [pi_ret], rax
+    mov     [pi_end], r9
+
+    ; --- pin: число байт тела ---
+    mov     rcx, [pi_ent]
+    mov     r11d, [rcx + 12]
+    xor     r8d, r8d
+    cmp     qword [pi_ret], r11
+    sete    r8b
+    test    r8b, r8b
+    jz      .o_pin_fail
+    OCHECK pin
+    test    r8b, r8b
+    jz      .pi_entry_advance
+
+    ; --- pie: конец потока равен границе записи ---
+    xor     r8d, r8d
+    mov     rax, [pi_end]
+    cmp     rax, [pi_grd_in]
+    sete    r8b
+    test    r8b, r8b
+    jz      .o_pie_fail
+    OCHECK pie
+    test    r8b, r8b
+    jz      .pi_entry_advance
+
+    mov     rcx, [pi_ent]
+    mov     eax, [rcx + 16]         ; номер записи базы (-1 — полная запись)
+    test    eax, eax
+    jns     .pi_delta
+
+    ; --- полная запись: тело уже в буфере вывода ---
+    mov     r11d, [rcx + 12]
+    mov     rdi, [pi_grd_o]
+    sub     rdi, r11
+    mov     esi, [pi_ret]
+    call    pi_save                 ; тело — в арену под номером записи
+    mov     rcx, [pi_ent]
+    mov     r11d, [rcx + 12]
+    mov     r9d, [rcx + 24]         ; длина тела git cat-file
+    xor     r8d, r8d
+    cmp     r9d, r11d
+    jne     .pi_pic_adv
+    mov     rdi, [pi_grd_o]
+    sub     rdi, r11
+    mov     rsi, [rcx + 32]
+    mov     edx, r9d
+    call    pi_cmp
+    mov     r8d, eax
+.pi_pic_adv:
+    test    r8b, r8b
+    jz      .o_pic_fail
+    OCHECK pic
+    jmp     .pi_entry_advance
+
+    ; --- дельта: база из арены, результат — в guard-область входа ---
+.pi_delta:
+    ; база: тело записи базы копируется к guard-странице
+    mov     rcx, [pi_ent]
+    mov     eax, [rcx + 16]
+    lea     r10, [pi_len]
+    mov     esi, [r10 + rax * 8]
+    mov     [pi_base_len], rsi
+    lea     r10, [pi_ptr]
+    mov     rdi, [r10 + rax * 8]
+    mov     rdx, [pi_grd_a]
+    call    pi_copy_in
+    mov     [pi_base_ptr], rax
+
+    ; дельта: разжатое тело записи в буфере вывода, конец у guard-страницы
+    mov     rcx, [pi_ent]
+    mov     eax, [rcx + 12]         ; размер = длина тела дельты
+    mov     [pi_delta_len], rax
+    mov     r11, [pi_grd_o]
+    sub     r11, rax
+    mov     [pi_delta_ptr], r11
+    mov     eax, [rcx + 24]         ; длина результата из git cat-file
+    mov     [pi_res_len], rax
+    mov     r8, [pi_grd_in]
+    sub     r8, rax
+    mov     rdi, [pi_base_ptr]
+    mov     rsi, [pi_base_len]
+    mov     rdx, [pi_delta_ptr]
+    mov     rcx, [pi_delta_len]
+    mov     r9, [pi_res_len]
+    call    delta_apply
+    mov     [pi_ret], rax
+    test    rax, rax
+    js      .pi_pid_check
+    cmp     rax, [pi_res_len]       ; больше буфера быть не может
+    ja      .pi_pid_check
+    mov     rdi, [pi_grd_in]
+    sub     rdi, [pi_res_len]
+    mov     esi, eax
+    call    pi_save                 ; тело цели — в арену
+.pi_pid_check:
+    mov     rcx, [pi_ent]
+    mov     r11d, [rcx + 24]
+    xor     r8d, r8d
+    mov     rax, [pi_ret]
+    cmp     rax, r11
+    jne     .pi_pid_adv
+    mov     rdi, [pi_grd_in]
+    sub     rdi, r11
+    mov     rsi, [rcx + 32]
+    mov     edx, r11d
+    call    pi_cmp
+    mov     r8d, eax
+.pi_pid_adv:
+    test    r8b, r8b
+    jz      .o_pid_fail
+    OCHECK pid
+
+.pi_entry_advance:
+    inc     dword [pi_idx]
+    jmp     .pi_entry
+.pi_pack_next:
+    lea     rsi, [r15 + 32]
+    inc     r12d
+    jmp     .pi_pack
+
+; --- INFLATE_LIM: предел вывода и старый inflate на тех же потоках ---
+; Каждый вектор: код inflate_lim (-1 с inf_err, -2 или длина тела с проверкой
+; содержимого), затем код inflate на том же потоке — прежние коды. Буферы
+; обоих вызовов кончаются на guard-странице: запись за вместимость падает.
+.pil_start:
+    lea     rsi, [inflate_lim_table]
+    xor     r12d, r12d
+.pil_next:
+    cmp     r12d, INFLATE_LIM_COUNT
+    jae     .dan_start
+    mov     r15, rsi
+
+    ; поток — копия к guard-странице входа
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [pi_grd_in]
+    call    pi_copy_in
+    mov     [pil_stream], rax
+
+    ; inflate_lim: вывод ровно на вместимость, конец у guard-страницы
+    mov     ecx, [r15 + 16]         ; вместимость
+    mov     r8, [pi_grd_o]
+    sub     r8, rcx
+    mov     rdi, [pil_stream]
+    mov     esi, [r15 + 8]
+    mov     rdx, r8
+    call    inflate_lim
+    mov     r11d, [r15 + 20]        ; ожидаемый код
+    xor     r8d, r8d
+    cmp     eax, r11d
+    jne     .pil_lim_adv
+    cmp     r11d, -1
+    jne     .pil_lim_positive
+    mov     eax, [inf_err]
+    cmp     eax, [r15 + 24]         ; ожидаемый код ошибки формата
+    jne     .pil_lim_adv
+    mov     r8d, 1
+    jmp     .pil_lim_adv
+.pil_lim_positive:
+    test    r11d, r11d
+    js      .pil_lim_ok             ; -2: проверяется только код
+    mov     rdi, [pi_grd_o]
+    mov     ecx, [r15 + 16]
+    sub     rdi, rcx
+    mov     rsi, [r15 + 40]         ; разжатые байты
+    mov     edx, [r15 + 12]
+    call    pi_cmp
+    mov     r8d, eax
+    jmp     .pil_lim_adv
+.pil_lim_ok:
+    mov     r8d, 1
+.pil_lim_adv:
+    test    r8b, r8b
+    jz      .o_pilc_fail
+    OCHECK pilc
+
+    ; старый inflate: предела нет, вывод ожидаемой длины
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     ecx, [r15 + 12]         ; длина разжатого
+    mov     rdx, [pi_grd_o]
+    sub     rdx, rcx
+    call    inflate
+    mov     r11d, [r15 + 28]        ; ожидаемый код inflate
+    xor     r8d, r8d
+    cmp     eax, r11d
+    jne     .pil_old_adv
+    cmp     r11d, -1
+    jne     .pil_old_positive
+    mov     eax, [inf_err]
+    cmp     eax, [r15 + 32]
+    jne     .pil_old_adv
+    mov     r8d, 1
+    jmp     .pil_old_adv
+.pil_old_positive:
+    mov     rdi, [pi_grd_o]
+    mov     ecx, [r15 + 12]
+    sub     rdi, rcx
+    mov     rsi, [r15 + 40]
+    mov     edx, [r15 + 12]
+    call    pi_cmp
+    mov     r8d, eax
+.pil_old_adv:
+    test    r8b, r8b
+    jz      .o_pilo_fail
+    OCHECK pilo
+    lea     rsi, [r15 + 48]
+    inc     r12d
+    jmp     .pil_next
+
+; --- DELTA_APPLY: отрицательные векторы применения дельты ---
+; База и дельта копируются к guard-страницам, результат — тоже; каждый
+; вектор обязан дать ровно свой код: -1 (дельта неверна) или -2 (не влезло).
+.dan_start:
+    lea     rsi, [delta_apply_neg_table]
+    xor     r12d, r12d
+.dan_next:
+    cmp     r12d, DELTA_APPLY_NEG_COUNT
+    jae     finish
+    mov     r15, rsi
+
+    mov     rdi, [r15]              ; база
+    mov     esi, [r15 + 16]
+    mov     rdx, [pi_grd_a]
+    call    pi_copy_in
+    mov     [dan_base], rax
+    mov     rdi, [r15 + 8]          ; дельта
+    mov     esi, [r15 + 20]
+    mov     rdx, [pi_grd_in]
+    call    pi_copy_in
+    mov     [dan_delta], rax
+
+    mov     ecx, [r15 + 24]         ; вместимость
+    mov     r8, [pi_grd_o]
+    sub     r8, rcx
+    mov     rdi, [dan_base]
+    mov     esi, [r15 + 16]
+    mov     rdx, [dan_delta]
+    mov     ecx, [r15 + 20]
+    mov     r9d, [r15 + 24]
+    call    delta_apply
+    cmp     eax, [r15 + 28]
+    jne     .o_dan_fail
+    OCHECK dan
+    lea     rsi, [r15 + 40]
+    inc     r12d
+    jmp     .dan_next
 
 ; inf_rt_check: RDI = исходные байты, EDX = ожидаемая длина, R9 = полученная.
 ; EAX = 0 — содержимое inf_outbuf совпало, 1 — нет. Меняет rax, rcx, r8, r10.
@@ -2763,6 +3136,99 @@ check_insert:
     pop     r15
     pop     r12
     pop     rbp
+    ret
+
+; guard_map: RDI = сколько байт данных нужно. RAX = адрес первого байта за
+; данными (guard-страница PROT_NONE); данные — ниже него, до страницы вниз.
+; При сбое mmap возвращается запасной .bss-буфер без защиты: коды проверок
+; продолжают проверяться, падение за границей — нет.
+guard_map:
+    push    rbx
+    push    r12
+    mov     rbx, rdi
+    add     rbx, 4095
+    shr     rbx, 12                 ; страниц под данные
+    lea     rsi, [rbx + 1]
+    shl     rsi, 12                 ; всего страниц, вместе с guard
+    xor     edi, edi
+    mov     edx, 3                  ; PROT_READ | PROT_WRITE
+    mov     r10d, 0x22              ; MAP_PRIVATE | MAP_ANONYMOUS
+    mov     r8, -1
+    xor     r9d, r9d
+    mov     eax, 9                  ; mmap
+    syscall
+    test    rax, rax
+    js      .gm_fallback
+    mov     r12, rax
+    shl     rbx, 12
+    lea     rdi, [r12 + rbx]        ; guard-страница
+    mov     rsi, 4096
+    xor     edx, edx                ; PROT_NONE
+    mov     eax, 10                 ; mprotect (сбой оставляет страницу RW)
+    syscall
+    lea     rax, [r12 + rbx]
+    pop     r12
+    pop     rbx
+    ret
+.gm_fallback:
+    ; mmap не удался: три разные области без защиты (запас 4 КБ на вылет)
+    mov     eax, [pi_fb_used]
+    inc     dword [pi_fb_used]
+    imul    rax, rax, PACKINFLATE_REGION
+    lea     rdx, [pi_fallback]
+    add     rax, rdx
+    add     rax, PACKINFLATE_REGION
+    pop     r12
+    pop     rbx
+    ret
+
+; pi_copy_in: RDI = источник, ESI = длина, RDX = адрес guard.
+; RAX = начало копии: данные кончаются ровно на guard-странице.
+; Меняет rax, rcx, rdi, rsi.
+pi_copy_in:
+    mov     ecx, esi                ; длина
+    mov     rax, rdx
+    sub     rax, rcx                ; копия — вплотную к guard-странице
+    mov     rsi, rdi
+    mov     rdi, rax
+    rep movsb
+    ret
+
+; pi_cmp: RDI = A, RSI = B, EDX = длина. EAX = 1, если байты совпали.
+; Меняет rax, rcx, r8.
+pi_cmp:
+    xor     eax, eax
+    xor     ecx, ecx
+.pc_loop:
+    cmp     ecx, edx
+    jae     .pc_ok
+    mov     r8b, [rdi + rcx]
+    cmp     r8b, [rsi + rcx]
+    jne     .pc_done
+    inc     ecx
+    jmp     .pc_loop
+.pc_ok:
+    mov     eax, 1
+.pc_done:
+    ret
+
+; pi_save: RDI = тело, ESI = длина. Копирует в арену и запоминает тело под
+; номером записи pi_idx: по нему цепочка дельт берёт тело базы.
+; Меняет rax, rcx, rdx, rsi, rdi, r9, r10, r11.
+pi_save:
+    mov     eax, [pi_idx]
+    mov     r11, [pi_used]
+    lea     r9, [pi_arena]
+    add     r9, r11                 ; место в арене
+    lea     r10, [pi_ptr]
+    mov     [r10 + rax * 8], r9
+    mov     ecx, esi
+    mov     [pi_len + rax * 8], rcx
+    add     r11, rcx
+    mov     [pi_used], r11
+    mov     rsi, rdi
+    mov     rdi, r9
+    rep movsb
     ret
 
 finish:

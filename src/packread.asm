@@ -25,6 +25,15 @@
 ;                        байт SHA базы). RAX = 1: R9 = указатель на 20 байт
 ;                        SHA базы, RDX = курсор за ними; RAX = 0 — до конца
 ;                        данных меньше 20 байт.
+;   pack_inflate_entry:  RDI = пак, RSI = граница записи (адрес первого байта
+;                        следующей записи или трейлера), RDX = курсор (первый
+;                        байт сжатого потока), RCX = буфер, R8 = вместимость.
+;                        RAX = число байт тела; -1 — ошибка формата (код в
+;                        inf_err); -2 — тело не влезло в вместимость; -3 —
+;                        курсор за границей. R9 = адрес первого байта за
+;                        zlib-потоком (он же граница следующей записи).
+;                        Читаются только байты [курсор, граница): байты
+;                        между концом потока и границей не читаются.
 ;
 ; Формат — gitformat-pack. Заголовок пака: сигнатура "PACK", версия и число
 ; объектов big-endian. Заголовок записи: тип в битах 4..6 первого байта,
@@ -37,7 +46,9 @@
 ; длина буфера.
 ;
 ; Callee-saved регистры (RBX, RBP, R12-R15) не изменяются; стек не
-; используется.
+; используется. Разжатие тела записи (pack_inflate_entry) делегируется
+; inflate_lim из src/inflate.asm переходом без возврата: состояние чтения
+; и стек — заботы вызываемого, у самих функций этого файла их нет.
 
 default rel
 
@@ -49,6 +60,10 @@ global pack_read_ofs
 global pack_read_ofs_end
 global pack_read_ref_delta
 global pack_read_ref_delta_end
+global pack_inflate_entry
+global pack_inflate_entry_end
+
+extern inflate_lim
 
 section .text align=16
 
@@ -159,3 +174,21 @@ pack_read_ref_delta:
     xor     eax, eax
     ret
 pack_read_ref_delta_end:
+
+; Сжатое тело записи: RDX = первый байт потока, RSI = граница записи.
+; Разжатие — inflate_lim на длине [курсор, граница); переход без возврата,
+; поэтому R9 = первый байт за потоком возвращается вызывающему как есть.
+pack_inflate_entry:
+    cmp     rdx, rsi
+    ja      .pie_far                ; курсор за границей записи
+    mov     rax, rsi
+    sub     rax, rdx                ; сколько байт до границы
+    mov     rdi, rdx                ; сжатый поток
+    mov     rsi, rax
+    mov     rdx, rcx                ; буфер вывода
+    mov     rcx, r8                 ; вместимость буфера
+    jmp     inflate_lim
+.pie_far:
+    mov     rax, -3
+    ret
+pack_inflate_entry_end:

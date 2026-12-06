@@ -6,6 +6,14 @@
 ;   inflate:        RDI = сжатый поток, RSI = длина потока, RDX = буфер вывода.
 ;                   RAX = число записанных байт; -1 при ошибке формата,
 ;                   код ошибки остаётся в переменной inf_err.
+;   inflate_lim:    то же, плюс RCX = вместимость буфера вывода.
+;                   RAX = число байт; -1 — ошибка формата (код в inf_err);
+;                   -2 — вывод не влез в вместимость (перед записью за
+;                   границу проверяется inf_out_end, inf_err = 9).
+;                   R9 = адрес первого байта за zlib-потоком: за трейлером
+;                   в буфере могут идти чужие байты (следующая запись пака),
+;                   они не читаются. inflate возвращает R9 тем же общим
+;                   телом; на старый контракт inflate это не влияет.
 ;   get_bits:       ESI = число бит (1..31) -> EAX = биты, младший бит первым.
 ;                   Меняет rax, rcx, rdx, rsi, r8.
 ;   huff_decode:    RDI = счётчики длин (dword на длину, 16 штук),
@@ -19,18 +27,27 @@
 ;   inf_copy_match: EDI = длина, ESI = расстояние; копирование с перекрытием.
 ;
 ; Состояние лежит в .bss: inf_in, inf_in_end, inf_acc, inf_cnt, inf_out,
-; inf_out_start, inf_err. Биты читаются младшим первым; коды Хаффмана
-; собираются старшим битом первым, как требует DEFLATE.
+; inf_out_start, inf_out_end, inf_err. Биты читаются младшим первым; коды
+; Хаффмана собираются старшим битом первым, как требует DEFLATE.
 ;
 ; Коды ошибок inf_err: 1 — заголовок zlib, 2 — BTYPE=3, 3 — NLEN не равен
 ; ~LEN, 4 — вход исчерпан, 5 — неверный код Хаффмана, 6 — расстояние дальше
 ; начала вывода, 7 — не совпал Adler-32, 8 — сломанный заголовок
-; динамического блока.
+; динамического блока, 9 — вывод не влез в предел inflate_lim (возврат -2).
+;
+; Предел вывода: inf_out_end — адрес первого байта за буфером (вывод пишется
+; только по адресам ниже него). inflate ставит inf_out_end = -1, то есть
+; предела нет; inflate_lim — RDX + RCX. Проверка стоит в каждой из трёх точек
+; записи (литерал, совпадение, блок BTYPE=00) и срабатывает до записи за
+; границу буфера. Тело у inflate и inflate_lim общее (метка inflate_body):
+; входы различаются только установкой inf_out_end.
 
 default rel
 
 global inflate
 global inflate_end
+global inflate_lim
+global inflate_lim_end
 global get_bits
 global get_bits_end
 global huff_decode
@@ -59,6 +76,7 @@ inf_acc:        resq 1
 inf_cnt:        resq 1
 inf_out:        resq 1
 inf_out_start:  resq 1
+inf_out_end:    resq 1
 inf_err:        resd 1
 inf_final:      resd 1
 inf_lit_counts: resd 16
@@ -469,6 +487,10 @@ inf_stored:
     cmp     r9d, eax
     jne     .is_nlen
     mov     edi, r9d
+    mov     eax, edi                ; конец блока не должен выйти за предел
+    add     rax, [inf_out]
+    cmp     rax, [inf_out_end]
+    ja      .is_full
 .is_copy:
     test    edi, edi
     jz      .is_done
@@ -486,11 +508,18 @@ inf_stored:
 .is_nlen:
     mov     dword [inf_err], 3
     ret
+.is_full:
+    mov     dword [inf_err], 9      ; вывод не влез в предел inflate_lim
+    ret
 inf_stored_end:
 
 ; Копирование совпадения:EDI = длина, ESI = расстояние. Побайтово, поэтому
 ; перекрытие источника и вывода работает само.
 inf_copy_match:
+    mov     r8d, edi                ; конец совпадения не должен выйти за предел
+    add     r8, [inf_out]
+    cmp     r8, [inf_out_end]
+    ja      .cm_full
     mov     rax, [inf_out]
     sub     rax, rsi
     cmp     rax, [inf_out_start]
@@ -511,11 +540,28 @@ inf_copy_match:
 .cm_far:
     mov     dword [inf_err], 6
     ret
+.cm_full:
+    mov     dword [inf_err], 9      ; вывод не влез в предел inflate_lim
+    ret
 inf_copy_match_end:
+
+; inflate_lim: разжатие с пределом вывода (RCX = вместимость буфера).
+; Тело общее с inflate (метка inflate_body); здесь только inf_out_end =
+; RDX + RCX. Больше вместимости вывод не пишется: каждая из трёх точек
+; записи сверяется с пределом до записи и при превышении даёт RAX = -2.
+inflate_lim:
+    push    r15
+    mov     rax, rdx
+    add     rax, rcx                ; первый байт за буфером
+    mov     [inf_out_end], rax
+    jmp     inflate_body
+inflate_lim_end:
 
 ; Разжатие целиком: заголовок zlib, блоки, трейлер Adler-32.
 inflate:
     push    r15
+    mov     qword [inf_out_end], -1 ; предела нет: старый контракт не меняется
+inflate_body:
     mov     [inf_in], rdi
     mov     rax, rdi
     add     rax, rsi
@@ -598,6 +644,8 @@ inflate:
     jmp     .if_sym
 .if_lit:
     mov     rdx, [inf_out]
+    cmp     rdx, [inf_out_end]      ; литерал пишется только ниже предела
+    jae     .if_full
     mov     [rdx], al
     inc     qword [inf_out]
     jmp     .if_sym
@@ -643,14 +691,22 @@ inflate:
     jne     .if_adler_bad
     mov     rax, [inf_out]
     sub     rax, r15
+    mov     r9, [inf_in]            ; первый байт за zlib-потоком
     pop     r15
     ret
 .if_adler_bad:
     mov     dword [inf_err], 7
 .if_bad:
     mov     rax, -1
+    cmp     dword [inf_err], 9      ; 9 — вывод не влез в предел inflate_lim
+    jne     .if_bad_ret
+    mov     rax, -2
+.if_bad_ret:
     pop     r15
     ret
+.if_full:
+    mov     dword [inf_err], 9
+    jmp     .if_bad
 .if_hdr_err:
     mov     dword [inf_err], 1
     jmp     .if_bad

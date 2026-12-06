@@ -125,6 +125,18 @@ def check_names(vectors):
     names.extend("packrec:%s" % case["note"] for case in pack["rec_cases"])
     names.extend("packofs:%s" % case["note"] for case in pack["ofs_cases"])
     names.extend("packref:%s" % case["note"] for case in pack["ref_cases"])
+    # тела записей пака: порядок как в секциях PACK INFLATE / INFLATE_LIM / DELTA_APPLY
+    pi = vectors.packinflate_vectors(pack)
+    names.extend(["packbody:cursor_past_boundary", "packbody:cursor_at_boundary"])
+    for item in pi["packs"]:
+        for index, entry in enumerate(item["entries"]):
+            names.append("packbody:%s:%d:len" % (item["label"], index))
+            names.append("packbody:%s:%d:stream_end" % (item["label"], index))
+            kind = "delta_to_git" if entry["base_index"] >= 0 else "body_equals_git"
+            names.append("packbody:%s:%d:%s" % (item["label"], index, kind))
+    for case in pi["lim_cases"]:
+        names.extend(["inflim:%s" % case[0], "inflate_old:%s" % case[0]])
+    names.extend("deltaapply:%s" % case[0] for case in pi["delta_cases"])
     return names
 
 

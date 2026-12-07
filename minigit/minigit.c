@@ -7,15 +7,20 @@
  *   minigit cat-file (-t|-s|-p|--batch) <объект>...   — чтение объекта.
  *
  * Ядро вызывается только через свои функции (minigit/kernel.h): SHA-1 и
- * заголовок объекта считает object_sha, тело читает odb_get, пишет
- * odb_put, индекс разбирает odb_idx_find/odb_open, дерево перечисляет
- * tree_next_entry, hex печатает sha_bin_to_hex. Своих SHA-1, разбора
- * объектов и строк индекса здесь нет.
+ * заголовок объекта считает object_sha, тело читает odb_get_hashed, пишет
+ * odb_put, индекс разбирает odb_open, строку индекса ищет odb_idx_hash_find_s
+ * по хеш-таблице, дерево перечисляет tree_next_entry_s, hex печатает
+ * sha_bin_to_hex. Своих SHA-1, разбора объектов и строк индекса здесь нет,
+ * ассемблерных мостов тоже нет: обёртки со структурным выходом живут в ядре
+ * (src/capi.asm), поэтому обвязка переносима на aarch64.
  *
  * Драйвер ввода-вывода — на C: чтение идёт pread по objects.bin, запись —
  * pwrite в конец bin и дописывание строки в idx (odb_put сам пишет тело
- * раньше строки). Индекс читается в память один раз и после записи
- * перечитывается.
+ * раньше строки). Индекс читается в память один раз; хеш-таблица строк
+ * (2^n гнёзд по 8 байт) строится при открытии хранилища один раз, а после
+ * записи объекта индекс перечитывается и таблица перестраивается целиком:
+ * запись — редкая операция, зато поиск каждого объекта в cat-file идёт по
+ * таблице, а не линейным проходом по строкам.
  *
  * Программа не вызывает системный git ни при каких обстоятельствах:
  * ни exec*, ни system, ни popen здесь нет.
@@ -38,54 +43,6 @@
 
 #include "kernel.h"
 
-/* Ассемблерный мост для функций ядра с возвратом в нескольких регистрах
- * (см. minigit/kernel.h): C не умеет принимать RAX/RDX/RCX/R8 разом.
- * Обёртки — System V AMD64: третий/четвёртый аргументы в RCX, указатель
- * на структуру сохраняется в RBX до call; ядро RBX не меняет. Перед call
- * RSP кратен 16 (вход — RSP = 8 mod 16, push RBX выравнивает). */
-__asm__(
-    ".text\n"
-    ".p2align 4\n"
-    ".globl kernel_idx_find\n"
-    ".type kernel_idx_find, @function\n"
-    "kernel_idx_find:\n"
-    "    pushq %rbx\n"
-    "    movq %rcx, %rbx\n"          /* out */
-    "    call odb_idx_find\n"        /* RDI idx, RSI len, RDX hex */
-    "    movq %rax, 0(%rbx)\n"       /* found */
-    "    movq %rdx, 8(%rbx)\n"       /* type */
-    "    movq %rcx, 16(%rbx)\n"      /* offset */
-    "    movq %r8, 24(%rbx)\n"       /* size */
-    "    popq %rbx\n"
-    "    ret\n"
-    ".size kernel_idx_find, .-kernel_idx_find\n"
-    "\n"
-    ".p2align 4\n"
-    ".globl kernel_tree_next\n"
-    ".type kernel_tree_next, @function\n"
-    "kernel_tree_next:\n"
-    "    pushq %rbx\n"
-    "    movq %rcx, %rbx\n"          /* out */
-    "    call tree_next_entry\n"     /* RDI тело, RSI длина, RDX курсор */
-    "    movq %rax, 8(%rbx)\n"       /* имя (0 — конец, -1 — не дерево) */
-    "    movq %rcx, 16(%rbx)\n"      /* длина имени */
-    "    movq %r8, 24(%rbx)\n"       /* режим */
-    "    movq %r9, 32(%rbx)\n"       /* 20 байт SHA */
-    "    movq %rdx, 40(%rbx)\n"      /* курсор следующего вызова */
-    "    xorl %ecx, %ecx\n"          /* rc = 0 */
-    "    testq %rax, %rax\n"
-    "    jz .Lmg_tree_rc\n"
-    "    movl $1, %ecx\n"            /* rc = 1 */
-    "    cmpq $-1, %rax\n"
-    "    jne .Lmg_tree_rc\n"
-    "    movq $-1, %rcx\n"           /* rc = -1 */
-    ".Lmg_tree_rc:\n"
-    "    movq %rcx, 0(%rbx)\n"
-    "    popq %rbx\n"
-    "    ret\n"
-    ".size kernel_tree_next, .-kernel_tree_next\n"
-);
-
 #define PROGRAM "minigit"
 #define LINE_BUF 128            /* строка objects.idx: 45 + цифры(смещение) + цифры(размер) */
 
@@ -95,7 +52,7 @@ __asm__(
 #define MG_NORETURN
 #endif
 
-/* Хранилище: два файла и индекс в памяти. */
+/* Хранилище: два файла, индекс в памяти и хеш-таблица его строк. */
 struct store {
     char *idx_path;
     char *bin_path;
@@ -105,6 +62,9 @@ struct store {
     uint64_t idx_len;
     uint64_t idx_file_len;  /* длина файла индекса: сюда дописывается строка */
     uint64_t bin_len;       /* длина objects.bin: сюда пишется тело */
+    uint64_t *table;        /* 2^table_bits гнёзд по 8 байт (смещение строки/-1) */
+    unsigned int table_bits;/* число бит n таблицы */
+    long idx_lines;         /* корректных строк индекса (odb_open) */
 };
 
 static void fatal(const char *fmt, ...) MG_NORETURN;
@@ -430,7 +390,40 @@ static const char *store_dir(void)
     return dir;
 }
 
-/* Проверить индекс ядром и запомнить его длину. */
+/* Ёмкость таблицы: 2^n гнёзд не меньше двух строк на гнездо (загрузка
+ * 0.5 — пробирование короткое), начиная с 16 гнёзд. */
+static unsigned int table_bits_for(long lines)
+{
+    unsigned int bits = 4;
+    uint64_t want = (uint64_t)(lines > 0 ? lines : 1) * 2;
+
+    while (((uint64_t)1 << bits) < want)
+        bits++;
+    return bits;
+}
+
+/* Хеш-таблица строк индекса: собирается ядром за один проход. Повторный SHA
+ * в таблицу не вставляется (остаётся первая строка), поэтому число
+ * вставленных строк равно числу различных SHA в индексе. */
+static void build_table(struct store *store)
+{
+    odb_idx_hash_build_request request;
+    long inserted;
+
+    store->table_bits = table_bits_for(store->idx_lines);
+    store->table = xrealloc(store->table,
+                            (size_t)8 << store->table_bits);
+    request.idx = (uint64_t)(uintptr_t)store->idx;
+    request.idx_len = store->idx_len;
+    request.table = (uint64_t)(uintptr_t)store->table;
+    request.bits = store->table_bits;
+    inserted = odb_idx_hash_build(&request);
+    if (inserted < 0)
+        fatal("'%s': cannot build index table: odb_idx_hash_build = %ld",
+              store->idx_path, inserted);
+}
+
+/* Проверить индекс ядром и построить по нему хеш-таблицу строк. */
 static void check_index(struct store *store)
 {
     odb_open_request request;
@@ -441,6 +434,8 @@ static void check_index(struct store *store)
     lines = odb_open(&request);
     if (lines < 0)
         fatal("'%s': malformed line in objects.idx", store->idx_path);
+    store->idx_lines = lines;
+    build_table(store);
 }
 
 static void load_index(struct store *store)
@@ -470,6 +465,7 @@ static void store_open(struct store *store, const char *dir, int writable)
               strerror(errno));
     store->idx = xmalloc(1);
     store->idx[0] = '\0';
+    store->table = xmalloc(1);
     load_index(store);
     store->bin_fd = open(store->bin_path, flags);
     if (store->bin_fd < 0)
@@ -478,25 +474,36 @@ static void store_open(struct store *store, const char *dir, int writable)
     store->bin_len = file_size(store->bin_fd, store->bin_path);
 }
 
-/* После записи индекс перечитывается: в нём новая строка. */
+/* После записи индекс перечитывается: в нём новая строка, и таблица
+ * строк перестраивается целиком (запись — редкая операция, одна на
+ * объект; достраивать одно гнездо значило бы держать в C знание о том,
+ * как ядро считает гнездо и пробирует). */
 static void store_reload_index(struct store *store)
 {
     load_index(store);
 }
 
+/* Строка индекса по 40 hex — через хеш-таблицу (ключ сверяется целиком). */
 static void store_lookup(struct store *store, const char *hex,
                          struct kernel_idx_entry *entry)
 {
-    kernel_idx_find(store->idx, store->idx_len, hex, entry);
-    if (entry->found < 0)
+    odb_idx_hash_find_s_request request;
+
+    request.idx = (uint64_t)(uintptr_t)store->idx;
+    request.idx_len = store->idx_len;
+    request.table = (uint64_t)(uintptr_t)store->table;
+    request.bits = store->table_bits;
+    request.hex = (uint64_t)(uintptr_t)hex;
+    request.out = (uint64_t)(uintptr_t)entry;
+    if (odb_idx_hash_find_s(&request) < 0)
         fatal("'%s': malformed line in objects.idx", store->idx_path);
 }
 
-/* Тело объекта через odb_get; возвращает длину, буфер — в *buf. */
+/* Тело объекта через odb_get_hashed; возвращает длину, буфер — в *buf. */
 static uint64_t store_body(struct store *store, const char *hex, uint64_t size,
                            unsigned char **buf, size_t *cap)
 {
-    odb_get_request request;
+    odb_get_hashed_request request;
     long got;
 
     if ((uint64_t)*cap < size + 1) {
@@ -510,9 +517,11 @@ static uint64_t store_body(struct store *store, const char *hex, uint64_t size,
     request.ctx = (uint64_t)(uintptr_t)store;
     request.buf = (uint64_t)(uintptr_t)*buf;
     request.cap = size;
-    got = odb_get(&request);
+    request.table = (uint64_t)(uintptr_t)store->table;
+    request.bits = store->table_bits;
+    got = odb_get_hashed(&request);
     if (got < 0)
-        fatal("cannot read object %s: odb_get = %ld", hex, got);
+        fatal("cannot read object %s: odb_get_hashed = %ld", hex, got);
     return (uint64_t)got;
 }
 
@@ -748,28 +757,36 @@ static int cmd_hash_object(int argc, char **argv)
 static void print_tree(const unsigned char *body, uint64_t len)
 {
     uint64_t cursor = 0;
+    uint64_t previous = 0;
+    tree_next_entry_s_request request;
     struct kernel_tree_entry entry;
+    long rc;
 
+    request.body = (uint64_t)(uintptr_t)body;
+    request.len = len;
+    request.cursor = (uint64_t)(uintptr_t)&cursor;
+    request.out = (uint64_t)(uintptr_t)&entry;
     for (;;) {
         char hex[41];
 
-        kernel_tree_next(body, len, cursor, &entry);
-        if (entry.rc == 0)
+        previous = cursor;
+        rc = tree_next_entry_s(&request);
+        if (rc == 0)
             break;
-        if (entry.rc < 0)
+        if (rc < 0)
             fatal("tree object is malformed");
-        if (entry.cursor <= cursor)
+        if (cursor <= previous)
             fatal("tree cursor did not advance");
         hex[40] = '\0';
-        if (sha_bin_to_hex(entry.sha, hex) != 1)
+        if (sha_bin_to_hex((const void *)(uintptr_t)entry.sha, hex) != 1)
             fatal("sha_bin_to_hex failed");
         printf("%06o %s %s\t", (unsigned int)entry.mode,
                tree_mode_type(entry.mode), hex);
-        if (fwrite(entry.name, 1, (size_t)entry.name_len, stdout)
+        if (fwrite((const void *)(uintptr_t)entry.name, 1,
+                   (size_t)entry.name_len, stdout)
             != (size_t)entry.name_len)
             fatal("write error: %s", strerror(errno));
         fputc('\n', stdout);
-        cursor = entry.cursor;
     }
 }
 

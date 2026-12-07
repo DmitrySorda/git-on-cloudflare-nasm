@@ -4,7 +4,7 @@ PYTHON  ?= python3
 
 BUILD   := build
 DIR     := $(BUILD)/.dir
-OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/sha256.o $(BUILD)/b64.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/huff.o $(BUILD)/pack.o $(BUILD)/inflate.o $(BUILD)/objmodel.o $(BUILD)/refs.o $(BUILD)/odb.o $(BUILD)/packread.o $(BUILD)/deltaapply.o $(BUILD)/odbio.o $(BUILD)/history.o
+OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/sha256.o $(BUILD)/b64.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/huff.o $(BUILD)/pack.o $(BUILD)/inflate.o $(BUILD)/objmodel.o $(BUILD)/refs.o $(BUILD)/odb.o $(BUILD)/packread.o $(BUILD)/deltaapply.o $(BUILD)/odbio.o $(BUILD)/history.o $(BUILD)/idxhash.o $(BUILD)/capi.o
 BIN     := $(BUILD)/harness
 MINIGIT := $(BUILD)/minigit
 
@@ -71,6 +71,12 @@ $(BUILD)/odbio.o: src/odbio.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/history.o: src/history.asm | $(DIR)
+	$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/idxhash.o: src/idxhash.asm | $(DIR)
+	$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/capi.o: src/capi.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/dump.o: tests/dump.asm vectors | $(DIR)

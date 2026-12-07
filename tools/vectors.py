@@ -978,6 +978,10 @@ def main():
     print_packinflate(packinflate)
     odbio = odbio_vectors()
     print_odbio(odbio)
+    idxhash = idxhash_vectors(odbio)
+    odbio["fallback_region"] = max(odbio["fallback_region"],
+                                   idxhash["fallback_region"])
+    print_idxhash(idxhash)
     hist = history_vectors()
     print_history(hist)
     deltas = delta_vectors()
@@ -995,6 +999,7 @@ def main():
         emit_packread(packread, args.out)
         emit_packinflate(packinflate, args.out)
         emit_odbio(odbio, args.out)
+        emit_idxhash(idxhash, args.out)
         emit_history(hist, args.out)
         expected_pack = emit_pack(args.out)
         emit_delta(deltas, args.out)
@@ -3763,7 +3768,7 @@ def emit_odbio(odbio, path):
     lines.append("%%define ODBIO_FIRST_FULL %d" % odbio["first_full"])
     lines.append("%%define ODBIO_EMPTY_REC %d" % odbio["empty_rec"])
     lines.append("%%define GUARD_FALLBACK_REGION %d" % odbio["fallback_region"])
-    lines.append("%define GUARD_FALLBACK_COUNT 16")
+    lines.append("%define GUARD_FALLBACK_COUNT 24")
     lines.append("%%define ODBIO_IDX_PATH \"%s\"" % odbio["paths"]["idx"])
     lines.append("%%define ODBIO_BIN_PATH \"%s\"" % odbio["paths"]["bin"])
     lines.append("section .rodata align=16")
@@ -4419,6 +4424,925 @@ def emit_history(hist, path):
         lines.append("    dq %d" % len(repo["commits"]))
         lines.append("    dq hist_%s_starts" % tag)
         lines.append("    dq %d" % len(repo["starts"]))
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
+# --- Срез 9: хеш-таблица строк objects.idx и обёртки ядра для C ---
+# Таблица — 8 байт на гнездо: смещение начала строки в байтах от начала
+# индекса (0 — первая строка) или -1. Гнездо — первые 8 байт SHA как
+# big-endian, младшие n бит; коллизии — линейное пробирование; сверка ключа —
+# полное сравнение 40 байт. Модель ниже повторяет контракт (src/idxhash.asm)
+# и даёт ожидания: число вставленных строк, содержимое таблицы и ответ
+# поиска. Поиск идёт к строке прямо по смещению, а перед разбором проверяет,
+# что смещение в данных и это начало строки (0 или байт перед ним '\n').
+# Ожидания сверяются с настоящим objects.idx make_store.py, поэтому модель —
+# второй свидетель, а не источник истины: харнесс сравнивает
+# odb_idx_hash_find с odb_idx_find на тех же данных.
+
+IDXHASH_STORE_BITS = 6      # 64 гнезда на 25 строк хранилища (загрузка 0.39)
+IDXHASH_SYNTH_BITS = 9      # 512 гнёзд на 300 строк синтетики
+IDXHASH_SMALL_BITS = 4      # 16 гнёзд — заведомо меньше числа строк
+IDXHASH_SYNTH_ROWS = 300    # строк в синтетическом индексе
+# Раскладка синтетики — два кластера коллизий, а не один на все строки:
+#   * кластер A — 16 разных строк с одинаковыми первыми 16 hex (истинно одно
+#     гнездо: ключи различаются только хвостом SHA). В него же попадают
+#     отрицательные запросы, обязанные пройти весь кластер до пустого гнезда;
+#   * кластер B — 12 строк с РАЗНЫМИ первыми 16 hex, но общими младшими
+#     9 битами первого 8-байтового числа: коллизия возникает из-за маски
+#     таблицы, а не из-за общего префикса. Внутри пары строк B совпадают
+#     первые 8 hex (4 старших байта), поэтому укорачивание сверки ключа
+#     40 -> 8 байт обязано дать F и на B, а не только на A;
+#   * повторы кластера A — точные копии строк A, в таблицу не вставляются;
+#   * остальные строки — по разным свободным гнёздам 256..511, вне гнёзд
+#     A (21..36) и B (165..176): каждая лежит в своём гнезде без пробирования.
+IDXHASH_SYNTH_A_ROWS = 16       # кластер A: один первые 16 hex
+IDXHASH_SYNTH_B_ROWS = 12       # кластер B: младшие 9 бит гнезда общие
+IDXHASH_SYNTH_DUPLICATES = 16   # точные повторы первой строки кластера A
+IDXHASH_SYNTH_A_FIRST16 = 0x9E3779B97F4A7C15  # гнездо A = 21
+IDXHASH_SYNTH_B_LOW = 0x4A5     # низкие 12 бит B; гнездо B = 165 (9 бит)
+IDXHASH_SYNTH_B_PREFIXES = (    # первые 8 hex (4 байта) пар кластера B
+    "b0d1e2f3", "c1d2e3f4", "d2e3f4a5", "e3f4a5b6", "f4a5b6c7", "a5b6c7d8")
+
+
+def _idx_parse_line(data, start):
+    """Модель odb_idx_parse_line: (sha_hex, тип, смещение, размер, далее) | None.
+
+    Строка «<sha40> <тип> <смещение> <размер>»: ровно по одному пробелу,
+    десятичные поля до 2^64-1, тип 1..4, после размера конец данных или '\\n'.
+    """
+    end = len(data)
+    if end - start < 41:
+        return None
+    sha = data[start:start + 40]
+    if not all(_refs_is_hex(byte) for byte in sha):
+        return None
+    pos = start + 40
+    if data[pos] != 0x20:
+        return None
+    pos += 1
+    fields = []
+    for field in range(3):
+        value = 0
+        digits = 0
+        while pos < end and 0x30 <= data[pos] <= 0x39:
+            digit = data[pos] - 0x30
+            if value > ((1 << 64) - 1 - digit) // 10:
+                return None
+            value = value * 10 + digit
+            pos += 1
+            digits += 1
+        if digits == 0:
+            return None
+        if field < 2:
+            if pos >= end or data[pos] != 0x20:
+                return None
+            pos += 1
+        fields.append(value)
+    kind, offset, size = fields
+    if not 1 <= kind <= 4:
+        return None
+    if pos < end:
+        if data[pos] != 0x0A:
+            return None
+        pos += 1
+    return (sha.decode("ascii"), kind, offset, size, pos)
+
+
+def _idx_slot(sha_hex, mask):
+    """Гнездо строки: младшие n бит первых 8 байт SHA (big-endian)."""
+    return int(sha_hex[:16], 16) & mask
+
+
+def _idx_hash_build(data, bits):
+    """Модель odb_idx_hash_build: (код, вставлено, таблица, строки).
+
+    код: "ok" (все строки вставлены), "bad" (неверная строка, -1) или
+    "small" (вставка не нашла гнезда, -2). В таблицу пишется смещение
+    начала строки в байтах от начала данных (0 — первая строка) или -1.
+    Строки — (sha, тип, смещение, размер) в порядке файла.
+    """
+    capacity = 1 << bits
+    mask = capacity - 1
+    table = [-1] * capacity
+    rows = []
+    inserted = 0
+    pos = 0
+    while pos < len(data):
+        start = pos
+        parsed = _idx_parse_line(data, pos)
+        if parsed is None:
+            return ("bad", inserted, table, rows)
+        sha_hex, kind, offset, size, pos = parsed
+        rows.append((sha_hex, kind, offset, size))
+        slot = _idx_slot(sha_hex, mask)
+        for _probe in range(capacity):
+            holder = table[slot]
+            if holder == -1:
+                table[slot] = start            # смещение начала строки
+                inserted += 1
+                break
+            stored = _idx_parse_line(data, holder)
+            if stored is None:
+                raise AssertionError(
+                    "idxhash: гнездо %d указывает не на строку: %d"
+                    % (slot, holder))
+            if stored[0] == sha_hex:
+                break                       # повтор: остаётся первая строка
+            slot = (slot + 1) & mask
+        else:
+            return ("small", inserted, table, rows)
+    return ("ok", inserted, table, rows)
+
+
+def _idx_hash_find(data, table, bits, query):
+    """Модель odb_idx_hash_find: (1, тип, смещение, размер) / (0,) / (-1,)."""
+    capacity = 1 << bits
+    mask = capacity - 1
+    home = _idx_slot(query, mask)
+    for probe in range(capacity):
+        slot = (home + probe) & mask
+        start = table[slot]
+        if start == -1:
+            return (0,)
+        if start >= len(data):
+            return (-1,)
+        if start != 0 and data[start - 1] != 0x0A:
+            return (-1,)
+        parsed = _idx_parse_line(data, start)
+        if parsed is None:
+            return (-1,)
+        if parsed[0] == query:
+            return (1, parsed[1], parsed[2], parsed[3])
+    return (0,)
+
+
+def _idx_linear_find(data, query):
+    """Модель odb_idx_find: (1, тип, смещение, размер) / (0,) / (-1,).
+
+    Линейный проход по строкам индекса: первая неразбираемая строка
+    прекращает поиск (-1), совпадение 40 hex даёт поля своей строки, конец
+    данных — «объекта нет» (0). Нужна только для выборки линейной сверки:
+    ожидание берётся из модели, а не из ответа ядра.
+    """
+    pos = 0
+    while pos < len(data):
+        parsed = _idx_parse_line(data, pos)
+        if parsed is None:
+            return (-1,)
+        sha_hex, kind, offset, size, next_pos = parsed
+        if sha_hex == query:
+            return (1, kind, offset, size)
+        pos = next_pos
+    return (0,)
+
+
+def idxhash_synth_index():
+    """Синтетический индекс: 300 строк, два кластера коллизий, повторы A.
+
+    Раскладка детерминирована, случайности нет:
+      * строки 0..15 — кластер A: 16 разных SHA с одинаковыми первыми
+        16 hex (одно гнездо, ключи различаются только хвостом SHA);
+      * строки 16..27 — кластер B: 12 строк с разными первыми 16 hex, но
+        одинаковыми младшими 9 битами первого 8-байтового числа; внутри
+        каждой пары первые 8 hex (4 старших байта) совпадают, поэтому
+        сверка ключа короче 40 байт ломается и на B;
+      * строки 28..43 — точные повторы первой строки A: при сборке в
+        таблицу попадает она, остальные пропускаются;
+      * строки 44..299 — 256 строк по разным свободным гнёздам 256..511:
+        гнёзда A (21..36) и B (165..176) не пересекаются с ними, поэтому
+        каждая такая строка лежит в своём гнезде без пробирования.
+
+    Возвращает dict: rows — строки индекса, a/b/duplicates/unique — номера
+    строк и параметры раскладки для проверок.
+    """
+    mask = (1 << IDXHASH_SYNTH_BITS) - 1
+    if (IDXHASH_SYNTH_A_FIRST16 & mask) == (IDXHASH_SYNTH_B_LOW & mask):
+        raise AssertionError("idxhash: гнёзда кластеров A и B совпали")
+    rows = []
+    a_shas = []
+    for index in range(IDXHASH_SYNTH_A_ROWS):
+        tail = hashlib.sha1(
+            ("idxhash-a-%d" % index).encode("ascii")).hexdigest()
+        sha_hex = "%016x%s" % (IDXHASH_SYNTH_A_FIRST16, tail[:24])
+        if len(sha_hex) != 40:
+            raise AssertionError("idxhash: не 40 hex: %r" % sha_hex)
+        a_shas.append(sha_hex)
+        rows.append((sha_hex, index % 4 + 1, 1000 + index * 3 + 1, index + 1))
+    if len(set(a_shas)) != IDXHASH_SYNTH_A_ROWS:
+        raise AssertionError("idxhash: в кластере A повторяются полные SHA")
+    b_first16 = []
+    for index in range(IDXHASH_SYNTH_B_ROWS):
+        pair = index // 2
+        rank = index % 2
+        prefix = int(IDXHASH_SYNTH_B_PREFIXES[pair], 16)
+        mid = pair * 0x10000 + (rank + 1) * 0x08000    # 5 hex, 20 бит
+        first16 = (prefix << 32) | (mid << 12) | IDXHASH_SYNTH_B_LOW
+        if first16 >= (1 << 64):
+            raise AssertionError("idxhash: первое число B не влезло в 8 байт")
+        if (first16 & mask) != (IDXHASH_SYNTH_B_LOW & mask):
+            raise AssertionError("idxhash: гнездо B не совпало с маской")
+        tail = hashlib.sha1(
+            ("idxhash-b-%d" % index).encode("ascii")).hexdigest()
+        sha_hex = "%016x%s" % (first16, tail[:24])
+        if len(sha_hex) != 40:
+            raise AssertionError("idxhash: не 40 hex: %r" % sha_hex)
+        b_first16.append(first16)
+        row = IDXHASH_SYNTH_A_ROWS + index
+        rows.append((sha_hex, row % 4 + 1, 1000 + row * 3 + 1, row + 1))
+    if len(set(b_first16)) != IDXHASH_SYNTH_B_ROWS:
+        raise AssertionError("idxhash: у кластера B повторяются первые 16 hex")
+    first_duplicate = IDXHASH_SYNTH_A_ROWS + IDXHASH_SYNTH_B_ROWS
+    # Повторы — копии ПЕРВОЙ строки кластера A: в таблицу попадает она,
+    # остальные пропускаются. Так повтор проверяет пропуск на первом же
+    # гнезде кластера, а глубину пробирования A проверяют строки A1..A15.
+    duplicate_origin = []
+    for index in range(IDXHASH_SYNTH_DUPLICATES):
+        row = first_duplicate + index
+        origin = 0
+        duplicate_origin.append(origin)
+        rows.append((a_shas[origin], row % 4 + 1, 1000 + row * 3 + 1, row + 1))
+    first_unique = first_duplicate + IDXHASH_SYNTH_DUPLICATES
+    unique_slots = list(range(256, 1 << IDXHASH_SYNTH_BITS))
+    if len(unique_slots) != IDXHASH_SYNTH_ROWS - first_unique:
+        raise AssertionError(
+            "idxhash: свободных гнёзд %d, строк вне кластеров и повторов %d"
+            % (len(unique_slots), IDXHASH_SYNTH_ROWS - first_unique))
+    for index, slot in enumerate(unique_slots):
+        row = first_unique + index
+        high = 0x5EED00000000 + index * 0x9E3779
+        first16 = (high << 9) | slot
+        if (first16 & mask) != slot:
+            raise AssertionError("idxhash: гнездо уникальной строки не то")
+        tail = hashlib.sha1(
+            ("idxhash-u-%d" % index).encode("ascii")).hexdigest()
+        sha_hex = "%016x%s" % (first16, tail[:24])
+        if len(sha_hex) != 40:
+            raise AssertionError("idxhash: не 40 hex: %r" % sha_hex)
+        rows.append((sha_hex, row % 4 + 1, 1000 + row * 3 + 1, row + 1))
+    if len(rows) != IDXHASH_SYNTH_ROWS:
+        raise AssertionError(
+            "idxhash: в синтетике %d строк, ждали %d"
+            % (len(rows), IDXHASH_SYNTH_ROWS))
+    return {
+        "rows": rows,
+        "a": {
+            "rows": list(range(IDXHASH_SYNTH_A_ROWS)),
+            "first16": IDXHASH_SYNTH_A_FIRST16,
+            "slot": IDXHASH_SYNTH_A_FIRST16 & mask,
+        },
+        "b": {
+            "rows": list(range(IDXHASH_SYNTH_A_ROWS, first_duplicate)),
+            "first16": b_first16,
+            "slot": IDXHASH_SYNTH_B_LOW & mask,
+        },
+        "duplicates": {
+            "rows": list(range(first_duplicate, first_unique)),
+            "origin": duplicate_origin,
+            "count": IDXHASH_SYNTH_DUPLICATES,
+        },
+        "unique": {
+            "rows": list(range(first_unique, IDXHASH_SYNTH_ROWS)),
+            "slots": unique_slots,
+        },
+    }
+
+
+def idxhash_vectors(odbio):
+    """Таблица гнёзд по индексу хранилища и по синтетическому индексу.
+
+    Хранилище — настоящий objects.idx из odbio_vectors (25 строк
+    make_store.py): на нём проверяются числа, содержимое таблицы и поиск
+    каждого объекта. Синтетический индекс — 300 строк с двумя кластерами
+    коллизий (A: общий первые 16 hex; B: разные первые 16 hex при общих
+    младших 9 битах), повторами A, строками по разным свободным гнёздам и
+    битой строкой посередине; на нём же — заведомо малая таблица (-2).
+    """
+    store_idx = odbio["store"]["idx"]
+    store_code, store_inserted, store_table, store_rows = _idx_hash_build(
+        store_idx, IDXHASH_STORE_BITS)
+    if store_code != "ok":
+        raise AssertionError("idxhash: индекс хранилища не собрался: %s"
+                             % store_code)
+    if store_inserted != len(store_rows):
+        raise AssertionError(
+            "idxhash: в индексе хранилища повторы SHA (%d строк, %d вставок)"
+            % (len(store_rows), store_inserted))
+    store_mask = (1 << IDXHASH_STORE_BITS) - 1
+    if not any(store_table.count(-1) < len(store_table) for _ in (0,)):
+        raise AssertionError("idxhash: таблица хранилища пуста")
+
+    # Синтетический индекс: два кластера коллизий, повторы A, битая строка.
+    synth = idxhash_synth_index()
+    synth_rows = synth["rows"]
+    a_rows = synth["a"]["rows"]
+    b_rows = synth["b"]["rows"]
+    duplicate_rows = synth["duplicates"]["rows"]
+    unique_rows = synth["unique"]["rows"]
+    synth_lines = [("%s %d %d %d\n" % row).encode("ascii")
+                   for row in synth_rows]
+    synth_idx = b"".join(synth_lines)
+    row_offsets = []
+    line_offset = 0
+    for line in synth_lines:
+        row_offsets.append(line_offset)
+        line_offset += len(line)
+    # Префикс синтетики из одних строк кластера A. Его используют
+    # отрицательные запросы, которые обязаны пройти весь кластер A до пустого
+    # гнезда: хвост индекса (284 строки) на ответ не влияет, а линейная сверка
+    # по нему — лишние 852 вызова odb_idx_parse_line за прогон (гейт покрытия
+    # двух горячих функций обязан уложиться в 900 с). Ответ модели на префиксе
+    # тот же: кластер A целиком в префиксе, за ним гнездо пустое.
+    synth_a_prefix = synth_idx[:row_offsets[len(a_rows)]]
+    middle = len(synth_lines) // 2
+    synth_bad = b"".join(synth_lines[:middle] + [b"zzz broken line\n"]
+                         + synth_lines[middle:])
+    synth_code, synth_inserted, synth_table, synth_checked = _idx_hash_build(
+        synth_idx, IDXHASH_SYNTH_BITS)
+    if synth_code != "ok":
+        raise AssertionError("idxhash: синтетический индекс: %s" % synth_code)
+    if synth_checked != synth_rows:
+        raise AssertionError(
+            "idxhash: синтетика разобрана не целиком: %d строк из %d"
+            % (len(synth_checked), len(synth_rows)))
+    synth_mask = (1 << IDXHASH_SYNTH_BITS) - 1
+    a_slot = synth["a"]["slot"]
+    b_slot = synth["b"]["slot"]
+    duplicates = len(duplicate_rows)
+
+    # Кластер A: 16 разных SHA с одним первыми 16 hex (ключи различаются
+    # только хвостом), все — в одном гнезде.
+    a_prefixes = set(synth_rows[index][0][:16] for index in a_rows)
+    if a_prefixes != {"%016x" % synth["a"]["first16"]}:
+        raise AssertionError("idxhash: у кластера A не один первые 16 hex")
+    if len(set(synth_rows[index][0] for index in a_rows)) != len(a_rows):
+        raise AssertionError("idxhash: в кластере A повторяются полные SHA")
+    if set(_idx_slot(synth_rows[index][0], synth_mask)
+           for index in a_rows) != {a_slot}:
+        raise AssertionError("idxhash: кластер A не в одном гнезде")
+
+    # Кластер B: первые 16 hex у всех разные, младшие 9 бит — общие.
+    b_prefixes = [synth_rows[index][0][:16] for index in b_rows]
+    if len(set(b_prefixes)) != len(b_rows):
+        raise AssertionError("idxhash: у кластера B повторяются первые 16 hex")
+    if set(_idx_slot(synth_rows[index][0], synth_mask)
+           for index in b_rows) != {b_slot}:
+        raise AssertionError("idxhash: кластер B не в одном гнезде")
+    if a_slot == b_slot:
+        raise AssertionError("idxhash: кластеры A и B в одном гнезде")
+    b_pairs = {}
+    for prefix in b_prefixes:
+        b_pairs.setdefault(prefix[:8], 0)       # первые 8 hex = 4 байта
+        b_pairs[prefix[:8]] += 1
+    if sorted(b_pairs.values()) != [2] * (len(b_rows) // 2):
+        raise AssertionError(
+            "idxhash: строки B не разбиты на пары общих первых 8 hex")
+
+    # Повторы A: точные копии первой строки A, идут после оригинала и в
+    # таблицу не вставляются (счётчик duplicates — 16).
+    if duplicates != IDXHASH_SYNTH_DUPLICATES:
+        raise AssertionError("idxhash: повторов %d, ждали %d"
+                             % (duplicates, IDXHASH_SYNTH_DUPLICATES))
+    first_a_sha = synth_rows[a_rows[0]][0]
+    if set(synth_rows[index][0] for index in duplicate_rows) != {first_a_sha}:
+        raise AssertionError("idxhash: повторы A — не копии первой строки A")
+    for row_index, origin in zip(duplicate_rows,
+                                 synth["duplicates"]["origin"]):
+        if synth_rows[row_index][0] != synth_rows[a_rows[origin]][0]:
+            raise AssertionError("idxhash: повтор не равен строке A")
+        if row_index <= a_rows[origin]:
+            raise AssertionError("idxhash: повтор A идёт раньше оригинала")
+    if synth_inserted != len(synth_rows) - duplicates:
+        raise AssertionError(
+            "idxhash: вставлено %d строк из %d при %d повторах"
+            % (synth_inserted, len(synth_rows), duplicates))
+    if synth_table.count(-1) != len(synth_table) - synth_inserted:
+        raise AssertionError("idxhash: в таблице синтетики лишние записи")
+
+    # Таблица — гнездо за гнездом: A, B и уникальные строки лежат в своих
+    # гнёздах; за кластерами гнездо пустое (отрицательный запрос дойдёт до
+    # него); ни одно смещение повтора в таблицу не попало.
+    for position, row_index in enumerate(a_rows):
+        if synth_table[a_slot + position] != row_offsets[row_index]:
+            raise AssertionError("idxhash: гнездо A %d не на строке" % position)
+    for position, row_index in enumerate(b_rows):
+        if synth_table[b_slot + position] != row_offsets[row_index]:
+            raise AssertionError("idxhash: гнездо B %d не на строке" % position)
+    if synth_table[a_slot + len(a_rows)] != -1:
+        raise AssertionError(
+            "idxhash: за кластером A не пусто — нет полного прохода")
+    if synth_table[b_slot + len(b_rows)] != -1:
+        raise AssertionError("idxhash: за кластером B не пусто")
+    for index, row_index in enumerate(unique_rows):
+        slot = synth["unique"]["slots"][index]
+        if synth_table[slot] != row_offsets[row_index]:
+            raise AssertionError("idxhash: уникальная строка не в своём гнезде")
+    duplicate_offsets = set(row_offsets[index] for index in duplicate_rows)
+    if duplicate_offsets & set(synth_table):
+        raise AssertionError("idxhash: повтор A вставлен в таблицу")
+
+    # Битая строка посередине: сборка обязана ответить -1.
+    bad_code = _idx_hash_build(synth_bad, IDXHASH_SYNTH_BITS)[0]
+    if bad_code != "bad":
+        raise AssertionError("idxhash: битая строка не отвергнута: %s"
+                             % bad_code)
+    # Заведомо малая таблица: строк больше, чем гнёзд.
+    small_code = _idx_hash_build(synth_idx, IDXHASH_SMALL_BITS)[0]
+    if small_code != "small":
+        raise AssertionError("idxhash: малая таблица не отвергнута: %s"
+                             % small_code)
+    if (1 << IDXHASH_SMALL_BITS) >= len(synth_rows):
+        raise AssertionError("idxhash: малая таблица не меньше числа строк")
+
+    # Индекс с испорченной первой строкой и запрос в чужое гнездо: таблица
+    # построена по чистому индексу, а данные — по испорченному, поэтому строка
+    # из таблицы не разбирается и поиск обязан ответить -1.
+    broken_eol = store_idx.find(b"\n")
+    if broken_eol < 0:
+        raise AssertionError("idxhash: в индексе хранилища одна строка")
+    store_broken0 = b"zzz broken line\n" + store_idx[broken_eol + 1:]
+    slot_row0 = _idx_slot(store_rows[0][0], store_mask)
+    # Запрос с тем же гнездом, но другим ключом: меняем старшую hex-цифру
+    # (младшие биты первых 8 байт остаются, гнездо то же).
+    lead = "f" if store_rows[0][0][0] != "f" else "0"
+    mismatch = lead + store_rows[0][0][1:]
+    if _idx_slot(mismatch, store_mask) != slot_row0:
+        raise AssertionError("idxhash: запрос не попал в гнездо строки 0")
+    if _idx_parse_line(b"zzz broken line\n", 0) is not None:
+        raise AssertionError("idxhash: битая строка разбирается моделью")
+    if (mismatch + " ") .encode("ascii") in store_idx:
+        raise AssertionError("idxhash: запрос-обманка есть в индексе")
+    if store_broken0 == store_idx:
+        raise AssertionError("idxhash: испорченный индекс совпал с чистым")
+
+    # --- find: каждый объект хранилища, отсутствующие, чужая таблица ---
+    finds = []
+
+    def add_find(data, table_kind, bits, query, expect, fields=None,
+                 note=""):
+        finds.append({
+            "data": data,
+            "table": table_kind,
+            "bits": bits,
+            "query": query,
+            "expect": expect,
+            "type": fields[0] if fields else 0,
+            "offset": fields[1] if fields else 0,
+            "size": fields[2] if fields else 0,
+            "note": note,
+        })
+
+    for row in store_rows:
+        answer = _idx_hash_find(store_idx, store_table, IDXHASH_STORE_BITS,
+                                row[0])
+        if answer[0] != 1:
+            raise AssertionError("idxhash: модель не нашла строку %r" %
+                                 row[0])
+        add_find(store_idx, 0, IDXHASH_STORE_BITS, row[0], 1, answer[1:],
+                 "строка хранилища")
+    store_known = set(row[0] for row in store_rows)
+    absent_store = []
+    for row in store_rows[:2]:
+        for digit in "0123456789abcdef":
+            trial = digit + row[0][1:]
+            if trial not in store_known:
+                absent_store.append(trial)
+                break
+        else:
+            raise AssertionError("idxhash: не нашлось отсутствующего SHA")
+    if len(set(absent_store)) != 2:
+        raise AssertionError("idxhash: отсутствующие SHA не различаются")
+    for query in absent_store:
+        answer = _idx_hash_find(store_idx, store_table, IDXHASH_STORE_BITS,
+                                query)
+        if answer[0] != 0:
+            raise AssertionError("idxhash: модель нашла отсутствующий %r"
+                                 % query)
+        add_find(store_idx, 0, IDXHASH_STORE_BITS, query, 0, None,
+                 "отсутствующий объект")
+
+    # --- синтетика: все 300 строк (с повторами), три отсутствующих ---
+    # Имя проверки (note) различает кластеры: по нему tools/fail_map.py
+    # печатает, какая запись A или B провалилась в негативном контроле.
+    a_row_set = set(a_rows)
+    b_row_set = set(b_rows)
+    duplicate_row_set = set(duplicate_rows)
+    for row_index, row in enumerate(synth_rows):
+        if row_index in a_row_set:
+            note = "строка синтетики: кластер A"
+        elif row_index in b_row_set:
+            note = "строка синтетики: кластер B"
+        elif row_index in duplicate_row_set:
+            note = "строка синтетики: повтор кластера A"
+        else:
+            note = "строка синтетики"
+        answer = _idx_hash_find(synth_idx, synth_table, IDXHASH_SYNTH_BITS,
+                                row[0])
+        if answer[0] != 1:
+            raise AssertionError("idxhash: модель не нашла синтетику %r"
+                                 % row[0])
+        add_find(synth_idx, 1, IDXHASH_SYNTH_BITS, row[0], 1, answer[1:],
+                 note)
+    for index in range(3):
+        tail = hashlib.sha1(
+            ("idxhash-absent-%d" % index).encode("ascii")).hexdigest()
+        first16 = ((0xDEAD0000 + index) << 9) | a_slot
+        query = "%016x%s" % (first16, tail[:24])
+        if any(row[0] == query for row in synth_rows):
+            raise AssertionError("idxhash: «отсутствующий» SHA есть в синтетике")
+        if _idx_slot(query, synth_mask) != a_slot:
+            raise AssertionError(
+                "idxhash: отсутствующий запрос вне кластера A")
+        # Данные — префикс с кластером A: гнездо запроса занято кластером,
+        # поиск обязан пройти его целиком до пустого гнезда и ответить 0.
+        answer = _idx_hash_find(synth_a_prefix, synth_table,
+                                IDXHASH_SYNTH_BITS, query)
+        if answer[0] != 0:
+            raise AssertionError("idxhash: модель нашла отсутствующий %r"
+                                 % query)
+        if _idx_linear_find(synth_a_prefix, query) != (0,):
+            raise AssertionError(
+                "idxhash: линейная модель не дала 0 на префиксе кластера A")
+        add_find(synth_a_prefix, 1, IDXHASH_SYNTH_BITS, query, 0, None,
+                 "отсутствующий в синтетике (гнездо кластера A)")
+    # Таблица синтетики, данные хранилища: смещения синтетики указывают на
+    # чужие места хранилища — ответ модели, а не догадка харнесса.
+    answer = _idx_hash_find(store_idx, synth_table, IDXHASH_SYNTH_BITS,
+                            store_rows[0][0])
+    add_find(store_idx, 1, IDXHASH_SYNTH_BITS, store_rows[0][0], answer[0],
+             answer[1:] if answer[0] == 1 else None,
+             "таблица синтетики, данные хранилища")
+    # То же, но запрос попадает в гнездо, где смещение синтетики заведомо за
+    # концом данных хранилища: поиск обязан ответить -1 (чужая таблица).
+    # Данные — короткий префикс хранилища (3 строки): смещение синтетики у
+    # последней уникальной строки больше любой такой длины, а лишние строки
+    # в линейной сверке — это ещё 22 вызова odb_idx_parse_line.
+    beyond_slot = synth["unique"]["slots"][-1]
+    if synth_table[beyond_slot] != row_offsets[unique_rows[-1]]:
+        raise AssertionError(
+            "idxhash: последнее гнездо синтетики не на строке")
+    beyond_offset = synth_table[beyond_slot]
+    store_prefix = b"".join(store_idx.splitlines(keepends=True)[:3])
+    if len(store_prefix) >= len(store_idx):
+        raise AssertionError("idxhash: префикс хранилища не короче индекса")
+    if _idx_parse_line(store_prefix, 0) is None:
+        raise AssertionError("idxhash: первую строку префикса не разобрать")
+    if beyond_offset < len(store_prefix):
+        raise AssertionError(
+            "idxhash: последнее смещение синтетики %d влезло в префикс (%d)"
+            % (beyond_offset, len(store_prefix)))
+    beyond_query = "%016x%s" % (beyond_slot, "0" * 24)
+    if len(beyond_query) != 40 or _idx_slot(beyond_query, synth_mask) != beyond_slot:
+        raise AssertionError("idxhash: запрос за конец данных не в гнезде")
+    if beyond_query in store_known or any(row[0] == beyond_query
+                                           for row in synth_rows):
+        raise AssertionError("idxhash: запрос за конец данных есть в индексах")
+    answer = _idx_hash_find(store_prefix, synth_table, IDXHASH_SYNTH_BITS,
+                            beyond_query)
+    if answer[0] != -1:
+        raise AssertionError(
+            "idxhash: смещение за концом данных не отвергнуто: %r" % (answer,))
+    if _idx_linear_find(store_prefix, beyond_query) != (0,):
+        raise AssertionError(
+            "idxhash: линейная модель не дала 0 на префиксе хранилища")
+    add_find(store_prefix, 1, IDXHASH_SYNTH_BITS, beyond_query, -1, None,
+             "таблица синтетики: смещение за концом данных")
+
+    # Другой индекс: тот же objects.idx со сдвигом на один байт в начале.
+    # Смещения таблицы хранилища указывают уже не на начало строки (перед
+    # ними не '\n') — поиск обязан ответить -1, хотя смещение внутри данных.
+    shifted_idx = b"#" + store_idx
+    mid_slot = next((slot for slot in range(1 << IDXHASH_STORE_BITS)
+                     if store_table[slot] > 0), None)
+    if mid_slot is None:
+        raise AssertionError("idxhash: в таблице нет смещения больше нуля")
+    mid_offset = store_table[mid_slot]
+    if not 0 < mid_offset < len(shifted_idx):
+        raise AssertionError("idxhash: смещение середины строки вне данных")
+    if shifted_idx[mid_offset] != 0x0A or shifted_idx[mid_offset - 1] == 0x0A:
+        raise AssertionError(
+            "idxhash: сдвиг не сделал смещение серединой строки")
+    mid_query = "%016x%s" % (mid_slot, "0" * 24)
+    if len(mid_query) != 40 or _idx_slot(mid_query, store_mask) != mid_slot:
+        raise AssertionError("idxhash: запрос середины строки не в гнезде")
+    if mid_query in store_known:
+        raise AssertionError("idxhash: запрос середины строки есть в индексе")
+    answer = _idx_hash_find(shifted_idx, store_table, IDXHASH_STORE_BITS,
+                            mid_query)
+    if answer[0] != -1:
+        raise AssertionError(
+            "idxhash: смещение в середину строки не отвергнуто: %r"
+            % (answer,))
+    add_find(shifted_idx, 0, IDXHASH_STORE_BITS, mid_query, -1, None,
+             "другой индекс: гнездо указывает в середину строки")
+
+    # Таблица хранилища, данные с испорченной первой строкой: -1 по пути.
+    answer = _idx_hash_find(store_broken0, store_table, IDXHASH_STORE_BITS,
+                            mismatch)
+    if answer[0] != -1:
+        raise AssertionError(
+            "idxhash: модель не дала -1 на испорченном индексе: %r" % (answer,))
+    add_find(store_broken0, 0, IDXHASH_STORE_BITS, mismatch, -1, None,
+             "таблица от другого индекса")
+
+    # Последняя строка без '\n' в конце: тот же индекс хранилища без
+    # последнего перевода строки. Смещения строк не изменились, поэтому
+    # годится та же таблица хранилища; odb_idx_parse_line обязан разобрать
+    # последнюю строку, а odb_idx_find — дойти до неё без '\n'.
+    store_noeol = store_idx[:-1]
+    if store_noeol == store_idx or store_noeol.endswith(b"\n"):
+        raise AssertionError("idxhash: индекс без '\\n' не отличается")
+    last_sha = store_rows[-1][0]
+    answer = _idx_hash_find(store_noeol, store_table, IDXHASH_STORE_BITS,
+                            last_sha)
+    if answer[0] != 1:
+        raise AssertionError(
+            "idxhash: последняя строка без '\\n' не находится: %r" % (answer,))
+    if _idx_linear_find(store_noeol, last_sha) != answer:
+        raise AssertionError(
+            "idxhash: линейная модель разошлась на строке без '\\n'")
+    add_find(store_noeol, 0, IDXHASH_STORE_BITS, last_sha, 1, answer[1:],
+             "строка без '\\n' в конце")
+
+    # --- выборка линейной сверки (разрежение дорогого odb_idx_find) ---
+    # Каждый из 335 поисков сверяется с моделью и через odb_idx_hash_find /
+    # odb_idx_hash_find_s — они идут к строке по смещению из таблицы. С
+    # ЛИНЕЙНЫМ odb_idx_find (проход по строкам индекса) сверяется только
+    # выборка из 71 записи, заданная явным списком условий (детерминированно,
+    # без случайности; порядок — порядок finds):
+    #   1) все строки хранилища — 25;
+    #   2) все отрицательные случаи (ожидания 0 и -1) — 9; ожидание
+    #      линейного поиска берётся из модели _idx_linear_find: 0 — объекта
+    #      нет, -1 — неверная строка по пути, 1 — объект в данных есть, а
+    #      «таблица от другого индекса» его не находит (это и есть предмет
+    #      той проверки: 0/H-ответ — свойство таблицы, а не данных);
+    #   3) первые 20 строк синтетики (номера строк 0..19) — 16 строк
+    #      кластера A и 4 строки кластера B;
+    #   4) строки кластера A — тот же первые 16 hex, что у строки 0: все
+    #      16 строк A и все 16 их повторов, 32 записи;
+    #   5) повторные строки синтетики — все 16 входят в условие 4;
+    #   6) строка без '\n' в конце — отдельный случай выше (1 запись).
+    # Объединение: 25 + 9 + 1 + (16 A + 4 B + 16 повторов) = 71 запись
+    # (проверка ниже).
+    store_find_idx = [i for i, case in enumerate(finds)
+                      if case["note"] == "строка хранилища"]
+    negative_find_idx = [i for i, case in enumerate(finds)
+                         if case["expect"] != 1]
+    synth_find_idx = [i for i, case in enumerate(finds)
+                      if case["note"].startswith("строка синтетики")]
+    first_synth_idx = synth_find_idx[:20]
+    prefix_of_row0 = "%016x" % synth["a"]["first16"]
+    collision_find_idx = [i for i in synth_find_idx
+                          if finds[i]["query"][:16] == prefix_of_row0]
+    seen_sha = set()
+    duplicate_find_idx = []
+    for row_index, row in enumerate(synth_rows):
+        if row[0] in seen_sha:
+            duplicate_find_idx.append(synth_find_idx[row_index])
+        else:
+            seen_sha.add(row[0])
+    noeol_find_idx = [i for i, case in enumerate(finds)
+                      if case["note"] == "строка без '\\n' в конце"]
+    if len(store_find_idx) != len(store_rows):
+        raise AssertionError(
+            "idxhash: в finds не все строки хранилища: %d из %d"
+            % (len(store_find_idx), len(store_rows)))
+    if len(negative_find_idx) != 9:
+        raise AssertionError(
+            "idxhash: отрицательных случаев %d, ждали 9"
+            % len(negative_find_idx))
+    if len(first_synth_idx) != 20:
+        raise AssertionError("idxhash: первых строк синтетики меньше 20")
+    if len(collision_find_idx) != len(a_rows) + duplicates:
+        raise AssertionError(
+            "idxhash: в кластере A с повторами %d строк, ждали %d"
+            % (len(collision_find_idx), len(a_rows) + duplicates))
+    if len(duplicate_find_idx) != duplicates:
+        raise AssertionError("idxhash: повторов %d, ждали %d"
+                             % (len(duplicate_find_idx), duplicates))
+    if not set(duplicate_find_idx) <= set(collision_find_idx):
+        raise AssertionError(
+            "idxhash: повторные строки вне кластера A")
+    if len(noeol_find_idx) != 1:
+        raise AssertionError("idxhash: записей без '\\n' %d, ждали одну"
+                             % len(noeol_find_idx))
+
+    linear_sample = sorted(set(store_find_idx) | set(negative_find_idx)
+                           | set(first_synth_idx) | set(collision_find_idx)
+                           | set(noeol_find_idx))
+    if len(linear_sample) != 71:
+        raise AssertionError(
+            "idxhash: выборка линейной сверки %d записей, ждали 71"
+            % len(linear_sample))
+    # Ожидание линейного поиска — из модели; флаг в .rodata: 0 — вне
+    # выборки, 1 — odb_idx_find обязан найти (поля сверяются, если и модель
+    # нашла), 2 — ответить 0, 3 — ответить -1.
+    linear_flags = [0] * len(finds)
+    for index in linear_sample:
+        case = finds[index]
+        linear = _idx_linear_find(case["data"], case["query"])
+        if case["expect"] == 1:
+            expected_fields = (case["type"], case["offset"], case["size"])
+            if linear != (1,) + expected_fields:
+                raise AssertionError(
+                    "idxhash: линейная модель разошлась с моделью хеша на %r: "
+                    "%r против %r" % (case["note"], linear,
+                                      (1,) + expected_fields))
+        flag = {1: 1, 0: 2, -1: 3}.get(linear[0])
+        if flag is None:
+            raise AssertionError(
+                "idxhash: неожиданный ответ линейной модели: %r" % (linear,))
+        linear_flags[index] = flag
+
+    fallback = max(len(synth_idx), len(synth_bad), len(store_broken0),
+                   len(shifted_idx), len(store_noeol),
+                   (1 << IDXHASH_SYNTH_BITS) * 8,
+                   len(store_idx)) + 4096
+    return {
+        "store": {
+            "data": store_idx,
+            "prefix": store_prefix,
+            "bits": IDXHASH_STORE_BITS,
+            "inserted": store_inserted,
+            "rows": len(store_rows),
+            "table": store_table,
+        },
+        "synth": {
+            "data": synth_idx,
+            "a_prefix": synth_a_prefix,
+            "bad": synth_bad,
+            "bad_len": len(synth_bad),
+            "bits": IDXHASH_SYNTH_BITS,
+            "inserted": synth_inserted,
+            "rows": len(synth_rows),
+            "duplicates": duplicates,
+            "a": {"rows": len(a_rows), "slot": a_slot,
+                  "prefix": "%016x" % synth["a"]["first16"]},
+            "b": {"rows": len(b_rows), "slot": b_slot,
+                  "pairs": len(b_pairs),
+                  "prefixes": sorted(b_pairs)},
+            "unique": len(unique_rows),
+            "table": synth_table,
+        },
+        "small": {"bits": IDXHASH_SMALL_BITS},
+        "broken": {"data": store_broken0, "len": len(store_broken0)},
+        "shift": {"data": shifted_idx, "len": len(shifted_idx)},
+        "noeol": {"data": store_noeol, "len": len(store_noeol)},
+        "mismatch": mismatch.encode("ascii"),
+        "finds": finds,
+        "linear_flags": linear_flags,
+        "linear_sample": linear_sample,
+        "fallback_region": fallback,
+    }
+
+
+def print_idxhash(idxhash):
+    store = idxhash["store"]
+    synth = idxhash["synth"]
+    kinds = {}
+    for find in idxhash["finds"]:
+        kinds[find["expect"]] = kinds.get(find["expect"], 0) + 1
+    print("")
+    print("IDXHASH:")
+    print("  индекс хранилища: %d строк, %d байт, %d гнёзд (n = %d), "
+          "вставлено %d" % (
+              store["rows"], len(store["data"]),
+              1 << store["bits"], store["bits"], store["inserted"]))
+    print("  синтетика: %d строк, %d байт, %d гнёзд (n = %d), вставлено %d, "
+          "повторов A %d" % (
+              synth["rows"], len(synth["data"]),
+              1 << synth["bits"], synth["bits"], synth["inserted"],
+              synth["duplicates"]))
+    print("  кластер A: %d строк, гнездо %d, один первые 16 hex %s (ключи "
+          "различаются только хвостом)" % (
+              synth["a"]["rows"], synth["a"]["slot"], synth["a"]["prefix"]))
+    print("  кластер B: %d строк, гнездо %d, первые 16 hex разные, младшие "
+          "9 бит общие; пар общих первых 8 hex %d" % (
+              synth["b"]["rows"], synth["b"]["slot"], synth["b"]["pairs"]))
+    print("  остальные %d строк — по разным свободным гнёздам" % (
+        synth["unique"]))
+    print("  малая таблица: n = %d (гнёзд %d) -> -2" % (
+        idxhash["small"]["bits"], 1 << idxhash["small"]["bits"]))
+    print("  испорченный индекс: %d байт; запрос-обманка: %s" % (
+        idxhash["broken"]["len"], idxhash["mismatch"].decode("ascii")))
+    print("  сдвинутый индекс: %d байт (другой индекс, смещения в середину "
+          "строк)" % idxhash["shift"]["len"])
+    print("  проверок поиска: %d (найдено %d, нет %d, -1: %d)" % (
+        len(idxhash["finds"]), kinds.get(1, 0), kinds.get(0, 0),
+        kinds.get(-1, 0)))
+    linear = idxhash["linear_flags"]
+    print("  сверка с линейным odb_idx_find: %d записей из %d (выборка: "
+          "строки хранилища, отрицательные, первые 20 синтетики, кластер A "
+          "с повторами, строка без '\\n')" % (
+              sum(1 for flag in linear if flag), len(linear)))
+
+
+def emit_idxhash(idxhash, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- IDXHASH: хеш-таблица строк objects.idx ---")
+    lines.append("%%define IDXHASH_STORE_BITS %d" % idxhash["store"]["bits"])
+    lines.append("%%define IDXHASH_STORE_INSERTED %d"
+                 % idxhash["store"]["inserted"])
+    lines.append("%%define IDXHASH_STORE_ROWS %d" % idxhash["store"]["rows"])
+    lines.append("%%define IDXHASH_SYNTH_BITS %d" % idxhash["synth"]["bits"])
+    lines.append("%%define IDXHASH_SYNTH_INSERTED %d"
+                 % idxhash["synth"]["inserted"])
+    lines.append("%%define IDXHASH_SYNTH_ROWS %d" % idxhash["synth"]["rows"])
+    lines.append("%%define IDXHASH_SYNTH_LEN %d"
+                 % len(idxhash["synth"]["data"]))
+    lines.append("%%define IDXHASH_SYNTH_BAD_LEN %d"
+                 % idxhash["synth"]["bad_len"])
+    lines.append("%%define IDXHASH_SYNTH_DUPLICATES %d"
+                 % idxhash["synth"]["duplicates"])
+    lines.append("%%define IDXHASH_SMALL_BITS %d" % idxhash["small"]["bits"])
+    lines.append("%%define IDXHASH_BROKEN_LEN %d" % idxhash["broken"]["len"])
+    lines.append("%%define IDXHASH_FIND_COUNT %d" % len(idxhash["finds"]))
+    lines.append("section .rodata align=16")
+    lines.append("")
+
+    def add_bytes(label, blob):
+        lines.append(label + ":")
+        blob = blob if blob else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join(
+                "0x%02X" % byte for byte in chunk))
+
+    add_bytes("idxhash_store_idx", idxhash["store"]["data"])
+    add_bytes("idxhash_store_prefix", idxhash["store"]["prefix"])
+    add_bytes("idxhash_store_noeol", idxhash["noeol"]["data"])
+    add_bytes("idxhash_store_broken", idxhash["broken"]["data"])
+    add_bytes("idxhash_shift_idx", idxhash["shift"]["data"])
+    add_bytes("idxhash_mismatch_hex", idxhash["mismatch"])
+    add_bytes("idxhash_synth_idx", idxhash["synth"]["data"])
+    add_bytes("idxhash_synth_a_prefix", idxhash["synth"]["a_prefix"])
+    add_bytes("idxhash_synth_bad", idxhash["synth"]["bad"])
+    lines.append("")
+    lines.append("; выборка линейной сверки по номеру записи таблицы поиска:")
+    lines.append("; 0 — вне выборки, 1 — odb_idx_find обязан найти (поля")
+    lines.append("; сверяются, если и модель нашла), 2 — ответить 0,")
+    lines.append("; 3 — ответить -1")
+    lines.append("idxhash_linear_flags:")
+    flags = idxhash["linear_flags"]
+    for start in range(0, len(flags), 16):
+        lines.append("    db " + ", ".join(
+            str(flag) for flag in flags[start:start + 16]))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("; ожидаемое содержимое таблиц: смещение начала строки или -1")
+    lines.append("idxhash_store_table_model:")
+    for value in idxhash["store"]["table"]:
+        lines.append("    dq %d" % value)
+    lines.append("")
+    lines.append("align 8")
+    lines.append("idxhash_synth_table_model:")
+    for value in idxhash["synth"]["table"]:
+        lines.append("    dq %d" % value)
+    lines.append("")
+    # Данные поиска не дублируем: у каждого набора свой адрес.
+    datasets = []
+    dataset_index = {}
+    for find in idxhash["finds"]:
+        if find["data"] not in dataset_index:
+            dataset_index[find["data"]] = len(datasets)
+            datasets.append(find["data"])
+    for index, find in enumerate(idxhash["finds"]):
+        add_bytes("idxhash_query_%d" % index, find["query"].encode("ascii"))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("; запись 56 байт: данные, длина, биты, таблица (0 — хранилища,")
+    lines.append("; 1 — синтетики), ожидание, 40 hex; найдено — тип/смещение/размер")
+    lines.append("idxhash_find_table:")
+    data_labels = {}
+    for index, data in enumerate(datasets):
+        if data is idxhash["store"]["data"]:
+            data_labels[data] = "idxhash_store_idx"
+        elif data is idxhash["synth"]["data"]:
+            data_labels[data] = "idxhash_synth_idx"
+        elif data is idxhash["store"]["prefix"]:
+            data_labels[data] = "idxhash_store_prefix"
+        elif data is idxhash["synth"]["a_prefix"]:
+            data_labels[data] = "idxhash_synth_a_prefix"
+        elif data is idxhash["broken"]["data"]:
+            data_labels[data] = "idxhash_store_broken"
+        elif data is idxhash["shift"]["data"]:
+            data_labels[data] = "idxhash_shift_idx"
+        elif data is idxhash["noeol"]["data"]:
+            data_labels[data] = "idxhash_store_noeol"
+        else:
+            raise AssertionError("idxhash: неизвестный набор данных поиска")
+    for index, find in enumerate(idxhash["finds"]):
+        lines.append("    dq %s" % data_labels[find["data"]])
+        lines.append("    dd %d" % len(find["data"]))
+        lines.append("    dd %d" % find["bits"])
+        lines.append("    dd %d" % find["table"])
+        lines.append("    dd %d" % find["expect"])
+        lines.append("    dq idxhash_query_%d" % index)
+        lines.append("    dq %d" % find["type"])
+        lines.append("    dq %d" % find["offset"])
+        lines.append("    dq %d" % find["size"])
     lines.append("")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines))

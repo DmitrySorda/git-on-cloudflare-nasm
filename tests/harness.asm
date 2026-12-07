@@ -71,6 +71,12 @@ extern commit_committer_time
 extern hist_seen
 extern hist_pq_push
 extern hist_pq_pop
+extern odb_idx_hash_build
+extern odb_idx_hash_find
+extern odb_get_hashed
+extern odb_idx_find_s
+extern tree_next_entry_s
+extern odb_idx_hash_find_s
 
 %include "vectors.inc"
 
@@ -132,9 +138,9 @@ pr_idx: resd 1
 ; Арена держит тела записей текущего пака: дельта применяется к телу базы,
 ; уже развёрнутому цепочкой, поэтому тела копятся по номеру записи.
 pi_arena:     resb PACKINFLATE_ARENA
-; Без guard (mmap не удался): области того же размера. Их пятнадцать:
-; три у pack inflate, девять у ODB IO, три у истории; запас — на будущие
-; разделы.
+; Без guard (mmap не удался): области того же размера. Их девятнадцать:
+; три у pack inflate, девять у ODB IO, четыре у IDXHASH, три у истории;
+; запас — на будущие разделы.
 pi_fallback:  resb GUARD_FALLBACK_REGION * GUARD_FALLBACK_COUNT
 pi_fb_used:   resd 1
 pi_ptr:       resq PACKINFLATE_ENTRY_MAX
@@ -183,6 +189,30 @@ oi_cur_idx:      resq 1          ; откуда odb_get берёт индекс
 oi_cur_idx_len:  resq 1
 oi_before:       resq 1          ; длина idx до записи очередного объекта
 oi_sha_out:      resb 24         ; 20 байт SHA от object_sha
+
+; --- IDXHASH: таблица гнёзд, синтетический индекс и guard-области ---
+; Индекс хранилища читается с диска (oi_idx_guard) и лежит вплотную к
+; guard-странице; синтетический индекс, его испорченный вариант и таблица
+; синтетики тоже прижаты к PROT_NONE: чтение и запись кончаются на границе.
+ih_store_table: resb 8 << IDXHASH_STORE_BITS   ; таблица по индексу хранилища
+ih_synth_table: resq 1           ; таблица синтетики у guard-страницы
+ih_grd_table:   resq 1           ; guard-страница за ней
+ih_synth_grd:   resq 1           ; guard-страница за синтетическим индексом
+ih_bad_grd:     resq 1           ; guard-страница за индексом с битой строкой
+ih_broken_grd:  resq 1           ; guard-страница за испорченным индексом
+ih_req_build:   resq 4           ; {idx, длина, таблица, число бит}
+ih_req_find:    resq 5           ; {idx, длина, таблица, число бит, 40 hex}
+ih_req_get:     resq 9           ; odb_get_hashed: odb_get плюс таблица и биты
+ih_req_idx_s:   resq 4           ; odb_idx_find_s
+ih_req_hash_s:  resq 6           ; odb_idx_hash_find_s
+ih_req_tree:    resq 4           ; tree_next_entry_s
+ih_out:         resq 4           ; структурный результат обёрток
+ih_cursor:      resq 1           ; курсор перечисления дерева
+ih_req_cursor:  resq 1           ; курсор в запросе tree_next_entry_s
+ih_case:        resq 1           ; номер записи таблицы поиска
+ih_entries:     resq 1           ; записей дерева перечислено
+ih_hex:         resb 64          ; 40 hex текущего запроса
+ih_sha_out:     resb 24          ; 20 байт SHA записи дерева
 
 ; --- HISTORY: запросы, таблица «уже видели», очередь и буферы тел ---
 ; Хранилище каждого репозитория (idx и bin) собрано make_store.py и лежит в
@@ -3705,7 +3735,7 @@ _start:
     xor     r12d, r12d
 .oi_sha_neg_next:
     cmp     r12d, ODBIO_NEG_TYPE_COUNT
-    jae     .hist_start
+    jae     .idxhash_start
     movzx   eax, byte [r15 + r12]
     mov     [oi_sha_req], rax
     lea     rdi, [oi_sha_req]
@@ -3715,6 +3745,644 @@ _start:
     OCHECK oi_shaneg
     inc     r12d
     jmp     .oi_sha_neg_next
+
+; --- IDXHASH: хеш-таблица строк objects.idx и обёртки ядра для C ---
+; Таблица — 8 байт на гнездо: смещение начала строки в байтах от начала
+; индекса (0 — первая строка) или -1; гнездо — первые 8 байт SHA big-endian,
+; младшие n бит; коллизии — линейное пробирование, сверка ключа — все 40
+; байт. Проверяется: сборка по настоящему индексу хранилища и по синтетике с
+; двумя кластерами коллизий (кластер A — 16 разных строк с общим первые 16 hex,
+; кластер B — 12 строк с разными первыми 16 hex при общих младших 9 битах;
+; повторы A не вставляются, строки вне кластеров — по разным свободным гнёздам,
+; битая строка посередине), содержимое таблицы против модели, поиск каждого
+; объекта против odb_idx_find, чужие ключи, малая таблица (-2) и таблица от
+; другого индекса (-1: смещение за концом данных, смещение в середину строки,
+; неразбираемая строка), odb_get_hashed против odb_get на всех объектах и
+; кодах, обёртки со структурным выходом против регистровых функций. Таблица
+; синтетики, синтетический индекс, его испорченный вариант и индекс со
+; сдвигом на байт прижаты к guard-страницам или лежат в .rodata. Отказ в
+; петлях ведёт на следующую запись (одна F), поэтому бесконечных F нет.
+;
+; Разрежение: все 335 поисков сверяются с моделью и через odb_idx_hash_find /
+; odb_idx_hash_find_s (O(1) по смещению из гнезда). С ЛИНЕЙНЫМ odb_idx_find
+; (проход по строкам индекса — на синтетике до 300 строк) сверяется только
+; выборка из 71 записи (флаги idxhash_linear_flags, условия — в
+; tools/vectors.py): все строки хранилища, все отрицательные случаи, первые
+; 20 строк синтетики (16 A + 4 B), кластер A со всеми 16 повторами, строка без
+; '\n' в конце. Обёртка odb_idx_find_s по-прежнему сверяется с регистровым
+; odb_idx_find на одной и той же выборке — всех 29 векторах odb_find_table
+; (ниже, .ih_idxs_loop).
+.idxhash_start:
+    ; guard-области раздела: таблица синтетики, синтетический индекс, он же
+    ; с битой строкой и индекс хранилища с испорченной первой строкой
+    mov     edi, 8 << IDXHASH_SYNTH_BITS
+    call    guard_map
+    mov     [ih_grd_table], rax
+    mov     edi, IDXHASH_SYNTH_LEN
+    call    guard_map
+    mov     [ih_synth_grd], rax
+    mov     edi, IDXHASH_SYNTH_BAD_LEN
+    call    guard_map
+    mov     [ih_bad_grd], rax
+    mov     edi, IDXHASH_BROKEN_LEN
+    call    guard_map
+    mov     [ih_broken_grd], rax
+    lea     rdi, [idxhash_synth_idx]
+    mov     esi, IDXHASH_SYNTH_LEN
+    mov     rdx, [ih_synth_grd]
+    call    pi_copy_in
+    lea     rdi, [idxhash_synth_bad]
+    mov     esi, IDXHASH_SYNTH_BAD_LEN
+    mov     rdx, [ih_bad_grd]
+    call    pi_copy_in
+    lea     rdi, [idxhash_store_broken]
+    mov     esi, IDXHASH_BROKEN_LEN
+    mov     rdx, [ih_broken_grd]
+    call    pi_copy_in
+    ; таблица синтетики — тем же адресом у guard-страницы (до сборки она
+    ; ещё и черновая для битого и малого индексов)
+    mov     rax, [ih_grd_table]
+    sub     rax, 8 << IDXHASH_SYNTH_BITS
+    mov     [ih_synth_table], rax
+    mov     byte [rbx + r13], '.'   ; guard-области раздела готовы
+    inc     r13d
+
+    ; битая строка посередине синтетики: сборка -> -1
+    mov     rax, [ih_bad_grd]
+    sub     rax, IDXHASH_SYNTH_BAD_LEN
+    mov     [ih_req_build], rax
+    mov     qword [ih_req_build + 8], IDXHASH_SYNTH_BAD_LEN
+    mov     rax, [ih_synth_table]
+    mov     [ih_req_build + 16], rax
+    mov     qword [ih_req_build + 24], IDXHASH_SYNTH_BITS
+    lea     rdi, [ih_req_build]
+    call    odb_idx_hash_build
+    cmp     rax, -1
+    jne     .o_ih_build_bad_fail
+    OCHECK ih_build_bad
+
+    ; заведомо малая таблица (2^n меньше числа строк): сборка -> -2
+    mov     rax, [ih_synth_grd]
+    sub     rax, IDXHASH_SYNTH_LEN
+    mov     [ih_req_build], rax
+    mov     qword [ih_req_build + 8], IDXHASH_SYNTH_LEN
+    mov     rax, [ih_synth_table]
+    mov     [ih_req_build + 16], rax
+    mov     qword [ih_req_build + 24], IDXHASH_SMALL_BITS
+    lea     rdi, [ih_req_build]
+    call    odb_idx_hash_build
+    cmp     rax, -2
+    jne     .o_ih_build_small_fail
+    OCHECK ih_build_small
+
+    ; сборка по индексу хранилища: число вставленных строк
+    mov     rax, [oi_idx_guard]
+    sub     rax, [oi_idx_len]
+    mov     [ih_req_build], rax
+    mov     rax, [oi_idx_len]
+    mov     [ih_req_build + 8], rax
+    lea     rax, [ih_store_table]
+    mov     [ih_req_build + 16], rax
+    mov     qword [ih_req_build + 24], IDXHASH_STORE_BITS
+    lea     rdi, [ih_req_build]
+    call    odb_idx_hash_build
+    cmp     rax, IDXHASH_STORE_INSERTED
+    jne     .o_ih_store_build_fail
+    OCHECK ih_store_build
+
+    ; гнездо за гнездом — как в модели
+    lea     rdi, [ih_store_table]
+    lea     rsi, [idxhash_store_table_model]
+    mov     ecx, 1 << IDXHASH_STORE_BITS
+.ih_store_slot:
+    mov     rax, [rdi]
+    cmp     rax, [rsi]
+    jne     .o_ih_store_table_fail
+    add     rdi, 8
+    add     rsi, 8
+    dec     ecx
+    jnz     .ih_store_slot
+    OCHECK ih_store_table
+
+    ; сборка по синтетике: кластеры A и B, повторы A не вставлены
+    mov     rax, [ih_synth_grd]
+    sub     rax, IDXHASH_SYNTH_LEN
+    mov     [ih_req_build], rax
+    mov     qword [ih_req_build + 8], IDXHASH_SYNTH_LEN
+    mov     rax, [ih_synth_table]
+    mov     [ih_req_build + 16], rax
+    mov     qword [ih_req_build + 24], IDXHASH_SYNTH_BITS
+    lea     rdi, [ih_req_build]
+    call    odb_idx_hash_build
+    cmp     rax, IDXHASH_SYNTH_INSERTED
+    jne     .o_ih_synth_build_fail
+    OCHECK ih_synth_build
+
+    mov     rdi, [ih_synth_table]
+    lea     rsi, [idxhash_synth_table_model]
+    mov     ecx, 1 << IDXHASH_SYNTH_BITS
+.ih_synth_slot:
+    mov     rax, [rdi]
+    cmp     rax, [rsi]
+    jne     .o_ih_synth_table_fail
+    add     rdi, 8
+    add     rsi, 8
+    dec     ecx
+    jnz     .ih_synth_slot
+    OCHECK ih_synth_table
+
+    ; поиск по таблице: каждый объект хранилища и синтетики, отсутствующие,
+    ; таблица от другого индекса. Поля находки сверяются с моделью; с
+    ; линейным odb_idx_find — только записи выборки (флаг 1..3), обёртка со
+    ; структурным выходом — с ответом odb_idx_hash_find.
+    xor     r12d, r12d
+    lea     r15, [idxhash_find_table]
+.ih_find_loop:
+    cmp     r12d, IDXHASH_FIND_COUNT
+    jae     .ih_get_start
+    mov     rax, [r15]             ; данные
+    mov     [ih_req_find], rax
+    mov     eax, [r15 + 8]
+    mov     [ih_req_find + 8], rax
+    mov     eax, [r15 + 12]        ; число бит
+    mov     [ih_req_find + 24], rax
+    mov     eax, [r15 + 16]        ; таблица: 0 — хранилища, 1 — синтетики
+    test    eax, eax
+    jz      .ih_find_store_tbl
+    mov     rax, [ih_synth_table]
+    jmp     .ih_find_tbl_set
+.ih_find_store_tbl:
+    lea     rax, [ih_store_table]
+.ih_find_tbl_set:
+    mov     [ih_req_find + 16], rax
+    mov     rax, [r15 + 24]        ; 40 hex
+    mov     [ih_req_find + 32], rax
+    lea     rdi, [ih_req_find]
+    call    odb_idx_hash_find
+    mov     r11d, [r15 + 20]       ; ожидание: 1, 0 или -1
+    cmp     r11d, 1
+    je      .ih_find_want
+    cmp     r11d, -1
+    je      .ih_find_want_bad
+    test    rax, rax               ; ждали «объекта нет»
+    jnz     .o_ih_find_fail
+    jmp     .ih_find_pass
+.ih_find_want_bad:
+    cmp     rax, -1
+    jne     .o_ih_find_fail
+    jmp     .ih_find_pass
+.ih_find_want:
+    cmp     rax, 1
+    jne     .o_ih_find_fail
+    cmp     rdx, [r15 + 32]        ; тип
+    jne     .o_ih_find_fail
+    cmp     rcx, [r15 + 40]        ; смещение
+    jne     .o_ih_find_fail
+    cmp     r8, [r15 + 48]         ; размер
+    jne     .o_ih_find_fail
+.ih_find_pass:
+    ; линейная сверка — только для записей выборки: флаг в idxhash_linear_flags
+    ; (0 — вне выборки, 1 — odb_idx_find обязан найти, 2 — ответить 0,
+    ; 3 — ответить -1; выборку задаёт tools/vectors.py, см. комментарий там).
+    ; Все 335 записей при этом уже сверены с моделью и через хеш-таблицу.
+    movzx   eax, byte [idxhash_linear_flags + r12]
+    test    eax, eax
+    jz      .ih_linear_done
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 24]
+    call    odb_idx_find
+    movzx   r11d, byte [idxhash_linear_flags + r12]
+    cmp     r11d, 1
+    je      .ih_linear_found
+    cmp     r11d, 2
+    je      .ih_linear_none
+    cmp     rax, -1                ; флаг 3: ждали неверную строку
+    jne     .o_ih_find_fail
+    jmp     .ih_linear_done
+.ih_linear_none:
+    test    rax, rax               ; флаг 2: объекта нет
+    jnz     .o_ih_find_fail
+    jmp     .ih_linear_done
+.ih_linear_found:
+    cmp     rax, 1
+    jne     .o_ih_find_fail
+    cmp     dword [r15 + 20], 1    ; модель тоже нашла — сверить и поля
+    jne     .ih_linear_done
+    cmp     rdx, [r15 + 32]        ; тип
+    jne     .o_ih_find_fail
+    cmp     rcx, [r15 + 40]        ; смещение
+    jne     .o_ih_find_fail
+    cmp     r8, [r15 + 48]         ; размер
+    jne     .o_ih_find_fail
+.ih_linear_done:
+    ; обёртка со структурным выходом: запрос — поля 0..32 плюс адрес выхода
+    mov     rax, [ih_req_find]
+    mov     [ih_req_hash_s], rax
+    mov     rax, [ih_req_find + 8]
+    mov     [ih_req_hash_s + 8], rax
+    mov     rax, [ih_req_find + 16]
+    mov     [ih_req_hash_s + 16], rax
+    mov     rax, [ih_req_find + 24]
+    mov     [ih_req_hash_s + 24], rax
+    mov     rax, [ih_req_find + 32]
+    mov     [ih_req_hash_s + 32], rax
+    lea     rax, [ih_out]
+    mov     [ih_req_hash_s + 40], rax
+    lea     rdi, [ih_req_hash_s]
+    call    odb_idx_hash_find_s
+    mov     r11d, [r15 + 20]
+    cmp     r11d, 1
+    je      .ih_hashs_want
+    cmp     r11d, -1
+    je      .ih_hashs_bad
+    test    rax, rax               ; ожидание 0
+    jnz     .o_ih_find_fail
+    cmp     qword [ih_out], 0
+    jne     .o_ih_find_fail
+    jmp     .ih_find_pass_ok
+.ih_hashs_bad:
+    cmp     rax, -1
+    jne     .o_ih_find_fail
+    cmp     qword [ih_out], -1
+    jne     .o_ih_find_fail
+    jmp     .ih_find_pass_ok
+.ih_hashs_want:
+    cmp     rax, 1
+    jne     .o_ih_find_fail
+    cmp     qword [ih_out], 1
+    jne     .o_ih_find_fail
+    mov     rax, [ih_out + 8]
+    cmp     rax, [r15 + 32]
+    jne     .o_ih_find_fail
+    mov     rax, [ih_out + 16]
+    cmp     rax, [r15 + 40]
+    jne     .o_ih_find_fail
+    mov     rax, [ih_out + 24]
+    cmp     rax, [r15 + 48]
+    jne     .o_ih_find_fail
+.ih_find_pass_ok:
+    OCHECK ih_find
+    add     r15, 56
+    inc     r12d
+    jmp     .ih_find_loop
+
+.ih_get_start:
+    ; odb_get_hashed: тело каждого объекта хранилища — как в objects.bin,
+    ; callback позван ровно раз, ответ равен odb_get на тех же данных
+    lea     r15, [odbio_rec_table]
+    xor     r12d, r12d
+.ih_get_loop:
+    cmp     r12d, ODBIO_COUNT
+    jae     .ih_get_empty
+    call    .ih_get_fill
+    lea     rdi, [ih_req_get]
+    call    odb_get_hashed
+    cmp     rax, [r15 + 40]
+    jne     .o_ih_get_fail
+    cmp     qword [oi_read_ctx + 16], 1
+    jne     .o_ih_get_fail
+    mov     rdi, [ih_req_get + 40]
+    mov     rsi, [r15 + 8]
+    mov     edx, [r15 + 40]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_ih_get_fail
+    call    .ih_get_linear
+    cmp     rax, [r15 + 40]
+    jne     .o_ih_get_fail
+    mov     rdi, [oi_get_req + 40]
+    mov     rsi, [r15 + 8]
+    mov     edx, [r15 + 40]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_ih_get_fail
+    OCHECK ih_get
+    add     r15, 96
+    inc     r12d
+    jmp     .ih_get_loop
+
+.ih_get_empty:
+    ; пустой объект: 0 байт тела (а не -4), callback позван один раз
+    lea     r15, [odbio_rec_table + ODBIO_EMPTY_REC * 96]
+    call    .ih_get_fill
+    lea     rdi, [ih_req_get]
+    call    odb_get_hashed
+    test    rax, rax
+    jnz     .o_ih_getempty_fail
+    cmp     qword [oi_read_ctx + 16], 1
+    jne     .o_ih_getempty_fail
+    OCHECK ih_getempty
+
+    ; отсутствующий SHA: -4, callback не зовётся
+    lea     r15, [odbio_absent_table]
+    xor     r12d, r12d
+.ih_get_absent:
+    cmp     r12d, ODBIO_ABSENT_COUNT
+    jae     .ih_get_codes
+    mov     rdi, [oi_absent_guard]
+    sub     rdi, 40
+    mov     rsi, [r15]
+    mov     ecx, 40
+    rep     movsb
+    call    oi_use_file_idx
+    mov     rax, [oi_cur_idx]
+    mov     [ih_req_get], rax
+    mov     rax, [oi_cur_idx_len]
+    mov     [ih_req_get + 8], rax
+    mov     rax, [oi_absent_guard]
+    sub     rax, 40
+    mov     [ih_req_get + 16], rax
+    lea     rax, [oi_cb_read]
+    mov     [ih_req_get + 24], rax
+    lea     rax, [oi_read_ctx]
+    mov     [ih_req_get + 32], rax
+    mov     rax, [oi_get_guard]
+    mov     [ih_req_get + 40], rax
+    mov     qword [ih_req_get + 48], 64
+    lea     rax, [ih_store_table]
+    mov     [ih_req_get + 56], rax
+    mov     qword [ih_req_get + 64], IDXHASH_STORE_BITS
+    mov     qword [oi_read_ctx + 16], 0
+    lea     rdi, [ih_req_get]
+    call    odb_get_hashed
+    cmp     rax, -4
+    jne     .o_ih_getabsent_fail
+    cmp     qword [oi_read_ctx + 16], 0
+    jne     .o_ih_getabsent_fail
+    OCHECK ih_getabsent
+    add     r15, 8
+    inc     r12d
+    jmp     .ih_get_absent
+
+.ih_get_codes:
+    ; отказы и коды odb_get_hashed — как у odb_get
+    lea     r15, [odbio_rec_table + ODBIO_FIRST_FULL * 96]
+    ; отказ callback'а -> -2
+    mov     rax, [oi_get_guard]
+    sub     rax, [r15 + 40]
+    mov     [ih_req_get + 40], rax
+    mov     rax, [r15 + 40]
+    mov     [ih_req_get + 48], rax
+    mov     rax, [r15]
+    mov     [ih_req_get + 16], rax
+    lea     rax, [oi_cb_read_refuse]
+    mov     [ih_req_get + 24], rax
+    mov     qword [oi_read_ctx + 16], 0
+    lea     rdi, [ih_req_get]
+    call    odb_get_hashed
+    cmp     rax, -2
+    jne     .o_ih_getrefuse_fail
+    OCHECK ih_getrefuse
+    ; короткое чтение -> -2
+    lea     rax, [oi_cb_read_short]
+    mov     [ih_req_get + 24], rax
+    mov     qword [oi_read_ctx + 16], 0
+    lea     rdi, [ih_req_get]
+    call    odb_get_hashed
+    cmp     rax, -2
+    jne     .o_ih_getshort_fail
+    OCHECK ih_getshort
+    ; вместимость на байт меньше размера -> -3, callback НЕ зван
+    lea     rax, [oi_cb_read_refuse]
+    mov     [ih_req_get + 24], rax
+    mov     rax, [r15 + 40]
+    dec     rax
+    mov     [ih_req_get + 48], rax
+    mov     qword [oi_read_ctx + 16], 0
+    lea     rdi, [ih_req_get]
+    call    odb_get_hashed
+    cmp     rax, -3
+    jne     .o_ih_getsmall_fail
+    cmp     qword [oi_read_ctx + 16], 0
+    jne     .o_ih_getsmall_fail
+    OCHECK ih_getsmall
+    ; неверная строка индекса -> -1
+    lea     rax, [oi_cb_read]
+    mov     [ih_req_get + 24], rax
+    mov     rax, [r15 + 40]
+    mov     [ih_req_get + 48], rax
+    mov     rax, [oi_bad_guard]
+    sub     rax, ODBIO_BAD_IDX_LEN
+    mov     [ih_req_get], rax
+    mov     qword [ih_req_get + 8], ODBIO_BAD_IDX_LEN
+    lea     rdi, [ih_req_get]
+    call    odb_get_hashed
+    cmp     rax, -1
+    jne     .o_ih_getbadidx_fail
+    OCHECK ih_getbadidx
+    ; таблица от другого индекса -> -1: первая строка испорчена, а таблица
+    ; построена по чистому индексу и указывает на неё
+    mov     rax, [ih_broken_grd]
+    sub     rax, IDXHASH_BROKEN_LEN
+    mov     [ih_req_get], rax
+    mov     qword [ih_req_get + 8], IDXHASH_BROKEN_LEN
+    lea     rax, [idxhash_mismatch_hex]
+    mov     [ih_req_get + 16], rax
+    mov     qword [oi_read_ctx + 16], 0
+    lea     rdi, [ih_req_get]
+    call    odb_get_hashed
+    cmp     rax, -1
+    jne     .o_ih_getforeign_fail
+    cmp     qword [oi_read_ctx + 16], 0
+    jne     .o_ih_getforeign_fail
+    OCHECK ih_getforeign
+
+    ; --- odb_idx_find_s: равен odb_idx_find на всех векторах поиска ---
+    lea     r15, [odb_find_table]
+    xor     r12d, r12d
+.ih_idxs_loop:
+    cmp     r12d, ODB_FIND_COUNT
+    jae     .ih_tree_start
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]
+    call    odb_idx_find
+    mov     [ih_out], rax          ; найдено (1/0/-1)
+    mov     [ih_out + 8], rdx      ; тип
+    mov     [ih_out + 16], rcx     ; смещение
+    mov     [ih_out + 24], r8      ; размер
+    mov     rax, [r15]
+    mov     [ih_req_idx_s], rax
+    mov     eax, [r15 + 8]
+    mov     [ih_req_idx_s + 8], rax
+    mov     rax, [r15 + 16]
+    mov     [ih_req_idx_s + 16], rax
+    lea     rax, [ih_req_hash_s]
+    mov     [ih_req_idx_s + 24], rax
+    lea     rdi, [ih_req_idx_s]
+    call    odb_idx_find_s
+    mov     r11, [ih_out]
+    cmp     rax, r11
+    jne     .o_ih_idxs_fail
+    mov     r11, [ih_req_hash_s]
+    cmp     r11, rax
+    jne     .o_ih_idxs_fail
+    mov     r11, [ih_out + 8]
+    cmp     [ih_req_hash_s + 8], r11
+    jne     .o_ih_idxs_fail
+    mov     r11, [ih_out + 16]
+    cmp     [ih_req_hash_s + 16], r11
+    jne     .o_ih_idxs_fail
+    mov     r11, [ih_out + 24]
+    cmp     [ih_req_hash_s + 24], r11
+    jne     .o_ih_idxs_fail
+    OCHECK ih_idxs
+    add     r15, 56
+    inc     r12d
+    jmp     .ih_idxs_loop
+
+    ; --- tree_next_entry_s: равен tree_next_entry на всех деревьях ---
+.ih_tree_start:
+    lea     r15, [odb_tree_table]
+    xor     r12d, r12d
+.ih_tree_loop:
+    cmp     r12d, TREE_COUNT
+    jae     .ih_tree_bad_start
+    mov     qword [ih_cursor], 0
+    mov     qword [ih_entries], 0
+.ih_tree_entry:
+    ; регистровая функция: имя, длина, режим, SHA, курсор
+    mov     rax, [ih_cursor]
+    mov     [ih_req_cursor], rax   ; тот же вход для обёртки
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, rax
+    call    tree_next_entry
+    mov     [ih_out], rax
+    mov     [ih_out + 8], rcx
+    mov     [ih_out + 16], r8
+    mov     [ih_out + 24], r9
+    mov     [ih_cursor], rdx       ; курсор следующего вызова
+    mov     rax, [r15]
+    mov     [ih_req_tree], rax
+    mov     eax, [r15 + 8]
+    mov     [ih_req_tree + 8], rax
+    lea     rax, [ih_req_cursor]
+    mov     [ih_req_tree + 16], rax
+    lea     rax, [ih_req_hash_s]
+    mov     [ih_req_tree + 24], rax
+    lea     rdi, [ih_req_tree]
+    call    tree_next_entry_s
+    mov     r11, [ih_out]
+    cmp     r11, -1
+    je      .ih_tree_entry_bad
+    test    r11, r11
+    jz      .ih_tree_end
+    cmp     rax, 1
+    jne     .o_ih_tree_fail
+    mov     r11, [ih_req_hash_s]
+    cmp     r11, [ih_out]
+    jne     .o_ih_tree_fail
+    mov     r11, [ih_req_hash_s + 8]
+    cmp     r11, [ih_out + 8]
+    jne     .o_ih_tree_fail
+    mov     r11, [ih_req_hash_s + 16]
+    cmp     r11, [ih_out + 16]
+    jne     .o_ih_tree_fail
+    mov     r11, [ih_req_hash_s + 24]
+    cmp     r11, [ih_out + 24]
+    jne     .o_ih_tree_fail
+    mov     r11, [ih_req_cursor]
+    cmp     r11, [ih_cursor]
+    jne     .o_ih_tree_fail
+    inc     qword [ih_entries]
+    jmp     .ih_tree_entry
+.ih_tree_entry_bad:
+    ; тело не дерево: обёртка отвечает тем же -1
+    mov     r11, [ih_req_hash_s]
+    cmp     r11, -1
+    jne     .o_ih_tree_fail
+    cmp     rax, -1
+    jne     .o_ih_tree_fail
+    jmp     .ih_tree_pass
+.ih_tree_end:
+    cmp     rax, 0
+    jne     .o_ih_tree_fail
+    mov     r11d, [r15 + 12]       ; записей у дерева по ls-tree
+    cmp     [ih_entries], r11
+    jne     .o_ih_tree_fail
+.ih_tree_pass:
+    OCHECK ih_tree
+    add     r15, 40
+    inc     r12d
+    jmp     .ih_tree_loop
+
+.ih_tree_bad_start:
+    ; битые тела деревьев: обёртка отвечает -1
+    lea     r15, [odb_bad_tree_table]
+    xor     r12d, r12d
+.ih_tree_bad_loop:
+    cmp     r12d, TREE_BAD_COUNT
+    jae     .hist_start
+    mov     rax, [r15]
+    mov     [ih_req_tree], rax
+    mov     eax, [r15 + 8]
+    mov     [ih_req_tree + 8], rax
+    mov     qword [ih_req_cursor], 0
+    lea     rax, [ih_req_cursor]
+    mov     [ih_req_tree + 16], rax
+    lea     rax, [ih_req_hash_s]
+    mov     [ih_req_tree + 24], rax
+    lea     rdi, [ih_req_tree]
+    call    tree_next_entry_s
+    cmp     rax, -1
+    jne     .o_ih_treebad_fail
+    cmp     qword [ih_req_hash_s], -1
+    jne     .o_ih_treebad_fail
+    OCHECK ih_treebad
+    add     r15, 16
+    inc     r12d
+    jmp     .ih_tree_bad_loop
+
+; .ih_get_fill: запрос odb_get_hashed по записи odbio_rec_table в R15.
+; Индекс — прочитанный objects.idx, тело — в буфер у guard-страницы,
+; callback — oi_cb_read со счётчиком вызовов с нуля.
+.ih_get_fill:
+    push    rbx
+    call    oi_use_file_idx
+    call    oi_bin_ctx
+    mov     rax, [oi_cur_idx]
+    mov     [ih_req_get], rax
+    mov     rax, [oi_cur_idx_len]
+    mov     [ih_req_get + 8], rax
+    mov     rax, [r15]
+    mov     [ih_req_get + 16], rax
+    lea     rax, [oi_cb_read]
+    mov     [ih_req_get + 24], rax
+    lea     rax, [oi_read_ctx]
+    mov     [ih_req_get + 32], rax
+    mov     rax, [oi_get_guard]
+    sub     rax, [r15 + 40]
+    mov     [ih_req_get + 40], rax
+    mov     rax, [r15 + 40]
+    mov     [ih_req_get + 48], rax
+    lea     rax, [ih_store_table]
+    mov     [ih_req_get + 56], rax
+    mov     qword [ih_req_get + 64], IDXHASH_STORE_BITS
+    pop     rbx
+    ret
+
+; .ih_get_linear: тот же объект через odb_get (линейный поиск) в oi_get_req.
+.ih_get_linear:
+    mov     rax, [oi_cur_idx]
+    mov     [oi_get_req], rax
+    mov     rax, [oi_cur_idx_len]
+    mov     [oi_get_req + 8], rax
+    mov     rax, [r15]
+    mov     [oi_get_req + 16], rax
+    lea     rax, [oi_cb_read]
+    mov     [oi_get_req + 24], rax
+    lea     rax, [oi_read_ctx]
+    mov     [oi_get_req + 32], rax
+    mov     rax, [oi_get_guard]
+    sub     rax, [r15 + 40]
+    mov     [oi_get_req + 40], rax
+    mov     rax, [r15 + 40]
+    mov     [oi_get_req + 48], rax
+    lea     rdi, [oi_get_req]
+    jmp     odb_get
+
 
 ; --- HISTORY: родители, время коммитера, обход в порядке git rev-list ---
 ; Репозитории А, Б и В строит настоящий git (tools/vectors.py), хранилище

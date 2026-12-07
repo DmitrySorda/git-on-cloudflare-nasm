@@ -157,6 +157,22 @@ def check_names(vectors):
     names.extend("odbio:sha:%s" % rec["sha_hex"].decode() for rec in recs)
     names.append("odbio:sha_empty_blob")
     names.extend("odbio:sha_bad_type:%d" % index for index in range(len(io["neg_types"])))
+    # хеш индекса: секция IDXHASH идёт в харнессе между ODB IO и HISTORY
+    ih = vectors.idxhash_vectors(io)
+    odbx = vectors.odb_slice_vectors()
+    names.append("idxhash:guard_ready")
+    names.extend(["idxhash:build_bad_line", "idxhash:build_table_small", "idxhash:store_build",
+                  "idxhash:store_table", "idxhash:synth_build", "idxhash:synth_table"])
+    names.extend("idxhash:find:%s" % case["note"] for case in ih["finds"])
+    names.extend("idxhash:get:%s" % rec["sha_hex"].decode() for rec in recs)
+    names.append("idxhash:get_empty_object")
+    names.extend("idxhash:get_absent:%d" % index for index in range(len(io["absent"])))
+    names.extend(["idxhash:get_callback_refused", "idxhash:get_short_read",
+                  "idxhash:get_capacity_small", "idxhash:get_bad_index", "idxhash:get_foreign_table"])
+    names.extend("idxhash:idx_find_s:%d:%s" % (index, case["note"])
+                 for index, case in enumerate(odbx["idx"]["finds"]))
+    names.extend("idxhash:tree_next_s:%s" % tree["label"] for tree in odbx["trees"])
+    names.extend("idxhash:tree_next_s_bad:%s" % bad["label"] for bad in odbx["bad_trees"])
     # история: порядок как в секции HISTORY харнесса
     hist = vectors.history_vectors()
     names.extend(["hist:seen_new", "hist:seen_again", "hist:seen_other"])

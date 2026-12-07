@@ -388,6 +388,106 @@ check_rc 'init без каталога: код 129' "$?" 129
 check_rc 'hash-object несуществующего файла: код 128' "$?" 128
 contains 'hash-object несуществующего файла: could not open' "$ERR" 'could not open'
 
+# ------------------------------- стенд 5: синтетический индекс (коллизии)
+section 'стенд 5: синтетическое хранилище — коллизии и повторный SHA'
+
+# Строки индекса с общим гнездом: у всех SHA совпадают младшие 12 бит первых
+# 8 байт (три общих hex-цифры), поэтому при любом n <= 12 все строки ложатся
+# в одно гнездо и пробирование идёт по всему кластеру. Тела — настоящие
+# байты, SHA в индексе синтетические: cat-file хеш объекта не пересчитывает.
+# Последняя строка — точный повтор первого SHA со своим смещением: таблица
+# обязана оставить первое вхождение (второй раз SHA не вставляется), и
+# cat-file обязан показать тело первой строки.
+COLL=$ROOT/coll_store
+mkdir -p "$COLL"
+python3 - "$COLL" <<'PYSCRIPT'
+import os
+import sys
+
+store = sys.argv[1]
+rows = []
+bodies = []
+offset = 0
+for index in range(20):
+    body = ("collision body %d\n" % index).encode("ascii")
+    sha_hex = "%013x0a5%024x" % (index + 1, index * 7919 + 1)
+    rows.append((sha_hex, 3, offset, len(body)))
+    bodies.append(body)
+    offset += len(body)
+rows.append((rows[0][0], 3, 0, len(bodies[0])))
+data = b"".join(bodies)
+with open(os.path.join(store, "objects.bin"), "wb") as handle:
+    handle.write(data)
+with open(os.path.join(store, "objects.idx"), "w", encoding="ascii") as handle:
+    for sha_hex, kind, row_offset, size in rows:
+        handle.write("%s %d %d %d\n" % (sha_hex, kind, row_offset, size))
+first = {}
+for sha_hex, kind, row_offset, size in rows:
+    first.setdefault(sha_hex, (kind, row_offset, size))
+with open(os.path.join(store, "expect.txt"), "w", encoding="ascii") as handle:
+    for index, (sha_hex, kind, row_offset, size) in enumerate(rows):
+        kind_first, offset_first, size_first = first[sha_hex]
+        body = data[offset_first:offset_first + size_first]
+        with open(os.path.join(store, "body_%d.expected" % index),
+                  "wb") as out:
+            out.write(body)
+        handle.write("%s %d %d\n" % (sha_hex, index, size_first))
+batch = []
+for sha_hex, kind, row_offset, size in rows:
+    kind_first, offset_first, size_first = first[sha_hex]
+    batch.append(("%s blob %d\n" % (sha_hex, size_first)).encode("ascii"))
+    batch.append(data[offset_first:offset_first + size_first])
+    batch.append(b"\n")
+with open(os.path.join(store, "batch.expected"), "wb") as handle:
+    handle.write(b"".join(batch))
+with open(os.path.join(store, "shas.txt"), "w", encoding="ascii") as handle:
+    handle.write("\n".join(row[0] for row in rows) + "\n")
+PYSCRIPT
+check_condition 'синтетическое хранилище собрано' $?
+
+while read -r sha_hex index size; do
+    m=$(MINIGIT_DIR="$COLL" "$BIN" cat-file -s "$sha_hex")
+    same_str "коллизии: cat-file -s $sha_hex (строка $index)" "$size" "$m"
+    same_str "коллизии: cat-file -t $sha_hex (строка $index)" 'blob' \
+        "$(MINIGIT_DIR="$COLL" "$BIN" cat-file -t "$sha_hex")"
+    MINIGIT_DIR="$COLL" "$BIN" cat-file -p "$sha_hex" > "$ROOT/coll.got" 2> "$ERR"
+    check_rc "коллизии: cat-file -p $sha_hex (строка $index): код 0" "$?" 0
+    same_file "коллизии: cat-file -p $sha_hex (строка $index)" \
+        "$COLL/body_$index.expected" "$ROOT/coll.got"
+done < "$COLL/expect.txt"
+
+MINIGIT_DIR="$COLL" "$BIN" cat-file --batch < "$COLL/shas.txt" \
+    > "$ROOT/coll.batch" 2> "$ERR"
+check_rc 'коллизии: cat-file --batch: код 0' "$?" 0
+same_file 'коллизии: --batch == строки индекса с телами' \
+    "$COLL/batch.expected" "$ROOT/coll.batch"
+
+# ------------------- повторная запись объекта: odb_put не зовётся дважды
+section 'стенд 6: повтор hash-object -w — одна строка индекса и одно тело'
+
+# odb_put сам повторы не отсеивает (он дописывает тело и строку), поэтому
+# minigit сначала спрашивает хеш-таблицу: объект уже есть — odb_put не
+# зовётся вовсе. В objects.idx остаётся одна строка и одно тело, cat-file
+# видит один и тот же объект.
+REPEAT=$ROOT/repeat_store
+"$BIN" init "$REPEAT" > "$OUT" 2> "$ERR"
+check_rc 'повтор: init: код 0' "$?" 0
+sha_one=$(MINIGIT_DIR="$REPEAT" "$BIN" hash-object -w "$REPO/text.txt")
+sha_two=$(MINIGIT_DIR="$REPEAT" "$BIN" hash-object -w "$REPO/text.txt")
+same_str 'повтор: hash-object -w дважды даёт ту же SHA' "$sha_one" "$sha_two"
+same_str 'повтор: в индексе одна строка' '1' \
+    "$(wc -l < "$REPEAT/objects.idx" | tr -d ' ')"
+same_str 'повтор: строк с этой SHA одна' '1' \
+    "$(grep -c "^$sha_one " "$REPEAT/objects.idx" || true)"
+git -C "$REPO" cat-file -p "$sha_one" > "$ROOT/repeat.expected"
+MINIGIT_DIR="$REPEAT" "$BIN" cat-file -p "$sha_one" > "$ROOT/repeat.got" 2> "$ERR"
+check_rc 'повтор: cat-file -p после повторной записи: код 0' "$?" 0
+same_file 'повтор: тело не задвоилось и равно git' \
+    "$ROOT/repeat.expected" "$ROOT/repeat.got"
+same_str 'повтор: objects.bin равен размеру тела из индекса' \
+    "$(awk '{s+=$4} END{print s+0}' "$REPEAT/objects.idx")" \
+    "$(stat -c %s "$REPEAT/objects.bin")"
+
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

@@ -984,6 +984,8 @@ def main():
     print_idxhash(idxhash)
     hist = history_vectors()
     print_history(hist)
+    capi = capi_vectors(odbio, idxhash)
+    print_capi(capi)
     deltas = delta_vectors()
     print_delta(deltas)
     print_inflate(inflate_cases())
@@ -1001,6 +1003,7 @@ def main():
         emit_odbio(odbio, args.out)
         emit_idxhash(idxhash, args.out)
         emit_history(hist, args.out)
+        emit_capi(capi, args.out)
         expected_pack = emit_pack(args.out)
         emit_delta(deltas, args.out)
         base, target, delta = emit_delta_pack(args.out)
@@ -3704,6 +3707,45 @@ def odbio_vectors():
                 raise AssertionError(
                     "odbio: у пустого blob'а SHA %s" %
                     record["sha_hex"].decode("ascii"))
+        # Срез 11: ожидания odb_shortest_unique и odb_find_prefix берутся у
+        # git в том же репозитории — на тех же 25 объектах. Длина сокращения —
+        # `git rev-parse --short` (старт 7 при 25 объектах, дальше рост до
+        # однозначности); ответ на префикс — `git rev-parse <префикс>`:
+        # код 0 — однозначный, «is ambiguous» — два и больше,
+        # «unknown revision» — нет. Короткие префиксы 4 hex берутся у всех
+        # строк, 12 hex — у каждой пятой (лишние вопросы git без пользы).
+        abbrev = []
+        for record in records:
+            sha_hex = record["sha_hex"].decode("ascii")
+            short = git("rev-parse", "--short", sha_hex
+                        ).strip().decode("ascii")
+            if len(short) < 7 or not sha_hex.startswith(short.lower()):
+                raise AssertionError(
+                    "odbio: rev-parse --short дал %r для %s" % (short, sha_hex))
+            abbrev.append({"sha": sha_hex, "length": len(short)})
+        prefixes = []
+        for index, record in enumerate(records):
+            sha_hex = record["sha_hex"].decode("ascii")
+            for length in ((4, 12) if index % 5 == 0 else (4,)):
+                prefix = sha_hex[:length]
+                done = _odb_run(workdir, env, ["rev-parse", prefix])
+                stderr = done.stderr.decode("utf-8", "replace")
+                if done.returncode == 0:
+                    if done.stdout.decode("ascii").strip() != sha_hex:
+                        raise AssertionError(
+                            "odbio: rev-parse %s дал %r, ждали %s" % (
+                                prefix, done.stdout, sha_hex))
+                    count = 1
+                elif "is ambiguous" in stderr:
+                    count = 2
+                elif "unknown revision" in stderr:
+                    count = 0
+                else:
+                    raise AssertionError(
+                        "odbio: rev-parse %s: код %d, %r" % (
+                            prefix, done.returncode, stderr[:400]))
+                prefixes.append({"sha": sha_hex, "prefix": prefix,
+                                 "length": length, "count": count})
         fallback_region = max(len(index_data), len(bin_data), len(bad_idx),
                               line_max + 64, body_max + 64) + 4096
         return {
@@ -3724,6 +3766,8 @@ def odbio_vectors():
             },
             "line_max": line_max,
             "body_max": body_max,
+            "abbrev": abbrev,
+            "prefixes": prefixes,
             "fallback_region": fallback_region,
             "listing": len(listing),
             "parents": len(parents),
@@ -3768,7 +3812,7 @@ def emit_odbio(odbio, path):
     lines.append("%%define ODBIO_FIRST_FULL %d" % odbio["first_full"])
     lines.append("%%define ODBIO_EMPTY_REC %d" % odbio["empty_rec"])
     lines.append("%%define GUARD_FALLBACK_REGION %d" % odbio["fallback_region"])
-    lines.append("%define GUARD_FALLBACK_COUNT 24")
+    lines.append("%define GUARD_FALLBACK_COUNT 28")
     lines.append("%%define ODBIO_IDX_PATH \"%s\"" % odbio["paths"]["idx"])
     lines.append("%%define ODBIO_BIN_PATH \"%s\"" % odbio["paths"]["bin"])
     lines.append("section .rodata align=16")
@@ -4424,6 +4468,1011 @@ def emit_history(hist, path):
         lines.append("    dq %d" % len(repo["commits"]))
         lines.append("    dq hist_%s_starts" % tag)
         lines.append("    dq %d" % len(repo["starts"]))
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+# --- Срез 11: обёртки для C, часовой пояс, цель тега, сокращённый SHA ---
+# Обёртки A.1-A.5 (ref_parse_loose_s, refs_next_packed_s,
+# commit_next_parent_s, tag_field_s, ref_short_name_s) новых векторов не
+# требуют: харнесс сверяет их с регистровыми функциями на уже существующих
+# таблицах REFS, ODB и HISTORY. Здесь строятся данные для новых функций ядра:
+#   * ident_time — тела настоящих коммитов git с разными поясами и тела
+#     annotated tag с разными tagger-поясами; ожидания — дословный
+#     `git log -1 --format='%ct|%cd' --date=raw` и
+#     `git for-each-ref --format='%(taggerdate:raw)'`, то есть git 2.53.0
+#     сам разбирает пояс. Отрицательные случаи (нет строки, не цифры, нет
+#     '>', знак без цифр, переполнение) — по контракту среза: git такие даты
+#     считает неразбираемыми (%ct пуст), а наша функция просто отвечает 0;
+#   * tag_target — настоящие annotated tag на commit, tree, blob и на другой
+#     tag; ожидания — `git for-each-ref --format='%(*objectname)
+#     %(*objecttype)'` для каждого тега и `git rev-parse <тег>^{}` для
+#     вложенного. Отрицания — рукописные тела (без type, без object, тип не
+#     из четырёх имён, object не 40 hex, поля только в сообщении);
+#     git 2.53.0 тег без type считает неразбираемым (опыт — build/exp_capi2_git_rules.log);
+#   * odb_resolve_deref — то же хранилище make_store.py: цепочка из пяти
+#     тегов, тег на tree, тег на blob, тег на отсутствующий объект и тег без
+#     type; ожидания — `git rev-parse <тег>^{}` (цель) и `cat-file -t`
+#     (тип);
+#   * odb_shortest_unique и odb_find_prefix — индекс хранилища ODB IO (25
+#     объектов) и синтетический индекс IDXHASH (300 строк), данные не
+#     дублируются. Ожидания по хранилищу — `git rev-parse --short <sha>`
+#     (длина сокращения: старт 7 при 25 объектах, потом рост до
+#     однозначности) и `git rev-parse <префикс>` (код 0 — однозначный,
+#     128 «is ambiguous» — два и больше, 128 «unknown revision» — нет);
+#     по синтетике — модель того же правила (сверять её с git не на чем:
+#     таких объектов в настоящем репозитории нет).
+#
+# Правило стартовой длины (опыт build/exp_capi2_git_rules.log, git 2.53.0):
+# `git rev-parse --short` и `git -c core.abbrev=auto rev-parse --short` дают
+# 7 символов при 1, 2, 3, 4, 5, 8, 15, 16, 17, 25, 64, 255, 256, 257, 1024,
+# 4095, 4096, 4097, 16384, 65535 и 65536 объектах. Формула git
+# (msb(число объектов) + 1 + 3) / 4 при этих числах даёт 1..5, значит в
+# `auto` есть нижняя граница 7; выше 7 формула уходит только на 2^28
+# объектах — экспериментом это не проверялось (в отчёте так и сказано).
+
+CAPI_IDENT_KEYWORDS = {
+    "committer": b"committer",
+    "author": b"author",
+    "tagger": b"tagger",
+}
+
+
+def _capi_ident_model(body, keyword):
+    """Модель ident_time: (ret, секунды, смещение в секундах, флаг пояса).
+
+    Повторяет src/history.asm:ident_time: ключевое слово в начале строки и
+    один пробел за ним, разбор до первой пустой строки, секунды — цифры до
+    конца строки или до пробела, пояс — знак и цифры (число пояса: часы =
+    число / 100, минуты = число % 100), переполнение int64 — отказ.
+    """
+    limit = (1 << 63) - 1
+    pos = 0
+    end = len(body)
+    while pos < end:
+        eol = body.find(b"\n", pos)
+        if eol < 0:
+            eol = end
+        line = body[pos:eol]
+        if not line:
+            return (0, 0, 0, 0)      # заголовки кончились
+        if line.startswith(keyword + b" "):
+            rest = line[len(keyword) + 1:]
+            gt = rest.find(b">")
+            if gt < 0:
+                return (0, 0, 0, 0)
+            rest = rest[gt + 1:].lstrip(b" ")
+            if not rest:
+                return (0, 0, 0, 0)
+            index = 0
+            seconds = 0
+            digits = 0
+            while index < len(rest) and 0x30 <= rest[index] <= 0x39:
+                value = rest[index] - 0x30
+                if seconds > (limit - value) // 10:
+                    return (0, 0, 0, 0)
+                seconds = seconds * 10 + value
+                index += 1
+                digits += 1
+            if not digits:
+                return (0, 0, 0, 0)
+            offset = 0
+            flag = 0
+            tail = rest[index:].lstrip(b" ")
+            if tail:
+                if tail[0:1] not in (b"+", b"-"):
+                    return (0, 0, 0, 0)
+                sign = -1 if tail[0:1] == b"-" else 1
+                index = 1
+                value = 0
+                digits = 0
+                while index < len(tail) and 0x30 <= tail[index] <= 0x39:
+                    digit = tail[index] - 0x30
+                    if value > (limit - digit) // 10:
+                        return (0, 0, 0, 0)
+                    value = value * 10 + digit
+                    index += 1
+                    digits += 1
+                if not digits:
+                    return (0, 0, 0, 0)
+                zone = (value // 100) * 3600 + (value % 100) * 60
+                if zone > limit:
+                    return (0, 0, 0, 0)
+                offset = sign * zone
+                flag = 1
+            return (1, seconds, offset, flag)
+        if eol >= end:
+            return (0, 0, 0, 0)
+        pos = eol + 1
+    return (0, 0, 0, 0)
+
+
+def _capi_tz_seconds(raw):
+    """Смещение из строки git --date=raw («+0545», «+54500») в секундах.
+
+    Всё поле после знака — одно число: часы = число / 100, минуты =
+    число % 100 (правило git; опыт: «+054500» -> +545 ч 00 мин).
+    """
+    if not raw or raw[0:1] not in (b"+", b"-"):
+        raise AssertionError("capi: у смещения нет знака: %r" % raw)
+    sign = -1 if raw[0:1] == b"-" else 1
+    value = int(raw[1:].decode("ascii"))
+    return sign * ((value // 100) * 3600 + (value % 100) * 60)
+
+
+def _capi_tag_model(body):
+    """Модель tag_target: (ret, 20 байт цели или None, тип)."""
+    names = {b"commit": 1, b"tree": 2, b"blob": 3, b"tag": 4}
+
+    def field(word):
+        pos = 0
+        end = len(body)
+        while pos < end:
+            eol = body.find(b"\n", pos)
+            if eol < 0:
+                eol = end
+            line = body[pos:eol]
+            if not line:
+                return None
+            if line.startswith(word + b" "):
+                return line[len(word) + 1:]
+            if eol >= end:
+                return None
+            pos = eol + 1
+        return None
+
+    obj = field(b"object")
+    if obj is None or len(obj) != 40:
+        return (0, None, 0)
+    if not all(_refs_is_hex(byte) for byte in obj):
+        return (0, None, 0)
+    kind = field(b"type")
+    if kind not in names:
+        return (0, None, 0)
+    return (1, bytes.fromhex(obj.decode("ascii")), names[kind])
+
+
+def capi_tag_store_vectors(workdir, env, git_in):
+    """Теги настоящего git для tag_target и хранилище для odb_resolve_deref.
+
+    Возвращает: tag-векторы (тела + ожидания for-each-ref/rev-parse),
+    хранилище make_store.py (objects.idx/bin), случаи разыменования и тела
+    для проверок у guard-страниц.
+    """
+    tree = git_in("mktree", input=b"").strip().decode("ascii")
+    blob = git_in("hash-object", "-w", "--stdin",
+                  input=b"tag target blob\n").strip().decode("ascii")
+    commit = git_in("commit-tree", tree, "-m", "tag target commit"
+                    ).strip().decode("ascii")
+    git_in("tag", "-a", "t1", commit, "-m", "tag on commit")
+    git_in("tag", "-a", "treetag", tree, "-m", "tag on tree")
+    git_in("tag", "-a", "blobtag", blob, "-m", "tag on blob")
+    # Вложенный тег и цепочка из пяти: `git tag -a vN v(N-1)`.
+    git_in("tag", "-a", "nested", "t1", "-m", "tag on tag")
+    previous = "t1"
+    for step in range(2, 6):
+        git_in("tag", "-a", "v%d" % step, previous, "-m", "chain %d" % step)
+        previous = "v%d" % step
+
+    # Тег на отсутствующий объект и тег без type: тела пишем сами, кладём
+    # в хранилище тем же hash-object, что и git.
+    missing_sha = ("dead" + "beef" * 9)[:40]
+    if len(missing_sha) != 40:
+        raise AssertionError("capi: отсутствующий SHA не 40 hex")
+    # --literally: git отказывается писать объект, не проходящий fsck
+    # (тег без type — как раз такой; опыт build/exp_capi2_git_rules.log).
+    git_in("hash-object", "-t", "tag", "-w", "--stdin", "--literally", input=(
+        "object %s\n"
+        "type commit\n"
+        "tag missing\n"
+        "tagger probe <probe@example.invalid> 1700000000 +0000\n"
+        "\n"
+        "target is absent\n" % missing_sha).encode("ascii"))
+    notype = git_in("hash-object", "-t", "tag", "-w", "--stdin", "--literally",
+                    input=(
+        "object %s\n"
+        "tag notype\n"
+        "tagger probe <probe@example.invalid> 1700000000 +0000\n"
+        "\n"
+        "no type line\n" % commit).encode("ascii")).strip().decode("ascii")
+
+    # Ожидания tag_target: for-each-ref даёт цель и её тип для каждого тега.
+    refs = {}
+    listing = git_in("for-each-ref", "--format=%(refname) %(objectname) "
+                     "%(*objectname) %(*objecttype)", "refs/tags/")
+    for line in listing.decode("ascii").strip().split("\n"):
+        fields = line.split()
+        if len(fields) != 4:
+            raise AssertionError("capi: for-each-ref дал %r" % line)
+        refs[fields[0].split("/")[-1]] = {
+            "tag": fields[1], "target": fields[2], "type": fields[3]}
+    kinds = {"commit": 1, "tree": 2, "blob": 3, "tag": 4}
+    # ВНИМАНИЕ (опыт): `for-each-ref %(*objectname) %(*objecttype)` разыменовывает
+    # тег ПОЛНОСТЬЮ — у вложенного тега и у цепочки он даёт итоговый объект, а
+    # не непосредственную цель. Поэтому tag_target сверяется с телом тега
+    # (`git cat-file -p <тег>`: строки object и type — это и есть ответ
+    # функции), а for-each-ref служит контролем полного разыменования для
+    # odb_resolve_deref и совпадает с непосредственной целью там, где тег
+    # указывает на не-тег.
+    tags = []
+    for name in ("t1", "treetag", "blobtag", "nested", "v5"):
+        info = refs.get(name)
+        if info is None:
+            raise AssertionError("capi: for-each-ref не дал тег %s" % name)
+        body = git_in("cat-file", "tag", info["tag"])
+        model = _capi_tag_model(body)
+        if model[0] != 1:
+            raise AssertionError("capi: модель не разобрала тег %s" % name)
+        header = body.split(b"\n\n", 1)[0].split(b"\n")
+        want_sha = None
+        want_type = 0
+        for line in header:
+            if line.startswith(b"object "):
+                want_sha = bytes.fromhex(line[7:].decode("ascii"))
+            elif line.startswith(b"type "):
+                want_type = kinds[line[5:].decode("ascii")]
+        if want_sha is None or want_type == 0:
+            raise AssertionError("capi: у тега %s нет object/type" % name)
+        if model[1] != want_sha or model[2] != want_type:
+            raise AssertionError(
+                "capi: tag_target %s разошёлся с cat-file -p: %r vs %s %d"
+                % (name, model, want_sha.hex(), want_type))
+        peeled = bytes.fromhex(info["target"])
+        if peeled != want_sha and info["type"] == "tag":
+            raise AssertionError(
+                "capi: for-each-ref %s разыменовал не до конца" % name)
+        if peeled == want_sha and info["type"] != "tag" and want_type != \
+                kinds[info["type"]]:
+            raise AssertionError(
+                "capi: for-each-ref %s: тип цели %s против тела тега %d"
+                % (name, info["type"], want_type))
+        tags.append({"note": "тег %s на %s (cat-file -p)" %
+                            (name, {1: "commit", 2: "tree", 3: "blob",
+                                    4: "tag"}[want_type]),
+                     "body": body, "sha": want_sha, "type": want_type,
+                     "expect": 1})
+    # Вложенный тег: `git rev-parse nested^{}` — тот же итоговый commit.
+    nested_tip = git_in("rev-parse", "nested^{}").strip().decode("ascii")
+    if bytes.fromhex(nested_tip) != bytes.fromhex(commit):
+        raise AssertionError("capi: nested^{} не дал commit")
+    # Цепочка из пяти: `git rev-parse v5^{}` — тот же commit.
+    if git_in("rev-parse", "v5^{}").strip().decode("ascii") != commit:
+        raise AssertionError("capi: v5^{} не дал commit цепочки")
+    for name, kind in (("treetag", "tree"), ("blobtag", "blob")):
+        tip = git_in("rev-parse", "%s^{}" % name).strip().decode("ascii")
+        if tip != (tree if kind == "tree" else blob):
+            raise AssertionError("capi: %s^{} не дал %s" % (name, kind))
+
+    # Отрицания tag_target: рукописные тела. Ожидание — 0 по контракту;
+    # git 2.53.0 такой тег не разбирает (rev-parse ^{} -> 128, rev-list ->
+    # «fatal: bad object», fsck --strict -> «object could not be parsed»).
+    negatives = [
+        ("нет строки type",
+         ("object %s\ntag nt\ntagger p <p> 1700000000 +0000\n\nmsg\n"
+          % commit).encode("ascii")),
+        ("имя типа не из четырёх",
+         ("object %s\ntype nonsense\ntag nt\n\nmsg\n" % commit
+          ).encode("ascii")),
+        ("object из 39 hex",
+         ("object %s\ntype commit\ntag nt\n\nmsg\n" % commit[:39]
+          ).encode("ascii")),
+        ("object из 41 hex",
+         ("object %s0\ntype commit\ntag nt\n\nmsg\n" % commit
+          ).encode("ascii")),
+        ("object не hex",
+         ("object %s\ntype commit\ntag nt\n\nmsg\n" % ("z" * 40)
+          ).encode("ascii")),
+        ("нет строки object",
+         ("type commit\ntag nt\n\nmsg\n").encode("ascii")),
+        ("type с лишним пробелом",
+         ("object %s\ntype commit \ntag nt\n\nmsg\n" % commit
+          ).encode("ascii")),
+        ("поля только в сообщении",
+         ("tag nt\n\nobject %s\ntype commit\n" % commit).encode("ascii")),
+        ("пустое тело", b""),
+        ("тело коммита, не тега",
+         ("tree %s\nauthor a <a> 1 +0000\ncommitter c <c> 1 +0000\n\nmsg\n"
+          % tree).encode("ascii")),
+    ]
+    for note, body in negatives:
+        if _capi_tag_model(body)[0] != 0:
+            raise AssertionError("capi: модель разобрала отрицание %r" % note)
+        tags.append({"note": "отрицание: " + note, "body": body,
+                     "sha": b"", "type": 0, "expect": 0})
+
+    # Хранилище: make_store.py кладёт все объекты репозитория, включая теги,
+    # тег на отсутствующий объект и тег без type.
+    script = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..",
+        "git-on-cloudflare-native", "tools", "make_store.py")
+    store_dir = os.path.join(workdir, "tag-store")
+    done = subprocess.run([sys.executable, script, workdir, store_dir],
+                          capture_output=True, env=env)
+    if done.returncode != 0:
+        raise RuntimeError("capi: make_store.py: %s" % (
+            done.stderr.decode("utf-8", "replace")[:2000]))
+    with open(os.path.join(store_dir, "objects.idx"), "rb") as handle:
+        index_data = handle.read()
+    with open(os.path.join(store_dir, "objects.bin"), "rb") as handle:
+        bin_data = handle.read()
+    store_shas = {}
+    for line in index_data[:-1].split(b"\n"):
+        fields = line.split(b" ")
+        if len(fields) != 4:
+            raise AssertionError("capi: индекс хранилища тегов: %r" % line)
+        store_shas[fields[0].decode("ascii")] = int(fields[1])
+    for sha in (commit, tree, blob, refs["nested"]["tag"], notype):
+        if sha not in store_shas:
+            raise AssertionError("capi: объекта %s нет в хранилище тегов" % sha)
+    if store_shas[notype] != 4:
+        raise AssertionError("capi: тег без type в хранилище не тип 4")
+
+    # Тег на отсутствующий объект и тег без type ищем по телам: своих имён
+    # у них нет, а по типам строк индекса их не отличить от прочих тегов.
+    missing_tag = None
+    broken_tag = None
+    for sha, kind in store_shas.items():
+        if kind != 4:
+            continue
+        body = git_in("cat-file", "tag", sha)
+        if b"target is absent" in body:
+            missing_tag = sha
+        elif b"no type line" in body:
+            broken_tag = sha
+    if missing_tag is None or broken_tag is None:
+        raise AssertionError("capi: особые теги не нашлись в хранилище")
+
+    # Случаи разыменования: SHA, предел шагов, ожидание, тип и цель.
+    derefs = [
+        {"note": "тег на commit", "sha": refs["t1"]["tag"], "limit": 10,
+         "expect": 1, "type": 1, "target": commit},
+        {"note": "вложенный тег (tag на tag)", "sha": refs["nested"]["tag"],
+         "limit": 10, "expect": 1, "type": 1, "target": commit},
+        {"note": "цепочка из 5 тегов", "sha": refs["v5"]["tag"], "limit": 10,
+         "expect": 1, "type": 1, "target": commit},
+        {"note": "цепочка из 5 тегов при пределе 5",
+         "sha": refs["v5"]["tag"], "limit": 5, "expect": 1, "type": 1,
+         "target": commit},
+        {"note": "тег на tree", "sha": refs["treetag"]["tag"], "limit": 10,
+         "expect": 1, "type": 2, "target": tree},
+        {"note": "тег на blob", "sha": refs["blobtag"]["tag"], "limit": 10,
+         "expect": 1, "type": 3, "target": blob},
+        {"note": "предел 2 на цепочке из 5 тегов", "sha": refs["v5"]["tag"],
+         "limit": 2, "expect": -2, "type": 0, "target": ""},
+        {"note": "предел 0 на теге", "sha": refs["t1"]["tag"], "limit": 0,
+         "expect": -2, "type": 0, "target": ""},
+        {"note": "тег на отсутствующий объект", "sha": missing_tag,
+         "limit": 10, "expect": 0, "type": 0, "target": ""},
+        {"note": "тег без type", "sha": broken_tag, "limit": 10,
+         "expect": -1, "type": 0, "target": ""},
+        {"note": "объекта нет в хранилище", "sha": "0" * 40,
+         "limit": 10, "expect": 0, "type": 0, "target": ""},
+    ]
+    for case in derefs:
+        if case["sha"] not in store_shas and case["sha"] != "0" * 40:
+            raise AssertionError("capi: SHA случая нет в хранилище: %s"
+                                 % case["sha"])
+        if case["expect"] == 1 and case["target"] == "":
+            raise AssertionError("capi: у случая разыменования нет цели")
+
+    # Тела для guard-страниц: тег на commit и коммит с поясом.
+    guard_tag = next(tag for tag in tags if tag["note"].startswith("тег t1"))
+    return {
+        "tags": tags,
+        "store": {"idx": index_data, "bin": bin_data},
+        "derefs": derefs,
+        "guard_tag": guard_tag,
+        "commit": commit,
+        "tree": tree,
+        "blob": blob,
+    }
+
+CAPI_IDENT_GIT_STAMPS = [
+    ("пояс +0000", "+0000"),
+    ("пояс +0300", "+0300"),
+    ("пояс -0530", "-0530"),
+    ("пояс +0545 (Непал)", "+0545"),
+    ("пояс -1200", "-1200"),
+    ("шесть цифр пояса +054500", "+054500"),
+    ("шесть цифр пояса +053000", "+053000"),
+    ("две цифры пояса +05", "+05"),
+    ("часы и минуты по 99: +9999", "+9999"),
+    ("минуты 60: +0060", "+0060"),
+    ("минус ноль: -0000", "-0000"),
+    ("мусор за поясом: +0545x", "+0545x"),
+]
+
+CAPI_IDENT_NEGATIVE_BODIES = [
+    ("нет строки с ключевым словом",
+     "tree %(tree)s\nauthor probe <probe@example.invalid> 1 +0000\n"
+     "\ncommitter probe <probe@example.invalid> 1700000000 +0000\n"),
+    ("нет '>'",
+     "tree %(tree)s\nauthor probe <probe@example.invalid> 1 +0000\n"
+     "committer probe 1700000000 +0000\n\nmsg\n"),
+    ("секунды не цифрами",
+     "tree %(tree)s\nauthor probe <probe@example.invalid> 1 +0000\n"
+     "committer probe <probe@example.invalid> 1700000x00 +0000\n\nmsg\n"),
+    ("знак пояса без цифр",
+     "tree %(tree)s\nauthor probe <probe@example.invalid> 1 +0000\n"
+     "committer probe <probe@example.invalid> 1700000000 +\n\nmsg\n"),
+    ("секунды переполняют int64",
+     "tree %(tree)s\nauthor probe <probe@example.invalid> 1 +0000\n"
+     "committer probe <probe@example.invalid> 99999999999999999999 +0000\n"
+     "\nmsg\n"),
+    ("за '>' пусто",
+     "tree %(tree)s\nauthor probe <probe@example.invalid> 1 +0000\n"
+     "committer probe <probe@example.invalid>\n\nmsg\n"),
+    ("пояс без знака",
+     "tree %(tree)s\nauthor probe <probe@example.invalid> 1 +0000\n"
+     "committer probe <probe@example.invalid> 1700000000 0300\n\nmsg\n"),
+    ("только пробелы за '>'",
+     "tree %(tree)s\nauthor probe <probe@example.invalid> 1 +0000\n"
+     "committer probe <probe@example.invalid>   \n\nmsg\n"),
+    ("пустое тело", ""),
+]
+
+
+def capi_ident_vectors(workdir, env, git_in, tree):
+    """Тела коммитов и тегов git с известными секундами и поясом.
+
+    Ожидания git-случаев — `git log -1 --format='%ct|%cd' --date=raw` и
+    `git for-each-ref --format='%(taggerdate:raw)'`; модель ident_time
+    обязана дать те же секунды, смещение и флаг 1. Случай «пояса нет» git
+    считает неразбираемым (%ct пуст) — ожидание берётся из контракта
+    (флаг 0); отрицания тоже по контракту (RAX = 0).
+    """
+    cases = []
+
+    def add_ident(note, body, keyword, expect_ret, seconds, offset, flag):
+        model = _capi_ident_model(body, keyword)
+        want = (expect_ret, seconds, offset, flag)
+        if model != want:
+            raise AssertionError(
+                "capi: ident_time на %r: модель %r, ждали %r"
+                % (note, model, want))
+        cases.append({"note": note, "body": body, "keyword": keyword,
+                      "expect": expect_ret, "seconds": seconds,
+                      "offset": offset, "flag": flag})
+
+    def make_commit(author_stamp, committer_stamp):
+        body = ("tree %s\n"
+                "author probe <probe@example.invalid> %s\n"
+                "committer probe <probe@example.invalid> %s\n"
+                "\n"
+                "ident probe\n" % (tree, author_stamp, committer_stamp)
+                ).encode("ascii")
+        return body, git_in("hash-object", "-t", "commit", "-w", "--stdin",
+                            "--literally", input=body).strip().decode("ascii")
+
+    for note, stamp in CAPI_IDENT_GIT_STAMPS:
+        body, sha = make_commit("1700000000 +0000", "1700000000 " + stamp)
+        raw = git_in("log", "-1", "--format=%ct|%cd", "--date=raw", sha
+                     ).decode("ascii").strip()
+        fields = raw.split("|")
+        if len(fields) != 2 or not fields[0] or not fields[1]:
+            raise AssertionError("capi: git не разобрал дату %r (%r)"
+                                 % (stamp, raw))
+        seconds = int(fields[0])
+        offset = _capi_tz_seconds(fields[1].split()[1].encode("ascii"))
+        add_ident("committer: " + note, body, b"committer", 1, seconds,
+                  offset, 1)
+
+    # Ключевое слово author: своё время и свой пояс, от committer отличные.
+    body, sha = make_commit("1700000001 +0300", "1700000000 -0530")
+    raw = git_in("log", "-1", "--format=%at|%ad", "--date=raw", sha
+                 ).decode("ascii").strip()
+    fields = raw.split("|")
+    if len(fields) != 2 or not fields[0] or not fields[1]:
+        raise AssertionError("capi: git не разобрал дату автора: %r" % raw)
+    add_ident("author: пояс +0300", body, b"author", 1, int(fields[0]),
+              _capi_tz_seconds(fields[1].split()[1].encode("ascii")), 1)
+    # Та же строка, а ключевое слово чужое: строки нет.
+    add_ident("author не найден по слову tagger", body, b"tagger", 0, 0, 0, 0)
+
+    # tagger: по тегу на каждый пояс, ожидание — for-each-ref taggerdate:raw.
+    for note, stamp in CAPI_IDENT_GIT_STAMPS[:5]:
+        name = "tagger" + stamp.replace("+", "p").replace("-", "m")
+        git_in("tag", "-a", name, sha, "-m", "tagger " + note,
+               when="1700000000 " + stamp)
+        out = git_in("for-each-ref", "--format=%(taggerdate:raw)",
+                     "refs/tags/" + name).decode("ascii").strip()
+        fields = out.split()
+        if len(fields) != 2:
+            raise AssertionError("capi: for-each-ref taggerdate: %r" % out)
+        tag_sha = git_in("rev-parse", "refs/tags/" + name
+                         ).strip().decode("ascii")
+        tag_body = git_in("cat-file", "tag", tag_sha)
+        add_ident("tagger: " + note, tag_body, b"tagger", 1,
+                  int(fields[0]), _capi_tz_seconds(fields[1].encode("ascii")),
+                  1)
+
+    # Контракт: строка без пояса разбирается, флаг 0 (git такую дату
+    # коммита считает неразбираемой — %ct пуст, см. build/exp_capi2_git_rules.log).
+    body, sha = make_commit("1700000000 +0000", "1700000000")
+    if git_in("log", "-1", "--format=%ct|%cd", "--date=raw", sha
+              ).decode("ascii").strip() != "|":
+        raise AssertionError("capi: git разобрал дату без пояса")
+    add_ident("контракт: пояса нет (git: %ct пуст)", body, b"committer", 1,
+              1700000000, 0, 0)
+    # Пробелы за секундами до конца строки: разбор кончается, пояса нет.
+    body, sha = make_commit("1700000000 +0000", "1700000002   ")
+    if git_in("log", "-1", "--format=%ct|%cd", "--date=raw", sha
+              ).decode("ascii").strip() != "|":
+        raise AssertionError("capi: git разобрал дату с пробелами за секундами")
+    add_ident("контракт: пробелы за секундами (git: %ct пуст)", body,
+              b"committer", 1, 1700000002, 0, 0)
+
+    # Отрицания: по контракту RAX = 0, результат обнулён.
+    for note, template in CAPI_IDENT_NEGATIVE_BODIES:
+        text = template % {"tree": tree}
+        add_ident("отрицание: " + note, text.encode("ascii"), b"committer",
+                  0, 0, 0, 0)
+
+    guard = next(case for case in cases
+                 if case["note"] == "committer: пояс +0545 (Непал)")
+    return {"cases": cases, "guard": guard}
+
+
+def _capi_prefix_model(rows, prefix):
+    """Модель odb_find_prefix: 0, 1 или 2 совпадения по РАЗНЫМ объектам."""
+    low = prefix.lower()
+    matched = set(row.lower() for row in rows if row.lower().startswith(low))
+    return min(len(matched), 2)
+
+
+def _capi_abbrev_model(rows, query):
+    """Модель odb_shortest_unique: старт git, рост до LCP + 1, не больше 40."""
+    low = [row.lower() for row in rows]
+    target = query.lower()
+    if target not in low:
+        return 0
+    longest = 0
+    for row in low:
+        if row == target:
+            continue
+        common = 0
+        while common < 40 and row[common] == target[common]:
+            common += 1
+        longest = max(longest, common)
+    start = (len(rows).bit_length() - 1 + 1 + 3) // 4
+    return min(max(start, 7, longest + 1), 40)
+
+
+def _capi_index_rows(data):
+    """40 hex всех строк индекса; неверная строка — AssertionError."""
+    rows = []
+    pos = 0
+    while pos < len(data):
+        parsed = _idx_parse_line(data, pos)
+        if parsed is None:
+            raise AssertionError("capi: неверная строка индекса в модели")
+        rows.append(parsed[0])
+        pos = parsed[4]
+    return rows
+
+
+def capi_prefix_vectors(odbio, idxhash):
+    """Случаи odb_shortest_unique и odb_find_prefix на двух индексах."""
+    store_rows = _capi_index_rows(odbio["store"]["idx"])
+    if sorted(store_rows) != sorted(item["sha"] for item in odbio["abbrev"]):
+        raise AssertionError("capi: строки индекса хранилища и git разошлись")
+    # Хранилище: длина от git, модель обязана дать то же число.
+    unique = []
+    for item in odbio["abbrev"]:
+        model = _capi_abbrev_model(store_rows, item["sha"])
+        if model != item["length"]:
+            raise AssertionError(
+                "capi: длина сокращения %s: модель %d, git %d"
+                % (item["sha"], model, item["length"]))
+        unique.append({"sha": item["sha"], "length": item["length"]})
+    # Синтетика: модель того же правила (git-репозитория с такими объектами нет).
+    synth_rows = _capi_index_rows(idxhash["synth"]["data"])
+    if len(synth_rows) != idxhash["synth"]["rows"]:
+        raise AssertionError("capi: синтетика разобрана не целиком")
+    a_prefix = idxhash["synth"]["a"]["prefix"]
+    b_prefixes = set(idxhash["synth"]["b"]["prefixes"])
+    # Повторы A — точные копии первой строки кластера: строк с общим первые
+    # 16 hex 32, а РАЗНЫХ объектов в кластере 16 (это и есть a.rows).
+    a_rows = sorted(set(row for row in synth_rows if row.startswith(a_prefix)))
+    b_rows = [row for row in synth_rows
+              if row[:8] in b_prefixes and not row.startswith(a_prefix)]
+    other_rows = [row for row in synth_rows
+                  if not row.startswith(a_prefix) and row[:8] not in b_prefixes]
+    if (len(a_rows), len(b_rows), len(other_rows)) != (
+            idxhash["synth"]["a"]["rows"], idxhash["synth"]["b"]["rows"],
+            idxhash["synth"]["unique"]):
+        raise AssertionError(
+            "capi: кластеры синтетики разобраны не так: A %d, B %d, свои %d"
+            % (len(a_rows), len(b_rows), len(other_rows)))
+    synth_cases = []
+    for label, rows in (("кластер A", a_rows[:2] + a_rows[5:6]),
+                        ("повтор кластера A", a_rows[:1]),
+                        ("кластер B", b_rows[:2]),
+                        ("своя строка", other_rows[:2])):
+        for row in rows:
+            length = _capi_abbrev_model(synth_rows, row)
+            if length == 0:
+                raise AssertionError("capi: модель не нашла строку %s" % row)
+            synth_cases.append({"note": "синтетика: " + label, "sha": row,
+                                "length": length, "expect": 1})
+    # Повтор строки A — тот же объект: длина та же, что у оригинала.
+    duplicate = {"note": "синтетика: повтор той же строки",
+                 "sha": a_rows[0], "length": _capi_abbrev_model(synth_rows,
+                                                               a_rows[0]),
+                 "expect": 1}
+    synth_cases.append(duplicate)
+    absent = "%016x%s" % (0xDEAD0000, "0" * 24)
+    if absent in synth_rows:
+        raise AssertionError("capi: отсутствующий SHA есть в синтетике")
+    synth_cases.append({"note": "синтетика: объекта нет", "sha": absent,
+                        "length": 0, "expect": 0})
+    # Якоря модели: у кластера A — 17 (16 общих hex и +1), у пары B — 9
+    # (8 общих hex и +1). У «своих» строк длина зависит от соседей по
+    # первым hex и берётся из модели; 7 как стартовая длина проверяется на
+    # хранилище (там её даёт git).
+    a_lengths = sorted(case["length"] for case in synth_cases
+                       if case["note"] == "синтетика: кластер A")
+    b_lengths = sorted(case["length"] for case in synth_cases
+                       if case["note"] == "синтетика: кластер B")
+    if a_lengths[0] != 17 or a_lengths[-1] > 19:
+        raise AssertionError("capi: длины кластера A %r, ждали 17..19"
+                             % a_lengths)
+    if b_lengths[0] != 9:
+        raise AssertionError("capi: длины кластера B %r, ждали от 9"
+                             % b_lengths)
+
+    # odb_find_prefix: хранилище — ответ git на каждый префикс.
+    prefixes = []
+    for item in odbio["prefixes"]:
+        model = _capi_prefix_model(store_rows, item["prefix"])
+        if model != item["count"]:
+            raise AssertionError(
+                "capi: префикс %s: модель %d, git %d"
+                % (item["prefix"], model, item["count"]))
+        prefixes.append({"note": "хранилище: git rev-parse %s"
+                                 % item["prefix"],
+                         "prefix": item["prefix"], "length": item["length"],
+                         "count": item["count"],
+                         "sha": item["sha"] if model == 1 else ""})
+    for item in odbio["absent"][:2]:
+        text = item.decode("ascii")
+        prefix = text[:8]
+        model = _capi_prefix_model(store_rows, prefix)
+        if model != 0:
+            raise AssertionError("capi: отсутствующий префикс %s нашёлся"
+                                 % prefix)
+        prefixes.append({"note": "хранилище: префикс отсутствующего SHA",
+                         "prefix": prefix, "length": 8, "count": 0,
+                         "sha": ""})
+    # Синтетика: префиксы кластеров и своих строк — модель правила.
+    synth_prefixes = []
+    for label, prefix in (
+            ("кластер A: 4 hex", a_rows[0][:4]),
+            ("кластер A: 16 hex", a_rows[0][:16]),
+            ("кластер A: 17 hex", a_rows[0][:17]),
+            ("пара B: 8 hex", b_rows[0][:8]),
+            ("пара B: 9 hex", b_rows[0][:9]),
+            ("своя строка: 7 hex", other_rows[0][:7]),
+            ("своя строка: 40 hex", other_rows[0])):
+        count = _capi_prefix_model(synth_rows, prefix)
+        if count == 0:
+            raise AssertionError("capi: модель не нашла префикс %s" % prefix)
+        matched = sorted(set(row for row in synth_rows
+                             if row.lower().startswith(prefix.lower())))
+        if count == 1 and len(matched) != 1:
+            raise AssertionError("capi: у префикса %s не один объект" % prefix)
+        synth_prefixes.append({
+            "note": "синтетика: " + label, "prefix": prefix,
+            "length": len(prefix), "count": count,
+            "sha": matched[0] if count == 1 else ""})
+    counts = {case["count"] for case in synth_prefixes}
+    if counts != {1, 2}:
+        raise AssertionError("capi: префиксы синтетики дают %r" % sorted(counts))
+    return {"store_unique": unique, "synth_unique": synth_cases,
+            "store_prefix": prefixes, "synth_prefix": synth_prefixes,
+            "store_rows": store_rows}
+
+
+def capi_edge_index(odbio):
+    """Индекс из трёх строк для границ odb_idx_line_chk.
+
+    Первая строка несёт предельные десятичные поля: 2^64-1 в 20 цифр — на
+    ней срабатывает сверка «значение равно (2^64-1)/10» и разряд «5».
+    Последняя строка идёт БЕЗ перевода строки: разбор обязан принять конец
+    данных за конец строки. Строки берутся из настоящего индекса хранилища
+    (ODB IO), поэтому SHA настоящие, а ожидания длины и префикса — правило
+    среза (старт 7 при трёх объектах) плюс проверка генератора.
+    """
+    rows = []
+    for line in odbio["store"]["idx"][:-1].split(b"\n"):
+        sha = line.split(b" ")[0].decode("ascii")
+        if sha not in rows:
+            rows.append(sha)
+    chosen = []
+    for sha in rows:
+        if all(sha[:7] != other[:7] for other in chosen):
+            chosen.append(sha)
+        if len(chosen) == 3:
+            break
+    if len(chosen) != 3:
+        raise AssertionError("capi: не нашлось трёх SHA с разными 7 hex")
+    max_dec = (1 << 64) - 1
+    text = ("%s 3 %d %d\n"
+            "%s 3 0 1\n"
+            "%s 3 1 1") % (chosen[0], max_dec, max_dec, chosen[1], chosen[2])
+    data = text.encode("ascii")
+    model_rows = _capi_index_rows(data)
+    if model_rows != chosen:
+        raise AssertionError("capi: строки граничного индекса разобраны не так")
+    lengths = [_capi_abbrev_model(model_rows, sha) for sha in chosen]
+    if lengths != [7, 7, 7]:
+        raise AssertionError("capi: длины граничного индекса %r" % lengths)
+    prefix = chosen[0][:12]
+    if _capi_prefix_model(model_rows, prefix) != 1:
+        raise AssertionError("capi: префикс граничного индекса не однозначен")
+    return {"data": data, "shas": chosen, "length": 7,
+            "prefix": prefix}
+
+
+def capi_vectors(odbio, idxhash):
+    """Срез 11: ident_time, tag_target, разыменование и сокращения SHA."""
+    script = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..",
+        "git-on-cloudflare-native", "tools", "make_store.py")
+    if not os.path.exists(script):
+        raise RuntimeError(
+            "capi-векторы: не найден %s (нужно соседнее дерево "
+            "git-on-cloudflare-native)" % script)
+    env = os.environ.copy()
+    env.update(OBJMODEL_IDENTITY)
+    with tempfile.TemporaryDirectory(prefix="capi-slice-") as workdir:
+        env["HOME"] = workdir
+
+        def git_in(*args, input=None, when=None):
+            used = dict(env)
+            if when is not None:
+                used["GIT_AUTHOR_DATE"] = when
+                used["GIT_COMMITTER_DATE"] = when
+            done = _odb_run(workdir, used, args, input)
+            if done.returncode != 0:
+                raise RuntimeError("git %s: %s" % (
+                    " ".join(args),
+                    done.stderr.decode("utf-8", "replace")[:2000]))
+            return done.stdout
+
+        git_in("init", "-q")
+        tree = git_in("mktree", input=b"").strip().decode("ascii")
+        ident = capi_ident_vectors(workdir, env, git_in, tree)
+        tags = capi_tag_store_vectors(workdir, env, git_in)
+        prefixes = capi_prefix_vectors(odbio, idxhash)
+        edge = capi_edge_index(odbio)
+        body_max = max(len(case["body"]) for case in ident["cases"])
+        body_max = max(body_max, max(len(case["body"]) for case in tags["tags"]))
+        return {
+            "ident": ident,
+            "tags": tags,
+            "prefix": prefixes,
+            "edge": edge,
+            "body_max": body_max,
+            "store_bits": 6,
+        }
+
+
+def print_capi(capi):
+    ident = capi["ident"]["cases"]
+    tags = capi["tags"]["tags"]
+    derefs = capi["tags"]["derefs"]
+    prefix = capi["prefix"]
+    print("")
+    print("CAPI:")
+    print("  ident_time: случаев %d (положительных %d, отрицаний %d), "
+          "тело до %d байт" % (
+              len(ident),
+              sum(1 for case in ident if case["expect"] == 1),
+              sum(1 for case in ident if case["expect"] == 0),
+              capi["body_max"]))
+    print("  tag_target: тегов %d (настоящих %d), отрицаний %d" % (
+        len(tags), sum(1 for tag in tags if tag["expect"] == 1),
+        sum(1 for tag in tags if tag["expect"] == 0)))
+    print("  odb_resolve_deref: хранилище %d байт idx, %d байт bin, случаев %d"
+          % (len(capi["tags"]["store"]["idx"]),
+             len(capi["tags"]["store"]["bin"]), len(derefs)))
+    print("  odb_shortest_unique: хранилище %d объектов (git rev-parse --short),"
+          " синтетика %d случаев (длины %s)" % (
+              len(prefix["store_unique"]), len(prefix["synth_unique"]),
+              ", ".join(str(length) for length in sorted(set(
+                  case["length"] for case in prefix["synth_unique"]
+                  if case["expect"] == 1)))))
+    print("  odb_find_prefix: хранилище %d префиксов (git rev-parse), "
+          "синтетика %d" % (len(prefix["store_prefix"]),
+                            len(prefix["synth_prefix"])))
+
+
+def emit_capi(capi, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- CAPI (срез 11): обёртки, пояс, цель тега, префиксы ---")
+    lines.append("%%define CAPI_IDENT_COUNT %d" % len(capi["ident"]["cases"]))
+    lines.append("%%define CAPI_TAG_COUNT %d" % len(capi["tags"]["tags"]))
+    lines.append("%%define CAPI_TAG_BODY_MAX %d" % capi["body_max"])
+    lines.append("%%define CAPI_DEREF_STORE_IDX_LEN %d"
+                 % len(capi["tags"]["store"]["idx"]))
+    lines.append("%%define CAPI_DEREF_STORE_BIN_LEN %d"
+                 % len(capi["tags"]["store"]["bin"]))
+    lines.append("%%define CAPI_DEREF_COUNT %d" % len(capi["tags"]["derefs"]))
+    lines.append("%%define CAPI_DEREF_BITS %d" % capi["store_bits"])
+    lines.append("%%define CAPI_ABBREV_COUNT %d"
+                 % len(capi["prefix"]["store_unique"]))
+    lines.append("%%define CAPI_SYNTH_UNIQUE_COUNT %d"
+                 % len(capi["prefix"]["synth_unique"]))
+    lines.append("%%define CAPI_STORE_PREFIX_COUNT %d"
+                 % len(capi["prefix"]["store_prefix"]))
+    lines.append("%%define CAPI_SYNTH_PREFIX_COUNT %d"
+                 % len(capi["prefix"]["synth_prefix"]))
+    guard = capi["ident"]["guard"]
+    tag_guard = capi["tags"]["guard_tag"]
+    chain = next(index for index, case in enumerate(capi["tags"]["derefs"])
+                 if case["note"] == "цепочка из 5 тегов")
+    full_prefix = next(index for index, case in
+                       enumerate(capi["prefix"]["store_prefix"])
+                       if case["length"] == 12 and case["count"] == 1)
+    store_objects = capi["tags"]["store"]["idx"].count(b"\n")
+    lines.append("%%define CAPI_TAG_GUARD_LEN %d" % len(tag_guard["body"]))
+    lines.append("%%define CAPI_TAG_GUARD_TYPE %d" % tag_guard["type"])
+    lines.append("%%define CAPI_DEREF_OBJECTS %d" % store_objects)
+    lines.append("%%define CAPI_DEREF_CHAIN_CASE %d" % chain)
+    lines.append("%%define CAPI_STORE_PREFIX_FULL %d" % full_prefix)
+    lines.append("%%define CAPI_IDENT_GUARD_LEN %d" % len(guard["body"]))
+    lines.append("%%define CAPI_IDENT_GUARD_SEC %d" % guard["seconds"])
+    lines.append("%%define CAPI_IDENT_GUARD_OFF %d" % guard["offset"])
+    lines.append("%%define CAPI_IDENT_GUARD_FLAG %d" % guard["flag"])
+    edge = capi["edge"]
+    lines.append("%%define CAPI_EDGE_IDX_LEN %d" % len(edge["data"]))
+    lines.append("%%define CAPI_EDGE_LEN %d" % edge["length"])
+    lines.append("section .rodata align=16")
+    lines.append("")
+
+    def add_bytes(label, blob):
+        lines.append(label + ":")
+        blob = blob if blob else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join(
+                "0x%02X" % byte for byte in chunk))
+
+    # --- ident_time ---
+    for index, case in enumerate(capi["ident"]["cases"]):
+        lines.append("; %s" % case["note"])
+        add_bytes("capi_ident_body_%d" % index, case["body"])
+    add_bytes("capi_ident_kw_committer", b"committer")
+    add_bytes("capi_ident_kw_author", b"author")
+    add_bytes("capi_ident_kw_tagger", b"tagger")
+    add_bytes("capi_ident_guard_body", guard["body"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi_ident_table:")
+    for index, case in enumerate(capi["ident"]["cases"]):
+        keyword = case["keyword"].decode("ascii")
+        lines.append("    dq capi_ident_body_%d" % index)
+        lines.append("    dq %d" % len(case["body"]))
+        lines.append("    dq capi_ident_kw_%s" % keyword)
+        lines.append("    dq %d" % len(case["keyword"]))
+        lines.append("    dq %d" % case["expect"])
+        lines.append("    dq %d" % case["seconds"])
+        lines.append("    dq %d" % case["offset"])
+        lines.append("    dq %d" % case["flag"])
+    lines.append("")
+
+    # --- tag_target ---
+    for index, case in enumerate(capi["tags"]["tags"]):
+        lines.append("; %s" % case["note"])
+        add_bytes("capi_tag_body_%d" % index, case["body"])
+        if case["expect"] == 1:
+            add_bytes("capi_tag_sha_%d" % index, case["sha"])
+    add_bytes("capi_tag_guard_body", tag_guard["body"])
+    add_bytes("capi_tag_guard_sha", tag_guard["sha"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi_tag_table:")
+    for index, case in enumerate(capi["tags"]["tags"]):
+        lines.append("    dq capi_tag_body_%d" % index)
+        lines.append("    dq %d" % len(case["body"]))
+        if case["expect"] == 1:
+            lines.append("    dq capi_tag_sha_%d" % index)
+        else:
+            lines.append("    dq 0")
+        lines.append("    dq %d" % case["type"])
+        lines.append("    dq %d" % case["expect"])
+    lines.append("")
+
+    # --- odb_resolve_deref: хранилище тегов ---
+    add_bytes("capi_deref_idx", capi["tags"]["store"]["idx"])
+    add_bytes("capi_deref_bin", capi["tags"]["store"]["bin"])
+    for index, case in enumerate(capi["tags"]["derefs"]):
+        lines.append("; %s" % case["note"])
+        add_bytes("capi_deref_sha_%d" % index, case["sha"].encode("ascii"))
+        if case["expect"] == 1:
+            add_bytes("capi_deref_exp_%d" % index,
+                      bytes.fromhex(case["target"]))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi_deref_table:")
+    for index, case in enumerate(capi["tags"]["derefs"]):
+        lines.append("    dq capi_deref_sha_%d" % index)
+        lines.append("    dq %d" % case["limit"])
+        lines.append("    dq %d" % case["expect"])
+        lines.append("    dq %d" % case["type"])
+        if case["expect"] == 1:
+            lines.append("    dq capi_deref_exp_%d" % index)
+        else:
+            lines.append("    dq 0")
+    lines.append("")
+
+    # --- odb_shortest_unique: хранилище и синтетика ---
+    for index, case in enumerate(capi["prefix"]["store_unique"]):
+        add_bytes("capi_abbrev_sha_%d" % index, case["sha"].encode("ascii"))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi_abbrev_table:")
+    for index, case in enumerate(capi["prefix"]["store_unique"]):
+        lines.append("    dq capi_abbrev_sha_%d" % index)
+        lines.append("    dq %d" % case["length"])
+    lines.append("")
+    for index, case in enumerate(capi["prefix"]["synth_unique"]):
+        lines.append("; %s" % case["note"])
+        add_bytes("capi_synth_sha_%d" % index, case["sha"].encode("ascii"))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi_synth_unique_table:")
+    for index, case in enumerate(capi["prefix"]["synth_unique"]):
+        lines.append("    dq capi_synth_sha_%d" % index)
+        lines.append("    dq %d" % case["length"])
+        lines.append("    dq %d" % case["expect"])
+    lines.append("")
+
+    # --- odb_find_prefix: хранилище и синтетика ---
+    for index, case in enumerate(capi["prefix"]["store_prefix"]):
+        lines.append("; %s" % case["note"])
+        add_bytes("capi_store_pfx_%d" % index, case["prefix"].encode("ascii"))
+        if case["count"] == 1:
+            add_bytes("capi_store_pfx_sha_%d" % index,
+                      bytes.fromhex(case["sha"]))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi_store_prefix_table:")
+    for index, case in enumerate(capi["prefix"]["store_prefix"]):
+        lines.append("    dq capi_store_pfx_%d" % index)
+        lines.append("    dq %d" % case["length"])
+        lines.append("    dq %d" % case["count"])
+        if case["count"] == 1:
+            lines.append("    dq capi_store_pfx_sha_%d" % index)
+        else:
+            lines.append("    dq 0")
+    lines.append("")
+    for index, case in enumerate(capi["prefix"]["synth_prefix"]):
+        lines.append("; %s" % case["note"])
+        add_bytes("capi_synth_pfx_%d" % index, case["prefix"].encode("ascii"))
+        if case["count"] == 1:
+            add_bytes("capi_synth_pfx_sha_%d" % index,
+                      bytes.fromhex(case["sha"]))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi_synth_prefix_table:")
+    for index, case in enumerate(capi["prefix"]["synth_prefix"]):
+        lines.append("    dq capi_synth_pfx_%d" % index)
+        lines.append("    dq %d" % case["length"])
+        lines.append("    dq %d" % case["count"])
+        if case["count"] == 1:
+            lines.append("    dq capi_synth_pfx_sha_%d" % index)
+        else:
+            lines.append("    dq 0")
+    lines.append("")
+
+    # --- границы разбора строки индекса: 2^64-1 и строка без '\n' ---
+    add_bytes("capi_edge_idx", capi["edge"]["data"])
+    add_bytes("capi_edge_sha", capi["edge"]["shas"][2].encode("ascii"))
+    add_bytes("capi_edge_pfx", capi["edge"]["prefix"].encode("ascii"))
+    add_bytes("capi_edge_pfx_sha", bytes.fromhex(capi["edge"]["shas"][0]))
     lines.append("")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines))

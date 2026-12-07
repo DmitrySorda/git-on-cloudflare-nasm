@@ -187,6 +187,37 @@ def check_names(vectors):
                           "hist:%s:time_of:%s" % (repo["label"], commit["sha"])])
     for repo in hist["repos"]:
         names.extend("hist:walk:%s:from:%s" % (repo["label"], start["label"]) for start in repo["starts"])
+    # срез 11: обёртки для C, время с поясом, цель тега, префиксы SHA (секция CAPI)
+    capi = vectors.capi_vectors(io, ih)
+    names.append("capi:guard_ready")
+    names.extend("capi:loose_s:%s" % case["label"] for case in vectors.loose_ref_vectors())
+    for case in vectors.packed_refs_vectors():
+        names.extend("capi:packed_s:%s:%d" % (case["label"], index) for index in range(len(case["records"])))
+        names.append("capi:packed_s:%s:end" % case["label"])
+    for index, case in enumerate(hist["parent_cases"]):
+        # в петле: по точке на каждого родителя, затем точка конца перечисления
+        names.extend("capi:parent_s:%d:%s:%d" % (index, case.get("note", "case"), parent)
+                     for parent in range(len(case["expect"])))
+        names.append("capi:parent_s_end:%d:%s" % (index, case.get("note", "case")))
+    names.extend("capi:parent_s_real:%s" % repo["label"] for repo in hist["repos"])
+    names.extend("capi:tag_field_s:%s:%s" % (tag["name"], field) for tag in odbx["tags"] for field in ("object", "type", "tag"))
+    names.extend("capi:tag_field_s_case:%d" % index for index in range(len(odbx["tag_cases"])))
+    names.extend("capi:short_name_s:%s" % name.decode("ascii", "replace") for name, *_ in vectors.shortname_vectors())
+    names.extend("capi:ident:%d" % index for index in range(len(capi["ident"]["cases"])))
+    names.extend("capi:ident_vs_old_time:%d" % index for index in range(len(hist["time_cases"])))
+    names.extend("capi:tag_target:%d" % index for index in range(len(capi["tags"]["tags"])))
+    names.append("capi:deref:build")
+    names.extend("capi:deref:%d" % index for index in range(len(capi["tags"]["derefs"])))
+    names.extend(["capi:deref:callback_refused", "capi:deref:capacity_small", "capi:deref:bad_index"])
+    names.extend("capi:abbrev:%d" % index for index in range(len(capi["prefix"]["store_unique"])))
+    names.extend("capi:abbrev_synth:%d" % index for index in range(len(capi["prefix"]["synth_unique"])))
+    names.extend(["capi:abbrev:absent", "capi:abbrev:empty_index", "capi:abbrev:guard_hex",
+                  "capi:prefix:edge_line", "capi:prefix:edge_prefix"])
+    names.extend("capi:prefix:%d" % index for index in range(len(capi["prefix"]["store_prefix"])))
+    names.extend("capi:prefix_synth:%d" % index for index in range(len(capi["prefix"]["synth_prefix"])))
+    names.extend(["capi:prefix:too_short", "capi:prefix:not_hex", "capi:prefix:bad_index",
+                  "capi:prefix:too_long", "capi:prefix:uppercase"])
+    names.extend(["capi:guard:buf", "capi:guard:ident", "capi:guard:tag"])
     return names
 
 

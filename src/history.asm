@@ -20,6 +20,25 @@
 ;               после '>' и перед секундами допускаются, знак у секунд и
 ;               переполнение int64 — отказ. Строки сообщения (после первой
 ;               пустой) не разбираются.
+;   ident_time (срез 11): RDI = запрос {0: тело коммита или тега, 8: длина,
+;               16: ключевое слово («committer», «author», «tagger»), 24: его
+;               длина, 32: адрес результата}. Результат — три поля по 8 байт:
+;               {0: секунды Unix (int64), 8: смещение пояса в секундах со
+;               знаком (+0300 -> +10800, -0530 -> -19800), 16: 1 — в строке
+;               было смещение, 0 — нет}. RAX = 1 — строка найдена и
+;               разобрана; 0 — строки нет или она не разбирается (результат
+;               тогда обнулён). Разбор как у commit_committer_time плюс пояс:
+;               цифры пояса делятся на 100 (часы) и по модулю 100 (минуты),
+;               смещение = часы*3600 + минуты*60 — дословно правило git
+;               (опыт: «+054500» git 2.53.0 читает как +545 ч 00 мин, «+05»
+;               как +0 ч 05 мин, «+9999» как +99 ч 99 мин; байты после цифр
+;               пояса не разбираются: «+0545x» = +0545). Пояс может быть
+;               длиннее четырёх цифр; знак без цифр, секунды не цифрами,
+;               переполнение int64 и байты после секунд не по формату «знак
+;               и цифры» — отказ. Строки сообщения (после первой пустой) не
+;               разбираются. Для коммита без пояса git считает дату
+;               неразбираемой (%ct пуст), здесь такую строку отдаёт флаг 0:
+;               контракт различает «пояса нет» и «строку не разобрать».
 ;   hist_seen:  RDI = запрос {0: таблица, 8: число бит n (ёмкость 2^n
 ;               записей), 16: 20 байт SHA}. Запись таблицы — 24 байта: 20
 ;               байт SHA и dword-признак занятости. RAX = 1 — уже был;
@@ -59,6 +78,8 @@ global commit_next_parent
 global commit_next_parent_end
 global commit_committer_time
 global commit_committer_time_end
+global ident_time
+global ident_time_end
 global hist_seen
 global hist_seen_end
 global hist_pq_push
@@ -186,6 +207,171 @@ commit_committer_time:
     inc     r11                    ; через '\n'
     jmp     .cct_line
 commit_committer_time_end:
+
+; Секунды и пояс из строки идентичности: RAX = 1 / 0, три поля в результате.
+; Ключевое слово сверяется в начале строки, за ним ровно один пробел; строки
+; разбираются до первой пустой, как и в commit_committer_time.
+ident_time:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, [rdi]             ; тело коммита или тега
+    mov     r12, [rdi + 8]         ; длина
+    mov     r13, [rdi + 16]        ; ключевое слово
+    mov     r14, [rdi + 24]        ; его длина
+    mov     r15, [rdi + 32]        ; адрес результата
+    lea     r10, [rbx + r12]       ; конец тела
+    mov     r11, rbx               ; начало текущей строки
+.it_line:
+    cmp     r11, r10
+    jae     .it_zero               ; строк не осталось
+    mov     r9, r11
+.it_eol:
+    cmp     r9, r10
+    jae     .it_eol_end
+    cmp     byte [r9], 10
+    je      .it_eol_end
+    inc     r9
+    jmp     .it_eol
+.it_eol_end:
+    cmp     r9, r11
+    je      .it_zero               ; пустая строка — заголовки кончились
+    mov     rcx, r9
+    sub     rcx, r11               ; длина строки
+    cmp     rcx, r14
+    jbe     .it_next               ; короче "слово " ключевого слова нет
+    xor     edx, edx
+.it_kw:
+    cmp     rdx, r14
+    jae     .it_kw_end
+    mov     al, [r11 + rdx]
+    cmp     al, [r13 + rdx]
+    jne     .it_next               ; строка начинается с другого слова
+    inc     rdx
+    jmp     .it_kw
+.it_kw_end:
+    cmp     byte [r11 + r14], ' '
+    jne     .it_next               ; за словом не пробел
+    lea     rsi, [r11 + r14 + 1]   ; поле имени
+.it_gt:
+    cmp     rsi, r9
+    jae     .it_bad                ; '>' нет — строку не разобрать
+    cmp     byte [rsi], '>'
+    je      .it_gt_found
+    inc     rsi
+    jmp     .it_gt
+.it_gt_found:
+    inc     rsi
+.it_space:
+    cmp     rsi, r9
+    jae     .it_bad                ; за '>' пусто
+    cmp     byte [rsi], ' '
+    jne     .it_digits
+    inc     rsi
+    jmp     .it_space
+.it_digits:
+    xor     eax, eax               ; секунды
+    xor     edi, edi               ; число цифр
+.it_digit:
+    cmp     rsi, r9
+    jae     .it_after
+    movzx   edx, byte [rsi]
+    sub     edx, '0'
+    cmp     edx, 9
+    ja      .it_after
+    imul    rax, rax, 10
+    jo      .it_bad                ; секунды не влезли в int64
+    add     rax, rdx
+    jo      .it_bad
+    inc     edi
+    inc     rsi
+    jmp     .it_digit
+.it_after:
+    test    edi, edi
+    jz      .it_bad                ; цифр нет — секунды не десятичные
+    mov     [r15], rax             ; секунды
+    mov     qword [r15 + 8], 0     ; пояса пока нет
+    mov     qword [r15 + 16], 0
+    cmp     rsi, r9
+    jae     .it_ok                 ; строка кончилась ровно на секундах
+.it_gap:
+    cmp     byte [rsi], ' '
+    jne     .it_sign
+    inc     rsi
+    cmp     rsi, r9
+    jb      .it_gap
+    jmp     .it_ok                 ; только пробелы до конца — пояса нет
+.it_sign:
+    movzx   edx, byte [rsi]
+    cmp     dl, '+'
+    je      .it_plus
+    cmp     dl, '-'
+    jne     .it_bad                ; за секундами не знак пояса
+    mov     r8d, 1
+    jmp     .it_tz
+.it_plus:
+    xor     r8d, r8d
+.it_tz:
+    inc     rsi                    ; первая цифра пояса
+    xor     eax, eax               ; число пояса без знака
+    xor     ecx, ecx               ; его цифр
+.it_tz_digit:
+    cmp     rsi, r9
+    jae     .it_tz_done
+    movzx   edx, byte [rsi]
+    sub     edx, '0'
+    cmp     edx, 9
+    ja      .it_tz_done            ; за цифрами пояса разбор кончился: как git
+    imul    rax, rax, 10
+    jo      .it_bad
+    add     rax, rdx
+    jo      .it_bad
+    inc     ecx
+    inc     rsi
+    jmp     .it_tz_digit
+.it_tz_done:
+    test    ecx, ecx
+    jz      .it_bad                ; знак без цифр
+    mov     rcx, 100
+    xor     edx, edx
+    div     rcx                    ; часы и минуты пояса, как в git
+    imul    rax, rax, 3600
+    jo      .it_bad
+    imul    rdx, rdx, 60
+    jo      .it_bad
+    add     rax, rdx
+    jo      .it_bad
+    test    r8d, r8d
+    jz      .it_tz_store
+    neg     rax
+.it_tz_store:
+    mov     [r15 + 8], rax         ; смещение в секундах со знаком
+    mov     qword [r15 + 16], 1    ; пояс в строке был
+.it_ok:
+    mov     eax, 1
+    jmp     .it_ret
+.it_next:
+    mov     r11, r9
+    cmp     r11, r10
+    jae     .it_zero
+    inc     r11                    ; через '\n'
+    jmp     .it_line
+.it_zero:
+.it_bad:
+    xor     eax, eax               ; строки нет или она не разбирается
+    mov     qword [r15], 0
+    mov     qword [r15 + 8], 0
+    mov     qword [r15 + 16], 0
+.it_ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+ident_time_end:
 
 ; Таблица «уже видели»: RAX = 1 был / 0 вставлен / -1 полна.
 hist_seen:

@@ -77,10 +77,24 @@ extern odb_get_hashed
 extern odb_idx_find_s
 extern tree_next_entry_s
 extern odb_idx_hash_find_s
+extern ref_parse_loose_s
+extern refs_next_packed_s
+extern commit_next_parent_s
+extern tag_field_s
+extern ref_short_name_s
+extern ident_time
+extern tag_target
+extern odb_resolve_deref
+extern odb_shortest_unique
+extern odb_find_prefix
 
 %include "vectors.inc"
 
 section .rodata
+; Префиксы для отрицаний odb_find_prefix: не hex и 41 hex (длиннее SHA).
+capi_pfx_junk: db "zzzz"
+capi_pfx_long: times 41 db '0'
+
 ; Хранилище среза ODB IO: файлы собирает tools/vectors.py (make_store.py
 ; соседнего дерева), харнесс читает их системными вызовами — ядру нельзя.
 odbio_idx_path: db ODBIO_IDX_PATH, 0
@@ -138,9 +152,10 @@ pr_idx: resd 1
 ; Арена держит тела записей текущего пака: дельта применяется к телу базы,
 ; уже развёрнутому цепочкой, поэтому тела копятся по номеру записи.
 pi_arena:     resb PACKINFLATE_ARENA
-; Без guard (mmap не удался): области того же размера. Их девятнадцать:
-; три у pack inflate, девять у ODB IO, четыре у IDXHASH, три у истории;
-; запас — на будущие разделы.
+; Без guard (mmap не удался): области того же размера. Их двадцать
+; три: три у pack inflate, девять у ODB IO, четыре у IDXHASH, три у истории
+; и четыре у CAPI (срез 11: тело идентичности, тело тега, 40 hex, 20 байт
+; результата); запас GUARD_FALLBACK_COUNT = 28 — на будущие разделы.
 pi_fallback:  resb GUARD_FALLBACK_REGION * GUARD_FALLBACK_COUNT
 pi_fb_used:   resd 1
 pi_ptr:       resq PACKINFLATE_ENTRY_MAX
@@ -253,6 +268,29 @@ hi_cur_idx_len: resq 1
 hi_par_hex:     resq 1           ; 40 hex родителя в теле текущего коммита
 hi_grd_body:    resq 1           ; тело коммита вплотную к guard-странице
 hi_grd_seen:    resq 1           ; запрос hist_seen у guard-страницы
+
+; --- CAPI (срез 11): запросы обёрток и новых функций, их результаты ---
+; Запрос обёрток и новых функций — один буфер capi_req (88 байт: самое
+; длинное поле — вместимость буфера тела у odb_resolve_deref). Результаты
+; держатся в capi_out (регистровая функция) и capi_out2 (обёртка), чтобы
+; сверка шла по двум разным местам.
+capi_req:        resq 11         ; запрос обёрток и функций ядра
+capi_out:        resq 4          ; ответ регистровой функции
+capi_out2:       resq 4          ; ответ обёртки со структурным выходом
+capi_ident_out:  resq 3          ; {секунды, смещение, флаг} от ident_time
+capi_cursor:     resq 1          ; курсор регистровой функции
+capi_cursor2:    resq 1          ; курсор обёртки
+capi_case:       resq 1          ; номер записи таблицы
+capi_len_out:    resq 1          ; длина префикса от odb_shortest_unique
+capi_deref_slots: resb 8 << CAPI_DEREF_BITS   ; таблица гнёзд хранилища тегов
+capi_body:       resb CAPI_TAG_BODY_MAX       ; буфер тела тега
+capi_buf20:      resb 24         ; 20 байт результата (SHA цели или префикса)
+capi_ctx:        resq 3          ; {данные, длина, вызовов} для callback'а
+capi_grd_ident:  resq 1          ; тело идентичности у guard-страницы
+capi_grd_tag:    resq 1          ; тело тега у guard-страницы
+capi_grd_hex:    resq 1          ; 40 hex у guard-страницы
+capi_grd_buf:    resq 1          ; 20 байт результата у guard-страницы
+capi_pfx_upper:  resb 16         ; тот же префикс заглавными hex
 
 section .text
 _start:
@@ -4857,7 +4895,7 @@ _start:
     mov     qword [hi_repo], 0
 .hw_repo:
     cmp     qword [hi_repo], HIST_REPOS
-    jae     finish
+    jae     .capi_start
     mov     rdi, r15
     call    hi_repo_set
     mov     qword [hi_start], 0
@@ -5017,6 +5055,1057 @@ _start:
     add     r15, 64
     inc     qword [hi_repo]
     jmp     .hw_repo
+
+; --- CAPI (срез 11): обёртки, время с поясом, цель тега, префиксы SHA ---
+; Обёртки A.1-A.5 сверяются с регистровыми функциями на ВСЕХ уже
+; существующих векторах: ref_parse_loose (29 свободных ссылок),
+; refs_next_packed (15 записей трёх наборов), commit_next_parent (8 случаев),
+; tag_field (3 настоящих тега по 3 слова и 14 синтетических случаев),
+; ref_short_name (11 имён). Новые функции ядра: ident_time — тела настоящих
+; коммитов и тегов git с поясами и отрицаниями (плюс сверка секунд со
+; старой commit_committer_time на её же 12 случаях — старая функция не
+; менялась); tag_target — настоящие теги на commit/tree/blob/tag и
+; рукописные отрицания; odb_resolve_deref — хранилище тегов make_store.py;
+; odb_shortest_unique и odb_find_prefix — индекс хранилища ODB IO (25
+; объектов, ожидания git) и синтетика IDXHASH (300 строк, ожидания модели).
+; Тела и 40 hex лежат вплотную к guard-страницам, 20 байт результата тоже:
+; чтение и запись за переданными буферами падают, а не проходят молча.
+; Отказ в петле ведёт на следующую запись (одна F), бесконечных F нет.
+.capi_start:
+    ; guard-области раздела
+    lea     rdi, [capi_ident_guard_body]
+    mov     esi, CAPI_IDENT_GUARD_LEN
+    call    capi_guard_copy
+    mov     [capi_grd_ident], rax
+    lea     rdi, [capi_tag_guard_body]
+    mov     esi, CAPI_TAG_GUARD_LEN
+    call    capi_guard_copy
+    mov     [capi_grd_tag], rax
+    lea     rdi, [capi_abbrev_sha_0]
+    mov     esi, 40
+    call    capi_guard_copy
+    mov     [capi_grd_hex], rax
+    mov     edi, 64
+    call    guard_map
+    sub     rax, 20                 ; 20 байт результата вплотную к странице
+    mov     [capi_grd_buf], rax
+    mov     byte [rbx + r13], '.'   ; guard-области раздела готовы
+    inc     r13d
+
+    ; --- A.1 ref_parse_loose_s: равен ref_parse_loose на всех 29 векторах ---
+    lea     r15, [ref_loose_table]
+    xor     r12d, r12d
+.capi_loose_loop:
+    cmp     r12d, REF_LOOSE_COUNT
+    jae     .capi_packed_start
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    lea     rdx, [ref_loose_bin]
+    call    ref_parse_loose
+    mov     [capi_out], rax         ; вид
+    mov     [capi_out + 8], rcx     ; цель символической ссылки
+    mov     [capi_out + 16], r8     ; её длина
+    mov     rax, [r15]
+    mov     [capi_req], rax
+    mov     eax, [r15 + 8]
+    mov     [capi_req + 8], rax
+    lea     rax, [capi_buf20]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_out2]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    ref_parse_loose_s
+    mov     r11, [capi_out]
+    cmp     rax, r11                ; вид: RAX = RAX регистровой функции
+    jne     .o_capi_loose_fail
+    cmp     [capi_out2], r11
+    jne     .o_capi_loose_fail
+    cmp     r11, 2
+    jne     .capi_loose_kind_one
+    mov     r11, [capi_out + 8]     ; цель символической ссылки
+    cmp     [capi_out2 + 8], r11
+    jne     .o_capi_loose_fail
+    mov     r11, [capi_out + 16]
+    cmp     [capi_out2 + 16], r11   ; её длина
+    jne     .o_capi_loose_fail
+    jmp     .capi_loose_pass
+.capi_loose_kind_one:
+    ; у вида 0 и 1 полей цели нет
+    cmp     qword [capi_out2 + 8], 0
+    jne     .o_capi_loose_fail
+    cmp     qword [capi_out2 + 16], 0
+    jne     .o_capi_loose_fail
+    ; вид 1: обёртка заполнила буфер так же, как регистровая функция
+    cmp     r11, 1
+    jne     .capi_loose_pass
+    lea     rdi, [capi_buf20]
+    lea     rsi, [ref_loose_bin]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_loose_fail
+.capi_loose_pass:
+    OCHECK capi_loose
+    lea     r15, [r15 + 64]
+    inc     r12d
+    jmp     .capi_loose_loop
+
+    ; --- A.2 refs_next_packed_s: равен refs_next_packed записи за записью ---
+.capi_packed_start:
+    lea     r15, [packed_case_table]
+    xor     r12d, r12d
+.capi_packed_case:
+    cmp     r12d, PACKED_CASE_COUNT
+    jae     .capi_parent_start
+    mov     qword [capi_cursor], 0
+    mov     qword [capi_cursor2], 0
+.capi_packed_rec:
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [capi_cursor]
+    call    refs_next_packed
+    mov     [capi_cursor], rdx
+    mov     [capi_out], rax
+    mov     [capi_out + 8], r8
+    mov     [capi_out + 16], r9
+    mov     rax, [r15]
+    mov     [capi_req], rax
+    mov     eax, [r15 + 8]
+    mov     [capi_req + 8], rax
+    lea     rax, [capi_cursor2]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_out2]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    refs_next_packed_s
+    mov     r11, [capi_out]
+    test    r11, r11
+    jz      .capi_packed_end
+    cmp     rax, 1
+    jne     .o_capi_packed_fail
+    mov     r11, [capi_out2]
+    cmp     r11, [capi_out]         ; 40 hex
+    jne     .o_capi_packed_fail
+    mov     r11, [capi_out2 + 8]
+    cmp     r11, [capi_out + 8]     ; имя
+    jne     .o_capi_packed_fail
+    mov     r11, [capi_out2 + 16]
+    cmp     r11, [capi_out + 16]    ; длина имени
+    jne     .o_capi_packed_fail
+    mov     r11, [capi_cursor2]
+    cmp     r11, [capi_cursor]      ; курсор следующего вызова
+    jne     .o_capi_packed_fail
+    OCHECK capi_packed
+    jmp     .capi_packed_rec
+.capi_packed_end:
+    test    rax, rax                ; конец: обёртка тоже обязана ответить 0
+    jnz     .o_capi_packed_fail
+    cmp     qword [capi_out2], 0
+    jne     .o_capi_packed_fail
+    cmp     qword [capi_out2 + 8], 0
+    jne     .o_capi_packed_fail
+    cmp     qword [capi_out2 + 16], 0
+    jne     .o_capi_packed_fail
+    mov     r11, [capi_cursor2]
+    cmp     r11, [capi_cursor]
+    jne     .o_capi_packed_fail
+    OCHECK capi_packed_end
+    lea     r15, [r15 + 24]
+    inc     r12d
+    jmp     .capi_packed_case
+
+    ; --- A.3 commit_next_parent_s: равен commit_next_parent на 8 случаях ---
+.capi_parent_start:
+    lea     r15, [hist_par_table]
+    xor     r12d, r12d
+.capi_parent_case:
+    cmp     r12d, HIST_PAR_CASES
+    jae     .capi_cparent_real
+    mov     qword [capi_cursor], 0
+    mov     qword [capi_cursor2], 0
+.capi_parent_rec:
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [capi_cursor]
+    call    commit_next_parent
+    mov     [capi_cursor], rdx
+    mov     [capi_out], rax
+    mov     rax, [r15]
+    mov     [capi_req], rax
+    mov     eax, [r15 + 8]
+    mov     [capi_req + 8], rax
+    lea     rax, [capi_cursor2]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_out2]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    commit_next_parent_s
+    mov     r11, [capi_out]
+    test    r11, r11
+    jz      .capi_parent_end
+    cmp     rax, 1
+    jne     .o_capi_parent_fail
+    mov     r11, [capi_out2]
+    cmp     r11, [capi_out]
+    jne     .o_capi_parent_fail
+    mov     r11, [capi_cursor2]
+    cmp     r11, [capi_cursor]
+    jne     .o_capi_parent_fail
+    OCHECK capi_parent
+    jmp     .capi_parent_rec
+.capi_parent_end:
+    test    rax, rax
+    jnz     .o_capi_parent_fail
+    cmp     qword [capi_out2], 0
+    jne     .o_capi_parent_fail
+    mov     r11, [capi_cursor2]
+    cmp     r11, [capi_cursor]
+    jne     .o_capi_parent_fail
+    OCHECK capi_parent_end
+    lea     r15, [r15 + 32]
+    inc     r12d
+    jmp     .capi_parent_case
+
+    ; --- A.3 и ident_time на телах настоящих коммитов истории ---
+    ; По одному коммиту на репозиторий: полный проход по всем 74 коммитам
+    ; уже сделан разделом HISTORY, а повторный — это ещё около тысячи
+    ; вызовов odb_idx_parse_line (грабля № 17).
+.capi_cparent_real:
+    lea     r15, [hist_repo_table]
+    mov     qword [capi_case], 0
+.capi_cparent_real_loop:
+    mov     rax, [capi_case]
+    cmp     rax, HIST_REPOS
+    jae     .capi_tagf_start
+    mov     rdi, r15
+    call    hi_repo_set
+    mov     rbp, [r15 + 32]         ; таблица коммитов репозитория
+    mov     rdi, [rbp]              ; 40 hex первого коммита
+    lea     rsi, [hi_body]
+    call    hi_get
+    test    rax, rax
+    js      .o_capi_cparent_real_fail
+    mov     [hi_len], rax
+    mov     qword [capi_cursor], 0
+    mov     qword [capi_cursor2], 0
+.capi_cparent_real_rec:
+    lea     rdi, [hi_body]
+    mov     rsi, [hi_len]
+    mov     rdx, [capi_cursor]
+    call    commit_next_parent
+    mov     [capi_cursor], rdx
+    mov     [capi_out], rax
+    lea     rax, [hi_body]
+    mov     [capi_req], rax
+    mov     rax, [hi_len]
+    mov     [capi_req + 8], rax
+    lea     rax, [capi_cursor2]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_out2]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    commit_next_parent_s
+    mov     r11, [capi_out]
+    test    r11, r11
+    jz      .capi_cparent_real_end
+    cmp     rax, 1
+    jne     .o_capi_cparent_real_fail
+    mov     r11, [capi_out2]
+    cmp     r11, [capi_out]
+    jne     .o_capi_cparent_real_fail
+    mov     r11, [capi_cursor2]
+    cmp     r11, [capi_cursor]
+    jne     .o_capi_cparent_real_fail
+    jmp     .capi_cparent_real_rec
+.capi_cparent_real_end:
+    test    rax, rax
+    jnz     .o_capi_cparent_real_fail
+    cmp     qword [capi_out2], 0
+    jne     .o_capi_cparent_real_fail
+    mov     r11, [capi_cursor2]
+    cmp     r11, [capi_cursor]
+    jne     .o_capi_cparent_real_fail
+    ; ident_time на том же теле: секунды те же, что у commit_committer_time
+    lea     rax, [hi_body]
+    mov     [capi_req], rax
+    mov     rax, [hi_len]
+    mov     [capi_req + 8], rax
+    lea     rax, [capi_ident_kw_committer]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 9
+    lea     rax, [capi_ident_out]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    ident_time
+    cmp     rax, 1
+    jne     .o_capi_cparent_real_fail
+    lea     rdi, [hi_body]
+    mov     rsi, [hi_len]
+    call    commit_committer_time
+    cmp     rax, [capi_ident_out]
+    jne     .o_capi_cparent_real_fail
+    OCHECK capi_cparent_real
+    add     r15, 64                 ; запись репозитория — 8 qword
+    inc     qword [capi_case]
+    jmp     .capi_cparent_real_loop
+
+    ; --- A.4 tag_field_s: настоящие теги (3 слова) и 14 случаев ---
+.capi_tagf_start:
+    lea     r15, [odb_tag_table]
+    xor     r12d, r12d
+.capi_tagf_tag:
+    cmp     r12d, TAG_COUNT
+    jae     .capi_tagf_case_start
+    mov     qword [capi_case], 0
+.capi_tagf_kw:
+    mov     rcx, [capi_case]
+    cmp     rcx, 3
+    jae     .capi_tagf_next_tag
+    lea     r10, [odb_keywords]
+    imul    r11, rcx, 16
+    add     r10, r11
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r10]
+    mov     ecx, [r10 + 8]
+    call    tag_field
+    mov     [capi_out], rax
+    mov     [capi_out + 8], r8
+    mov     r10, [capi_case]
+    imul    r10, r10, 16
+    lea     r10, [odb_keywords + r10]
+    mov     rax, [r15]
+    mov     [capi_req], rax
+    mov     eax, [r15 + 8]
+    mov     [capi_req + 8], rax
+    mov     rax, [r10]
+    mov     [capi_req + 16], rax
+    mov     eax, [r10 + 8]
+    mov     [capi_req + 24], rax
+    lea     rax, [capi_out2]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    tag_field_s
+    mov     r11, [capi_out]
+    test    r11, r11
+    jz      .capi_tagf_none
+    cmp     rax, 1
+    jne     .o_capi_tagf_fail
+    jmp     .capi_tagf_cmp
+.capi_tagf_none:
+    test    rax, rax
+    jnz     .o_capi_tagf_fail
+.capi_tagf_cmp:
+    mov     r11, [capi_out]
+    cmp     [capi_out2], r11
+    jne     .o_capi_tagf_fail
+    mov     r11, [capi_out + 8]
+    cmp     [capi_out2 + 8], r11
+    jne     .o_capi_tagf_fail
+    OCHECK capi_tagf
+    inc     qword [capi_case]
+    jmp     .capi_tagf_kw
+.capi_tagf_next_tag:
+    lea     r15, [r15 + 64]
+    inc     r12d
+    jmp     .capi_tagf_tag
+
+.capi_tagf_case_start:
+    lea     r15, [odb_tag_case_table]
+    xor     r12d, r12d
+.capi_tagf_case:
+    cmp     r12d, TAG_CASE_COUNT
+    jae     .capi_short_start
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]
+    mov     ecx, [r15 + 24]
+    call    tag_field
+    mov     [capi_out], rax
+    mov     [capi_out + 8], r8
+    mov     rax, [r15]
+    mov     [capi_req], rax
+    mov     eax, [r15 + 8]
+    mov     [capi_req + 8], rax
+    mov     rax, [r15 + 16]
+    mov     [capi_req + 16], rax
+    mov     eax, [r15 + 24]
+    mov     [capi_req + 24], rax
+    lea     rax, [capi_out2]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    tag_field_s
+    mov     r11, [capi_out]
+    test    r11, r11
+    jz      .capi_tagf_case_none
+    cmp     rax, 1
+    jne     .o_capi_tagf_case_fail
+    jmp     .capi_tagf_case_cmp
+.capi_tagf_case_none:
+    test    rax, rax
+    jnz     .o_capi_tagf_case_fail
+.capi_tagf_case_cmp:
+    mov     r11, [capi_out]
+    cmp     [capi_out2], r11
+    jne     .o_capi_tagf_case_fail
+    mov     r11, [capi_out + 8]
+    cmp     [capi_out2 + 8], r11
+    jne     .o_capi_tagf_case_fail
+    OCHECK capi_tagf_case
+    lea     r15, [r15 + 56]
+    inc     r12d
+    jmp     .capi_tagf_case
+
+    ; --- A.5 ref_short_name_s: равен ref_short_name на 11 именах ---
+.capi_short_start:
+    lea     r15, [ref_short_table]
+    xor     r12d, r12d
+.capi_short_loop:
+    cmp     r12d, REF_SHORT_COUNT
+    jae     .capi_ident_start
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    call    ref_short_name
+    mov     [capi_out], rax
+    mov     [capi_out + 8], rdx
+    mov     rax, [r15]
+    mov     [capi_req], rax
+    mov     eax, [r15 + 8]
+    mov     [capi_req + 8], rax
+    lea     rax, [capi_out2]
+    mov     [capi_req + 16], rax
+    lea     rdi, [capi_req]
+    call    ref_short_name_s
+    mov     r11, [capi_out]
+    test    r11, r11
+    jz      .capi_short_none
+    cmp     rax, 1
+    jne     .o_capi_short_fail
+    jmp     .capi_short_cmp
+.capi_short_none:
+    test    rax, rax
+    jnz     .o_capi_short_fail
+.capi_short_cmp:
+    mov     r11, [capi_out]
+    cmp     [capi_out2], r11
+    jne     .o_capi_short_fail
+    mov     r11, [capi_out + 8]
+    cmp     [capi_out2 + 8], r11
+    jne     .o_capi_short_fail
+    OCHECK capi_short
+    lea     r15, [r15 + 32]
+    inc     r12d
+    jmp     .capi_short_loop
+
+    ; --- ident_time: тела коммитов и тегов git с поясами ---
+.capi_ident_start:
+    lea     r15, [capi_ident_table]
+    xor     r12d, r12d
+.capi_ident_loop:
+    cmp     r12d, CAPI_IDENT_COUNT
+    jae     .capi_ident_ct_start
+    mov     rax, [r15]
+    mov     [capi_req], rax
+    mov     rax, [r15 + 8]
+    mov     [capi_req + 8], rax
+    mov     rax, [r15 + 16]
+    mov     [capi_req + 16], rax
+    mov     rax, [r15 + 24]
+    mov     [capi_req + 24], rax
+    lea     rax, [capi_ident_out]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    ident_time
+    cmp     rax, [r15 + 32]         ; найден и разобран или нет
+    jne     .o_capi_ident_fail
+    mov     r11, [capi_ident_out]
+    cmp     r11, [r15 + 40]         ; секунды
+    jne     .o_capi_ident_fail
+    mov     r11, [capi_ident_out + 8]
+    cmp     r11, [r15 + 48]         ; смещение в секундах со знаком
+    jne     .o_capi_ident_fail
+    mov     r11, [capi_ident_out + 16]
+    cmp     r11, [r15 + 56]         ; флаг присутствия пояса
+    jne     .o_capi_ident_fail
+    OCHECK capi_ident
+    lea     r15, [r15 + 64]
+    inc     r12d
+    jmp     .capi_ident_loop
+
+    ; --- commit_committer_time не изменилась: секунды ident_time те же ---
+.capi_ident_ct_start:
+    lea     r15, [hist_time_table]
+    xor     r12d, r12d
+.capi_ident_ct:
+    cmp     r12d, HIST_TIME_CASES
+    jae     .capi_tagt_start
+    mov     rax, [r15]
+    mov     [capi_req], rax
+    mov     rax, [r15 + 8]
+    mov     [capi_req + 8], rax
+    lea     rax, [capi_ident_kw_committer]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 9
+    lea     rax, [capi_ident_out]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    ident_time
+    mov     [capi_case], rax        ; строку разобрали?
+    mov     rdi, [r15]
+    mov     rsi, [r15 + 8]
+    call    commit_committer_time
+    cmp     rax, [r15 + 16]         ; старый ответ — ожидание вектора
+    jne     .o_capi_ident_ct_fail
+    cmp     qword [capi_case], 0
+    je      .capi_ident_ct_pass      ; ident_time не разобрал — сверять нечего
+    cmp     rax, [capi_ident_out]   ; секунды совпали со старой функцией
+    jne     .o_capi_ident_ct_fail
+.capi_ident_ct_pass:
+    OCHECK capi_ident_ct
+    lea     r15, [r15 + 24]
+    inc     r12d
+    jmp     .capi_ident_ct
+
+    ; --- tag_target: цель и тип annotated tag ---
+.capi_tagt_start:
+    lea     r15, [capi_tag_table]
+    xor     r12d, r12d
+.capi_tagt_loop:
+    cmp     r12d, CAPI_TAG_COUNT
+    jae     .capi_deref_start
+    mov     rax, [r15]
+    mov     [capi_req], rax
+    mov     rax, [r15 + 8]
+    mov     [capi_req + 8], rax
+    lea     rax, [capi_buf20]
+    mov     [capi_req + 16], rax
+    lea     rdi, [capi_req]
+    call    tag_target
+    cmp     rax, [r15 + 32]
+    jne     .o_capi_tagt_fail
+    test    rax, rax
+    jz      .capi_tagt_pass
+    cmp     rdx, [r15 + 24]         ; тип цели 1..4
+    jne     .o_capi_tagt_fail
+    mov     rdi, [r15 + 16]         ; ожидаемые 20 байт
+    lea     rsi, [capi_buf20]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_tagt_fail
+.capi_tagt_pass:
+    OCHECK capi_tagt
+    lea     r15, [r15 + 40]
+    inc     r12d
+    jmp     .capi_tagt_loop
+
+    ; --- odb_resolve_deref: цепочки тегов в хранилище make_store.py ---
+.capi_deref_start:
+    lea     rax, [capi_deref_idx]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_DEREF_STORE_IDX_LEN
+    lea     rax, [capi_deref_slots]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], CAPI_DEREF_BITS
+    lea     rdi, [capi_req]
+    call    odb_idx_hash_build
+    cmp     rax, CAPI_DEREF_OBJECTS
+    jne     .o_capi_deref_build_fail
+    OCHECK capi_deref_build
+    lea     r15, [capi_deref_table]
+    xor     r12d, r12d
+.capi_deref_loop:
+    cmp     r12d, CAPI_DEREF_COUNT
+    jae     .capi_deref_neg_start
+    call    .capi_deref_fill
+    lea     rdi, [capi_req]
+    call    odb_resolve_deref
+    cmp     rax, [r15 + 16]
+    jne     .o_capi_deref_fail
+    cmp     rax, 1
+    jne     .capi_deref_pass
+    cmp     rdx, [r15 + 24]         ; тип итогового объекта
+    jne     .o_capi_deref_fail
+    mov     rdi, [r15 + 32]         ; ожидаемые 20 байт
+    lea     rsi, [capi_buf20]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_deref_fail
+.capi_deref_pass:
+    OCHECK capi_deref
+    lea     r15, [r15 + 40]
+    inc     r12d
+    jmp     .capi_deref_loop
+
+.capi_deref_neg_start:
+    ; отказ callback'а чтения тела -> -3
+    lea     r15, [capi_deref_table + CAPI_DEREF_CHAIN_CASE * 40]
+    call    .capi_deref_fill
+    lea     rax, [oi_cb_read_refuse]
+    mov     [capi_req + 56], rax
+    lea     rdi, [capi_req]
+    call    odb_resolve_deref
+    cmp     rax, -3
+    jne     .o_capi_deref_refuse_fail
+    OCHECK capi_deref_refuse
+    ; вместимость буфера тела меньше тела тега -> -1
+    call    .capi_deref_fill
+    mov     qword [capi_req + 80], 8
+    lea     rdi, [capi_req]
+    call    odb_resolve_deref
+    cmp     rax, -1
+    jne     .o_capi_deref_small_fail
+    OCHECK capi_deref_small
+    ; неверная строка индекса -> -1
+    call    .capi_deref_fill
+    lea     rax, [idxhash_synth_bad]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], IDXHASH_SYNTH_BAD_LEN
+    lea     rdi, [capi_req]
+    call    odb_resolve_deref
+    cmp     rax, -1
+    jne     .o_capi_deref_badidx_fail
+    OCHECK capi_deref_badidx
+
+    ; --- odb_shortest_unique: хранилище ODB IO, ожидания git ---
+.capi_abbrev_start:
+    lea     r15, [capi_abbrev_table]
+    xor     r12d, r12d
+.capi_abbrev_loop:
+    cmp     r12d, CAPI_ABBREV_COUNT
+    jae     .capi_synthuniq_start
+    mov     rax, [oi_idx_guard]
+    sub     rax, [oi_idx_len]
+    mov     [capi_req], rax
+    mov     rax, [oi_idx_len]
+    mov     [capi_req + 8], rax
+    mov     rax, [r15]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_len_out]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    odb_shortest_unique
+    cmp     rax, 1
+    jne     .o_capi_abbrev_fail
+    mov     r11, [capi_len_out]
+    cmp     r11, [r15 + 8]
+    jne     .o_capi_abbrev_fail
+    OCHECK capi_abbrev
+    lea     r15, [r15 + 16]
+    inc     r12d
+    jmp     .capi_abbrev_loop
+
+    ; --- odb_shortest_unique: синтетика IDXHASH (кластеры A и B) ---
+.capi_synthuniq_start:
+    lea     r15, [capi_synth_unique_table]
+    xor     r12d, r12d
+.capi_synthuniq_loop:
+    cmp     r12d, CAPI_SYNTH_UNIQUE_COUNT
+    jae     .capi_uniq_neg_start
+    lea     rax, [idxhash_synth_idx]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], IDXHASH_SYNTH_LEN
+    mov     rax, [r15]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_len_out]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    odb_shortest_unique
+    cmp     rax, [r15 + 16]
+    jne     .o_capi_synthuniq_fail
+    cmp     rax, 1
+    jne     .capi_synthuniq_pass
+    mov     r11, [capi_len_out]
+    cmp     r11, [r15 + 8]
+    jne     .o_capi_synthuniq_fail
+.capi_synthuniq_pass:
+    OCHECK capi_synthuniq
+    lea     r15, [r15 + 24]
+    inc     r12d
+    jmp     .capi_synthuniq_loop
+
+.capi_uniq_neg_start:
+    ; неверная строка индекса -> -1
+    lea     rax, [idxhash_synth_bad]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], IDXHASH_SYNTH_BAD_LEN
+    lea     rax, [capi_abbrev_sha_0]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_len_out]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    odb_shortest_unique
+    cmp     rax, -1
+    jne     .o_capi_uniqneg_fail
+    OCHECK capi_uniqneg
+    ; пустой индекс: объекта нет -> 0
+    lea     rax, [idxhash_synth_idx]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], 0
+    lea     rax, [capi_len_out]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    odb_shortest_unique
+    test    rax, rax
+    jnz     .o_capi_uniqempty_fail
+    OCHECK capi_uniqempty
+    ; 40 hex вплотную к guard-странице: чтение кончается на границе
+    mov     rax, [oi_idx_guard]
+    sub     rax, [oi_idx_len]
+    mov     [capi_req], rax
+    mov     rax, [oi_idx_len]
+    mov     [capi_req + 8], rax
+    mov     rax, [capi_grd_hex]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_len_out]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    odb_shortest_unique
+    cmp     rax, 1
+    jne     .o_capi_guard_hex_fail
+    mov     r11, [capi_len_out]
+    cmp     r11, [capi_abbrev_table + 8]
+    jne     .o_capi_guard_hex_fail
+    OCHECK capi_guard_hex
+
+    ; --- границы разбора строки индекса: поле 2^64-1 и последняя строка ---
+    ; без '\n' (odb_idx_line_chk)
+    lea     rax, [capi_edge_idx]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_EDGE_IDX_LEN
+    lea     rax, [capi_edge_sha]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_len_out]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    odb_shortest_unique
+    cmp     rax, 1
+    jne     .o_capi_edge_fail
+    cmp     qword [capi_len_out], CAPI_EDGE_LEN
+    jne     .o_capi_edge_fail
+    OCHECK capi_edge
+    ; префикс первой строки: 12 hex, ровно одна строка
+    lea     rax, [capi_edge_idx]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_EDGE_IDX_LEN
+    lea     rax, [capi_edge_pfx]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 12
+    lea     rax, [capi_buf20]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    odb_find_prefix
+    cmp     rax, 1
+    jne     .o_capi_edge_pfx_fail
+    lea     rdi, [capi_edge_pfx_sha]
+    lea     rsi, [capi_buf20]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_edge_pfx_fail
+    OCHECK capi_edge_pfx
+
+    ; --- odb_find_prefix: хранилище ODB IO, ожидания git ---
+    lea     r15, [capi_store_prefix_table]
+    xor     r12d, r12d
+.capi_pfx_loop:
+    cmp     r12d, CAPI_STORE_PREFIX_COUNT
+    jae     .capi_synthpfx_start
+    mov     rax, [oi_idx_guard]
+    sub     rax, [oi_idx_len]
+    mov     [capi_req], rax
+    mov     rax, [oi_idx_len]
+    mov     [capi_req + 8], rax
+    mov     rax, [r15]
+    mov     [capi_req + 16], rax
+    mov     rax, [r15 + 8]
+    mov     [capi_req + 24], rax
+    lea     rax, [capi_buf20]
+    mov     [capi_req + 32], rax
+    mov     rax, 0xAAAAAAAAAAAAAAAA ; буфер «не тронут» до вызова
+    mov     [capi_buf20], rax
+    mov     [capi_buf20 + 8], rax
+    mov     dword [capi_buf20 + 16], 0xAAAAAAAA
+    lea     rdi, [capi_req]
+    call    odb_find_prefix
+    cmp     rax, [r15 + 16]
+    jne     .o_capi_pfx_fail
+    cmp     rax, 1
+    jne     .capi_pfx_untouched
+    mov     rdi, [r15 + 24]         ; ожидаемые 20 байт
+    lea     rsi, [capi_buf20]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_pfx_fail
+    jmp     .capi_pfx_pass
+.capi_pfx_untouched:
+    ; 0 и 2: буфер результата не заполняется
+    mov     rax, 0xAAAAAAAAAAAAAAAA
+    cmp     [capi_buf20], rax
+    jne     .o_capi_pfx_fail
+    cmp     [capi_buf20 + 8], rax
+    jne     .o_capi_pfx_fail
+    cmp     dword [capi_buf20 + 16], 0xAAAAAAAA
+    jne     .o_capi_pfx_fail
+.capi_pfx_pass:
+    OCHECK capi_pfx
+    lea     r15, [r15 + 32]
+    inc     r12d
+    jmp     .capi_pfx_loop
+
+    ; --- odb_find_prefix: синтетика IDXHASH ---
+.capi_synthpfx_start:
+    lea     r15, [capi_synth_prefix_table]
+    xor     r12d, r12d
+.capi_synthpfx_loop:
+    cmp     r12d, CAPI_SYNTH_PREFIX_COUNT
+    jae     .capi_pfx_neg_start
+    lea     rax, [idxhash_synth_idx]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], IDXHASH_SYNTH_LEN
+    mov     rax, [r15]
+    mov     [capi_req + 16], rax
+    mov     rax, [r15 + 8]
+    mov     [capi_req + 24], rax
+    lea     rax, [capi_buf20]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    odb_find_prefix
+    cmp     rax, [r15 + 16]
+    jne     .o_capi_synthpfx_fail
+    cmp     rax, 1
+    jne     .capi_synthpfx_pass
+    mov     rdi, [r15 + 24]
+    lea     rsi, [capi_buf20]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_synthpfx_fail
+.capi_synthpfx_pass:
+    OCHECK capi_synthpfx
+    lea     r15, [r15 + 32]
+    inc     r12d
+    jmp     .capi_synthpfx_loop
+
+.capi_pfx_neg_start:
+    ; префикс короче 4 hex -> -2
+    lea     rax, [oi_idx_guard]
+    sub     rax, [oi_idx_len]
+    mov     [capi_req], rax
+    mov     rax, [oi_idx_len]
+    mov     [capi_req + 8], rax
+    lea     rax, [capi_store_pfx_0]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 3
+    lea     rax, [capi_buf20]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    odb_find_prefix
+    cmp     rax, -2
+    jne     .o_capi_pfxshort_fail
+    OCHECK capi_pfxshort
+    ; не hex в префиксе -> -2
+    lea     rax, [capi_pfx_junk]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 4
+    lea     rdi, [capi_req]
+    call    odb_find_prefix
+    cmp     rax, -2
+    jne     .o_capi_pfxjunk_fail
+    OCHECK capi_pfxjunk
+    ; неверная строка индекса -> -1
+    lea     rax, [idxhash_synth_bad]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], IDXHASH_SYNTH_BAD_LEN
+    lea     rax, [capi_abbrev_sha_0]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 40
+    lea     rdi, [capi_req]
+    call    odb_find_prefix
+    cmp     rax, -1
+    jne     .o_capi_pfxbad_fail
+    OCHECK capi_pfxbad
+    ; префикс длиннее 40 hex не совпадает ни с чем -> 0
+    mov     rax, [oi_idx_guard]
+    sub     rax, [oi_idx_len]
+    mov     [capi_req], rax
+    mov     rax, [oi_idx_len]
+    mov     [capi_req + 8], rax
+    lea     rax, [capi_pfx_long]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 41
+    lea     rdi, [capi_req]
+    call    odb_find_prefix
+    test    rax, rax
+    jnz     .o_capi_pfxlong_fail
+    OCHECK capi_pfxlong
+    ; заглавные hex в префиксе принимаются, как у git
+    mov     rdi, [capi_store_prefix_table + CAPI_STORE_PREFIX_FULL * 32]
+    lea     rsi, [capi_pfx_upper]
+    call    capi_upper_hex
+    mov     rax, [oi_idx_guard]
+    sub     rax, [oi_idx_len]
+    mov     [capi_req], rax
+    mov     rax, [oi_idx_len]
+    mov     [capi_req + 8], rax
+    lea     rax, [capi_pfx_upper]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 12
+    lea     rax, [capi_buf20]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    odb_find_prefix
+    cmp     rax, 1
+    jne     .o_capi_pfxupper_fail
+    mov     rdi, [capi_store_prefix_table + CAPI_STORE_PREFIX_FULL * 32 + 24]
+    lea     rsi, [capi_buf20]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_pfxupper_fail
+    OCHECK capi_pfxupper
+
+    ; --- 20 байт результата вплотную к guard-странице ---
+    mov     rax, [oi_idx_guard]
+    sub     rax, [oi_idx_len]
+    mov     [capi_req], rax
+    mov     rax, [oi_idx_len]
+    mov     [capi_req + 8], rax
+    mov     rax, [capi_grd_hex]      ; 40 hex у своей guard-страницы
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 40
+    mov     rax, [capi_grd_buf]      ; 20 байт кончаются на PROT_NONE
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    odb_find_prefix
+    cmp     rax, 1
+    jne     .o_capi_guard_buf_fail
+    mov     rdi, [capi_grd_hex]
+    lea     rsi, [ref_hex_bin]
+    call    sha_hex_to_bin           ; 40 hex -> 20 байт для сверки
+    cmp     eax, 1
+    jne     .o_capi_guard_buf_fail
+    mov     rdi, [capi_grd_buf]
+    lea     rsi, [ref_hex_bin]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_guard_buf_fail
+    OCHECK capi_guard_buf
+
+    ; --- тело идентичности и тело тега вплотную к guard-странице ---
+    mov     rax, [capi_grd_ident]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_IDENT_GUARD_LEN
+    lea     rax, [capi_ident_kw_committer]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 9
+    lea     rax, [capi_ident_out]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    ident_time
+    cmp     rax, 1
+    jne     .o_capi_guard_ident_fail
+    mov     r11, [capi_ident_out]
+    cmp     r11, CAPI_IDENT_GUARD_SEC
+    jne     .o_capi_guard_ident_fail
+    mov     r11, [capi_ident_out + 8]
+    cmp     r11, CAPI_IDENT_GUARD_OFF
+    jne     .o_capi_guard_ident_fail
+    mov     r11, [capi_ident_out + 16]
+    cmp     r11, CAPI_IDENT_GUARD_FLAG
+    jne     .o_capi_guard_ident_fail
+    OCHECK capi_guard_ident
+
+    mov     rax, [capi_grd_tag]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_TAG_GUARD_LEN
+    lea     rax, [capi_buf20]
+    mov     [capi_req + 16], rax
+    lea     rdi, [capi_req]
+    call    tag_target
+    cmp     rax, 1
+    jne     .o_capi_guard_tag_fail
+    cmp     rdx, CAPI_TAG_GUARD_TYPE
+    jne     .o_capi_guard_tag_fail
+    lea     rdi, [capi_tag_guard_sha]
+    lea     rsi, [capi_buf20]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_guard_tag_fail
+    OCHECK capi_guard_tag
+    jmp     finish
+
+; .capi_deref_fill: заполняет запрос odb_resolve_deref по записи
+; capi_deref_table в R15; контекст чтения — хранилище тегов в .rodata.
+; Меняет rax, rcx, rdx, rsi, rdi.
+.capi_deref_fill:
+    lea     rax, [capi_deref_idx]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_DEREF_STORE_IDX_LEN
+    lea     rax, [capi_deref_slots]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], CAPI_DEREF_BITS
+    mov     rax, [r15]
+    mov     [capi_req + 32], rax
+    lea     rax, [capi_buf20]
+    mov     [capi_req + 40], rax
+    mov     rax, [r15 + 8]
+    mov     [capi_req + 48], rax
+    lea     rax, [oi_cb_read]
+    mov     [capi_req + 56], rax
+    lea     rax, [capi_ctx]
+    mov     [capi_req + 64], rax
+    lea     rax, [capi_body]
+    mov     [capi_req + 72], rax
+    mov     qword [capi_req + 80], CAPI_TAG_BODY_MAX
+    lea     rax, [capi_deref_bin]
+    mov     [capi_ctx], rax
+    mov     qword [capi_ctx + 8], CAPI_DEREF_STORE_BIN_LEN
+    mov     qword [capi_ctx + 16], 0
+    ret
+
+; capi_guard_copy: RDI = данные, ESI = длина. RAX = копия вплотную к
+; guard-странице (данные кончаются ровно на PROT_NONE). Сохраняет rbx, r12.
+capi_guard_copy:
+    push    rbx
+    push    r12
+    push    r13
+    mov     rbx, rdi
+    mov     r12d, esi
+    mov     edi, r12d
+    call    guard_map
+    mov     rdx, rax
+    mov     rdi, rbx
+    mov     esi, r12d
+    call    pi_copy_in
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; capi_upper_hex: RDI = 12 hex, RSI = буфер на 12 байт. Заглавные hex.
+; Меняет rax, rcx, rdx, rdi, rsi.
+capi_upper_hex:
+    xor     ecx, ecx
+.cuh_loop:
+    cmp     ecx, 12
+    jae     .cuh_done
+    movzx   eax, byte [rdi + rcx]
+    cmp     al, 'a'
+    jb      .cuh_store
+    cmp     al, 'f'
+    ja      .cuh_store
+    sub     eax, 32
+.cuh_store:
+    mov     [rsi + rcx], al
+    inc     ecx
+    jmp     .cuh_loop
+.cuh_done:
+    ret
 
 ; hi_repo_set: RDI = запись репозитория. Индекс и буфер хранилища — в
 ; hi_cur_idx / hi_cur_idx_len / hi_read_ctx (счётчик вызовов callback'а с нуля).

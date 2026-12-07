@@ -28,6 +28,33 @@
 ;               искал бы строку линейно и цель по скорости была бы недостижима
 ;               (сверх пяти функций контракта среза; см. отчёт среза 9).
 ;
+; Контракты среза 11 (пять функций, чей результат C не видит):
+;   ref_parse_loose_s: RDI = запрос {0: содержимое, 8: длина, 16: буфер 20,
+;               24: адрес результата}. Результат — 3 поля: {0: вид (0/1/2,
+;               как RAX у ref_parse_loose), 8: указатель на цель
+;               символической ссылки, 16: длина цели}. RAX = вид. Для вида 1
+;               (40 hex в буфере) и 0 поля 8 и 16 нулевые.
+;   refs_next_packed_s: RDI = запрос {0: packed-refs, 8: длина, 16: адрес
+;               курсора (вход и выход, как у tree_next_entry_s), 24: адрес
+;               результата}. Результат — 3 поля: {0: 40 hex, 8: имя,
+;               16: длина имени}. RAX = 1 — запись; 0 — конец (поля нулевые).
+;   commit_next_parent_s: RDI = запрос {0: тело, 8: длина, 16: адрес курсора
+;               (вход и выход), 24: адрес результата}. Результат — 1 поле:
+;               {0: указатель на 40 hex родителя}. RAX = 1 — родитель; 0 —
+;               родителей не осталось (поле нулевое).
+;   tag_field_s: RDI = запрос {0: тело, 8: длина, 16: ключевое слово, 24: его
+;               длина, 32: адрес результата}. Результат — 2 поля: {0: значение,
+;               8: длина значения}. RAX = 1 — поле есть; 0 — нет (поля
+;               нулевые).
+;   ref_short_name_s: RDI = запрос {0: имя, 8: длина, 16: адрес результата}.
+;               Результат — 2 поля: {0: указатель на последний компонент,
+;               8: его длина}. RAX = 1 — имя верно; 0 — нет (поля нулевые).
+;
+; Обёртки по-прежнему ничего не считают: один call ядра и перекладывание
+; регистров в структуру. Курсор (поле 16 запросов refs_next_packed_s и
+; commit_next_parent_s) записывается обратно по адресу из запроса — так же,
+; как это делает tree_next_entry_s.
+;
 ; Callee-saved регистры (RBX, RBP, R12-R15) не изменяются, в том числе вокруг
 ; вызовов ядра. Стек — точечными push/pop, выравнивание System V держится:
 ; перед call RSP кратен 16. Байты за пределами переданных буферов не читаются.
@@ -40,10 +67,25 @@ global tree_next_entry_s
 global tree_next_entry_s_end
 global odb_idx_hash_find_s
 global odb_idx_hash_find_s_end
+global ref_parse_loose_s
+global ref_parse_loose_s_end
+global refs_next_packed_s
+global refs_next_packed_s_end
+global commit_next_parent_s
+global commit_next_parent_s_end
+global tag_field_s
+global tag_field_s_end
+global ref_short_name_s
+global ref_short_name_s_end
 
 extern odb_idx_find
 extern tree_next_entry
 extern odb_idx_hash_find
+extern ref_parse_loose
+extern refs_next_packed
+extern commit_next_parent
+extern tag_field
+extern ref_short_name
 
 section .text align=16
 
@@ -110,3 +152,123 @@ odb_idx_hash_find_s:
     pop     rbx
     ret
 odb_idx_hash_find_s_end:
+
+; ref_parse_loose в структуру: RAX = вид, поля — по адресу 24 запроса.
+; Регистры ядра: RCX = цель символической ссылки, R8 = её длина.
+ref_parse_loose_s:
+    push    rbx
+    mov     rbx, rdi               ; запрос: после call берём из него адреса
+    mov     rsi, [rbx + 8]         ; длина содержимого
+    mov     rdi, [rbx]             ; содержимое файла ссылки
+    mov     rdx, [rbx + 16]        ; буфер на 20 байт
+    call    ref_parse_loose
+    mov     r10, [rbx + 24]        ; адрес результата
+    mov     [r10], rax             ; вид
+    cmp     rax, 2
+    jne     .orpl_none             ; вид 1 и 0: цели-имени нет
+    mov     [r10 + 8], rcx         ; указатель на цель
+    mov     [r10 + 16], r8         ; длина цели
+    jmp     .orpl_ret
+.orpl_none:
+    mov     qword [r10 + 8], 0
+    mov     qword [r10 + 16], 0
+.orpl_ret:
+    pop     rbx
+    ret
+ref_parse_loose_s_end:
+
+; refs_next_packed в структуру и курсор: RAX = 1 / 0.
+refs_next_packed_s:
+    push    rbx
+    mov     rbx, rdi               ; запрос
+    mov     r10, [rbx + 16]        ; адрес курсора (вход и выход)
+    mov     rdx, [r10]             ; курсор прошлого вызова (0 — первый)
+    mov     rsi, [rbx + 8]         ; длина packed-refs
+    mov     rdi, [rbx]             ; содержимое packed-refs
+    call    refs_next_packed
+    mov     r10, [rbx + 16]
+    mov     [r10], rdx             ; курсор следующего вызова
+    mov     r10, [rbx + 24]        ; адрес результата
+    mov     [r10], rax             ; 40 hex записи
+    test    rax, rax
+    jz      .ornp_none
+    mov     [r10 + 8], r8          ; имя
+    mov     [r10 + 16], r9         ; длина имени
+    mov     eax, 1                 ; запись
+    jmp     .ornp_ret
+.ornp_none:
+    mov     qword [r10 + 8], 0
+    mov     qword [r10 + 16], 0
+    xor     eax, eax               ; записей не осталось
+.ornp_ret:
+    pop     rbx
+    ret
+refs_next_packed_s_end:
+
+; commit_next_parent в структуру и курсор: RAX = 1 / 0.
+commit_next_parent_s:
+    push    rbx
+    mov     rbx, rdi               ; запрос
+    mov     r10, [rbx + 16]        ; адрес курсора (вход и выход)
+    mov     rdx, [r10]             ; курсор прошлого вызова (0 — первый)
+    mov     rsi, [rbx + 8]         ; длина тела
+    mov     rdi, [rbx]             ; тело коммита
+    call    commit_next_parent
+    mov     r10, [rbx + 16]
+    mov     [r10], rdx             ; курсор следующего вызова
+    mov     r10, [rbx + 24]        ; адрес результата
+    mov     [r10], rax             ; 40 hex родителя
+    test    rax, rax
+    jz      .ocnp_none
+    mov     eax, 1                 ; родитель есть
+    jmp     .ocnp_ret
+.ocnp_none:
+    xor     eax, eax               ; родителей не осталось
+.ocnp_ret:
+    pop     rbx
+    ret
+commit_next_parent_s_end:
+
+; tag_field в структуру: RAX = 1 / 0, значение — по адресу 32 запроса.
+tag_field_s:
+    push    rbx
+    mov     rbx, rdi               ; запрос
+    mov     rdx, [rbx + 16]        ; ключевое слово
+    mov     rcx, [rbx + 24]        ; его длина
+    mov     rsi, [rbx + 8]         ; длина тела
+    mov     rdi, [rbx]             ; тело
+    call    tag_field
+    mov     r10, [rbx + 32]        ; адрес результата
+    mov     [r10], rax             ; значение
+    mov     [r10 + 8], r8          ; длина значения
+    test    rax, rax
+    jz      .otfs_none
+    mov     eax, 1                 ; поле есть
+    jmp     .otfs_ret
+.otfs_none:
+    xor     eax, eax               ; поля нет
+.otfs_ret:
+    pop     rbx
+    ret
+tag_field_s_end:
+
+; ref_short_name в структуру: RAX = 1 / 0.
+ref_short_name_s:
+    push    rbx
+    mov     rbx, rdi               ; запрос
+    mov     rsi, [rbx + 8]         ; длина имени
+    mov     rdi, [rbx]             ; полное имя
+    call    ref_short_name
+    mov     r10, [rbx + 16]        ; адрес результата
+    mov     [r10], rax             ; указатель на последний компонент
+    mov     [r10 + 8], rdx         ; его длина
+    test    rax, rax
+    jz      .orsn_none
+    mov     eax, 1                 ; имя верно
+    jmp     .orsn_ret
+.orsn_none:
+    xor     eax, eax               ; имени нет
+.orsn_ret:
+    pop     rbx
+    ret
+ref_short_name_s_end:

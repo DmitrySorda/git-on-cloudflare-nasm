@@ -34,6 +34,67 @@
 ;                       неверная строка (формат — как у odb_idx_parse_line):
 ;                       поиск прекращается, дальнейшие строки не смотрятся.
 ;                       Линейный проход по строкам; 40 hex сверяются побайтно.
+;   tag_target (срез 11): RDI = запрос {0: тело annotated tag, 8: длина,
+;               16: буфер на 20 байт}. RAX = 1 — в буфере двоичный SHA цели
+;               из строки «object <40 hex>», RDX = тип цели (1 commit, 2 tree,
+;               3 blob, 4 tag) из строки «type <имя>»; 0 — это не annotated
+;               tag или поля object/type нет/не разбираются. Поля ищутся
+;               tag_field в заголовке до первой пустой строки (порядок строк
+;               не важен); объект — ровно 40 hex до конца строки, имя типа —
+;               ровно «commit»/«tree»/«blob»/«tag». git 2.53.0 тег без
+;               «type» (и с неизвестным именем типа) считает неразбираемым:
+;               `rev-parse <тег>^{}` — код 128 «unknown revision»,
+;               `rev-list` — «fatal: bad object», `fsck --strict` —
+;               «object could not be parsed», `update-ref` на такой объект
+;               ссылку не создаёт («nonexistent object»), при этом
+;               `cat-file -t` всё равно отвечает «tag» (опыт —
+;               build/exp_capi2_git_rules.log и build/exp_capi2_tagprobe.log).
+;   odb_shortest_unique (срез 11): RDI = запрос {0: objects.idx, 8: длина,
+;               16: 40 hex, 24: адрес результата}. RAX = 1 — в результате
+;               длина L кратчайшего однозначного префикса в hex-символах;
+;               0 — объекта нет (результат обнулён); -1 — неверная строка
+;               индекса (результат обнулён). Стартовая длина — правило git:
+;               (msb(число объектов) + 1 + 3) / 4, но не меньше 7 (опыт
+;               git 2.53.0: `rev-parse --short` и `-c core.abbrev=auto
+;               rev-parse --short` дают 7 при 1..65536 объектах, где формула
+;               даёт 1..5; число объектов берётся по строкам индекса, так
+;               что повтор SHA считается строкой, — на стартовую длину это
+;               не влияет, пока строк меньше 2^28); затем длина растёт до
+;               LCP + 1, где LCP —
+;               наибольший общий префикс с ДРУГИМ объектом индекса; больше
+;               40 длина быть не может: у разных объектов LCP < 40, а
+;               стартовая длина < 40. Сравнение hex без учёта регистра, как у git
+;               (OR 0x20 достаточно для 0-9a-fA-F); повторы одной строки
+;               (тот же SHA дважды) — один объект, а не два.
+;   odb_find_prefix (срез 11): RDI = запрос {0: objects.idx, 8: длина,
+;               16: префикс hex, 24: длина префикса, 32: буфер на 20 байт}.
+;               RAX = число совпадений: 0 — нет, 1 — одно (буфер заполнен
+;               двоичным SHA), 2 — два и больше (неоднозначно; поиск не
+;               прекращается, чтобы не пропустить неверную строку); -1 —
+;               неверная строка индекса; -2 — префикс короче 4 hex или
+;               содержит не hex. Префикс длиннее 40 hex не совпадает ни с
+;               чем (0); совпадают только разные объекты, повтор SHA в
+;               индексе — одно совпадение.
+;   odb_resolve_deref (срез 11): RDI = запрос {0: idx, 8: длина idx,
+;               16: таблица гнёзд, 24: число бит n, 32: 40 hex, 40: буфер на
+;               20 байт, 48: предел шагов, 56: callback чтения тела, 64:
+;               контекст callback'а, 72: буфер тела тега, 80: вместимость}.
+;               Раскладка повторяет odb_get_hashed (idx, таблица, биты,
+;               40 hex, callback, контекст) и добавляет буфер тела тега:
+;               тело читается тем же callback'ом, что у odb_get (RDI =
+;               контекст, RSI = смещение в objects.bin, RDX = буфер, RCX =
+;               длина, RAX = прочитано или отрицательное). RAX = 1 — в
+;               буфере двоичный SHA итогового объекта, RDX = его тип;
+;               0 — объекта нет (на любом шаге); -1 — неверные данные
+;               (неверная строка индекса, неверный 40 hex, тело тега не
+;               разбирается tag_target или не влезает во вместимость);
+;               -2 — предел шагов (цепочка тегов длиннее предела или цикл);
+;               -3 — отказ callback'а (отрицательный ответ или дочитано не
+;               столько, сколько просили). Предел шагов — наибольшее число
+;               разыменований тега: цепочка из 5 тегов при пределе 2 даёт -2,
+;               при пределе 5 и больше — итоговый объект. Тип из строки
+;               «type» не сверяется с типом строки индекса: контракт этого
+;               не требует.
 ;
 ; Порядок записей в дереве — как в файле: git сортирует записи так, что имя
 ; каталога сравнивается как имя с добавленным '/' (base_name_compare в
@@ -45,6 +106,12 @@
 ; (сохранение аргументов на время перечисления) и в odb_idx_find (там же
 ; позиция строки); только точечными push/pop, без кадров.
 
+; Стек нового слоя: tag_target (5 push), odb_shortest_unique (6 push и
+; 24 байта кадра), odb_find_prefix (6 push и 40 байт кадра) и
+; odb_resolve_deref (6 push и 136 байт кадра: 40 hex текущего объекта, запрос
+; odb_idx_hash_find, запрос tag_target, смещение и размер тела тега); везде
+; перед call RSP кратен 16. odb_idx_line_chk не зовёт ничего и стек не трогает.
+
 default rel
 
 global tree_next_entry
@@ -53,10 +120,39 @@ global tree_find_entry
 global tree_find_entry_end
 global tag_field
 global tag_field_end
+global tag_target
+global tag_target_end
 global odb_idx_find
 global odb_idx_find_end
+global odb_shortest_unique
+global odb_shortest_unique_end
+global odb_find_prefix
+global odb_find_prefix_end
+global odb_resolve_deref
+global odb_resolve_deref_end
 
 extern odb_idx_parse_line
+extern odb_idx_hash_find
+extern sha_hex_to_bin
+extern sha_bin_to_hex
+
+section .rodata align=16
+
+; 1 — hex-символ, 0 — не hex. Нужна проверке строки индекса в
+; odb_idx_line_chk: без неё пришлось бы звать odb_idx_parse_line на каждой
+; строке, а это перегревает харнесс (грабля № 17).
+odb_hex_tab:
+    times 48 db 0                                           ; 0x00-0x2F
+    db 1, 1, 1, 1, 1, 1, 1, 1, 1, 1                         ; '0'-'9'
+    times 7 db 0                                            ; 0x3A-0x40
+    db 1, 1, 1, 1, 1, 1                                     ; 'A'-'F'
+    times 26 db 0                                           ; 0x47-0x60
+    db 1, 1, 1, 1, 1, 1                                     ; 'a'-'f'
+    times 153 db 0                                          ; 0x67-0xFF
+
+; Ключевые слова tag_target: без NUL — длина задаётся явно.
+odb_tagk_object: db "object"
+odb_tagk_type:   db "type"
 
 section .text align=16
 
@@ -266,3 +362,463 @@ odb_idx_find:
     add     rsp, 32
     ret
 odb_idx_find_end:
+
+; Цель annotated tag: RAX = 1 / 0, RDX = тип цели 1..4.
+tag_target:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, [rdi]             ; тело тега
+    mov     r12, [rdi + 8]         ; длина
+    mov     r13, [rdi + 16]        ; буфер на 20 байт
+    mov     rdi, rbx
+    mov     rsi, r12
+    lea     rdx, [odb_tagk_object]
+    mov     ecx, 6
+    call    tag_field
+    test    rax, rax
+    jz      .tt_bad                ; строки object нет
+    cmp     r8, 40
+    jne     .tt_bad                ; не ровно 40 hex до конца строки
+    mov     r14, rax               ; 40 hex цели
+    mov     rdi, rbx
+    mov     rsi, r12
+    lea     rdx, [odb_tagk_type]
+    mov     ecx, 4
+    call    tag_field
+    test    rax, rax
+    jz      .tt_bad                ; строки type нет
+    cmp     r8, 6
+    je      .tt_commit
+    cmp     r8, 4
+    je      .tt_short
+    cmp     r8, 3
+    je      .tt_tag
+    jmp     .tt_bad                ; имя типа другой длины
+.tt_commit:
+    cmp     dword [rax], 0x6D6D6F63         ; "comm"
+    jne     .tt_bad
+    cmp     word [rax + 4], 0x7469          ; "it"
+    jne     .tt_bad
+    mov     r15d, 1
+    jmp     .tt_sha
+.tt_short:
+    cmp     dword [rax], 0x65657274         ; "tree"
+    je      .tt_tree
+    cmp     dword [rax], 0x626F6C62         ; "blob"
+    jne     .tt_bad
+    mov     r15d, 3
+    jmp     .tt_sha
+.tt_tree:
+    mov     r15d, 2
+    jmp     .tt_sha
+.tt_tag:
+    cmp     word [rax], 0x6174              ; "ta"
+    jne     .tt_bad
+    cmp     byte [rax + 2], 'g'
+    jne     .tt_bad
+    mov     r15d, 4
+.tt_sha:
+    mov     rdi, r14
+    mov     rsi, r13
+    call    sha_hex_to_bin
+    test    eax, eax
+    jz      .tt_bad                ; в строке object не 40 hex
+    mov     eax, 1
+    mov     rdx, r15
+    jmp     .tt_ret
+.tt_bad:
+    xor     eax, eax
+    xor     edx, edx
+.tt_ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+tag_target_end:
+
+; Проверка строки objects.idx и начало следующей: RDI = начало строки,
+; RSI = конец данных. RAX = начало следующей строки (за '\n' или конец
+; данных), 0 — строка неверна. Правила те же, что у odb_idx_parse_line, но
+; поля не переводятся в числа: функция нужна там, где 40 hex сравниваются
+; прямо по буферу, а odb_idx_parse_line на каждой строке перегрел бы харнесс.
+; Меняет RAX, RCX, RDX, R8, R9, R10, R11; стек не трогает.
+odb_idx_line_chk:
+    lea     r10, [rdi + 40]
+    cmp     r10, rsi
+    ja      .oilc_bad              ; короче 40 байт
+    lea     r11, [odb_hex_tab]
+    xor     ecx, ecx
+.oilc_hex:
+    movzx   eax, byte [rdi + rcx]
+    movzx   eax, byte [r11 + rax]
+    test    eax, eax
+    jz      .oilc_bad              ; sha не 40 hex
+    inc     ecx
+    cmp     ecx, 40
+    jb      .oilc_hex
+    cmp     r10, rsi
+    jae     .oilc_bad              ; нет пробела после sha
+    cmp     byte [r10], ' '
+    jne     .oilc_bad
+    inc     r10
+    mov     r9d, 1                 ; номер десятичного поля
+.oilc_field:
+    xor     r8d, r8d               ; число цифр
+    xor     edx, edx               ; значение
+.oilc_digit:
+    cmp     r10, rsi
+    jae     .oilc_digits_done
+    movzx   eax, byte [r10]
+    cmp     al, '0'
+    jb      .oilc_digits_done
+    cmp     al, '9'
+    ja      .oilc_digits_done
+    mov     rcx, 0x1999999999999999    ; (2^64-1) / 10
+    cmp     rdx, rcx
+    ja      .oilc_bad              ; число больше 2^64-1
+    jne     .oilc_mul
+    cmp     al, '5'                ; 0x1999999999999999 * 10 + 5 = 2^64-1
+    ja      .oilc_bad
+.oilc_mul:
+    imul    rdx, rdx, 10
+    sub     eax, '0'
+    add     rdx, rax
+    inc     r8d
+    inc     r10
+    jmp     .oilc_digit
+.oilc_digits_done:
+    test    r8d, r8d
+    jz      .oilc_bad              ; пустое поле
+    cmp     r9d, 1
+    jne     .oilc_after_type
+    test    rdx, rdx
+    jz      .oilc_bad              ; тип 0 вне 1..4
+    cmp     rdx, 4
+    ja      .oilc_bad              ; тип вне 1..4
+.oilc_after_type:
+    cmp     r9d, 3
+    je      .oilc_end
+    cmp     r10, rsi
+    jae     .oilc_bad              ; нет пробела после поля
+    cmp     byte [r10], ' '
+    jne     .oilc_bad
+    inc     r10
+    inc     r9d
+    jmp     .oilc_field
+.oilc_end:
+    cmp     r10, rsi
+    jae     .oilc_last             ; строка была последней
+    cmp     byte [r10], 10
+    jne     .oilc_bad              ; после размера лишние байты
+    lea     rax, [r10 + 1]         ; начало следующей строки
+    ret
+.oilc_last:
+    mov     rax, rsi               ; '\n' нет: данные кончились
+    ret
+.oilc_bad:
+    xor     eax, eax
+    ret
+odb_idx_line_chk_end:
+
+; Кратчайший однозначный префикс: RAX = 1 / 0 / -1, длина — в результате.
+odb_shortest_unique:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                ; [0] LCP, [8] найден, [16] следующая строка
+    mov     rbx, [rdi]             ; начало индекса
+    mov     r12, rbx
+    add     r12, [rdi + 8]         ; конец данных
+    mov     r13, [rdi + 16]        ; 40 hex запроса
+    mov     r14, [rdi + 24]        ; адрес результата
+    mov     qword [rsp], 0
+    mov     qword [rsp + 8], 0
+    xor     ebp, ebp               ; строк индекса
+    mov     r15, rbx               ; начало текущей строки
+.us_line:
+    cmp     r15, r12
+    jae     .us_scan_done
+    mov     rdi, r15
+    mov     rsi, r12
+    call    odb_idx_line_chk
+    test    rax, rax
+    jz      .us_bad                ; неверная строка индекса
+    mov     [rsp + 16], rax
+    xor     ecx, ecx
+.us_cmp:
+    movzx   eax, byte [r15 + rcx]
+    or      al, 0x20               ; 'A'-'F' считаем как строчные
+    movzx   edx, byte [r13 + rcx]
+    or      dl, 0x20
+    cmp     al, dl
+    jne     .us_diff
+    inc     ecx
+    cmp     ecx, 40
+    jb      .us_cmp
+    mov     qword [rsp + 8], 1     ; объект запроса найден
+    jmp     .us_next
+.us_diff:
+    cmp     rcx, [rsp]
+    jbe     .us_next
+    mov     [rsp], rcx             ; общий префикс с другим объектом
+.us_next:
+    mov     r15, [rsp + 16]
+    inc     rbp
+    jmp     .us_line
+.us_scan_done:
+    cmp     qword [rsp + 8], 0
+    je      .us_none               ; объекта нет
+    bsr     rcx, rbp               ; msb(числа объектов); rbp >= 1
+    add     rcx, 4
+    shr     rcx, 2                 ; (msb + 1 + 3) / 4 — стартовая длина git
+    cmp     rcx, 7
+    jae     .us_floor_done         ; 7 — нижняя граница git (опыт)
+    mov     ecx, 7
+.us_floor_done:
+    mov     rax, [rsp]
+    inc     rax                    ; LCP + 1 — префикс уже однозначен
+    cmp     rax, rcx
+    jae     .us_len_star
+    mov     rax, rcx
+.us_len_star:
+    mov     [r14], rax             ; у разных объектов общий префикс короче 40
+    mov     eax, 1
+    jmp     .us_ret
+.us_none:
+    xor     eax, eax
+    mov     qword [r14], 0
+    jmp     .us_ret
+.us_bad:
+    mov     rax, -1
+    mov     qword [r14], 0
+.us_ret:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+odb_shortest_unique_end:
+
+; Совпадения префикса в индексе: RAX = 0 / 1 / 2 / -1 / -2.
+odb_find_prefix:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40                ; [0] следующая строка, [8] первый SHA,
+                                   ; [16] совпадений
+    mov     rbx, [rdi]             ; начало индекса
+    mov     r12, rbx
+    add     r12, [rdi + 8]         ; конец данных
+    mov     r13, [rdi + 16]        ; префикс hex
+    mov     r14, [rdi + 24]        ; длина префикса
+    mov     r15, [rdi + 32]        ; буфер на 20 байт
+    cmp     r14, 4
+    jb      .ufp_short             ; префикс короче 4 hex
+    xor     ecx, ecx
+.ufp_hex:
+    cmp     rcx, r14
+    jae     .ufp_hex_ok
+    movzx   eax, byte [r13 + rcx]
+    or      al, 0x20               ; 'A'-'F' считаем как строчные
+    sub     eax, '0'
+    cmp     eax, 9
+    jbe     .ufp_hex_next
+    sub     eax, 39                ; 'a' - '0' - 10
+    cmp     eax, 15
+    ja      .ufp_short             ; в префиксе не hex
+.ufp_hex_next:
+    inc     ecx
+    jmp     .ufp_hex
+.ufp_hex_ok:
+    cmp     r14, 40
+    ja      .ufp_none              ; префикс длиннее SHA не совпадает ни с чем
+    mov     qword [rsp + 8], 0     ; первый совпавший SHA
+    mov     qword [rsp + 16], 0    ; совпадений
+    mov     rbp, rbx               ; начало текущей строки
+.ufp_line:
+    cmp     rbp, r12
+    jae     .ufp_scan_done
+    mov     rdi, rbp
+    mov     rsi, r12
+    call    odb_idx_line_chk
+    test    rax, rax
+    jz      .ufp_bad               ; неверная строка индекса
+    mov     [rsp], rax
+    xor     ecx, ecx
+.ufp_cmp:
+    cmp     rcx, r14
+    jae     .ufp_match
+    movzx   eax, byte [rbp + rcx]
+    or      al, 0x20
+    movzx   edx, byte [r13 + rcx]
+    or      dl, 0x20
+    cmp     al, dl
+    jne     .ufp_next              ; префикс другой
+    inc     ecx
+    jmp     .ufp_cmp
+.ufp_match:
+    mov     r9, [rsp + 8]          ; первый совпавший SHA
+    test    r9, r9
+    jz      .ufp_first             ; первое совпадение
+    ; второй и следующие: тот же объект или другой?
+    xor     ecx, ecx
+.ufp_same:
+    movzx   eax, byte [rbp + rcx]
+    or      al, 0x20
+    movzx   edx, byte [r9 + rcx]
+    or      dl, 0x20
+    cmp     al, dl
+    jne     .ufp_second            ; другой объект — неоднозначно
+    inc     ecx
+    cmp     ecx, 40
+    jb      .ufp_same
+    jmp     .ufp_next              ; повтор того же SHA — всё ещё одно
+.ufp_first:
+    mov     [rsp + 8], rbp
+    mov     qword [rsp + 16], 1
+    jmp     .ufp_next
+.ufp_second:
+    mov     qword [rsp + 16], 2    ; два и больше
+.ufp_next:
+    mov     rbp, [rsp]
+    jmp     .ufp_line
+.ufp_scan_done:
+    mov     rax, [rsp + 16]
+    cmp     rax, 1
+    jne     .ufp_ret               ; 0 или 2
+    mov     rdi, [rsp + 8]
+    mov     rsi, r15
+    call    sha_hex_to_bin
+    test    eax, eax
+    jz      .ufp_bad               ; hex строки не перевёлся (не должно быть)
+    mov     eax, 1
+    jmp     .ufp_ret
+.ufp_none:
+    xor     eax, eax
+    jmp     .ufp_ret
+.ufp_bad:
+    mov     rax, -1
+    jmp     .ufp_ret
+.ufp_short:
+    mov     rax, -2
+.ufp_ret:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+odb_find_prefix_end:
+
+; Разыменование цепочки annotated tag: RAX = 1 / 0 / -1 / -2 / -3.
+; Кадр: [0..39] 40 hex текущего объекта, [48..87] запрос odb_idx_hash_find,
+; [88..111] запрос tag_target, [112] смещение тела, [120] размер тела.
+odb_resolve_deref:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 136
+    mov     rbx, rdi               ; запрос
+    mov     r12, [rbx + 32]        ; 40 hex текущего объекта
+    xor     r13d, r13d             ; разыменований тега сделано
+    mov     r14, [rbx + 72]        ; буфер тела тега
+    mov     r15, [rbx + 80]        ; его вместимость
+.odr_step:
+    mov     rax, [rbx]
+    mov     [rsp + 48], rax
+    mov     rax, [rbx + 8]
+    mov     [rsp + 56], rax
+    mov     rax, [rbx + 16]
+    mov     [rsp + 64], rax
+    mov     rax, [rbx + 24]
+    mov     [rsp + 72], rax
+    mov     [rsp + 80], r12
+    lea     rdi, [rsp + 48]
+    call    odb_idx_hash_find
+    cmp     rax, -1
+    je      .odr_bad               ; неверная строка индекса
+    test    rax, rax
+    jz      .odr_none              ; объекта нет
+    mov     rbp, rdx               ; тип объекта
+    mov     [rsp + 112], rcx       ; смещение в objects.bin
+    mov     [rsp + 120], r8        ; размер тела
+    cmp     rbp, 4
+    je      .odr_tag
+    mov     rdi, r12
+    mov     rsi, [rbx + 40]
+    call    sha_hex_to_bin
+    test    eax, eax
+    jz      .odr_bad
+    mov     eax, 1
+    mov     rdx, rbp
+    jmp     .odr_ret
+.odr_tag:
+    cmp     r13, [rbx + 48]
+    jae     .odr_limit             ; предел шагов исчерпан
+    mov     r8, [rsp + 120]
+    cmp     r8, r15
+    ja      .odr_bad               ; тело тега не влезло в переданный буфер
+    mov     rdi, [rbx + 64]        ; контекст callback'а
+    mov     rsi, [rsp + 112]       ; смещение тела
+    mov     rdx, r14               ; буфер тела
+    mov     rcx, r8                ; длина
+    call    qword [rbx + 56]       ; чтение тела
+    test    rax, rax
+    js      .odr_refuse            ; отказ callback'а
+    cmp     rax, [rsp + 120]
+    jne     .odr_refuse            ; дочитано не столько, сколько просили
+    mov     [rsp + 88], r14        ; запрос tag_target
+    mov     rax, [rsp + 120]
+    mov     [rsp + 96], rax
+    mov     rax, [rbx + 40]
+    mov     [rsp + 104], rax
+    lea     rdi, [rsp + 88]
+    call    tag_target
+    test    rax, rax
+    jz      .odr_bad               ; тело тега не разбирается
+    mov     rdi, [rbx + 40]
+    mov     rsi, rsp
+    call    sha_bin_to_hex         ; цель тега — 40 hex для следующего шага
+    mov     r12, rsp
+    inc     r13
+    jmp     .odr_step
+.odr_none:
+    xor     eax, eax
+    jmp     .odr_ret
+.odr_limit:
+    mov     rax, -2
+    jmp     .odr_ret
+.odr_bad:
+    mov     rax, -1
+    jmp     .odr_ret
+.odr_refuse:
+    mov     rax, -3
+.odr_ret:
+    add     rsp, 136
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+odb_resolve_deref_end:

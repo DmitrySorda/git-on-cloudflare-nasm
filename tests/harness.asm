@@ -66,6 +66,11 @@ extern odb_open
 extern odb_get
 extern odb_put
 extern object_sha
+extern commit_next_parent
+extern commit_committer_time
+extern hist_seen
+extern hist_pq_push
+extern hist_pq_pop
 
 %include "vectors.inc"
 
@@ -127,8 +132,9 @@ pr_idx: resd 1
 ; Арена держит тела записей текущего пака: дельта применяется к телу базы,
 ; уже развёрнутому цепочкой, поэтому тела копятся по номеру записи.
 pi_arena:     resb PACKINFLATE_ARENA
-; Без guard (mmap не удался): области того же размера. Их двенадцать:
-; три у pack inflate, девять у ODB IO; запас — на будущие разделы.
+; Без guard (mmap не удался): области того же размера. Их пятнадцать:
+; три у pack inflate, девять у ODB IO, три у истории; запас — на будущие
+; разделы.
 pi_fallback:  resb GUARD_FALLBACK_REGION * GUARD_FALLBACK_COUNT
 pi_fb_used:   resd 1
 pi_ptr:       resq PACKINFLATE_ENTRY_MAX
@@ -177,6 +183,46 @@ oi_cur_idx:      resq 1          ; откуда odb_get берёт индекс
 oi_cur_idx_len:  resq 1
 oi_before:       resq 1          ; длина idx до записи очередного объекта
 oi_sha_out:      resb 24         ; 20 байт SHA от object_sha
+
+; --- HISTORY: запросы, таблица «уже видели», очередь и буферы тел ---
+; Хранилище каждого репозитория (idx и bin) собрано make_store.py и лежит в
+; .rodata: тела коммитов харнесс отдаёт odb_get из памяти своим callback'ом,
+; файлов ядру читать не нужно. Буферы тел — HIST_BODY_MAX байт (самое большое
+; тело коммита в векторах).
+%define HIST_QUEUE_MAX 128        ; записей в очереди обхода
+%define HIST_SEQ_MAX   128        ; длина собранной последовательности
+hi_seen_table:  resb 24 << HIST_SEEN_BITS   ; таблица «уже видели» обхода
+hi_seen_small:  resb 24 << HIST_COLL_BITS   ; малая: полнота и пробирование
+hi_seen_req:    resb 40          ; {таблица, число бит, 20 байт SHA}
+hi_pq_req:      resb 40          ; {очередь, время, 20 байт SHA}
+hi_pop_req:     resb 24          ; {очередь, буфер времени, буфер SHA}
+hi_queue:       resb 16 + 28 * HIST_QUEUE_MAX
+hi_queue_small: resb 16 + 28 * 4
+hi_time_out:    resq 1           ; время извлечённого коммита
+hi_sha_out:     resb 20          ; SHA извлечённого коммита
+hi_parent_sha:  resb 20          ; SHA родителя (бинарный)
+hi_body:        resb HIST_BODY_MAX          ; тело текущего коммита
+hi_body2:       resb HIST_BODY_MAX          ; тело родителя на время обхода
+hi_hex:         resb 64          ; 40 hex текущего коммита
+hi_get_req:     resq 7           ; запрос odb_get
+hi_read_ctx:    resq 3           ; {данные, длина, вызовов}
+hi_seq:         resb 20 * HIST_SEQ_MAX      ; SHA обхода в порядке выдачи
+hi_seq_time:    resq HIST_SEQ_MAX           ; их время коммитера
+hi_outn:        resq 1           ; сколько коммитов уже выдано
+hi_repo:        resq 1           ; номер репозитория
+hi_start:       resq 1           ; номер стартовой точки
+hi_commit:      resq 1           ; номер коммита в таблице
+hi_case:        resq 1           ; номер синтетического случая
+hi_cursor:      resq 1           ; курсор разбора заголовка
+hi_len:         resq 1           ; длина тела текущего коммита
+hi_limit:       resq 1           ; предел шагов обхода
+hi_steps:       resq 1           ; шагов обхода сделано
+hi_cur_start:   resq 1           ; запись текущего старта
+hi_cur_idx:     resq 1           ; индекс хранилища текущего репозитория
+hi_cur_idx_len: resq 1
+hi_par_hex:     resq 1           ; 40 hex родителя в теле текущего коммита
+hi_grd_body:    resq 1           ; тело коммита вплотную к guard-странице
+hi_grd_seen:    resq 1           ; запрос hist_seen у guard-страницы
 
 section .text
 _start:
@@ -3256,7 +3302,7 @@ _start:
     xor     r12d, r12d
 .oi_absent_next:
     cmp     r12d, ODBIO_ABSENT_COUNT
-    jae     .oi_badget_start
+    jae     .oi_emptyobj_start
     mov     rdi, [oi_absent_guard]
     sub     rdi, 40
     mov     rsi, [r15]
@@ -3273,14 +3319,33 @@ _start:
     call    oi_get_req_fill
     lea     rdi, [oi_get_req]
     call    odb_get
-    test    rax, rax
-    jnz     .o_oi_absent_fail
+    cmp     rax, -4
+    jne     .o_oi_absent_fail       ; объекта нет — это -4
     cmp     qword [oi_read_ctx + 16], 0
     jne     .o_oi_absent_fail
     OCHECK oi_absent
     add     r15, 8
     inc     r12d
     jmp     .oi_absent_next
+
+    ; odb_get: пустой blob — 0 байт тела (отличается от -4 «объекта нет»)
+.oi_emptyobj_start:
+    call    oi_use_file_idx
+    call    oi_bin_ctx
+    lea     r15, [odbio_rec_table + ODBIO_EMPTY_REC * 96]
+    mov     rdi, [r15]
+    mov     rsi, [oi_get_guard]
+    xor     edx, edx                ; вместимость 0 = размер пустого тела
+    lea     rcx, [oi_cb_read]
+    lea     r8, [oi_read_ctx]
+    call    oi_get_req_fill
+    lea     rdi, [oi_get_req]
+    call    odb_get
+    test    rax, rax
+    jnz     .o_oi_emptyobj_fail
+    cmp     qword [oi_read_ctx + 16], 1
+    jne     .o_oi_emptyobj_fail     ; callback позван ровно один раз
+    OCHECK oi_emptyobj
 
     ; odb_get: неверная строка индекса -> -1
 .oi_badget_start:
@@ -3640,7 +3705,7 @@ _start:
     xor     r12d, r12d
 .oi_sha_neg_next:
     cmp     r12d, ODBIO_NEG_TYPE_COUNT
-    jae     finish
+    jae     .hist_start
     movzx   eax, byte [r15 + r12]
     mov     [oi_sha_req], rax
     lea     rdi, [oi_sha_req]
@@ -3650,6 +3715,780 @@ _start:
     OCHECK oi_shaneg
     inc     r12d
     jmp     .oi_sha_neg_next
+
+; --- HISTORY: родители, время коммитера, обход в порядке git rev-list ---
+; Репозитории А, Б и В строит настоящий git (tools/vectors.py), хранилище
+; каждого собирает make_store.py и кладёт рядом с .rodata: тел коммитов
+; харнесс подаёт odb_get через свой callback из памяти, файлов ему читать не
+; нужно. Обход — цикл: стартовый SHA в очередь, затем pop, тело через
+; odb_get, каждый ещё не виданный родитель помечается в hist_seen и встаёт в
+; очередь с временем коммитера (метка — при постановке, как флаг SEEN у
+; git: иначе коммит, достижимый двумя путями, попал бы в очередь дважды).
+; Порядок сверяется с `git rev-list` целиком (одна точка на
+; старт), родители — с `rev-list --parents` (точка на коммит), время — с
+; `git log --format=%ct` (точка на коммит). Предел шагов в обходе —
+; гистограмма на случай сломанной реализации: тест обязан кончиться.
+.hist_start:
+    ; --- hist_seen: вставка, повтор, второй ключ ---
+    lea     rdi, [hi_seen_table]
+    mov     esi, HIST_SEEN_BITS
+    call    hi_seen_setup
+    mov     rsi, [hist_seen_table_shas]
+    call    hi_seen_key
+    cmp     rax, 0
+    jne     .o_hi_seen_fail         ; первый ключ обязан вставиться
+    OCHECK hi_seen
+
+    mov     rsi, [hist_seen_table_shas]
+    call    hi_seen_key
+    cmp     rax, 1
+    jne     .o_hi_seen2_fail        ; повтор обязан найтись
+    OCHECK hi_seen2
+
+    mov     rsi, [hist_seen_table_shas + 8]
+    call    hi_seen_key
+    cmp     rax, 0
+    jne     .o_hi_seen3_fail
+    mov     rsi, [hist_seen_table_shas + 8]
+    call    hi_seen_key
+    cmp     rax, 1
+    jne     .o_hi_seen3_fail        ; второй ключ тоже находится
+    OCHECK hi_seen3
+
+    ; --- hist_seen: таблица на 4 гнезда заполняется, пятый ключ — -1 ---
+    lea     rdi, [hi_seen_small]
+    mov     esi, HIST_COLL_BITS
+    call    hi_seen_setup
+    xor     r12d, r12d
+.his_full:
+    cmp     r12d, 1 << HIST_COLL_BITS
+    jae     .his_full_over
+    mov     rsi, [hist_seen_full_table + r12 * 8]
+    call    hi_seen_key
+    test    rax, rax
+    jnz     .o_hi_full_fail         ; четыре разных ключа влезают
+    inc     r12d
+    jmp     .his_full
+.his_full_over:
+    mov     rsi, [hist_seen_full_table + 4 * 8]
+    call    hi_seen_key
+    cmp     rax, -1
+    jne     .o_hi_full_fail         ; пятому места нет
+    mov     rsi, [hist_seen_full_table + 8]
+    call    hi_seen_key
+    cmp     rax, 1
+    jne     .o_hi_full_fail         ; заполненная таблица всё ещё ищет
+    OCHECK hi_full
+
+    ; --- hist_seen: пара с общим гнездом занимает соседнее (пробирование) ---
+    lea     rdi, [hi_seen_small]
+    mov     esi, HIST_COLL_BITS
+    call    hi_seen_setup
+    mov     rsi, [hist_seen_coll_table]
+    call    hi_seen_key
+    cmp     rax, 0
+    jne     .o_hi_coll_fail
+    mov     rax, [hist_seen_coll_table]
+    mov     rax, [rax]              ; первые 8 байт ключа как big-endian
+    bswap   rax
+    and     eax, (1 << HIST_COLL_BITS) - 1
+    mov     r12, rax                ; гнездо первого ключа
+    mov     rsi, [hist_seen_coll_table + 8]
+    call    hi_seen_key
+    cmp     rax, 0
+    jne     .o_hi_coll_fail
+    ; первый ключ остался в своём гнезде
+    imul    rdx, r12, 24
+    add     rdx, [hi_seen_req]      ; запись таблицы
+    lea     rdi, [rdx]
+    mov     rsi, [hist_seen_coll_table]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_hi_coll_fail
+    ; второй ключ лёг в соседнее гнездо
+    mov     rax, r12
+    inc     rax
+    and     eax, (1 << HIST_COLL_BITS) - 1
+    imul    rdx, rax, 24
+    add     rdx, [hi_seen_req]
+    mov     rdi, rdx
+    mov     rsi, [hist_seen_coll_table + 8]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_hi_coll_fail
+    ; и оба ключа находятся по пробированию
+    mov     rsi, [hist_seen_coll_table + 8]
+    call    hi_seen_key
+    cmp     rax, 1
+    jne     .o_hi_coll_fail
+    mov     rsi, [hist_seen_coll_table]
+    call    hi_seen_key
+    cmp     rax, 1
+    jne     .o_hi_coll_fail
+    OCHECK hi_coll
+
+    ; --- hist_seen: нулевой запрос — -1 ---
+    xor     edi, edi
+    call    hist_seen
+    cmp     rax, -1
+    jne     .o_hi_seen_null_fail
+    OCHECK hi_seen_null
+
+    ; --- hist_pq: порядок по времени, равные — в порядке постановки ---
+    lea     rdi, [hi_queue_small]
+    mov     esi, 4
+    call    hi_q_init
+    mov     rdi, 9
+    mov     rsi, [hist_seen_full_table]
+    call    hi_pq_put
+    cmp     rax, 1
+    jne     .o_hi_pq_fail
+    mov     rdi, 7
+    mov     rsi, [hist_seen_full_table + 8]
+    call    hi_pq_put
+    cmp     rax, 1
+    jne     .o_hi_pq_fail
+    mov     rdi, 1
+    mov     rsi, [hist_seen_full_table + 16]
+    call    hi_pq_put
+    cmp     rax, 1
+    jne     .o_hi_pq_fail
+    mov     rdi, 9
+    mov     rsi, [hist_seen_full_table]
+    call    hi_expect_pop
+    test    eax, eax
+    jz      .o_hi_pq_fail
+    mov     rdi, 7
+    mov     rsi, [hist_seen_full_table + 8]
+    call    hi_expect_pop
+    test    eax, eax
+    jz      .o_hi_pq_fail
+    mov     rdi, 1
+    mov     rsi, [hist_seen_full_table + 16]
+    call    hi_expect_pop
+    test    eax, eax
+    jz      .o_hi_pq_fail
+    lea     rdi, [hi_pop_req]
+    call    hist_pq_pop
+    test    rax, rax
+    jnz     .o_hi_pq_fail          ; очередь опустела
+    OCHECK hi_pq
+
+    ; --- hist_pq: равные времена выходят в порядке постановки ---
+    lea     rdi, [hi_queue_small]
+    mov     esi, 4
+    call    hi_q_init
+    mov     rdi, 5
+    mov     rsi, [hist_seen_full_table]
+    call    hi_pq_put
+    mov     rdi, 5
+    mov     rsi, [hist_seen_full_table + 8]
+    call    hi_pq_put
+    mov     rdi, 6
+    mov     rsi, [hist_seen_full_table + 16]
+    call    hi_pq_put
+    cmp     rax, 1
+    jne     .o_hi_tie_fail
+    mov     rdi, 6
+    mov     rsi, [hist_seen_full_table + 16]
+    call    hi_expect_pop
+    test    eax, eax
+    jz      .o_hi_tie_fail
+    mov     rdi, 5
+    mov     rsi, [hist_seen_full_table]        ; первый из равных — первым
+    call    hi_expect_pop
+    test    eax, eax
+    jz      .o_hi_tie_fail
+    mov     rdi, 5
+    mov     rsi, [hist_seen_full_table + 8]
+    call    hi_expect_pop
+    test    eax, eax
+    jz      .o_hi_tie_fail
+    OCHECK hi_tie
+
+    ; --- hist_pq: переполнение — 0, очередь при этом цела ---
+    lea     rdi, [hi_queue_small]
+    mov     esi, 2
+    call    hi_q_init
+    mov     rdi, 3
+    mov     rsi, [hist_seen_full_table]
+    call    hi_pq_put
+    mov     rdi, 4
+    mov     rsi, [hist_seen_full_table + 8]
+    call    hi_pq_put
+    cmp     rax, 1
+    jne     .o_hi_pqfull_fail
+    mov     rdi, 5
+    mov     rsi, [hist_seen_full_table + 16]
+    call    hi_pq_put
+    test    rax, rax
+    jnz     .o_hi_pqfull_fail      ; третьему места нет
+    cmp     qword [hi_queue_small + 8], 2
+    jne     .o_hi_pqfull_fail      ; переполнение не сдвинуло записи
+    mov     rdi, 4
+    mov     rsi, [hist_seen_full_table + 8]
+    call    hi_expect_pop
+    test    eax, eax
+    jz      .o_hi_pqfull_fail
+    mov     rdi, 3
+    mov     rsi, [hist_seen_full_table]
+    call    hi_expect_pop
+    test    eax, eax
+    jz      .o_hi_pqfull_fail
+    lea     rdi, [hi_pop_req]
+    call    hist_pq_pop
+    test    rax, rax
+    jnz     .o_hi_pqfull_fail
+    OCHECK hi_pqfull
+
+    ; --- hist_pq: нулевые запросы — -1 при постановке, 0 при извлечении ---
+    xor     edi, edi
+    call    hist_pq_push
+    cmp     rax, -1
+    jne     .o_hi_pqnull_fail
+    xor     edi, edi
+    call    hist_pq_pop
+    test    rax, rax
+    jnz     .o_hi_pqnull_fail
+    OCHECK hi_pqnull
+
+    ; --- границы: тело коммита, запрос hist_seen и очередь ---
+    ; Буферы кладутся вплотную к PROT_NONE: чтение и запись за переданными
+    ; буферами падают, а не проходят молча.
+    mov     edi, HIST_BODY_MAX + 64
+    call    guard_map
+    mov     rdi, rax
+    sub     rdi, HIST_BOUND_LEN
+    mov     [hi_grd_body], rdi
+    lea     rsi, [hist_bound_body]
+    mov     ecx, HIST_BOUND_LEN
+    rep     movsb
+    ; commit_next_parent: ровно один родитель, он же из вектора
+    mov     rdi, [hi_grd_body]
+    mov     esi, HIST_BOUND_LEN
+    xor     edx, edx
+    call    commit_next_parent
+    test    rax, rax
+    jz      .o_hi_guard_par_fail
+    mov     [hi_cursor], rdx        ; второй вызов — с этого курсора
+    mov     rdi, rax
+    lea     rsi, [hist_bound_parent]
+    mov     edx, 40
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_hi_guard_par_fail
+    mov     rdi, [hi_grd_body]
+    mov     esi, HIST_BOUND_LEN
+    mov     rdx, [hi_cursor]
+    call    commit_next_parent
+    test    rax, rax
+    jnz     .o_hi_guard_par_fail     ; второго родителя нет
+    ; commit_committer_time: время из того же тела
+    mov     rdi, [hi_grd_body]
+    mov     esi, HIST_BOUND_LEN
+    call    commit_committer_time
+    cmp     rax, HIST_BOUND_TIME
+    jne     .o_hi_guard_par_fail
+    OCHECK hi_guard_par
+
+    ; hist_seen: запрос на 36 байт кончается на guard-странице
+    lea     rdi, [hi_seen_table]
+    mov     esi, 1 << HIST_SEEN_BITS
+    call    hi_seen_clear
+    mov     edi, 64
+    call    guard_map
+    sub     rax, 36
+    mov     [hi_grd_seen], rax
+    lea     rdx, [hi_seen_table]
+    mov     [rax], rdx
+    mov     qword [rax + 8], HIST_SEEN_BITS
+    mov     rsi, [hist_seen_table_shas]
+    lea     rdi, [rax + 16]
+    mov     ecx, 20
+    rep     movsb
+    mov     rdi, [hi_grd_seen]
+    call    hist_seen
+    test    rax, rax
+    jnz     .o_hi_guard_seen_fail
+    mov     rdi, [hi_grd_seen]
+    call    hist_seen
+    cmp     rax, 1
+    jne     .o_hi_guard_seen_fail
+    OCHECK hi_guard_seen
+
+    ; hist_pq: очередь на две записи и буферы извлечения — у guard-страниц
+    mov     edi, 128
+    call    guard_map
+    mov     rdi, rax
+    sub     rdi, 16 + 28 * 2
+    mov     esi, 2
+    call    hi_q_init
+    mov     rdi, 3
+    mov     rsi, [hist_seen_full_table]
+    call    hi_pq_put
+    cmp     rax, 1
+    jne     .o_hi_guard_pq_fail
+    mov     rdi, 4
+    mov     rsi, [hist_seen_full_table + 8]
+    call    hi_pq_put
+    cmp     rax, 1
+    jne     .o_hi_guard_pq_fail
+    mov     rdi, 5
+    mov     rsi, [hist_seen_full_table + 16]
+    call    hi_pq_put
+    test    rax, rax
+    jnz     .o_hi_guard_pq_fail     ; третья запись за вместимость не легла
+    mov     edi, 64
+    call    guard_map
+    sub     rax, 28                 ; время (8) и SHA (20) вплотную к странице
+    mov     [hi_pop_req + 8], rax
+    add     rax, 8
+    mov     [hi_pop_req + 16], rax
+    mov     rdi, 4
+    mov     rsi, [hist_seen_full_table + 8]
+    call    hi_expect_pop
+    test    eax, eax
+    jz      .o_hi_guard_pq_fail
+    mov     rdi, 3
+    mov     rsi, [hist_seen_full_table]
+    call    hi_expect_pop
+    test    eax, eax
+    jz      .o_hi_guard_pq_fail
+    lea     rdi, [hi_pop_req]
+    call    hist_pq_pop
+    test    rax, rax
+    jnz     .o_hi_guard_pq_fail
+    OCHECK hi_guard_pq
+
+    ; --- commit_committer_time: синтетические тела коммитов ---
+    lea     r15, [hist_time_table]
+    mov     qword [hi_case], 0
+.hi_time_loop:
+    mov     rax, [hi_case]
+    cmp     rax, HIST_TIME_CASES
+    jae     .hi_par_start
+    imul    rax, rax, 24
+    add     rax, r15
+    mov     rdi, [rax]
+    mov     rsi, [rax + 8]
+    mov     rbp, [rax + 16]
+    call    commit_committer_time
+    cmp     rax, rbp
+    jne     .o_hi_timecase_fail
+    OCHECK hi_timecase
+    inc     qword [hi_case]
+    jmp     .hi_time_loop
+
+    ; --- commit_next_parent: синтетические тела коммитов ---
+.hi_par_start:
+    lea     r15, [hist_par_table]
+    mov     qword [hi_case], 0
+.hi_par_loop:
+    mov     rax, [hi_case]
+    cmp     rax, HIST_PAR_CASES
+    jae     .hi_repo_start
+    imul    rbp, rax, 32
+    add     rbp, r15                ; запись случая
+    mov     qword [hi_cursor], 0
+    xor     r12d, r12d
+.hi_par_next:
+    mov     rdi, [rbp]
+    mov     rsi, [rbp + 8]
+    mov     rdx, [hi_cursor]
+    call    commit_next_parent
+    mov     [hi_cursor], rdx
+    test    rax, rax
+    jz      .hi_par_end
+    cmp     r12, [rbp + 16]
+    jae     .o_hi_parcase_fail     ; родителей больше, чем у git
+    mov     rdx, [rbp + 24]
+    mov     rdx, [rdx + r12 * 8]   ; ожидаемый 40 hex
+    mov     rdi, rax
+    mov     rsi, rdx
+    mov     edx, 40
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_hi_parcase_fail
+    inc     r12d
+    jmp     .hi_par_next
+.hi_par_end:
+    cmp     r12, [rbp + 16]
+    jne     .o_hi_parcase_fail
+    OCHECK hi_parcase
+    inc     qword [hi_case]
+    jmp     .hi_par_loop
+
+    ; --- родители и время коммитера: каждый коммит каждого репозитория ---
+.hi_repo_start:
+    lea     r15, [hist_repo_table]
+    mov     qword [hi_repo], 0
+.hi_repo:
+    cmp     qword [hi_repo], HIST_REPOS
+    jae     .hist_walk
+    mov     rdi, r15
+    call    hi_repo_set
+    mov     qword [hi_commit], 0
+.hi_commit:
+    mov     rax, [hi_commit]
+    cmp     rax, [r15 + 40]
+    jae     .hi_next_repo
+    imul    rax, rax, 32
+    mov     rbp, [r15 + 32]
+    add     rbp, rax                ; запись коммита
+    mov     rdi, [rbp]
+    lea     rsi, [hi_body]
+    call    hi_get
+    test    rax, rax
+    js      .o_hi_par_fail
+    mov     [hi_len], rax
+    mov     qword [hi_cursor], 0
+    xor     r12d, r12d
+.hc_par_next:
+    lea     rdi, [hi_body]
+    mov     rsi, [hi_len]
+    mov     rdx, [hi_cursor]
+    call    commit_next_parent
+    mov     [hi_cursor], rdx
+    test    rax, rax
+    jz      .hc_par_done
+    cmp     r12, [rbp + 16]
+    jae     .o_hi_par_fail
+    mov     rdx, r12
+    imul    rdx, rdx, 40
+    add     rdx, [rbp + 24]
+    mov     rdi, rax
+    mov     rsi, rdx
+    mov     edx, 40
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_hi_par_fail
+    inc     r12d
+    jmp     .hc_par_next
+.hc_par_done:
+    cmp     r12, [rbp + 16]
+    jne     .o_hi_par_fail          ; родителей меньше, чем у git
+    OCHECK hi_par
+    lea     rdi, [hi_body]
+    mov     rsi, [hi_len]
+    call    commit_committer_time
+    cmp     rax, [rbp + 8]
+    jne     .o_hi_time_fail
+    OCHECK hi_time
+    inc     qword [hi_commit]
+    jmp     .hi_commit
+.hi_next_repo:
+    add     r15, 64                 ; запись репозитория — 8 qword
+    inc     qword [hi_repo]
+    jmp     .hi_repo
+
+    ; --- обход: порядок SHA дословно равен git rev-list для каждого старта ---
+.hist_walk:
+    lea     r15, [hist_repo_table]
+    mov     qword [hi_repo], 0
+.hw_repo:
+    cmp     qword [hi_repo], HIST_REPOS
+    jae     finish
+    mov     rdi, r15
+    call    hi_repo_set
+    mov     qword [hi_start], 0
+.hw_start:
+    mov     rax, [hi_start]
+    cmp     rax, [r15 + 56]
+    jae     .hw_next_repo
+    imul    rax, rax, 32
+    add     rax, [r15 + 48]         ; запись старта
+    mov     [hi_cur_start], rax
+    lea     rdi, [hi_seen_table]
+    mov     esi, HIST_SEEN_BITS
+    call    hi_seen_setup           ; у каждого старта своё множество видели
+    lea     rdi, [hi_queue]
+    mov     esi, HIST_QUEUE_MAX
+    call    hi_q_init
+    ; стартовый коммит: время из тела, метка «видели», очередь
+    mov     rax, [hi_cur_start]
+    mov     rdi, [rax + 24]
+    lea     rsi, [hi_body]
+    call    hi_get
+    test    rax, rax
+    js      .o_hi_walk_fail
+    mov     [hi_len], rax
+    mov     rax, [hi_cur_start]
+    mov     rdi, [rax + 24]
+    lea     rsi, [hi_parent_sha]
+    call    sha_hex_to_bin
+    lea     rsi, [hi_parent_sha]
+    call    hi_seen_key
+    test    rax, rax
+    jnz     .o_hi_walk_fail         ; старт не должен быть виден раньше
+    lea     rdi, [hi_body]
+    mov     rsi, [hi_len]
+    call    commit_committer_time
+    cmp     rax, -1
+    je      .o_hi_walk_fail
+    mov     rdi, rax
+    lea     rsi, [hi_parent_sha]
+    call    hi_pq_put
+    cmp     rax, 1
+    jne     .o_hi_walk_fail
+    mov     qword [hi_outn], 0
+    mov     qword [hi_steps], 0
+    mov     rax, [hi_cur_start]
+    mov     rax, [rax + 16]         ; ожидаемое число коммитов
+    shl     rax, 3
+    add     rax, 64                 ; предел шагов: обход обязан кончиться
+    mov     [hi_limit], rax
+.hw_pop:
+    inc     qword [hi_steps]
+    mov     rax, [hi_steps]
+    cmp     rax, [hi_limit]
+    ja      .o_hi_walk_fail
+    lea     rdi, [hi_pop_req]
+    call    hist_pq_pop
+    test    rax, rax
+    jz      .hw_end
+    mov     rax, [hi_outn]
+    cmp     rax, HIST_SEQ_MAX
+    jae     .o_hi_walk_fail
+    imul    rdx, rax, 20
+    lea     rdi, [hi_seq]
+    add     rdi, rdx
+    lea     rsi, [hi_sha_out]
+    mov     ecx, 20
+    rep     movsb
+    mov     rax, [hi_outn]
+    mov     rdx, [hi_time_out]
+    mov     [hi_seq_time + rax * 8], rdx
+    inc     qword [hi_outn]
+    ; тело коммита из хранилища репозитория
+    lea     rdi, [hi_sha_out]
+    lea     rsi, [hi_hex]
+    call    sha_bin_to_hex
+    lea     rdi, [hi_hex]
+    lea     rsi, [hi_body]
+    call    hi_get
+    test    rax, rax
+    js      .o_hi_walk_fail
+    mov     [hi_len], rax
+    mov     qword [hi_cursor], 0
+.hw_parent:
+    lea     rdi, [hi_body]
+    mov     rsi, [hi_len]
+    mov     rdx, [hi_cursor]
+    call    commit_next_parent
+    mov     [hi_cursor], rdx
+    test    rax, rax
+    jz      .hw_pop
+    mov     [hi_par_hex], rax       ; 40 hex родителя в теле текущего коммита
+    mov     rdi, rax
+    lea     rsi, [hi_parent_sha]
+    call    sha_hex_to_bin
+    test    eax, eax
+    jz      .o_hi_walk_fail
+    lea     rsi, [hi_parent_sha]
+    call    hi_seen_key
+    cmp     rax, -1
+    je      .o_hi_walk_fail         ; таблица «видели» переполнилась
+    test    rax, rax
+    jnz     .hw_parent              ; родителя уже поставили в очередь
+    ; время родителя — из его тела, затем постановка в очередь
+    mov     rdi, [hi_par_hex]
+    lea     rsi, [hi_body2]
+    call    hi_get
+    test    rax, rax
+    js      .o_hi_walk_fail
+    mov     rsi, rax
+    lea     rdi, [hi_body2]
+    call    commit_committer_time
+    cmp     rax, -1
+    je      .o_hi_walk_fail
+    mov     rdi, rax
+    lea     rsi, [hi_parent_sha]
+    call    hi_pq_put
+    cmp     rax, 1
+    jne     .o_hi_walk_fail         ; очередь переполнилась
+    jmp     .hw_parent
+.hw_end:
+    ; длина последовательности и каждый SHA/время по порядку
+    mov     rax, [hi_cur_start]
+    mov     rcx, [rax + 16]
+    cmp     [hi_outn], rcx
+    jne     .o_hi_walk_fail
+    xor     r12d, r12d
+.hw_cmp:
+    cmp     r12, [hi_outn]
+    jae     .hw_cmp_ok
+    imul    rdx, r12, 20
+    lea     rdi, [hi_seq]
+    add     rdi, rdx
+    lea     rsi, [hi_hex]
+    call    sha_bin_to_hex
+    mov     rax, [hi_cur_start]
+    mov     rax, [rax]
+    imul    rdx, r12, 40
+    add     rax, rdx
+    lea     rdi, [hi_hex]
+    mov     rsi, rax
+    mov     edx, 40
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_hi_walk_fail
+    mov     rax, [hi_cur_start]
+    mov     rax, [rax + 8]
+    mov     rdx, [hi_seq_time + r12 * 8]
+    cmp     rdx, [rax + r12 * 8]
+    jne     .o_hi_walk_fail
+    inc     r12d
+    jmp     .hw_cmp
+.hw_cmp_ok:
+    OCHECK hi_walk
+    inc     qword [hi_start]
+    jmp     .hw_start
+.hw_next_repo:
+    add     r15, 64
+    inc     qword [hi_repo]
+    jmp     .hw_repo
+
+; hi_repo_set: RDI = запись репозитория. Индекс и буфер хранилища — в
+; hi_cur_idx / hi_cur_idx_len / hi_read_ctx (счётчик вызовов callback'а с нуля).
+hi_repo_set:
+    mov     rax, [rdi]
+    mov     [hi_cur_idx], rax
+    mov     rax, [rdi + 8]
+    mov     [hi_cur_idx_len], rax
+    mov     rax, [rdi + 16]
+    mov     [hi_read_ctx], rax
+    mov     rax, [rdi + 24]
+    mov     [hi_read_ctx + 8], rax
+    mov     qword [hi_read_ctx + 16], 0
+    ret
+
+; hi_get: RDI = 40 hex, RSI = буфер. RAX = длина тела (отрицательное — отказ).
+hi_get:
+    mov     [hi_get_req + 16], rdi
+    mov     rax, [hi_cur_idx]
+    mov     [hi_get_req], rax
+    mov     rax, [hi_cur_idx_len]
+    mov     [hi_get_req + 8], rax
+    lea     rax, [hi_cb_read]
+    mov     [hi_get_req + 24], rax
+    lea     rax, [hi_read_ctx]
+    mov     [hi_get_req + 32], rax
+    mov     [hi_get_req + 40], rsi
+    mov     qword [hi_get_req + 48], HIST_BODY_MAX
+    lea     rdi, [hi_get_req]
+    jmp     odb_get
+
+; hi_seen_clear: RDI = таблица, ESI = записей. Запись — 24 байта.
+hi_seen_clear:
+    mov     ecx, esi
+    imul    rcx, rcx, 3             ; 24 байта = 3 qword
+    xor     eax, eax
+    rep     stosq
+    ret
+
+; hi_seen_setup: RDI = таблица, ESI = число бит. Пустая таблица и запрос
+; hi_seen_req: каждый обход начинает с чистого множества «уже видели».
+hi_seen_setup:
+    push    rdi
+    push    rsi
+    mov     ecx, esi
+    mov     eax, 1
+    shl     eax, cl                 ; ёмкость 2^n записей
+    mov     esi, eax
+    call    hi_seen_clear
+    pop     rsi
+    pop     rdi
+    lea     rax, [hi_seen_req]
+    mov     [rax], rdi
+    mov     [rax + 8], rsi
+    ret
+
+; hi_seen_key: RSI = 20 байт SHA. Таблица и число бит — уже в hi_seen_req.
+hi_seen_key:
+    lea     rdi, [hi_seen_req + 16]
+    mov     ecx, 20
+    rep     movsb
+    lea     rdi, [hi_seen_req]
+    jmp     hist_seen
+
+; hi_q_init: RDI = очередь, RSI = вместимость. Пустая очередь и запросы:
+; на постановку — очередь в hi_pq_req, на извлечение — очередь, буферы времени
+; и SHA в hi_pop_req.
+hi_q_init:
+    mov     [rdi], rsi
+    mov     qword [rdi + 8], 0
+    mov     [hi_pq_req], rdi
+    mov     [hi_pop_req], rdi
+    lea     rax, [hi_time_out]
+    mov     [hi_pop_req + 8], rax
+    lea     rax, [hi_sha_out]
+    mov     [hi_pop_req + 16], rax
+    ret
+
+; hi_pq_put: RDI = время, RSI = 20 байт SHA. RAX = ответ hist_pq_push.
+hi_pq_put:
+    mov     [hi_pq_req + 8], rdi
+    mov     rax, [rsi]
+    mov     [hi_pq_req + 16], rax
+    mov     rax, [rsi + 8]
+    mov     [hi_pq_req + 24], rax
+    mov     eax, [rsi + 16]
+    mov     [hi_pq_req + 32], eax
+    lea     rdi, [hi_pq_req]
+    jmp     hist_pq_push
+
+; hi_expect_pop: RDI = ожидаемое время, RSI = ожидаемые 20 байт SHA.
+; Буферы времени и SHA берутся из запроса hi_pop_req. EAX = 1 — извлекли
+; ровно их, 0 — нет.
+hi_expect_pop:
+    push    rdi
+    push    rsi
+    lea     rdi, [hi_pop_req]
+    call    hist_pq_pop
+    pop     rsi
+    pop     rdi
+    cmp     rax, 1
+    jne     .hep_bad
+    mov     rdx, [hi_pop_req + 8]
+    cmp     [rdx], rdi
+    jne     .hep_bad
+    mov     rdi, [hi_pop_req + 16]
+    mov     edx, 20
+    jmp     pi_cmp
+.hep_bad:
+    xor     eax, eax
+    ret
+
+; hi_cb_read: чтение из хранилища в .rodata. RDI = контекст {данные, длина,
+; вызовов}, RSI = смещение, RDX = буфер, RCX = длина. RAX = прочитано или -1.
+hi_cb_read:
+    inc     qword [rdi + 16]
+    mov     rax, [rdi + 8]
+    mov     r8, rsi
+    add     r8, rcx
+    jc      .hicr_bad
+    cmp     r8, rax
+    ja      .hicr_bad               ; за концом хранилища
+    mov     r8, [rdi]
+    add     r8, rsi
+    mov     rax, rcx
+    test    rcx, rcx
+    jz      .hicr_done
+.hicr_copy:
+    mov     r9b, [r8]
+    mov     [rdx], r9b
+    inc     r8
+    inc     rdx
+    dec     rcx
+    jnz     .hicr_copy
+.hicr_done:
+    ret
+.hicr_bad:
+    mov     rax, -1
+    ret
+
 
 ; oi_load: RDI = путь, RSI = предел. RAX = guard-адрес, RDX = длина файла;
 ; RAX = 0 — файл не открылся, больше предела или оборвалось чтение.

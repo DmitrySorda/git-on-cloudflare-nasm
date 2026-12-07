@@ -978,6 +978,8 @@ def main():
     print_packinflate(packinflate)
     odbio = odbio_vectors()
     print_odbio(odbio)
+    hist = history_vectors()
+    print_history(hist)
     deltas = delta_vectors()
     print_delta(deltas)
     print_inflate(inflate_cases())
@@ -993,6 +995,7 @@ def main():
         emit_packread(packread, args.out)
         emit_packinflate(packinflate, args.out)
         emit_odbio(odbio, args.out)
+        emit_history(hist, args.out)
         expected_pack = emit_pack(args.out)
         emit_delta(deltas, args.out)
         base, target, delta = emit_delta_pack(args.out)
@@ -3635,8 +3638,11 @@ def odbio_vectors():
         kinds = set(record["type"] for record in records)
         if kinds != {1, 2, 3, 4}:
             raise AssertionError("odbio: make_store не дал все типы: %r" % kinds)
-        if not any(record["size"] == 0 for record in records):
-            raise AssertionError("odbio: пустого blob'а нет в хранилище")
+        empty_records = [index for index, record in enumerate(records)
+                         if record["type"] == 3 and record["size"] == 0]
+        if len(empty_records) != 1:
+            raise AssertionError(
+                "odbio: пустых blob'ов %d, ждали один" % len(empty_records))
 
         # Копия хранилища для харнесса: путь стабилен между прогонами.
         store_dir = os.path.join(root, ODBIO_STORE_PATH)
@@ -3704,6 +3710,7 @@ def odbio_vectors():
             "neg_types": [0, 5, 255],
             "empty_sha": bytes.fromhex(EMPTY_BLOB_SHA),
             "first_full": first_full,
+            "empty_rec": empty_records[0],
             "big": {"record": big, "line": big_line,
                     "offset": ODBIO_BIG_OFFSET},
             "paths": {
@@ -3754,6 +3761,7 @@ def emit_odbio(odbio, path):
     lines.append("%%define ODBIO_BIG_OFFSET %d" % ODBIO_BIG_OFFSET)
     lines.append("%%define ODBIO_BIG_LINE_LEN %d" % len(odbio["big"]["line"]))
     lines.append("%%define ODBIO_FIRST_FULL %d" % odbio["first_full"])
+    lines.append("%%define ODBIO_EMPTY_REC %d" % odbio["empty_rec"])
     lines.append("%%define GUARD_FALLBACK_REGION %d" % odbio["fallback_region"])
     lines.append("%define GUARD_FALLBACK_COUNT 16")
     lines.append("%%define ODBIO_IDX_PATH \"%s\"" % odbio["paths"]["idx"])
@@ -3808,6 +3816,609 @@ def emit_odbio(odbio, path):
     lines.append("align 8")
     lines.append("odbio_big_line_ptr:")
     lines.append("    dq odbio_big_line")
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
+HIST_IDENTITY = {
+    "GIT_AUTHOR_NAME": "history",
+    "GIT_AUTHOR_EMAIL": "history@example.invalid",
+    "GIT_COMMITTER_NAME": "history",
+    "GIT_COMMITTER_EMAIL": "history@example.invalid",
+}
+# Ёмкость таблицы «уже видели» в харнессе: 2^n записей по 24 байта.
+HIST_SEEN_BITS = 10
+# Малая таблица (4 гнезда): переполнение и пара с общим гнездом.
+HIST_COLL_BITS = 2
+
+
+def history_schedule():
+    """Детерминированное расписание дат репозитория В: 60 значений."""
+    out = []
+    for index in range(60):
+        value = (index * 7919 + (index * index * 131) % 1024
+                 + (index * index * index) % 97) % 2000
+        out.append(1500000000 + value)
+    return out
+
+
+def history_model(parents, times, start):
+    """Очередь git: вставка по дате перед первым, кто СТРОГО старше.
+
+    Повторяет commit_list_insert_by_date и pop_commit из git 2.53.0: при
+    равных датах новый коммит встаёт после всех равных (порядок постановки),
+    метка «видели» ставится при постановке в очередь. Сверка этой модели с
+    `git rev-list` — самопроверка генератора (см. history_vectors).
+    """
+    queue = [start]
+    seen = set(queue)
+    out = []
+    while queue:
+        sha = queue.pop(0)
+        out.append(sha)
+        for parent in parents[sha]:
+            if parent in seen:
+                continue
+            seen.add(parent)
+            position = len(queue)
+            for index, item in enumerate(queue):
+                if times[item] < times[parent]:
+                    position = index
+                    break
+            queue.insert(position, parent)
+    return out
+
+
+def history_seen_sha(word):
+    """20 байт SHA для таблицы «уже видели»: детерминированно от слова."""
+    return hashlib.sha1(word).digest()
+
+
+def history_seen_vectors():
+    """Ключи hist_seen: обычные, полная таблица и пара с общим гнездом."""
+    shas = [history_seen_sha(b"hist-seen-%d" % index) for index in range(4)]
+    if len(set(shas)) != 4:
+        raise AssertionError("history: ключи hist_seen совпали")
+    full = [history_seen_sha(b"hist-full-%d" % index) for index in range(5)]
+    # Пара с одинаковыми младшими HIST_COLL_BITS битами первых 8 байт:
+    # второе гнездо занимается линейным пробированием.
+    mask = (1 << HIST_COLL_BITS) - 1
+    by_home = {}
+    coll = None
+    for index in range(1000):
+        sha = history_seen_sha(b"hist-coll-%d" % index)
+        home = int.from_bytes(sha[:8], "big") & mask
+        if home in by_home and by_home[home] != sha:
+            coll = [by_home[home], sha]
+            break
+        by_home[home] = sha
+    if coll is None:
+        raise AssertionError("history: не нашлось пары с общим гнездом")
+    if int.from_bytes(coll[0][:8], "big") & mask != \
+            int.from_bytes(coll[1][:8], "big") & mask:
+        raise AssertionError("history: у пары разные гнёзда")
+    return {"shas": shas, "full": full, "coll": coll,
+            "coll_bits": HIST_COLL_BITS, "bits": HIST_SEEN_BITS}
+
+
+def history_time_cases():
+    """Синтетические тела коммитов для commit_committer_time."""
+    tree = "0" * 40
+    cases = [
+        ("строки committer нет",
+         b"tree " + tree.encode("ascii") + b"\nauthor a <a> 5 +0000\n\nmsg\n",
+         -1),
+        ("committer только в сообщении",
+         b"tree " + tree.encode("ascii") +
+         b"\nauthor a <a> 5 +0000\n\ncommitter b <b> 777 +0000\n", -1),
+        ("секунды не цифры",
+         b"tree " + tree.encode("ascii") +
+         b"\ncommitter b <b> abc +0000\n\nmsg\n", -1),
+        ("секунд нет",
+         b"tree " + tree.encode("ascii") +
+         b"\ncommitter b <b>  +0000\n\nmsg\n", -1),
+        ("за цифрами не смещение",
+         b"tree " + tree.encode("ascii") +
+         b"\ncommitter b <b> 123x +0000\n\nmsg\n", -1),
+        ("нет угловых скобок",
+         b"tree " + tree.encode("ascii") +
+         b"\ncommitter b 123 +0000\n\nmsg\n", -1),
+        ("переполнение int64",
+         b"tree " + tree.encode("ascii") +
+         b"\ncommitter b <b> 99999999999999999999 +0000\n\nmsg\n", -1),
+        ("секунды до конца строки",
+         b"tree " + tree.encode("ascii") +
+         b"\ncommitter b <b> 123\n\nmsg\n", 123),
+        ("двойные пробелы",
+         b"tree " + tree.encode("ascii") +
+         b"\ncommitter  b  <b>  456 +0000\n\nmsg\n", 456),
+        ("короткая строка перед committer",
+         b"tree x\ncommitter b <b> 789 +0000\n\nmsg\n", 789),
+        ("нулевые секунды",
+         b"tree " + tree.encode("ascii") +
+         b"\ncommitter b <b> 0 +0000\n\nmsg\n", 0),
+        ("пустое тело", b"", -1),
+    ]
+    return [{"note": note, "body": body, "expect": expect}
+            for note, body, expect in cases]
+
+
+def history_parent_cases(hex_pool):
+    """Синтетические тела коммитов для commit_next_parent."""
+    first, second, third = hex_pool[0], hex_pool[1], hex_pool[2]
+    cases = [
+        ("пустое тело", b"", []),
+        ("только tree", ("tree %s\n\nmsg\n" % first).encode("ascii"), []),
+        ("два родителя в порядке файла",
+         ("tree %s\nparent %s\nparent %s\nauthor a <a> 1 +0000\n\nmsg\n"
+          % (first, second, third)).encode("ascii"), [second, third]),
+        ("ложный parent в сообщении",
+         ("tree %s\nparent %s\n\ntree %s\nparent %s\n"
+          % (first, second, first, third)).encode("ascii"), [second]),
+        ("родитель из 41 hex пропускается",
+         ("tree %s\nparent %s0\nparent %s\n\nmsg\n"
+          % (first, second, third)).encode("ascii"), [third]),
+        ("хвост после 40 hex пропускается",
+         ("tree %s\nparent %s tail\nparent %s\n\nmsg\n"
+          % (first, second, third)).encode("ascii"), [third]),
+        ("заглавные hex принимаются",
+         ("tree %s\nparent %s\n\nmsg\n"
+          % (first, second.upper())).encode("ascii"), [second.upper()]),
+        ("заголовки без пустой строки",
+         ("tree %s\nparent %s" % (first, second)).encode("ascii"), [second]),
+    ]
+    return [{"note": note, "body": body, "expect": expect}
+            for note, body, expect in cases]
+
+
+def history_vectors():
+    """Три репозитория настоящего git для среза истории.
+
+    А — линейная история из 6 коммитов с РАВНЫМИ датами;
+    Б — слияния: octopus с тремя родителями, две ветки, влитые в разных
+        порядках, равные даты у веток и коммит с датой РАНЬШЕ родителя;
+    В — 60 коммитов по детерминированному расписанию, 5 слияний.
+    Ожидания — дословный `git rev-list`, `git rev-list --parents` и
+    `git log --format=%ct`; порядок дополнительно сверяется с моделью
+    очереди git (history_model) на генерации.
+    """
+    script = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..",
+        "git-on-cloudflare-native", "tools", "make_store.py")
+    if not os.path.exists(script):
+        raise RuntimeError(
+            "history-векторы: не найден %s (нужно соседнее дерево "
+            "git-on-cloudflare-native)" % script)
+    env = os.environ.copy()
+    env.update(HIST_IDENTITY)
+    with tempfile.TemporaryDirectory(prefix="history-slice-") as workdir:
+        env["HOME"] = workdir
+
+        def git_in(repo, *args, input=None, when=None):
+            used = dict(env)
+            if when is not None:
+                stamp = "%d +0000" % when
+                used["GIT_AUTHOR_DATE"] = stamp
+                used["GIT_COMMITTER_DATE"] = stamp
+            done = _odb_run(repo, used, args, input)
+            if done.returncode != 0:
+                raise RuntimeError("git %s: %s" % (
+                    " ".join(args),
+                    done.stderr.decode("utf-8", "replace")[:2000]))
+            return done.stdout
+
+        def new_repo(name):
+            path = os.path.join(workdir, name)
+            os.makedirs(path, exist_ok=True)
+            git_in(path, "init", "-q")
+            # Пустое дерево: содержимое деревьев на порядок обхода не влияет.
+            tree = git_in(path, "mktree", input=b"").strip().decode("ascii")
+            return path, tree
+
+        def commit(repo, tree, parents, when, message):
+            args = ["commit-tree", tree]
+            for parent in parents:
+                args += ["-p", parent]
+            args += ["-m", message]
+            return git_in(repo, *args, when=when).strip().decode("ascii")
+
+        # --- А: линейная история, у всех коммитов одна и та же дата ---
+        path_a, tree_a = new_repo("a")
+        when_a = 1000000000
+        chain_a = []
+        parents_a = []
+        for index in range(6):
+            sha = commit(path_a, tree_a, parents_a, when_a, "A commit %d" % index)
+            chain_a.append(sha)
+            parents_a = [sha]
+        starts_a = [("HEAD", "HEAD"), ("A2", chain_a[2])]
+        git_in(path_a, "update-ref", "refs/heads/main", chain_a[-1])
+        git_in(path_a, "symbolic-ref", "HEAD", "refs/heads/main")
+
+        # --- Б: слияния, равные даты, перекос часов ---
+        path_b, tree_b = new_repo("b")
+        base = commit(path_b, tree_b, [], 1000000000, "B base")
+        first = commit(path_b, tree_b, [base], 1000000100, "B first")
+        second = commit(path_b, tree_b, [base], 1000000100, "B second")
+        side = commit(path_b, tree_b, [base], 1000000150, "B side")
+        merge_one = commit(path_b, tree_b, [first, second], 1000000200,
+                           "B merge first,second")
+        merge_two = commit(path_b, tree_b, [second, first], 1000000250,
+                           "B merge second,first")
+        octopus = commit(path_b, tree_b, [merge_one, merge_two, side],
+                         1000000300, "B octopus")
+        # Ложные строки в сообщении: разбор заголовков обязан кончиться на
+        # первой пустой строке.
+        skew_message = ("B clock skew\n\ntree %s\nparent %s\n"
+                        "committer fake <f> 12345 +0000\n" % (tree_b, base))
+        skew = commit(path_b, tree_b, [octopus], 999999000, skew_message)
+        git_in(path_b, "update-ref", "refs/heads/main", skew)
+        git_in(path_b, "update-ref", "refs/heads/first", merge_one)
+        git_in(path_b, "update-ref", "refs/heads/second", merge_two)
+        git_in(path_b, "symbolic-ref", "HEAD", "refs/heads/main")
+        starts_b = [("HEAD", "HEAD"),
+                    ("first", "refs/heads/first"),
+                    ("second", "refs/heads/second")]
+
+        # --- В: 60 коммитов по расписанию, 5 слияний и 5 боковых ветвей ---
+        path_c, tree_c = new_repo("c")
+        when_c = history_schedule()
+        slot = [0]
+
+        def take_c():
+            value = when_c[slot[0]]
+            slot[0] += 1
+            return value
+
+        merge_at = {15: 0, 25: 1, 35: 2, 45: 3, 49: 4}
+        sides_c = {}
+        chain_c = []
+        tip = None
+        for index in range(50):
+            if index in merge_at:
+                key = merge_at[index]
+                parent = chain_c[10 * key + 3]
+                for step in range(2):
+                    parent = commit(path_c, tree_c, [parent], take_c(),
+                                    "C side %d.%d" % (key, step))
+                sides_c[key] = parent
+            parent_list = [tip] if tip is not None else []
+            if index in merge_at:
+                parent_list = parent_list + [sides_c[merge_at[index]]]
+            tip = commit(path_c, tree_c, parent_list, take_c(),
+                         "C main %d" % index)
+            chain_c.append(tip)
+        git_in(path_c, "update-ref", "refs/heads/main", chain_c[-1])
+        git_in(path_c, "symbolic-ref", "HEAD", "refs/heads/main")
+        starts_c = [("HEAD", "HEAD"), ("C20", chain_c[20])]
+
+        repos = [("A", path_a, starts_a), ("B", path_b, starts_b),
+                 ("C", path_c, starts_c)]
+        out = []
+        for label, path, starts in repos:
+            store = os.path.join(workdir, "store-" + label.lower())
+            done = subprocess.run([sys.executable, script, path, store],
+                                  capture_output=True, env=env)
+            if done.returncode != 0:
+                raise RuntimeError("make_store.py: %s" % (
+                    done.stderr.decode("utf-8", "replace")[:2000]))
+            with open(os.path.join(store, "objects.idx"), "rb") as handle:
+                index_data = handle.read()
+            with open(os.path.join(store, "objects.bin"), "rb") as handle:
+                bin_data = handle.read()
+            if not index_data.endswith(b"\n"):
+                raise AssertionError("history: objects.idx без перевода строки")
+
+            # Коммиты хранилища — по строкам индекса make_store.py.
+            commit_shas = []
+            commit_sizes = {}
+            for line in index_data[:-1].split(b"\n"):
+                fields = line.split(b" ")
+                if len(fields) != 4:
+                    raise AssertionError("history: не 4 поля в строке: %r" % line)
+                kind = int(fields[1])
+                if kind == 1:
+                    sha_text = fields[0].decode("ascii")
+                    commit_shas.append(sha_text)
+                    commit_sizes[sha_text] = int(fields[3])
+            listing = git_in(path, "rev-list", "HEAD").decode("ascii").split()
+            if sorted(commit_shas) != sorted(listing):
+                raise AssertionError(
+                    "history/%s: коммитов в хранилище %d, в rev-list %d" %
+                    (label, len(commit_shas), len(listing)))
+            links = {}
+            for line in git_in(path, "rev-list", "--parents", "HEAD"
+                               ).decode("ascii").strip().split("\n"):
+                fields = line.split()
+                links[fields[0]] = fields[1:]
+            stamp = git_in(path, "log", "--format=%H %ct", "--no-walk=unsorted",
+                           *listing).decode("ascii").strip().split("\n")
+            times = {}
+            for line in stamp:
+                fields = line.split()
+                if len(fields) != 2:
+                    raise AssertionError("history: git log дал %r" % line)
+                times[fields[0]] = int(fields[1])
+            if sorted(times) != sorted(links):
+                raise AssertionError("history/%s: log и rev-list разошлись" % label)
+            # Тело коммита и время из него — против %ct.
+            for sha in listing:
+                body = git_in(path, "cat-file", "commit", sha)
+                header = body.split(b"\n\n", 1)[0].split(b"\n")
+                found = [row for row in header if row.startswith(b"committer ")]
+                if len(found) != 1:
+                    raise AssertionError(
+                        "history/%s: у %s строк committer %d" % (
+                            label, sha, len(found)))
+                seconds = int(found[0].split(b">")[1].split()[0])
+                if seconds != times[sha]:
+                    raise AssertionError(
+                        "history/%s: у %s время %d, git log дал %d" % (
+                            label, sha, seconds, times[sha]))
+            # Стартовые точки: дословный rev-list и модель очереди git.
+            starts_out = []
+            for start_label, start in starts:
+                seq = git_in(path, "rev-list", start).decode("ascii").split()
+                model = history_model(links, times, seq[0])
+                if model != seq:
+                    raise AssertionError(
+                        "history/%s/%s: модель очереди разошлась с git:\n"
+                        "  git:   %s\n  модель: %s" % (
+                            label, start_label, " ".join(seq),
+                            " ".join(model)))
+                starts_out.append({"label": start_label, "sha": seq[0],
+                                   "seq": seq,
+                                   "times": [times[sha] for sha in seq]})
+            out.append({"label": label, "idx": index_data, "bin": bin_data,
+                        "commits": [{"sha": sha, "time": times[sha],
+                                     "parents": links[sha],
+                                     "size": commit_sizes[sha]}
+                                    for sha in sorted(links)],
+                        "starts": starts_out})
+
+        # Свойства репозиториев, ради которых они построены.
+        times_a = set(commit["time"] for commit in out[0]["commits"])
+        if len(out[0]["commits"]) != 6 or len(times_a) != 1:
+            raise AssertionError("history/А: не 6 коммитов с равными датами")
+        parents_b = [commit["parents"] for commit in out[1]["commits"]]
+        if not any(len(parents) == 3 for parents in parents_b):
+            raise AssertionError("history/Б: нет octopus с тремя родителями")
+        if not any(len(parents) == 2 and parents[0] != parents[1]
+                   and [parents[1], parents[0]] in parents_b
+                   for parents in parents_b):
+            raise AssertionError("history/Б: нет двух слияний в разных порядках")
+        times_b = {commit["sha"]: commit["time"] for commit in out[1]["commits"]}
+        if not any(times_b[parent] > times_b[commit["sha"]]
+                   for commit in out[1]["commits"]
+                   for parent in commit["parents"]):
+            raise AssertionError("history/Б: нет коммита с датой раньше родителя")
+        if not any(len(parents) == 2
+                   and times_b[parents[0]] == times_b[parents[1]]
+                   for commit in out[1]["commits"]
+                   for parents in [commit["parents"]]):
+            raise AssertionError("history/Б: у слияния нет равных дат у родителей")
+        if len(out[2]["commits"]) != 60:
+            raise AssertionError("history/В: коммитов %d, ждали 60" %
+                                 len(out[2]["commits"]))
+        merges_c = sum(1 for commit in out[2]["commits"]
+                       if len(commit["parents"]) == 2)
+        if merges_c != 5:
+            raise AssertionError("history/В: слияний %d, ждали 5" % merges_c)
+
+        # Тело для проверок границ: один родитель и известное время.
+        # Его харнесс кладёт вплотную к guard-странице.
+        hex_pool = [commit["sha"] for commit in out[0]["commits"]]
+        bound_body = (
+            "tree %s\n"
+            "parent %s\n"
+            "author a <a> 7 +0000\n"
+            "committer b <b> 12345 +0000\n"
+            "\n"
+            "message\n" % (hex_pool[1], hex_pool[0])).encode("ascii")
+
+        # Ключи hist_seen берутся из настоящих SHA репозиториев.
+        pool = [commit["sha"] for commit in out[0]["commits"]]
+        pool += [commit["sha"] for commit in out[1]["commits"]]
+        body_max = max(commit["size"] for repo in out
+                       for commit in repo["commits"])
+        return {
+            "repos": out,
+            "hex_pool": pool,
+            "bound": {"body": bound_body, "parent": hex_pool[0],
+                      "time": 12345},
+            "body_max": body_max,
+            "seen": history_seen_vectors(),
+            "time_cases": history_time_cases(),
+            "parent_cases": history_parent_cases(pool),
+            "model_starts": sum(len(repo["starts"]) for repo in out),
+        }
+
+
+def print_history(hist):
+    print("")
+    print("HISTORY:")
+    for repo in hist["repos"]:
+        merges = sum(1 for commit in repo["commits"]
+                     if len(commit["parents"]) == 2)
+        octopus = sum(1 for commit in repo["commits"]
+                      if len(commit["parents"]) == 3)
+        times = sorted(set(commit["time"] for commit in repo["commits"]))
+        print("  репозиторий %s: коммитов %d, слияний %d (octopus %d), "
+              "дат %d, idx %d байт, bin %d байт" % (
+                  repo["label"], len(repo["commits"]), merges, octopus,
+                  len(times), len(repo["idx"]), len(repo["bin"])))
+        for start in repo["starts"]:
+            print("    старт %-6s %s: коммитов %d, первый %s, последний %s" % (
+                start["label"], start["sha"][:12], len(start["seq"]),
+                start["seq"][0][:12], start["seq"][-1][:12]))
+    print("  модель очереди git совпала с rev-list на %d стартах" %
+          hist["model_starts"])
+    print("  hist_seen: ключей %d, полная таблица %d, пара с общим гнездом %d" %
+          (len(hist["seen"]["shas"]), len(hist["seen"]["full"]),
+           len(hist["seen"]["coll"])))
+    print("  commit_committer_time: отрицаний %d из %d" % (
+        sum(1 for case in hist["time_cases"] if case["expect"] < 0),
+        len(hist["time_cases"])))
+    print("  commit_next_parent: случаев %d" % len(hist["parent_cases"]))
+    print("  тело у guard-страницы: %d байт, родитель %s, время %d" % (
+        len(hist["bound"]["body"]), hist["bound"]["parent"][:12],
+        hist["bound"]["time"]))
+
+
+def emit_history(hist, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- HISTORY: родители, время коммитера, обход ---")
+    lines.append("%%define HIST_REPOS %d" % len(hist["repos"]))
+    lines.append("%%define HIST_SEEN_BITS %d" % hist["seen"]["bits"])
+    lines.append("%%define HIST_COLL_BITS %d" % hist["seen"]["coll_bits"])
+    lines.append("%%define HIST_TIME_CASES %d" % len(hist["time_cases"]))
+    lines.append("%%define HIST_PAR_CASES %d" % len(hist["parent_cases"]))
+    lines.append("%%define HIST_BODY_MAX %d" % hist["body_max"])
+    lines.append("%%define HIST_BOUND_LEN %d" % len(hist["bound"]["body"]))
+    lines.append("%%define HIST_BOUND_TIME %d" % hist["bound"]["time"])
+    lines.append("section .rodata align=16")
+    lines.append("")
+
+    def add_bytes(label, blob):
+        lines.append(label + ":")
+        blob = blob if blob else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join(
+                "0x%02X" % byte for byte in chunk))
+
+    for repo in hist["repos"]:
+        tag = repo["label"].lower()
+        add_bytes("hist_%s_idx" % tag, repo["idx"])
+        add_bytes("hist_%s_bin" % tag, repo["bin"])
+        for index, commit in enumerate(repo["commits"]):
+            add_bytes("hist_%s_csha_%d" % (tag, index),
+                      commit["sha"].encode("ascii"))
+        lines.append("")
+        lines.append("hist_%s_parents:" % tag)
+        for commit in repo["commits"]:
+            for parent in commit["parents"]:
+                lines.append("    db " + ", ".join(
+                    "0x%02X" % byte
+                    for byte in parent.encode("ascii")))
+        lines.append("")
+        lines.append("align 8")
+        lines.append("hist_%s_commits:" % tag)
+        position = 0
+        for index, commit in enumerate(repo["commits"]):
+            lines.append("    dq hist_%s_csha_%d" % (tag, index))
+            lines.append("    dq %d" % commit["time"])
+            lines.append("    dq %d" % len(commit["parents"]))
+            if commit["parents"]:
+                lines.append("    dq hist_%s_parents + %d" % (tag, position))
+            else:
+                lines.append("    dq 0")
+            position += 40 * len(commit["parents"])
+        lines.append("")
+        for index, start in enumerate(repo["starts"]):
+            add_bytes("hist_%s_seq_%d" % (tag, index),
+                      "".join(start["seq"]).encode("ascii"))
+            add_bytes("hist_%s_start_%d" % (tag, index),
+                      start["sha"].encode("ascii"))
+            lines.append("hist_%s_seqtime_%d:" % (tag, index))
+            for when in start["times"]:
+                lines.append("    dq %d" % when)
+            lines.append("")
+        lines.append("align 8")
+        lines.append("hist_%s_starts:" % tag)
+        for index, start in enumerate(repo["starts"]):
+            lines.append("    dq hist_%s_seq_%d" % (tag, index))
+            lines.append("    dq hist_%s_seqtime_%d" % (tag, index))
+            lines.append("    dq %d" % len(start["seq"]))
+            lines.append("    dq hist_%s_start_%d" % (tag, index))
+        lines.append("")
+        lines.append("; репозиторий %s: %d коммитов, %d стартов" % (
+            repo["label"], len(repo["commits"]), len(repo["starts"])))
+        lines.append("%%define HIST_%s_COMMITS %d" %
+                     (repo["label"], len(repo["commits"])))
+        lines.append("%%define HIST_%s_STARTS %d" %
+                     (repo["label"], len(repo["starts"])))
+        lines.append("")
+
+    seen = hist["seen"]
+    for index, sha in enumerate(seen["shas"]):
+        add_bytes("hist_seen_sha_%d" % index, sha)
+    for index, sha in enumerate(seen["full"]):
+        add_bytes("hist_seen_full_%d" % index, sha)
+    for index, sha in enumerate(seen["coll"]):
+        add_bytes("hist_seen_coll_%d" % index, sha)
+    lines.append("")
+    lines.append("align 8")
+    lines.append("hist_seen_table_shas:")
+    for index in range(len(seen["shas"])):
+        lines.append("    dq hist_seen_sha_%d" % index)
+    lines.append("")
+    lines.append("align 8")
+    lines.append("hist_seen_full_table:")
+    for index in range(len(seen["full"])):
+        lines.append("    dq hist_seen_full_%d" % index)
+    lines.append("")
+    lines.append("align 8")
+    lines.append("hist_seen_coll_table:")
+    for index in range(len(seen["coll"])):
+        lines.append("    dq hist_seen_coll_%d" % index)
+    lines.append("")
+
+    for index, case in enumerate(hist["time_cases"]):
+        lines.append("; %s" % case["note"])
+        add_bytes("hist_time_body_%d" % index, case["body"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("hist_time_table:")
+    for index, case in enumerate(hist["time_cases"]):
+        lines.append("    dq hist_time_body_%d" % index)
+        lines.append("    dq %d" % len(case["body"]))
+        lines.append("    dq %d" % case["expect"])
+    lines.append("")
+
+    for index, case in enumerate(hist["parent_cases"]):
+        lines.append("; %s" % case["note"])
+        add_bytes("hist_par_body_%d" % index, case["body"])
+        for par_index, sha in enumerate(case["expect"]):
+            add_bytes("hist_par_exp_%d_%d" % (index, par_index),
+                      sha.encode("ascii"))
+    lines.append("")
+    lines.append("align 8")
+    for index, case in enumerate(hist["parent_cases"]):
+        if not case["expect"]:
+            continue
+        lines.append("hist_par_exps_%d:" % index)
+        for par_index in range(len(case["expect"])):
+            lines.append("    dq hist_par_exp_%d_%d" % (index, par_index))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("hist_par_table:")
+    for index, case in enumerate(hist["parent_cases"]):
+        lines.append("    dq hist_par_body_%d" % index)
+        lines.append("    dq %d" % len(case["body"]))
+        lines.append("    dq %d" % len(case["expect"]))
+        if case["expect"]:
+            lines.append("    dq hist_par_exps_%d" % index)
+        else:
+            lines.append("    dq 0")
+    lines.append("")
+    add_bytes("hist_bound_body", hist["bound"]["body"])
+    add_bytes("hist_bound_parent", hist["bound"]["parent"].encode("ascii"))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("hist_repo_table:")
+    for repo in hist["repos"]:
+        tag = repo["label"].lower()
+        lines.append("    dq hist_%s_idx" % tag)
+        lines.append("    dq %d" % len(repo["idx"]))
+        lines.append("    dq hist_%s_bin" % tag)
+        lines.append("    dq %d" % len(repo["bin"]))
+        lines.append("    dq hist_%s_commits" % tag)
+        lines.append("    dq %d" % len(repo["commits"]))
+        lines.append("    dq hist_%s_starts" % tag)
+        lines.append("    dq %d" % len(repo["starts"]))
     lines.append("")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines))

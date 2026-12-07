@@ -145,6 +145,7 @@ def check_names(vectors):
     names.extend(["odbio:open", "odbio:open_bad_line", "odbio:open_empty", "odbio:open_no_trailing_newline"])
     names.extend("odbio:get:%s" % rec["sha_hex"].decode() for rec in recs)
     names.extend("odbio:absent:%d" % index for index in range(len(io["absent"])))
+    names.append("odbio:empty_object_len0")
     names.extend(["odbio:get_bad_index", "odbio:get_callback_refused",
                   "odbio:get_short_read", "odbio:get_capacity_small"])
     names.extend("odbio:put:%s" % rec["sha_hex"].decode() for rec in recs)
@@ -156,6 +157,20 @@ def check_names(vectors):
     names.extend("odbio:sha:%s" % rec["sha_hex"].decode() for rec in recs)
     names.append("odbio:sha_empty_blob")
     names.extend("odbio:sha_bad_type:%d" % index for index in range(len(io["neg_types"])))
+    # история: порядок как в секции HISTORY харнесса
+    hist = vectors.history_vectors()
+    names.extend(["hist:seen_new", "hist:seen_again", "hist:seen_other"])
+    names.extend(["hist:seen_table_full", "hist:seen_collision", "hist:seen_null_request"])
+    names.extend(["hist:pq_order", "hist:pq_equal_times_fifo", "hist:pq_full", "hist:pq_null_request"])
+    names.extend(["hist:guard:parents", "hist:guard:seen", "hist:guard:pq"])
+    names.extend("hist:time:%s" % case["note"] for case in hist["time_cases"])
+    names.extend("hist:parents:%s" % case["note"] for case in hist["parent_cases"])
+    for repo in hist["repos"]:
+        for commit in repo["commits"]:
+            names.extend(["hist:%s:parents_of:%s" % (repo["label"], commit["sha"]),
+                          "hist:%s:time_of:%s" % (repo["label"], commit["sha"])])
+    for repo in hist["repos"]:
+        names.extend("hist:walk:%s:from:%s" % (repo["label"], start["label"]) for start in repo["starts"])
     return names
 
 

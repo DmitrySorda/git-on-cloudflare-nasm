@@ -26,6 +26,7 @@
 | `src/packread.asm` | чтение пака: `pack_read_header`, `pack_next_header`, `pack_read_ofs`, `pack_read_ref_delta`, `pack_inflate_entry` |
 | `src/deltaapply.asm` | `delta_apply`: применение дельты git к базе |
 | `src/odbio.asm` | `odb_open`, `odb_get`, `odb_put`, `object_sha`: хранилище объектов поверх драйвера ввода-вывода (callback), вызывается из C |
+| `src/history.asm` | `commit_next_parent`, `commit_committer_time`, `hist_seen`, `hist_pq_push`, `hist_pq_pop`: обход истории в порядке `git rev-list` |
 | `tests/call_from_c.c` | доказательство вызова ядра из C (`make check-c-call`) |
 | `tests/harness.asm` | харнесс без libc: только системные вызовы write и exit |
 | `tests/deltadump.asm` | сброс дельт в файл для независимой проверки на Python |
@@ -52,10 +53,10 @@
 
 ## Состояние на 2026-12-06
 
-- 75 функций, 3563 инструкций, покрытие 100 процентов по каждой (гейт
+- 80 функций, 3786 инструкций, покрытие 100 процентов по каждой (гейт
   `make gate`; кэш по функциям: правка одной ~минуты, тёплый прогон <1 c,
   холодный ~30 минут).
-- Векторы: `make test` — 1322 точки (эталоны zlib/hashlib/binascii и настоящий
+- Векторы: `make test` — 1511 точек (эталоны zlib/hashlib/binascii и настоящий
   git для объектной модели, ссылок и деревьев — нужна установленная команда git; харнесс
   с guard-страницами против чтений за границей).
 - Разжатие: весь zlib (stored, фиксированные, динамические блоки);

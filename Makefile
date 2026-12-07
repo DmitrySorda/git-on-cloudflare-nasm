@@ -4,7 +4,7 @@ PYTHON  ?= python3
 
 BUILD   := build
 DIR     := $(BUILD)/.dir
-OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/sha256.o $(BUILD)/b64.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/huff.o $(BUILD)/pack.o $(BUILD)/inflate.o $(BUILD)/objmodel.o $(BUILD)/refs.o $(BUILD)/odb.o $(BUILD)/packread.o $(BUILD)/deltaapply.o $(BUILD)/odbio.o
+OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/sha256.o $(BUILD)/b64.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/huff.o $(BUILD)/pack.o $(BUILD)/inflate.o $(BUILD)/objmodel.o $(BUILD)/refs.o $(BUILD)/odb.o $(BUILD)/packread.o $(BUILD)/deltaapply.o $(BUILD)/odbio.o $(BUILD)/history.o
 BIN     := $(BUILD)/harness
 
 .PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate check-c-call clean
@@ -67,6 +67,9 @@ $(BUILD)/deltaapply.o: src/deltaapply.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/odbio.o: src/odbio.asm | $(DIR)
+	$(NASM) -f elf64 -o $@ $<
+
+$(BUILD)/history.o: src/history.asm | $(DIR)
 	$(NASM) -f elf64 -o $@ $<
 
 $(BUILD)/dump.o: tests/dump.asm vectors | $(DIR)

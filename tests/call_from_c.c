@@ -204,12 +204,28 @@ int main(void)
     check(odb_get(&get) == -2, "odb_get(отказ callback) вернул -2");
     store.refuse = 0;
 
-    /* 6. odb_get: отсутствующий SHA — 0. */
+    /* 6. odb_get: отсутствующий SHA — -4 (долг среза iokit-1 снят). */
     static const char absent[] = "0000000000000000000000000000000000000000";
     get.hex = (uint64_t)(uintptr_t)absent;
-    check(odb_get(&get) == 0, "odb_get(нет объекта) вернул 0");
+    check(odb_get(&get) == -4, "odb_get(нет объекта) вернул -4");
 
-    /* 7. odb_put: тело и строка индекса через callback'и на C. */
+    /* 7. odb_get: пустой blob — 0 байт тела, и это не «объекта нет». */
+    static const unsigned char nothing = 0;
+    char empty_idx[128];
+    int empty_line = snprintf(empty_idx, sizeof(empty_idx), "%s 3 0 0\n",
+                              empty_sha);
+    store.bin = &nothing;
+    store.len = 0;
+    store.calls = 0;
+    get.idx = (uint64_t)(uintptr_t)empty_idx;
+    get.idx_len = (uint64_t)empty_line;
+    get.hex = (uint64_t)(uintptr_t)empty_sha;
+    get.buf = (uint64_t)(uintptr_t)out;
+    get.cap = 0;
+    check(odb_get(&get) == 0, "odb_get(пустой объект) вернул 0");
+    check(store.calls == 1, "callback пустого объекта вызван один раз");
+
+    /* 8. odb_put: тело и строка индекса через callback'и на C. */
     static struct sink sink;
     static char line[128];
     put_request put;

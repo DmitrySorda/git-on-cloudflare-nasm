@@ -976,6 +976,8 @@ def main():
             if not case["expect"])))
     packinflate = packinflate_vectors(packread)
     print_packinflate(packinflate)
+    odbio = odbio_vectors()
+    print_odbio(odbio)
     deltas = delta_vectors()
     print_delta(deltas)
     print_inflate(inflate_cases())
@@ -990,6 +992,7 @@ def main():
         emit_odb(odb, args.out)
         emit_packread(packread, args.out)
         emit_packinflate(packinflate, args.out)
+        emit_odbio(odbio, args.out)
         expected_pack = emit_pack(args.out)
         emit_delta(deltas, args.out)
         base, target, delta = emit_delta_pack(args.out)
@@ -3268,6 +3271,18 @@ def packinflate_vectors(packread):
         raise AssertionError(
             "delta_apply-вектор %s: apply_delta его принял" % name)
 
+    # Положительный вектор прошлого среза: пустая база и только insert.
+    # Дельта = varint(0) varint(длина) insert(литералы), результат — литералы.
+    # Ожидание сверяет модель apply_delta ещё до прогона харнесса.
+    delta_pos_target = b"insert only, empty base\n"
+    delta_pos_delta = (varint_bytes(0) + varint_bytes(len(delta_pos_target))
+                       + insert_instr(delta_pos_target))
+    if apply_delta(b"", delta_pos_delta) != delta_pos_target:
+        raise AssertionError(
+            "delta_apply: вектор с пустой базой и только insert не дал литералы")
+    delta_pos_cases = [("empty_base_insert", b"", delta_pos_delta,
+                        len(delta_pos_target), delta_pos_target)]
+
     packs = []
     for pack in packread["packs"]:
         entries = []
@@ -3298,12 +3313,15 @@ def packinflate_vectors(packread):
         region = max(region, len(case[1]), len(case[2]), case[3])
     for case in delta_cases:
         region = max(region, len(case[1]), len(case[2]), case[3])
+    for case in delta_pos_cases:
+        region = max(region, len(case[1]), len(case[2]), case[3])
     arena = max(sum(len(entry["body"]) for entry in pack["entries"])
                 for pack in packs)
     return {
         "packs": packs,
         "lim_cases": lim_cases,
         "delta_cases": delta_cases,
+        "delta_pos_cases": delta_pos_cases,
         "region": region + 64,
         "arena": arena + 64,
         "entry_max": max(len(pack["entries"]) for pack in packs),
@@ -3321,8 +3339,10 @@ def print_packinflate(packinflate):
                   sum(1 for entry in entries if entry["base_index"] >= 0),
                   max(entry["depth"] for entry in entries),
                   sum(len(entry["body"]) for entry in entries)))
-    print("  отрицаний inflate_lim: %d, delta_apply: %d" % (
-        len(packinflate["lim_cases"]), len(packinflate["delta_cases"])))
+    print("  отрицаний inflate_lim: %d, delta_apply: %d; положительных "
+          "delta_apply: %d" % (
+              len(packinflate["lim_cases"]), len(packinflate["delta_cases"]),
+              len(packinflate["delta_pos_cases"])))
     print("  guard-область %d байт, арена %d байт" % (
         packinflate["region"], packinflate["arena"]))
 
@@ -3341,6 +3361,8 @@ def emit_packinflate(packinflate, path):
                  % len(packinflate["lim_cases"]))
     lines.append("%%define DELTA_APPLY_NEG_COUNT %d"
                  % len(packinflate["delta_cases"]))
+    lines.append("%%define DELTA_APPLY_POS_COUNT %d"
+                 % len(packinflate["delta_pos_cases"]))
     lines.append("section .rodata align=16")
     lines.append("")
 
@@ -3421,6 +3443,371 @@ def emit_packinflate(packinflate, path):
         lines.append("    dd %d" % expect)
         lines.append("    dd 0")
         lines.append("    dd 0")
+    lines.append("")
+
+    for index, case in enumerate(packinflate["delta_pos_cases"]):
+        name, base, delta, _cap, expected = case
+        lines.append("; delta_apply (положительный): %s" % name)
+        add_bytes("delta_apply_pos_base_%d" % index, base)
+        add_bytes("delta_apply_pos_delta_%d" % index, delta)
+        add_bytes("delta_apply_pos_expected_%d" % index, expected)
+    lines.append("")
+    lines.append("align 8")
+    lines.append("delta_apply_pos_table:")
+    for index, case in enumerate(packinflate["delta_pos_cases"]):
+        name, base, delta, cap, expected = case
+        lines.append("    dq delta_apply_pos_base_%d" % index)
+        lines.append("    dq delta_apply_pos_delta_%d" % index)
+        lines.append("    dd %d" % len(base))
+        lines.append("    dd %d" % len(delta))
+        lines.append("    dd %d" % cap)
+        lines.append("    dd %d" % len(expected))
+        lines.append("    dq delta_apply_pos_expected_%d" % index)
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
+# --- Хранилище объектов: драйвер ввода-вывода ядра (срез iokit-1) ---
+# Репозиторий строит настоящий git: деревья, коммит с родителем, слияние,
+# annotated tag, пустой blob и блобы на границах блоков поточного SHA-1.
+# Хранилище собирает серверный tools/make_store.py соседнего дерева в
+# build/store/data/x/y (objects.idx и objects.bin): харнесс читает эти файлы
+# системными вызовами open/read, а ядру это запрещено — ему передают
+# callback'и. Ожидаемое тело каждого объекта — `git cat-file <тип> <sha>`,
+# тип каждой строки индекса сверяется со
+# `git cat-file --batch-all-objects --batch-check`.
+
+ODBIO_TYPES = {1: "commit", 2: "tree", 3: "blob", 4: "tag"}
+ODBIO_SIZES = [1, 47, 48, 54, 55, 56, 63, 64, 120, 192, 1000]
+ODBIO_STORE_PATH = os.path.join("build", "store", "data", "x", "y")
+# Предельное смещение в строке индекса: 2^63-1. Ответ callback'а — знаковое
+# число (отрицательное значение означает отказ), поэтому большее смещение
+# odb_put выразить не может; 19 цифр хватает, чтобы проверить запись числа.
+ODBIO_BIG_OFFSET = 9223372036854775807
+EMPTY_BLOB_SHA = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+
+def odbio_blob_content(size):
+    """Тело синтетического блоба: размеры подобраны под добивку SHA-1."""
+    return bytes((index * 37 + 11) & 0xFF for index in range(size))
+
+
+def odbio_vectors():
+    """Объекты настоящего git и хранилище make_store.py для слоя odbio."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..",
+        "git-on-cloudflare-native", "tools", "make_store.py")
+    if not os.path.exists(script):
+        raise RuntimeError(
+            "odbio-векторы: не найден %s (нужно соседнее дерево "
+            "git-on-cloudflare-native)" % script)
+    env = os.environ.copy()
+    env.update(OBJMODEL_IDENTITY)
+    with tempfile.TemporaryDirectory(prefix="odbio-slice-") as workdir:
+        env["HOME"] = workdir
+
+        def git(*args, input=None):
+            done = _odb_run(workdir, env, args, input)
+            if done.returncode != 0:
+                raise RuntimeError("git %s: %s" % (
+                    " ".join(args),
+                    done.stderr.decode("utf-8", "replace")[:2000]))
+            return done.stdout
+
+        def write_file(name, data):
+            with open(os.path.join(workdir, name), "wb") as handle:
+                handle.write(data)
+
+        git("init", "-q")
+        write_file("a.txt", b"first object\n")
+        os.mkdir(os.path.join(workdir, "dir"))
+        write_file("dir/b.txt", b"second object\n")
+        git("add", "-A")
+        tree_one = git("write-tree").strip().decode("ascii")
+        first = git("commit-tree", tree_one,
+                    "-m", "first").strip().decode("ascii")
+        write_file("a.txt", b"first object, second version\n")
+        git("add", "-A")
+        tree_two = git("write-tree").strip().decode("ascii")
+        second = git("commit-tree", tree_two, "-p", first,
+                     "-m", "second").strip().decode("ascii")
+        write_file("side.txt", b"side branch\n")
+        git("add", "-A")
+        tree_side = git("write-tree").strip().decode("ascii")
+        side = git("commit-tree", tree_side, "-p", first,
+                   "-m", "side").strip().decode("ascii")
+        # Слияние настоящим git: ветки правят разные файлы, конфликта нет.
+        git("update-ref", "refs/heads/main", second)
+        git("update-ref", "refs/heads/side", side)
+        git("symbolic-ref", "HEAD", "refs/heads/main")
+        git("reset", "-q", "--hard", "main")
+        git("merge", "-q", "--no-ff", "-m", "merge", "side")
+        merge = git("rev-parse", "HEAD").strip().decode("ascii")
+        parents = git("rev-list", "--parents", "-n", "1", merge).split()[1:]
+        if len(parents) != 2:
+            raise AssertionError(
+                "odbio: у слияния %s родителей %d, ждали 2" %
+                (merge, len(parents)))
+        git("tag", "-a", "v1", "-m", "tag on merge", merge)
+        # Пустой blob и блобы на границах блоков SHA-1 (47/48/54/55/56/63
+        # байт при заголовке 7..9 байт дают 56/57/63/64 на добивке).
+        empty = git("hash-object", "-w", "--stdin", input=b"")
+        if empty.strip().decode("ascii") != \
+                "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391":
+            raise AssertionError("odbio: git дал другую SHA пустого blob")
+        for size in ODBIO_SIZES:
+            git("hash-object", "-w", "--stdin", input=odbio_blob_content(size))
+        git("repack", "-adq")
+
+        # Число объектов — по тому же перечислению, что у make_store.py.
+        listing = git("cat-file", "--batch-all-objects",
+                      "--batch-check=%(objectname) %(objecttype) %(objectsize)"
+                      ).decode("ascii").strip().split("\n")
+        types_by_sha = {}
+        for line_ref in listing:
+            sha_hex, type_name, size_text = line_ref.split(" ")
+            types_by_sha[sha_hex] = (type_name, int(size_text))
+        store = os.path.join(workdir, "store")
+        done = subprocess.run([sys.executable, script, workdir, store],
+                              capture_output=True, env=env)
+        if done.returncode != 0:
+            raise RuntimeError("make_store.py: %s" % (
+                done.stderr.decode("utf-8", "replace")[:2000]))
+        with open(os.path.join(store, "objects.idx"), "rb") as handle:
+            index_data = handle.read()
+        with open(os.path.join(store, "objects.bin"), "rb") as handle:
+            bin_data = handle.read()
+        if not index_data.endswith(b"\n"):
+            raise AssertionError("odbio: objects.idx без перевода строки")
+
+        records = []
+        for line in index_data[:-1].split(b"\n"):
+            parts = line.split(b" ")
+            if len(parts) != 4:
+                raise AssertionError("odbio: не 4 поля в строке: %r" % line)
+            sha_hex, type_text, offset_text, size_text = parts
+            kind = int(type_text)
+            offset = int(offset_text)
+            size = int(size_text)
+            body = bin_data[offset:offset + size]
+            if len(body) != size:
+                raise AssertionError(
+                    "odbio: строка %r выходит за objects.bin" % line)
+            sha_text = sha_hex.decode("ascii")
+            if sha_text not in types_by_sha:
+                raise AssertionError(
+                    "odbio: объекта %s нет в --batch-all-objects" % sha_text)
+            type_name, list_size = types_by_sha[sha_text]
+            if type_name not in ODBIO_TYPES.values():
+                raise AssertionError("odbio: git дал тип %r" % type_name)
+            if kind != {name: code for code, name
+                        in ODBIO_TYPES.items()}[type_name]:
+                raise AssertionError(
+                    "odbio: тип в idx %d, у git %s" % (kind, type_name))
+            if size != list_size:
+                raise AssertionError(
+                    "odbio: размер в idx %d, у git %d" % (size, list_size))
+            expected = git("cat-file", type_name, sha_text)
+            if expected != body:
+                raise AssertionError(
+                    "odbio: тело %s из objects.bin не совпало с cat-file" %
+                    sha_text)
+            header = b"%s %d\x00" % (type_name.encode("ascii"), size)
+            if hashlib.sha1(header + body).hexdigest() != sha_text:
+                raise AssertionError(
+                    "odbio: SHA %s не совпал с sha1(заголовок + тело)" %
+                    sha_text)
+            records.append({
+                "sha_hex": sha_hex,
+                "sha_bin": bytes.fromhex(sha_text),
+                "type": kind,
+                "offset": offset,
+                "size": size,
+                "body": body,
+                "line": line + b"\n",
+            })
+        if len(records) != len(listing):
+            raise AssertionError(
+                "odbio: строк idx %d, объектов --batch-all-objects %d" % (
+                    len(records), len(listing)))
+        kinds = set(record["type"] for record in records)
+        if kinds != {1, 2, 3, 4}:
+            raise AssertionError("odbio: make_store не дал все типы: %r" % kinds)
+        if not any(record["size"] == 0 for record in records):
+            raise AssertionError("odbio: пустого blob'а нет в хранилище")
+
+        # Копия хранилища для харнесса: путь стабилен между прогонами.
+        store_dir = os.path.join(root, ODBIO_STORE_PATH)
+        os.makedirs(store_dir, exist_ok=True)
+        for name, data in (("objects.idx", index_data),
+                           ("objects.bin", bin_data)):
+            with open(os.path.join(store_dir, name), "wb") as handle:
+                handle.write(data)
+
+        known = set(record["sha_hex"] for record in records)
+
+        def absent_sha(record):
+            """40 hex, которых нет в хранилище: другой первый символ."""
+            digits = b"0123456789abcdef"
+            for byte in digits:
+                trial = bytes([byte]) + record["sha_hex"][1:]
+                if trial not in known:
+                    return trial
+            raise AssertionError("odbio: не нашлось отсутствующего SHA")
+
+        absent = [absent_sha(records[0]), absent_sha(records[-1])]
+        for sha_hex in (b"0" * 40, b"f" * 40):
+            if sha_hex in known:
+                raise AssertionError("odbio: «отсутствующий» SHA есть в idx")
+
+        # Битая строка в начале: и odb_open, и odb_get обязаны ответить -1.
+        bad_idx = b"zzz broken line\n" + index_data
+        # Тот же индекс без перевода строки в конце: последняя строка
+        # корректна, odb_open обязан вернуть то же число строк.
+        noeol_idx = index_data[:-1]
+        if records[0]["offset"] != 0:
+            raise AssertionError(
+                "odbio: у первой строки индекса смещение %d, ждали 0" %
+                records[0]["offset"])
+        # Смещение на 19 цифр (больше нельзя: отрицательный ответ callback'а
+        # odb_put считает отказом): строка индекса на предельное смещение.
+        big = records[0]
+        big_line = b"%s %d %d %d\n" % (
+            big["sha_hex"], big["type"], ODBIO_BIG_OFFSET, big["size"])
+        if len(big_line) != (45 + len(b"%d" % ODBIO_BIG_OFFSET)
+                             + len(b"%d" % big["size"])):
+            raise AssertionError("odbio: длина строки с большим смещением")
+
+        line_max = max(len(record["line"]) for record in records)
+        body_max = max(record["size"] for record in records)
+        first_full = next(index for index, record in enumerate(records)
+                          if record["size"] > 0)
+        empty_blob = [record for record in records
+                      if record["type"] == 3 and record["size"] == 0]
+        if not empty_blob:
+            raise AssertionError("odbio: в хранилище нет пустого blob'а")
+        for record in empty_blob:
+            if record["sha_hex"].decode("ascii") != EMPTY_BLOB_SHA:
+                raise AssertionError(
+                    "odbio: у пустого blob'а SHA %s" %
+                    record["sha_hex"].decode("ascii"))
+        fallback_region = max(len(index_data), len(bin_data), len(bad_idx),
+                              line_max + 64, body_max + 64) + 4096
+        return {
+            "records": records,
+            "store": {"idx": index_data, "bin": bin_data},
+            "bad_idx": bad_idx,
+            "noeol_idx": noeol_idx,
+            "absent": absent,
+            "neg_types": [0, 5, 255],
+            "empty_sha": bytes.fromhex(EMPTY_BLOB_SHA),
+            "first_full": first_full,
+            "big": {"record": big, "line": big_line,
+                    "offset": ODBIO_BIG_OFFSET},
+            "paths": {
+                "idx": os.path.join(store_dir, "objects.idx"),
+                "bin": os.path.join(store_dir, "objects.bin"),
+            },
+            "line_max": line_max,
+            "body_max": body_max,
+            "fallback_region": fallback_region,
+            "listing": len(listing),
+            "parents": len(parents),
+        }
+
+
+def print_odbio(odbio):
+    records = odbio["records"]
+    print("")
+    print("ODB IO:")
+    print("  объектов в хранилище: %d (--batch-all-objects: %d), "
+          "idx %d байт, bin %d байт" % (
+              len(records), odbio["listing"],
+              len(odbio["store"]["idx"]), len(odbio["store"]["bin"])))
+    print("  типов: %s, тел: пустых %d, самое большое %d байт, строка до %d" % (
+        ", ".join("%s %d" % (ODBIO_TYPES[kind], sum(
+            1 for record in records if record["type"] == kind))
+            for kind in sorted(ODBIO_TYPES)),
+        sum(1 for record in records if record["size"] == 0),
+        odbio["body_max"], odbio["line_max"]))
+    print("  отсутствующих SHA: %d, типов вне 1..4: %d, слияние родителей: %d"
+          % (len(odbio["absent"]), len(odbio["neg_types"]),
+             odbio["parents"]))
+
+
+def emit_odbio(odbio, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- ODB IO: хранилище объектов поверх драйвера ---")
+    lines.append("%%define ODBIO_COUNT %d" % len(odbio["records"]))
+    lines.append("%%define ODBIO_IDX_LEN %d" % len(odbio["store"]["idx"]))
+    lines.append("%%define ODBIO_BIN_LEN %d" % len(odbio["store"]["bin"]))
+    lines.append("%%define ODBIO_BAD_IDX_LEN %d" % len(odbio["bad_idx"]))
+    lines.append("%%define ODBIO_NOEOL_LEN %d" % len(odbio["noeol_idx"]))
+    lines.append("%%define ODBIO_LINE_MAX %d" % odbio["line_max"])
+    lines.append("%define ODBIO_LINE_BUF 96")
+    lines.append("%%define ODBIO_BODY_MAX %d" % odbio["body_max"])
+    lines.append("%%define ODBIO_ABSENT_COUNT %d" % len(odbio["absent"]))
+    lines.append("%%define ODBIO_NEG_TYPE_COUNT %d" % len(odbio["neg_types"]))
+    lines.append("%%define ODBIO_BIG_OFFSET %d" % ODBIO_BIG_OFFSET)
+    lines.append("%%define ODBIO_BIG_LINE_LEN %d" % len(odbio["big"]["line"]))
+    lines.append("%%define ODBIO_FIRST_FULL %d" % odbio["first_full"])
+    lines.append("%%define GUARD_FALLBACK_REGION %d" % odbio["fallback_region"])
+    lines.append("%define GUARD_FALLBACK_COUNT 16")
+    lines.append("%%define ODBIO_IDX_PATH \"%s\"" % odbio["paths"]["idx"])
+    lines.append("%%define ODBIO_BIN_PATH \"%s\"" % odbio["paths"]["bin"])
+    lines.append("section .rodata align=16")
+    lines.append("")
+
+    def add_bytes(label, blob):
+        lines.append(label + ":")
+        blob = blob if blob else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join(
+                "0x%02X" % byte for byte in chunk))
+
+    for index, record in enumerate(odbio["records"]):
+        add_bytes("odbio_sha_%d" % index, record["sha_hex"])
+        add_bytes("odbio_body_%d" % index, record["body"])
+        add_bytes("odbio_line_%d" % index, record["line"])
+    for index, sha_hex in enumerate(odbio["absent"]):
+        add_bytes("odbio_absent_%d" % index, sha_hex)
+    add_bytes("odbio_bad_idx", odbio["bad_idx"])
+    add_bytes("odbio_noeol_idx", odbio["noeol_idx"])
+    add_bytes("odbio_big_line", odbio["big"]["line"])
+    add_bytes("odbio_empty_sha", odbio["empty_sha"])
+    lines.append("")
+    lines.append("odbio_neg_types:")
+    lines.append("    db " + ", ".join("%d" % kind
+                                      for kind in odbio["neg_types"]))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("odbio_rec_table:")
+    for index, record in enumerate(odbio["records"]):
+        lines.append("    dq odbio_sha_%d" % index)
+        lines.append("    dq odbio_body_%d" % index)
+        lines.append("    dq %d" % record["size"])
+        lines.append("    dq %d" % record["type"])
+        lines.append("    dq %d" % record["offset"])
+        lines.append("    dq %d" % record["size"])
+        lines.append("    dq odbio_line_%d" % index)
+        lines.append("    dq %d" % len(record["line"]))
+        lines.append("    dq 0")
+        lines.append("    db " + ", ".join("0x%02X" % byte
+                                          for byte in record["sha_bin"]))
+        lines.append("    times 4 db 0")
+    lines.append("")
+    lines.append("align 8")
+    lines.append("odbio_absent_table:")
+    for index in range(len(odbio["absent"])):
+        lines.append("    dq odbio_absent_%d" % index)
+    lines.append("")
+    lines.append("align 8")
+    lines.append("odbio_big_line_ptr:")
+    lines.append("    dq odbio_big_line")
     lines.append("")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines))

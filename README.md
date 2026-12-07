@@ -25,6 +25,8 @@
 | `src/odb.asm` | `tree_next_entry`, `tree_find_entry`, `tag_field`, `odb_idx_find`: деревья, annotated tag, поиск в objects.idx |
 | `src/packread.asm` | чтение пака: `pack_read_header`, `pack_next_header`, `pack_read_ofs`, `pack_read_ref_delta`, `pack_inflate_entry` |
 | `src/deltaapply.asm` | `delta_apply`: применение дельты git к базе |
+| `src/odbio.asm` | `odb_open`, `odb_get`, `odb_put`, `object_sha`: хранилище объектов поверх драйвера ввода-вывода (callback), вызывается из C |
+| `tests/call_from_c.c` | доказательство вызова ядра из C (`make check-c-call`) |
 | `tests/harness.asm` | харнесс без libc: только системные вызовы write и exit |
 | `tests/deltadump.asm` | сброс дельт в файл для независимой проверки на Python |
 | `tests/inffuzz.asm` | драйвер фаззинга: поток из stdin, разжатое в stdout, код выхода = `inf_err` |
@@ -44,15 +46,16 @@
     make validate-deltas  # дельта применяется к цели и совпадает с моделью
     make validate-huff    # поток динамического блока разжимается стандартным zlib
     make fuzz             # дифференциальный фаззинг inflate против zlib
+    make check-c-call     # ядро вызвано из C: структуры запроса и callback на C
     make coverage         # отчёт покрытия инструкций в reports/
     make gate             # то же, но с порогом 100 процентов и вердиктом PASS/FAIL
 
 ## Состояние на 2026-12-06
 
-- 68 функций, 3182 инструкций, покрытие 100 процентов по каждой (гейт
+- 75 функций, 3563 инструкций, покрытие 100 процентов по каждой (гейт
   `make gate`; кэш по функциям: правка одной ~минуты, тёплый прогон <1 c,
   холодный ~30 минут).
-- Векторы: `make test` — 1196 точек (эталоны zlib/hashlib/binascii и настоящий
+- Векторы: `make test` — 1322 точки (эталоны zlib/hashlib/binascii и настоящий
   git для объектной модели, ссылок и деревьев — нужна установленная команда git; харнесс
   с guard-страницами против чтений за границей).
 - Разжатие: весь zlib (stored, фиксированные, динамические блоки);

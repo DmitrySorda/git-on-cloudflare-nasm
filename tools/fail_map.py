@@ -137,6 +137,25 @@ def check_names(vectors):
     for case in pi["lim_cases"]:
         names.extend(["inflim:%s" % case[0], "inflate_old:%s" % case[0]])
     names.extend("deltaapply:%s" % case[0] for case in pi["delta_cases"])
+    names.append("deltaapply:insert_only_empty_base")
+    # хранилище поверх драйвера ввода-вывода: порядок как в секции ODB IO харнесса
+    io = vectors.odbio_vectors()
+    recs = io["records"]
+    names.append("odbio:store_loaded")
+    names.extend(["odbio:open", "odbio:open_bad_line", "odbio:open_empty", "odbio:open_no_trailing_newline"])
+    names.extend("odbio:get:%s" % rec["sha_hex"].decode() for rec in recs)
+    names.extend("odbio:absent:%d" % index for index in range(len(io["absent"])))
+    names.extend(["odbio:get_bad_index", "odbio:get_callback_refused",
+                  "odbio:get_short_read", "odbio:get_capacity_small"])
+    names.extend("odbio:put:%s" % rec["sha_hex"].decode() for rec in recs)
+    names.extend(["odbio:put_bin", "odbio:put_idx"])
+    names.extend("odbio:get_back:%s" % rec["sha_hex"].decode() for rec in recs)
+    names.extend(["odbio:put_offset_mismatch", "odbio:put_bin_lie", "odbio:put_bin_refused",
+                  "odbio:put_idx_refused", "odbio:put_type_0", "odbio:put_type_5", "odbio:put_null_request",
+                  "odbio:put_big_offset"])
+    names.extend("odbio:sha:%s" % rec["sha_hex"].decode() for rec in recs)
+    names.append("odbio:sha_empty_blob")
+    names.extend("odbio:sha_bad_type:%d" % index for index in range(len(io["neg_types"])))
     return names
 
 

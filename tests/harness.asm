@@ -62,8 +62,18 @@ extern pack_read_ref_delta
 extern inflate_lim
 extern pack_inflate_entry
 extern delta_apply
+extern odb_open
+extern odb_get
+extern odb_put
+extern object_sha
 
 %include "vectors.inc"
+
+section .rodata
+; Хранилище среза ODB IO: файлы собирает tools/vectors.py (make_store.py
+; соседнего дерева), харнесс читает их системными вызовами — ядру нельзя.
+odbio_idx_path: db ODBIO_IDX_PATH, 0
+odbio_bin_path: db ODBIO_BIN_PATH, 0
 
 section .bss
 outbuf:  resb 8192
@@ -117,7 +127,9 @@ pr_idx: resd 1
 ; Арена держит тела записей текущего пака: дельта применяется к телу базы,
 ; уже развёрнутому цепочкой, поэтому тела копятся по номеру записи.
 pi_arena:     resb PACKINFLATE_ARENA
-pi_fallback:  resb PACKINFLATE_REGION * 3 + 4096   ; без guard: три области
+; Без guard (mmap не удался): области того же размера. Их двенадцать:
+; три у pack inflate, девять у ODB IO; запас — на будущие разделы.
+pi_fallback:  resb GUARD_FALLBACK_REGION * GUARD_FALLBACK_COUNT
 pi_fb_used:   resd 1
 pi_ptr:       resq PACKINFLATE_ENTRY_MAX
 pi_len:       resq PACKINFLATE_ENTRY_MAX
@@ -138,6 +150,33 @@ pi_idx:       resd 1
 pil_stream:   resq 1
 dan_base:     resq 1
 dan_delta:    resq 1
+; --- ODB IO: запросы, контексты callback'ов и guard-области ---
+; Файлы хранилища читаются с диска (ядру это запрещено), тело и строку
+; индекса ему подают callback'и. Буферы, которые они трогают, прижаты к
+; guard-страницам: чтение и запись кончаются ровно на PROT_NONE.
+oi_open_req:     resq 2          ; {адрес idx, длина idx}
+oi_get_req:      resq 7          ; запрос odb_get
+oi_put_req:      resq 8          ; запрос odb_put
+oi_sha_req:      resq 4          ; запрос object_sha
+oi_idx_guard:    resq 1          ; guard-страница за objects.idx
+oi_idx_len:      resq 1
+oi_bin_guard:    resq 1          ; guard-страница за objects.bin
+oi_bin_len:      resq 1
+oi_get_guard:    resq 1          ; guard-страница за буфером чтения
+oi_putbin_guard: resq 1          ; guard-страница за построенным bin
+oi_putidx_guard: resq 1          ; guard-страница за построенным idx
+oi_line_guard:   resq 1          ; guard-страница за буфером строки
+oi_bad_guard:    resq 1          ; guard-страница за битым индексом
+oi_noeol_guard:  resq 1          ; guard-страница за индексом без \n в конце
+oi_absent_guard: resq 1          ; guard-страница за 40 hex отсутствующего
+oi_read_ctx:     resq 3          ; {данные, длина, вызовов}
+oi_ctx:          resq 6          ; {bin: начало, длина, предел;
+                                 ;  idx: начало, длина, предел}
+oi_ctx_big:      resq 6          ; то же для строки с 19-значным смещением
+oi_cur_idx:      resq 1          ; откуда odb_get берёт индекс
+oi_cur_idx_len:  resq 1
+oi_before:       resq 1          ; длина idx до записи очередного объекта
+oi_sha_out:      resb 24         ; 20 байт SHA от object_sha
 
 section .text
 _start:
@@ -2980,7 +3019,7 @@ _start:
     xor     r12d, r12d
 .dan_next:
     cmp     r12d, DELTA_APPLY_NEG_COUNT
-    jae     finish
+    jae     .dap_start
     mov     r15, rsi
 
     mov     rdi, [r15]              ; база
@@ -3009,6 +3048,872 @@ _start:
     lea     rsi, [r15 + 40]
     inc     r12d
     jmp     .dan_next
+
+; --- DELTA_APPLY: положительный вектор (пустая база, только insert) ---
+; Недостающий вектор прошлого среза: база пустая, дельта — два varint'а и
+; литералы; результат обязан совпасть с литералами побайтно.
+.dap_start:
+    lea     rsi, [delta_apply_pos_table]
+    xor     r12d, r12d
+.dap_next:
+    cmp     r12d, DELTA_APPLY_POS_COUNT
+    jae     .odbio_start
+    mov     r15, rsi
+    mov     rdi, [r15]              ; база (пустая)
+    mov     esi, [r15 + 16]
+    mov     rdx, [pi_grd_a]
+    call    pi_copy_in
+    mov     [dan_base], rax
+    mov     rdi, [r15 + 8]          ; дельта
+    mov     esi, [r15 + 20]
+    mov     rdx, [pi_grd_in]
+    call    pi_copy_in
+    mov     [dan_delta], rax
+    mov     ecx, [r15 + 24]         ; вместимость = длина литералов
+    mov     r8, [pi_grd_o]
+    sub     r8, rcx
+    mov     rdi, [dan_base]
+    mov     esi, [r15 + 16]
+    mov     rdx, [dan_delta]
+    mov     ecx, [r15 + 20]
+    mov     r9d, [r15 + 24]
+    call    delta_apply
+    cmp     eax, [r15 + 28]         ; длина результата
+    jne     .o_dap_fail
+    mov     rdi, [pi_grd_o]
+    mov     ecx, [r15 + 28]
+    sub     rdi, rcx
+    mov     rsi, [r15 + 32]         ; литералы
+    mov     edx, [r15 + 28]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_dap_fail
+    OCHECK dap
+    lea     rsi, [r15 + 40]
+    inc     r12d
+    jmp     .dap_next
+
+; --- ODB IO: хранилище объектов поверх драйвера ввода-вывода ---
+; objects.idx и objects.bin от make_store.py читаются с диска системными
+; вызовами open/read/lseek: ядру они запрещены, тело и строку индекса ему
+; подают callback'и. Буферы callback'ов прижаты к guard-страницам: чтение и
+; запись кончаются ровно на PROT_NONE. Буфер строки индекса — 96 байт (самая
+; длинная строка make_store.py в этих векторах 52 байта). Если файлы
+; хранилища не прочитались — одна F и выход из раздела.
+.odbio_start:
+    lea     rdi, [odbio_idx_path]
+    mov     esi, ODBIO_IDX_LEN
+    call    oi_load
+    test    rax, rax
+    jz      .oi_store_broken
+    cmp     rdx, ODBIO_IDX_LEN
+    jne     .oi_store_broken
+    mov     [oi_idx_guard], rax
+    mov     [oi_idx_len], rdx
+    lea     rdi, [odbio_bin_path]
+    mov     esi, ODBIO_BIN_LEN
+    call    oi_load
+    test    rax, rax
+    jz      .oi_store_broken
+    cmp     rdx, ODBIO_BIN_LEN
+    jne     .oi_store_broken
+    mov     [oi_bin_guard], rax
+    mov     [oi_bin_len], rdx
+    ; остальные guard-области
+    mov     edi, ODBIO_BODY_MAX
+    call    guard_map
+    mov     [oi_get_guard], rax
+    mov     edi, ODBIO_BIN_LEN
+    call    guard_map
+    mov     [oi_putbin_guard], rax
+    mov     edi, ODBIO_IDX_LEN
+    call    guard_map
+    mov     [oi_putidx_guard], rax
+    mov     edi, ODBIO_LINE_BUF
+    call    guard_map
+    mov     [oi_line_guard], rax
+    mov     edi, ODBIO_BAD_IDX_LEN
+    call    guard_map
+    mov     [oi_bad_guard], rax
+    mov     edi, ODBIO_NOEOL_LEN
+    call    guard_map
+    mov     [oi_noeol_guard], rax
+    mov     edi, 40
+    call    guard_map
+    mov     [oi_absent_guard], rax
+    ; битый индекс и индекс без '\n' в конце — к guard-страницам
+    mov     rdi, [oi_bad_guard]
+    sub     rdi, ODBIO_BAD_IDX_LEN
+    lea     rsi, [odbio_bad_idx]
+    mov     ecx, ODBIO_BAD_IDX_LEN
+    rep     movsb
+    mov     rdi, [oi_noeol_guard]
+    sub     rdi, ODBIO_NOEOL_LEN
+    lea     rsi, [odbio_noeol_idx]
+    mov     ecx, ODBIO_NOEOL_LEN
+    rep     movsb
+    ; пустое хранилище под запись: в запросе odb_put одно поле контекста,
+    ; поэтому оба callback'а получают один контекст с двумя счётчиками;
+    ; длины с нуля, буферы кончаются на guard-странице
+    mov     rax, [oi_putbin_guard]
+    sub     rax, ODBIO_BIN_LEN
+    mov     [oi_ctx], rax
+    mov     qword [oi_ctx + 8], 0
+    mov     qword [oi_ctx + 16], ODBIO_BIN_LEN
+    mov     rax, [oi_putidx_guard]
+    sub     rax, ODBIO_IDX_LEN
+    mov     [oi_ctx + 24], rax
+    mov     qword [oi_ctx + 32], 0
+    mov     qword [oi_ctx + 40], ODBIO_IDX_LEN
+    mov     byte [rbx + r13], '.'   ; oi_store: файлы хранилища прочитались
+    inc     r13d
+    jmp     .oi_open_start
+.oi_store_broken:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+    inc     r13d
+    jmp     finish
+
+.oi_open_start:
+    ; odb_open: число корректных строк индекса
+    call    oi_use_file_idx
+    lea     rdi, [oi_open_req]
+    mov     rax, [oi_cur_idx]
+    mov     [rdi], rax
+    mov     rax, [oi_cur_idx_len]
+    mov     [rdi + 8], rax
+    call    odb_open
+    cmp     rax, ODBIO_COUNT
+    jne     .o_oi_open_fail
+    OCHECK oi_open
+
+    ; odb_open: битая строка -> -1
+    lea     rdi, [oi_open_req]
+    mov     rax, [oi_bad_guard]
+    sub     rax, ODBIO_BAD_IDX_LEN
+    mov     [rdi], rax
+    mov     qword [rdi + 8], ODBIO_BAD_IDX_LEN
+    call    odb_open
+    cmp     rax, -1
+    jne     .o_oi_bad_fail
+    OCHECK oi_bad
+
+    ; odb_open: пустой индекс -> 0 строк
+    mov     qword [oi_open_req], 0
+    mov     qword [oi_open_req + 8], 0
+    lea     rdi, [oi_open_req]
+    call    odb_open
+    test    rax, rax
+    jnz     .o_oi_empty_fail
+    OCHECK oi_empty
+
+    ; odb_open: индекс без '\n' в конце — последняя строка корректна
+    lea     rdi, [oi_open_req]
+    mov     rax, [oi_noeol_guard]
+    sub     rax, ODBIO_NOEOL_LEN
+    mov     [rdi], rax
+    mov     qword [rdi + 8], ODBIO_NOEOL_LEN
+    call    odb_open
+    cmp     rax, ODBIO_COUNT
+    jne     .o_oi_noeol_fail
+    OCHECK oi_noeol
+
+    ; odb_get: каждый SHA из индекса даёт тело git cat-file побайтно
+    lea     r15, [odbio_rec_table]
+    xor     r12d, r12d
+.oi_get_next:
+    cmp     r12d, ODBIO_COUNT
+    jae     .oi_absent_start
+    call    oi_use_file_idx
+    call    oi_bin_ctx
+    mov     rdi, [r15]              ; 40 hex
+    mov     rsi, [oi_get_guard]
+    sub     rsi, [r15 + 40]         ; тело кончается на guard-странице
+    mov     rdx, [r15 + 40]         ; вместимость = размер
+    lea     rcx, [oi_cb_read]
+    lea     r8, [oi_read_ctx]
+    call    oi_get_req_fill
+    lea     rdi, [oi_get_req]
+    call    odb_get
+    cmp     rax, [r15 + 40]
+    jne     .o_oi_get_fail
+    mov     rdi, [oi_get_req + 40]
+    mov     rsi, [r15 + 8]
+    mov     edx, [r15 + 40]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_oi_get_fail
+    cmp     qword [oi_read_ctx + 16], 1
+    jne     .o_oi_get_fail          ; callback обязан быть вызван ровно раз
+    OCHECK oi_get
+    add     r15, 96
+    inc     r12d
+    jmp     .oi_get_next
+
+    ; odb_get: отсутствующий SHA -> 0, callback не зовётся
+.oi_absent_start:
+    lea     r15, [odbio_absent_table]
+    xor     r12d, r12d
+.oi_absent_next:
+    cmp     r12d, ODBIO_ABSENT_COUNT
+    jae     .oi_badget_start
+    mov     rdi, [oi_absent_guard]
+    sub     rdi, 40
+    mov     rsi, [r15]
+    mov     ecx, 40
+    rep     movsb
+    call    oi_use_file_idx
+    call    oi_bin_ctx
+    mov     rdi, [oi_absent_guard]
+    sub     rdi, 40
+    mov     rsi, [oi_get_guard]
+    mov     edx, 40
+    lea     rcx, [oi_cb_read]
+    lea     r8, [oi_read_ctx]
+    call    oi_get_req_fill
+    lea     rdi, [oi_get_req]
+    call    odb_get
+    test    rax, rax
+    jnz     .o_oi_absent_fail
+    cmp     qword [oi_read_ctx + 16], 0
+    jne     .o_oi_absent_fail
+    OCHECK oi_absent
+    add     r15, 8
+    inc     r12d
+    jmp     .oi_absent_next
+
+    ; odb_get: неверная строка индекса -> -1
+.oi_badget_start:
+    call    oi_bin_ctx
+    mov     rax, [oi_bad_guard]
+    sub     rax, ODBIO_BAD_IDX_LEN
+    mov     [oi_cur_idx], rax
+    mov     qword [oi_cur_idx_len], ODBIO_BAD_IDX_LEN
+    mov     rdi, [odbio_rec_table]  ; 40 hex первого объекта
+    mov     rsi, [oi_get_guard]
+    mov     edx, 64
+    lea     rcx, [oi_cb_read]
+    lea     r8, [oi_read_ctx]
+    call    oi_get_req_fill
+    lea     rdi, [oi_get_req]
+    call    odb_get
+    cmp     rax, -1
+    jne     .o_oi_badget_fail
+    OCHECK oi_badget
+
+    ; odb_get: отказ callback'а чтения -> -2
+    call    oi_use_file_idx
+    call    oi_bin_ctx
+    lea     r15, [odbio_rec_table + ODBIO_FIRST_FULL * 96]
+    mov     rdi, [r15]
+    mov     rsi, [oi_get_guard]
+    sub     rsi, [r15 + 40]
+    mov     rdx, [r15 + 40]
+    lea     rcx, [oi_cb_read_refuse]
+    lea     r8, [oi_read_ctx]
+    call    oi_get_req_fill
+    lea     rdi, [oi_get_req]
+    call    odb_get
+    cmp     rax, -2
+    jne     .o_oi_refuse_fail
+    OCHECK oi_refuse
+
+    ; odb_get: callback читает на байт меньше -> -2
+    mov     rdi, [r15]
+    mov     rsi, [oi_get_guard]
+    sub     rsi, [r15 + 40]
+    mov     rdx, [r15 + 40]
+    lea     rcx, [oi_cb_read_short]
+    lea     r8, [oi_read_ctx]
+    call    oi_get_req_fill
+    lea     rdi, [oi_get_req]
+    call    odb_get
+    cmp     rax, -2
+    jne     .o_oi_short_fail
+    OCHECK oi_short
+
+    ; odb_get: вместимость на байт меньше размера -> -3, callback НЕ вызван
+    ; (callback отказа: если бы его позвали, вышло бы -2, а не -3)
+    mov     qword [oi_read_ctx + 16], 0
+    mov     rax, [r15 + 40]
+    dec     rax
+    mov     rdi, [r15]
+    mov     rsi, [oi_get_guard]
+    sub     rsi, rax
+    mov     rdx, rax
+    lea     rcx, [oi_cb_read_refuse]
+    lea     r8, [oi_read_ctx]
+    call    oi_get_req_fill
+    lea     rdi, [oi_get_req]
+    call    odb_get
+    cmp     rax, -3
+    jne     .o_oi_small_fail
+    cmp     qword [oi_read_ctx + 16], 0
+    jne     .o_oi_small_fail
+    OCHECK oi_small
+
+    ; odb_put: каждый объект в пустое хранилище, строка — как у make_store.py
+    lea     r15, [odbio_rec_table]
+    xor     r12d, r12d
+.oi_put_next:
+    cmp     r12d, ODBIO_COUNT
+    jae     .oi_put_check
+    mov     rax, [oi_ctx + 32]
+    mov     [oi_before], rax
+    mov     rbp, [oi_ctx + 8]
+    mov     rdi, r15
+    lea     rsi, [oi_cb_bin]
+    lea     rdx, [oi_cb_idx]
+    lea     rcx, [oi_ctx + 8]
+    lea     r8, [oi_ctx]
+    call    oi_put_fill
+    lea     rdi, [oi_put_req]
+    call    odb_put
+    cmp     eax, 1
+    jne     .o_oi_put_fail
+    ; строка индекса дословно совпала со строкой make_store.py
+    mov     rdi, [oi_ctx + 24]
+    add     rdi, [oi_before]
+    mov     rsi, [r15 + 48]
+    mov     edx, [r15 + 56]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_oi_put_fail
+    ; длина индекса выросла ровно на строку
+    mov     rax, [oi_ctx + 32]
+    sub     rax, [oi_before]
+    cmp     rax, [r15 + 56]
+    jne     .o_oi_put_fail
+    ; тело легло в bin: длина и байты
+    mov     rax, [oi_ctx + 8]
+    sub     rax, rbp
+    cmp     rax, [r15 + 16]
+    jne     .o_oi_put_fail
+    mov     rdi, [oi_ctx]
+    add     rdi, rbp
+    mov     rsi, [r15 + 8]
+    mov     edx, [r15 + 16]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_oi_put_fail
+    OCHECK oi_put
+    add     r15, 96
+    inc     r12d
+    jmp     .oi_put_next
+
+.oi_put_check:
+    ; построенный bin дословно равен objects.bin
+    cmp     qword [oi_ctx + 8], ODBIO_BIN_LEN
+    jne     .o_oi_putbin_fail
+    mov     rdi, [oi_ctx]
+    mov     rsi, [oi_bin_guard]
+    sub     rsi, [oi_bin_len]
+    mov     edx, ODBIO_BIN_LEN
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_oi_putbin_fail
+    OCHECK oi_putbin
+    ; построенный idx дословно равен objects.idx
+    cmp     qword [oi_ctx + 32], ODBIO_IDX_LEN
+    jne     .o_oi_putidx_fail
+    mov     rdi, [oi_ctx + 24]
+    mov     rsi, [oi_idx_guard]
+    sub     rsi, [oi_idx_len]
+    mov     edx, ODBIO_IDX_LEN
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_oi_putidx_fail
+    OCHECK oi_putidx
+
+    ; odb_get из построенного хранилища возвращает исходное тело
+    call    oi_use_sink_idx
+    lea     r15, [odbio_rec_table]
+    xor     r12d, r12d
+.oi_back_next:
+    cmp     r12d, ODBIO_COUNT
+    jae     .oi_neg_start
+    mov     rdi, [oi_ctx]
+    mov     rsi, [oi_ctx + 8]
+    call    oi_ctx_set
+    mov     rdi, [r15]
+    mov     rsi, [oi_get_guard]
+    sub     rsi, [r15 + 40]
+    mov     rdx, [r15 + 40]
+    lea     rcx, [oi_cb_read]
+    lea     r8, [oi_read_ctx]
+    call    oi_get_req_fill
+    lea     rdi, [oi_get_req]
+    call    odb_get
+    cmp     rax, [r15 + 40]
+    jne     .o_oi_back_fail
+    mov     rdi, [oi_get_req + 40]
+    mov     rsi, [r15 + 8]
+    mov     edx, [r15 + 40]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_oi_back_fail
+    OCHECK oi_back
+    add     r15, 96
+    inc     r12d
+    jmp     .oi_back_next
+
+.oi_neg_start:
+    ; отказы записи: счётчики длин — с нуля
+    mov     qword [oi_ctx + 8], 0
+    mov     qword [oi_ctx + 32], 0
+
+    ; odb_put без адреса текущей длины bin: смещение вернул callback
+    lea     r15, [odbio_rec_table]
+    mov     rdi, r15
+    lea     rsi, [oi_cb_bin]
+    lea     rdx, [oi_cb_idx]
+    xor     ecx, ecx                ; поля 56 нет
+    lea     r8, [oi_ctx]
+    call    oi_put_fill
+    lea     rdi, [oi_put_req]
+    call    odb_put
+    cmp     eax, 1
+    jne     .o_oi_putoff_fail
+    cmp     qword [oi_ctx + 32], 0   ; строка должна появиться
+    je      .o_oi_putoff_fail
+    mov     rdi, [oi_ctx + 24]
+    mov     rsi, [r15 + 48]          ; строка make_store со смещением 0
+    mov     edx, [r15 + 56]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_oi_putoff_fail
+    OCHECK oi_putoff
+    mov     qword [oi_ctx + 8], 0
+    mov     qword [oi_ctx + 32], 0
+
+    ; callback bin вернул чужое смещение -> -2 (строка соврала бы о теле)
+    mov     rdi, r15
+    lea     rsi, [oi_cb_bin_lie]
+    lea     rdx, [oi_cb_idx]
+    lea     rcx, [oi_ctx + 8]
+    lea     r8, [oi_ctx]
+    call    oi_put_fill
+    lea     rdi, [oi_put_req]
+    call    odb_put
+    cmp     eax, -2
+    jne     .o_oi_binlie_fail
+    cmp     qword [oi_ctx + 32], 0   ; до строки дело не дошло
+    jne     .o_oi_binlie_fail
+    OCHECK oi_binlie
+
+    ; отказ callback'а bin -> -2: ни тела, ни строки
+    lea     r15, [odbio_rec_table]
+    mov     rdi, r15
+    lea     rsi, [oi_cb_bin_refuse]
+    lea     rdx, [oi_cb_idx]
+    lea     rcx, [oi_ctx + 8]
+    lea     r8, [oi_ctx]
+    call    oi_put_fill
+    lea     rdi, [oi_put_req]
+    call    odb_put
+    cmp     eax, -2
+    jne     .o_oi_binfail_fail
+    cmp     qword [oi_ctx + 8], 0
+    jne     .o_oi_binfail_fail
+    cmp     qword [oi_ctx + 32], 0
+    jne     .o_oi_binfail_fail
+    OCHECK oi_binfail
+
+    ; отказ callback'а idx -> -2: тело уже дописано (порядок), строки нет
+    mov     rdi, r15
+    lea     rsi, [oi_cb_bin]
+    lea     rdx, [oi_cb_idx_refuse]
+    lea     rcx, [oi_ctx + 8]
+    lea     r8, [oi_ctx]
+    call    oi_put_fill
+    lea     rdi, [oi_put_req]
+    call    odb_put
+    cmp     eax, -2
+    jne     .o_oi_idxfail_fail
+    mov     rax, [oi_ctx + 8]
+    cmp     rax, [r15 + 16]
+    jne     .o_oi_idxfail_fail
+    cmp     qword [oi_ctx + 32], 0
+    jne     .o_oi_idxfail_fail
+    OCHECK oi_idxfail
+
+    ; неверный тип -> -1
+    mov     qword [oi_put_req], 0
+    lea     rdi, [oi_put_req]
+    call    odb_put
+    cmp     rax, -1
+    jne     .o_oi_type0_fail
+    OCHECK oi_type0
+    mov     qword [oi_put_req], 5
+    lea     rdi, [oi_put_req]
+    call    odb_put
+    cmp     rax, -1
+    jne     .o_oi_type5_fail
+    OCHECK oi_type5
+
+    ; нулевой запрос -> -1
+    xor     edi, edi
+    call    odb_put
+    cmp     rax, -1
+    jne     .o_oi_null_fail
+    OCHECK oi_null
+
+    ; строка индекса с 19-значным смещением: *длина bin = 2^63-1
+    ; (ответ callback'а знаковый: большее смещение значило бы отказ)
+    mov     qword [oi_ctx_big], 0
+    mov     rax, ODBIO_BIG_OFFSET   ; 19 цифр: imm32 здесь не годится
+    mov     [oi_ctx_big + 8], rax
+    mov     qword [oi_ctx_big + 16], 0
+    mov     rax, [oi_ctx + 24]            ; общий буфер строки индекса
+    mov     [oi_ctx_big + 24], rax
+    mov     qword [oi_ctx_big + 32], 0    ; строка уйдёт в начало буфера
+    mov     qword [oi_ctx_big + 40], ODBIO_IDX_LEN
+    lea     rdi, [odbio_rec_table]
+    lea     rsi, [oi_cb_bin_offset]
+    lea     rdx, [oi_cb_idx]
+    lea     rcx, [oi_ctx_big + 8]
+    lea     r8, [oi_ctx_big]
+    call    oi_put_fill
+    lea     rdi, [oi_put_req]
+    call    odb_put
+    cmp     eax, 1
+    jne     .o_oi_big_fail
+    mov     rdi, [oi_line_guard]
+    sub     rdi, ODBIO_LINE_BUF
+    mov     rsi, [odbio_big_line_ptr]
+    mov     edx, ODBIO_BIG_LINE_LEN
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_oi_big_fail
+    OCHECK oi_big
+
+    ; object_sha: для каждого объекта равен SHA git
+    lea     r15, [odbio_rec_table]
+    xor     r12d, r12d
+.oi_sha_next:
+    cmp     r12d, ODBIO_COUNT
+    jae     .oi_sha_empty
+    mov     rax, [r15 + 24]         ; тип
+    mov     [oi_sha_req], rax
+    mov     rax, [r15 + 8]          ; тело
+    mov     [oi_sha_req + 8], rax
+    mov     rax, [r15 + 16]         ; длина
+    mov     [oi_sha_req + 16], rax
+    lea     rax, [oi_sha_out]
+    mov     [oi_sha_req + 24], rax
+    lea     rdi, [oi_sha_req]
+    call    object_sha
+    cmp     eax, 1
+    jne     .o_oi_sha_fail
+    lea     rdi, [oi_sha_out]
+    lea     rsi, [r15 + 72]         ; 20 байт SHA из git
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_oi_sha_fail
+    OCHECK oi_sha
+    add     r15, 96
+    inc     r12d
+    jmp     .oi_sha_next
+
+.oi_sha_empty:
+    ; пустой blob: известная SHA git
+    mov     qword [oi_sha_req], 3
+    mov     qword [oi_sha_req + 8], 0
+    mov     qword [oi_sha_req + 16], 0
+    lea     rax, [oi_sha_out]
+    mov     [oi_sha_req + 24], rax
+    lea     rdi, [oi_sha_req]
+    call    object_sha
+    cmp     eax, 1
+    jne     .o_oi_shaempty_fail
+    lea     rdi, [oi_sha_out]
+    lea     rsi, [odbio_empty_sha]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_oi_shaempty_fail
+    OCHECK oi_shaempty
+
+    ; типы вне 1..4 -> 0
+    lea     r15, [odbio_neg_types]
+    xor     r12d, r12d
+.oi_sha_neg_next:
+    cmp     r12d, ODBIO_NEG_TYPE_COUNT
+    jae     finish
+    movzx   eax, byte [r15 + r12]
+    mov     [oi_sha_req], rax
+    lea     rdi, [oi_sha_req]
+    call    object_sha
+    test    rax, rax
+    jnz     .o_oi_shaneg_fail
+    OCHECK oi_shaneg
+    inc     r12d
+    jmp     .oi_sha_neg_next
+
+; oi_load: RDI = путь, RSI = предел. RAX = guard-адрес, RDX = длина файла;
+; RAX = 0 — файл не открылся, больше предела или оборвалось чтение.
+; Данные ложатся вплотную к guard-странице.
+oi_load:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     eax, 2                  ; open
+    mov     rdi, r12
+    xor     esi, esi                ; O_RDONLY
+    xor     edx, edx
+    syscall
+    test    rax, rax
+    js      .oil_fail
+    mov     rbx, rax                ; fd
+    mov     eax, 8                  ; lseek
+    mov     edi, ebx
+    xor     esi, esi
+    mov     edx, 2                  ; SEEK_END
+    syscall
+    test    rax, rax
+    js      .oil_close_fail
+    mov     r14, rax                ; размер файла
+    cmp     r14, r13
+    ja      .oil_close_fail         ; больше предела
+    mov     eax, 8
+    mov     edi, ebx
+    xor     esi, esi
+    xor     edx, edx                ; SEEK_SET
+    syscall
+    test    rax, rax
+    js      .oil_close_fail
+    mov     rdi, r14
+    call    guard_map
+    mov     r15, rax                ; guard-страница
+    mov     r8, rax
+    sub     r8, r14                 ; куда читать
+    xor     r9d, r9d                ; прочитано
+.oil_read:
+    cmp     r9, r14
+    jae     .oil_done
+    xor     eax, eax                ; read
+    mov     edi, ebx
+    lea     rsi, [r8 + r9]
+    mov     rdx, r14
+    sub     rdx, r9
+    syscall
+    test    rax, rax
+    jle     .oil_close_fail         ; файл кончился раньше размера
+    add     r9, rax
+    jmp     .oil_read
+.oil_done:
+    mov     eax, 3                  ; close
+    mov     edi, ebx
+    syscall
+    mov     rax, r15
+    mov     rdx, r14
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.oil_close_fail:
+    mov     eax, 3
+    mov     edi, ebx
+    syscall
+.oil_fail:
+    xor     eax, eax
+    xor     edx, edx
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; oi_use_file_idx: odb_get берёт индекс из прочитанного objects.idx.
+oi_use_file_idx:
+    mov     rax, [oi_idx_guard]
+    sub     rax, [oi_idx_len]
+    mov     [oi_cur_idx], rax
+    mov     rax, [oi_idx_len]
+    mov     [oi_cur_idx_len], rax
+    ret
+
+; oi_use_sink_idx: odb_get берёт индекс из построенного хранилища.
+oi_use_sink_idx:
+    mov     rax, [oi_ctx + 24]
+    mov     [oi_cur_idx], rax
+    mov     rax, [oi_ctx + 32]
+    mov     [oi_cur_idx_len], rax
+    ret
+
+; oi_ctx_set: RDI = данные, RSI = длина. Контекст чтения, счётчик с нуля.
+oi_ctx_set:
+    mov     [oi_read_ctx], rdi
+    mov     [oi_read_ctx + 8], rsi
+    mov     qword [oi_read_ctx + 16], 0
+    ret
+
+; oi_bin_ctx: контекст чтения — тело objects.bin с диска.
+oi_bin_ctx:
+    mov     rax, [oi_bin_guard]
+    sub     rax, [oi_bin_len]
+    mov     rdi, rax
+    mov     rsi, [oi_bin_len]
+    jmp     oi_ctx_set
+
+; oi_get_req_fill: RDI = 40 hex, RSI = буфер, RDX = вместимость,
+;                  RCX = callback чтения, R8 = контекст. Заполняет запрос.
+oi_get_req_fill:
+    mov     rax, [oi_cur_idx]
+    mov     [oi_get_req], rax
+    mov     rax, [oi_cur_idx_len]
+    mov     [oi_get_req + 8], rax
+    mov     [oi_get_req + 16], rdi
+    mov     [oi_get_req + 24], rcx
+    mov     [oi_get_req + 32], r8
+    mov     [oi_get_req + 40], rsi
+    mov     [oi_get_req + 48], rdx
+    ret
+
+; oi_put_fill: RDI = запись таблицы, RSI = callback bin, RDX = callback idx,
+;              RCX = адрес текущей длины bin, R8 = контекст bin.
+oi_put_fill:
+    mov     rax, [rdi + 24]         ; тип
+    mov     [oi_put_req], rax
+    mov     rax, [rdi + 8]          ; тело
+    mov     [oi_put_req + 8], rax
+    mov     rax, [rdi + 16]         ; длина тела
+    mov     [oi_put_req + 16], rax
+    mov     [oi_put_req + 24], rsi
+    mov     [oi_put_req + 32], r8
+    mov     [oi_put_req + 40], rdx
+    mov     rax, [oi_line_guard]
+    sub     rax, ODBIO_LINE_BUF
+    mov     [oi_put_req + 48], rax
+    mov     [oi_put_req + 56], rcx
+    ret
+
+; oi_cb_read: чтение из буфера хранилища. RDI = контекст {данные, длина,
+; вызовов}, RSI = смещение, RDX = буфер, RCX = длина. RAX = прочитано или -1.
+oi_cb_read:
+    inc     qword [rdi + 16]
+    mov     rax, [rdi + 8]
+    mov     r8, rsi
+    add     r8, rcx
+    jc      .oicr_bad
+    cmp     r8, rax
+    ja      .oicr_bad               ; за концом хранилища
+    mov     r8, [rdi]
+    add     r8, rsi
+    mov     rax, rcx
+    test    rcx, rcx
+    jz      .oicr_done
+.oicr_copy:
+    mov     r9b, [r8]
+    mov     [rdx], r9b
+    inc     r8
+    inc     rdx
+    dec     rcx
+    jnz     .oicr_copy
+.oicr_done:
+    ret
+.oicr_bad:
+    mov     rax, -1
+    ret
+
+; oi_cb_read_refuse: отказ callback'а чтения (счётчик вызовов ведётся).
+oi_cb_read_refuse:
+    inc     qword [rdi + 16]
+    mov     rax, -1
+    ret
+
+; oi_cb_read_short: читает на байт меньше, чем просили.
+oi_cb_read_short:
+    dec     rcx
+    jmp     oi_cb_read
+
+; oi_cb_bin: дописать тело. RDI = контекст {begin, длина, предел; ...},
+; RSI = данные, RDX = длина. RAX = смещение записанного или -1.
+oi_cb_bin:
+    mov     rax, [rdi + 8]          ; смещение = текущая длина
+    mov     r8, rax
+    add     r8, rdx
+    jc      .oicb_bad
+    cmp     r8, [rdi + 16]
+    ja      .oicb_bad               ; не влезло в буфер у guard-страницы
+    mov     r9, [rdi]
+    add     r9, rax
+    mov     [rdi + 8], r8
+    mov     r10, rax
+    test    rdx, rdx
+    jz      .oicb_done
+.oicb_copy:
+    mov     al, [rsi]
+    mov     [r9], al
+    inc     rsi
+    inc     r9
+    dec     rdx
+    jnz     .oicb_copy
+.oicb_done:
+    mov     rax, r10
+    ret
+.oicb_bad:
+    mov     rax, -1
+    ret
+
+; oi_cb_bin_refuse: отказ callback'а записи тела.
+oi_cb_bin_refuse:
+    mov     rax, -1
+    ret
+
+; oi_cb_bin_offset: смещение без записи (строка с 19-значным смещением).
+oi_cb_bin_offset:
+    mov     rax, [rdi + 8]
+    ret
+
+; oi_cb_bin_lie: возвращает смещение на байт больше, чем текущая длина
+; (строке индекса нельзя верить); ничего не пишет.
+oi_cb_bin_lie:
+    mov     rax, [rdi + 8]
+    inc     rax
+    ret
+
+; oi_cb_idx: дописать строку индекса. RDI = контекст {bin: начало, длина,
+; предел; idx: начало, длина, предел}, RSI = строка, RDX = длина. RAX = 0/-1.
+; Контекст один на оба callback'а — так в запросе odb_put.
+oi_cb_idx:
+    mov     rax, [rdi + 32]         ; длина idx
+    mov     r8, rax
+    add     r8, rdx
+    jc      .oici_bad
+    cmp     r8, [rdi + 40]
+    ja      .oici_bad
+    mov     r9, [rdi + 24]
+    add     r9, rax
+    mov     [rdi + 32], r8
+    test    rdx, rdx
+    jz      .oici_done
+.oici_copy:
+    mov     al, [rsi]
+    mov     [r9], al
+    inc     rsi
+    inc     r9
+    dec     rdx
+    jnz     .oici_copy
+.oici_done:
+    xor     eax, eax
+    ret
+.oici_bad:
+    mov     rax, -1
+    ret
+
+; oi_cb_idx_refuse: отказ callback'а строки индекса.
+oi_cb_idx_refuse:
+    mov     rax, -1
+    ret
 
 ; inf_rt_check: RDI = исходные байты, EDX = ожидаемая длина, R9 = полученная.
 ; EAX = 0 — содержимое inf_outbuf совпало, 1 — нет. Меняет rax, rcx, r8, r10.
@@ -3171,13 +4076,14 @@ guard_map:
     pop     rbx
     ret
 .gm_fallback:
-    ; mmap не удался: три разные области без защиты (запас 4 КБ на вылет)
+    ; mmap не удался: отдельные области без защиты (запас 4 КБ на вылет),
+    ; размер области — самая большая из всех разделов (vectors.py)
     mov     eax, [pi_fb_used]
     inc     dword [pi_fb_used]
-    imul    rax, rax, PACKINFLATE_REGION
+    imul    rax, rax, GUARD_FALLBACK_REGION
     lea     rdx, [pi_fallback]
     add     rax, rdx
-    add     rax, PACKINFLATE_REGION
+    add     rax, GUARD_FALLBACK_REGION
     pop     r12
     pop     rbx
     ret

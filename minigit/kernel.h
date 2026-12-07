@@ -137,6 +137,10 @@ extern long odb_get_hashed(const odb_get_hashed_request *request);
  * RDI = 20 байт, RSI = буфер на 40 байт (строчные hex, без '\0'). */
 extern long sha_bin_to_hex(const void *bin, void *hex);
 
+/* sha_hex_to_bin: src/objmodel.asm, метка sha_hex_to_bin.
+ * RDI = 40 hex-символов, RSI = буфер на 20 байт. RAX = 1 — успех, 0 — не hex. */
+extern long sha_hex_to_bin(const void *hex, void *out);
+
 /* Возврат odb_idx_find и odb_idx_hash_find (src/odb.asm, src/idxhash.asm)
  * раскладывается обёртками: found = RAX, type = RDX, offset = RCX, size = R8.
  * found: 1 — найдено, 0 — нет, -1 — неверная строка индекса. */
@@ -184,6 +188,75 @@ struct kernel_tree_entry {
     uint64_t mode;      /* 16: R8, режим числом (0100644 = 33188) */
     uint64_t sha;       /* 24: R9, адрес 20 байт SHA */
 };
+
+/* ---- функции ядра без обёрток со структурным выходом (срез 10) ----
+ *
+ * У этих функций часть результата приходит в регистрах, которых C не видит
+ * (RCX, R8, R9, RDX). Обёрток в src/capi.asm для них нет, ассемблерных
+ * мостов в minigit.c нет по условию переносимости, поэтому вызывающий берёт
+ * из результата только RAX, а остальное выводит из собственных входных
+ * данных или из указателя RAX (см. отчёт среза 10: обёртки ref_parse_loose_s,
+ * ref_short_name_s, refs_next_packed_s, commit_next_parent_s, tag_field_s
+ * нужны отдельной задачей в ядре). */
+
+/* ref_name_valid: src/refs.asm. RDI = имя, RSI = длина. RAX = 1 / 0 —
+ * правила check_refname_format без флагов (нужен хотя бы один '/'). */
+extern long ref_name_valid(const void *name, uint64_t len);
+
+/* ref_parse_loose: src/refs.asm. RDI = содержимое файла ссылки, RSI = длина,
+ * RDX = буфер на 20 байт. RAX = 0 — не ссылка; 1 — RDX заполнен;
+ * 2 — символическая ссылка (имя цели — в RCX/R8, из C не видно). */
+extern long ref_parse_loose(const void *content, uint64_t len, void *sha20);
+
+/* refs_next_packed: src/refs.asm. RDI = содержимое packed-refs, RSI = длина,
+ * RDX = курсор — АДРЕС начала строки в буфере (0 в первый раз; функция
+ * сравнивает его с концом буфера). RAX = указатель на 40 hex записи, иначе 0.
+ * Имя записи — за пробелом после этих 40 hex до конца строки (контракт
+ * функции: [RAX + 40] == ' ', имя — остаток строки). */
+extern long refs_next_packed(const void *packed, uint64_t len, uint64_t cursor);
+
+/* commit_next_parent: src/history.asm. RDI = тело коммита, RSI = длина,
+ * RDX = курсор. RAX = указатель на 40 hex родителя в теле, 0 — родителей
+ * больше нет. Строка родителя — ровно "parent " + 40 hex, поэтому курсор
+ * следующего вызова — RAX + 40 за переводом строки. */
+extern long commit_next_parent(const void *body, uint64_t len, uint64_t cursor);
+
+/* commit_committer_time: src/history.asm. RDI = тело коммита, RSI = длина.
+ * RAX = секунды Unix из строки committer; -1 — строки нет. */
+extern long commit_committer_time(const void *body, uint64_t len);
+
+/* commit_tree_sha: src/objmodel.asm. RDI = тело, RSI = длина, RDX = буфер на
+ * 20 байт. RAX = 1 — SHA дерева в буфере; 0 — строки tree нет. */
+extern long commit_tree_sha(const void *body, uint64_t len, void *sha20);
+
+/* hist_seen: src/history.asm. RDI = запрос {0: таблица, 8: число бит n,
+ * 16: 20 байт SHA}. RAX = 1 — уже был; 0 — вставлен; -1 — таблица полна. */
+typedef struct {
+    uint64_t table;     /* 0: 2^n записей по 24 байта */
+    uint64_t bits;      /* 8: число бит n */
+    unsigned char sha[20];  /* 16: ключ */
+} hist_seen_request;
+
+extern long hist_seen(const hist_seen_request *request);
+
+/* hist_pq_push: RDI = запрос {0: очередь, 8: время, 16: 20 байт SHA}.
+ * Очередь: {0: вместимость, 8: занято}, далее записи по 28 байт. */
+typedef struct {
+    uint64_t queue;     /* 0: очередь */
+    uint64_t time;      /* 8: время коммитера */
+    unsigned char sha[20];  /* 16: коммит */
+} hist_pq_push_request;
+
+extern long hist_pq_push(const hist_pq_push_request *request);
+
+/* hist_pq_pop: RDI = запрос {0: очередь, 8: буфер времени, 16: буфер SHA}. */
+typedef struct {
+    uint64_t queue;     /* 0: очередь */
+    uint64_t time;      /* 8: адрес u64 времени */
+    uint64_t sha;       /* 16: адрес 20 байт */
+} hist_pq_pop_request;
+
+extern long hist_pq_pop(const hist_pq_pop_request *request);
 
 /* tree_next_entry_s: src/capi.asm, метка tree_next_entry_s.
  * {0: тело дерева, 8: длина, 16: адрес курсора, 24: адрес результата}.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# verify.sh — стенд «мы против git» для minigit (срез 8).
+# verify.sh — стенд «мы против git» для minigit (срезы 8 и 10).
 #
 # git нужен только этому стенду: он строит эталонные объекты, хранилище
 # сервера через ../git-on-cloudflare-native/tools/make_store.py и отвечает
@@ -13,6 +13,15 @@
 #   * хранилище make_store.py: -t/-s/-p каждого объекта против git;
 #   * cat-file --batch на списке SHA — побайтно против git;
 #   * отказы (коды выхода) и независимость от git (strings и исходник).
+#
+# Срез 10 (команды чтения ссылок и истории):
+#   * check-ref-format, rev-parse, for-each-ref, rev-list против git на
+#     хранилищах из фикстур mkfixture.py (история как в срезе history-1,
+#     ветки, annotated и lightweight теги, refs/remotes, refs/signals/*,
+#     packed-refs, символический HEAD на несуществующую ветку);
+#   * каждая форма вызова из gitsignals.sh (разведка — tools/gitsignals_usage.py)
+#     выполняется мини-гитом и сверяется с git;
+#   * «не поддержано» — документированные отказы (код 129 и сообщение).
 #
 # Запуск: ./minigit/verify.sh [путь к build/minigit]
 # Итог: PASS/FAIL и число сверок; код выхода 0/1.
@@ -98,6 +107,8 @@ contains() { # label file needle
 
 section() {
     printf '\n== %s\n' "$*"
+    # Нарастающим итогом: по разнице видно, сколько сверок даёт каждый стенд.
+    printf '   (сверок нарастающим итогом: %d)\n' "$checks"
 }
 
 printf 'minigit: %s\n' "$BIN"
@@ -487,6 +498,402 @@ same_file 'повтор: тело не задвоилось и равно git' \
 same_str 'повтор: objects.bin равен размеру тела из индекса' \
     "$(awk '{s+=$4} END{print s+0}' "$REPEAT/objects.idx")" \
     "$(stat -c %s "$REPEAT/objects.bin")"
+
+# ==================== срез minigit-2: ссылки и история (только чтение) ======
+
+# Сверка «мини-гит против git»: код выхода, stdout и stderr дословно.
+same_cmd() { # label store repo args...
+    local label="$1" store="$2" repo="$3"
+    shift 3
+    MINIGIT_DIR="$store" "$BIN" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    local mrc=$?
+    git -C "$repo" "$@" > "$ROOT/git.out" 2> "$ROOT/git.err"
+    local grc=$?
+    check_rc "$label: код выхода" "$mrc" "$grc"
+    same_file "$label: stdout" "$ROOT/git.out" "$ROOT/mg.out"
+    same_file "$label: stderr" "$ROOT/git.err" "$ROOT/mg.err"
+}
+
+# Отказ «не поддержано»: код 129 и сообщение на stderr.
+refused() { # label store args...
+    local label="$1" store="$2"
+    shift 2
+    MINIGIT_DIR="$store" "$BIN" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    check_rc "$label: код 129" "$?" 129
+    contains "$label: сообщение" "$ROOT/mg.err" 'is not supported by minigit'
+}
+
+# Хранилище формата сервера: объекты make_store.py, ссылки — как в сервере.
+make_refs_store() { # repo dest [packed]
+    local repo="$1" dest="$2" mode="${3:-loose}" sha name
+    python3 "$MAKE_STORE" "$repo" "$dest" > "$ROOT/make_store.log" 2>&1 \
+        || return 1
+    # Утверждение стенда: make_store.py ссылок не переносит вообще.
+    if [ -e "$dest/refs.list" ] || [ -e "$dest/packed-refs" ] \
+        || [ -e "$dest/HEAD" ]; then
+        return 1
+    fi
+    rm -rf "$dest/refs"
+    mkdir -p "$dest/refs"
+    git -C "$repo" show-ref > "$dest/.show-ref.tmp" || return 1
+    : > "$dest/refs.list"
+    while IFS=' ' read -r sha name; do
+        [ -n "$sha" ] || continue
+        mkdir -p "$dest/$(dirname "$name")"
+        printf '%s\n' "$sha" > "$dest/$name"
+        printf '%s\t%s\n' "$sha" "$name" >> "$dest/refs.list"
+    done < "$dest/.show-ref.tmp"
+    rm -f "$dest/.show-ref.tmp"
+    cp "$repo/.git/HEAD" "$dest/HEAD"
+    if [ "$mode" = packed ]; then
+        local work
+        work=$ROOT/packwork
+        rm -rf "$work"
+        cp -a "$repo/.git" "$work"
+        git -C "$work" pack-refs --all || return 1
+        cp "$work/packed-refs" "$dest/packed-refs"
+        rm -rf "$work"
+        rm -rf "$dest/refs"
+        mkdir -p "$dest/refs"
+    fi
+    return 0
+}
+
+section 'стенд 7: фикстуры истории (как history-1) и хранилища ссылок'
+
+FIX=$ROOT/fixtures
+python3 "$SCRIPT_DIR/mkfixture.py" "$FIX" > "$ROOT/fixtures.log" 2>&1
+check_condition 'mkfixture.py: код 0' $?
+for name in lin merge hist fresh; do
+    [ -d "$FIX/$name/.git" ]
+    check_condition "фикстура $name собрана" $?
+done
+LIN=$FIX/lin
+MERGE=$FIX/merge
+HIST=$FIX/hist
+FRESH=$FIX/fresh
+
+for name in lin merge hist; do
+    make_refs_store "$FIX/$name" "$ROOT/store_$name"
+    check_condition "хранилище ссылок для $name" $?
+done
+make_refs_store "$HIST" "$ROOT/store_hist_packed" packed
+check_condition 'хранилище с packed-refs' $?
+make_refs_store "$FRESH" "$ROOT/store_fresh"
+check_condition 'хранилище fresh (HEAD на несуществующую ветку)' $?
+[ -s "$ROOT/store_hist_packed/packed-refs" ]
+check_condition 'packed-refs не пуст' $?
+[ -z "$(ls -A "$ROOT/store_hist_packed/refs")" ]
+check_condition 'в packed-хранилище свободных файлов ссылок нет' $?
+n_refs=$(grep -c '' "$ROOT/store_hist/refs.list" || true)
+printf 'ссылок в хранилище hist: %s\n' "$n_refs"
+same_str 'refs.list содержит все ссылки репозитория' \
+    "$(git -C "$HIST" show-ref | wc -l | tr -d ' ')" "$n_refs"
+printf 'INFO: make_store.py ссылок не переносит вовсе (ни refs/, ни HEAD, ни\n'
+printf '      refs.list, ни packed-refs) — это проверено выше; стенд дописывает\n'
+printf '      их руками по формату сервера (make_fixture.sh/convert_from_worker.py).\n'
+
+# ------------------------------------------------------- check-ref-format
+section 'стенд 8: check-ref-format против git (код выхода и тишина)'
+
+for name in refs/heads/main refs/signals/snap/snap-1 refs/tags/v1 main HEAD @ \
+            refs/heads/a.lock 'refs/heads/a b' refs/heads/a@b refs/heads/a/./b \
+            refs/heads/a/../b refs/heads//x '' refs/heads/x/ refs/heads/x~1 \
+            refs/heads/x^1 refs/heads/x:y refs/heads/x?y 'refs/heads/x[y'; do
+    MINIGIT_DIR="$ROOT/store_hist" "$BIN" check-ref-format "$name" \
+        > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    mrc=$?
+    git -C "$HIST" check-ref-format "$name" > "$ROOT/git.out" 2> "$ROOT/git.err"
+    grc=$?
+    check_rc "check-ref-format [$name]" "$mrc" "$grc"
+    same_file "check-ref-format [$name]: stdout пуст, как у git" \
+        "$ROOT/git.out" "$ROOT/mg.out"
+done
+MINIGIT_DIR="$ROOT/store_hist" "$BIN" check-ref-format > "$ROOT/mg.out" 2>&1
+check_rc 'check-ref-format без имени: код 129, как у git' "$?" 129
+MINIGIT_DIR="$ROOT/store_hist" "$BIN" check-ref-format refs/heads/a refs/heads/b \
+    > "$ROOT/mg.out" 2>&1
+check_rc 'check-ref-format два имени: код 129, как у git' "$?" 129
+refused 'check-ref-format --allow-onelevel (в gitsignals нет)' \
+    "$ROOT/store_hist" check-ref-format --allow-onelevel refs/heads/main
+refused 'check-ref-format --normalize (в gitsignals нет)' \
+    "$ROOT/store_hist" check-ref-format --normalize refs/heads//x
+refused 'check-ref-format --branch (в gitsignals нет)' \
+    "$ROOT/store_hist" check-ref-format --branch main
+
+# -------------------------------------------------------------- rev-parse
+section 'стенд 9: rev-parse против git'
+
+HIST_HEAD=$(git -C "$HIST" rev-parse HEAD)
+HIST_MID=$(git -C "$HIST" rev-parse refs/heads/release)
+HIST_TREE=$(git -C "$HIST" rev-parse 'HEAD^{tree}')
+STORE_H=$ROOT/store_hist
+
+same_cmd 'rev-parse HEAD' "$STORE_H" "$HIST" rev-parse HEAD
+same_cmd 'rev-parse refs/heads/main' "$STORE_H" "$HIST" rev-parse refs/heads/main
+same_cmd 'rev-parse main (сокращённое имя ветки)' "$STORE_H" "$HIST" rev-parse main
+same_cmd 'rev-parse release' "$STORE_H" "$HIST" rev-parse release
+same_cmd 'rev-parse v1 (annotated tag)' "$STORE_H" "$HIST" rev-parse v1
+same_cmd 'rev-parse light (lightweight tag)' "$STORE_H" "$HIST" rev-parse light
+same_cmd 'rev-parse origin/main (refs/remotes)' "$STORE_H" "$HIST" rev-parse origin/main
+same_cmd 'rev-parse refs/remotes/origin/main' "$STORE_H" "$HIST" rev-parse refs/remotes/origin/main
+same_cmd 'rev-parse --verify HEAD' "$STORE_H" "$HIST" rev-parse --verify HEAD
+same_cmd 'rev-parse --verify refs/heads/topic/x' "$STORE_H" "$HIST" rev-parse --verify refs/heads/topic/x
+same_cmd 'rev-parse --verify -q HEAD' "$STORE_H" "$HIST" rev-parse --verify -q HEAD
+same_cmd 'rev-parse --quiet HEAD' "$STORE_H" "$HIST" rev-parse --quiet HEAD
+same_cmd 'rev-parse --verify -q отсутствующей ссылки' \
+    "$STORE_H" "$HIST" rev-parse --verify -q refs/heads/nosuch
+same_cmd 'rev-parse --verify отсутствующей ссылки' \
+    "$STORE_H" "$HIST" rev-parse --verify refs/heads/nosuch
+same_cmd 'rev-parse отсутствующего имени' "$STORE_H" "$HIST" rev-parse nosuch
+same_cmd 'rev-parse --verify -q полного 40 hex без объекта' \
+    "$STORE_H" "$HIST" rev-parse --verify -q 0123456789012345678901234567890123456789
+same_cmd 'rev-parse полного 40 hex' "$STORE_H" "$HIST" rev-parse "$HIST_MID"
+same_cmd 'rev-parse HEAD^{tree}' "$STORE_H" "$HIST" rev-parse 'HEAD^{tree}'
+same_cmd 'rev-parse refs/heads/main^{tree}' "$STORE_H" "$HIST" rev-parse 'refs/heads/main^{tree}'
+same_cmd 'rev-parse двух аргументов' "$STORE_H" "$HIST" rev-parse HEAD main
+same_cmd 'rev-parse без аргументов' "$STORE_H" "$HIST" rev-parse
+same_cmd 'rev-parse --verify без аргумента' "$STORE_H" "$HIST" rev-parse --verify
+same_cmd 'rev-parse --verify двух аргументов' "$STORE_H" "$HIST" rev-parse --verify HEAD main
+same_cmd 'rev-parse -- HEAD (пути после --)' "$STORE_H" "$HIST" rev-parse -- HEAD
+same_cmd 'rev-parse --verify -- HEAD' "$STORE_H" "$HIST" rev-parse --verify -- HEAD
+same_cmd 'rev-parse --verify -q -- HEAD' "$STORE_H" "$HIST" rev-parse --verify -q -- HEAD
+same_cmd 'rev-parse --verify HEAD --' "$STORE_H" "$HIST" rev-parse --verify HEAD --
+
+# Символический HEAD на несуществующую ветку (fresh branch) — как у git.
+same_cmd 'fresh: rev-parse HEAD (unborn)' "$ROOT/store_fresh" "$FRESH" rev-parse HEAD
+same_cmd 'fresh: rev-parse --verify HEAD' "$ROOT/store_fresh" "$FRESH" rev-parse --verify HEAD
+same_cmd 'fresh: rev-parse --verify -q HEAD' "$ROOT/store_fresh" "$FRESH" rev-parse --verify -q HEAD
+same_cmd 'fresh: rev-parse --quiet HEAD' "$ROOT/store_fresh" "$FRESH" rev-parse --quiet HEAD
+same_cmd 'fresh: rev-parse main' "$ROOT/store_fresh" "$FRESH" rev-parse main
+printf 'INFO: git 2.53.0 на несуществующую символическую HEAD отвечает 128 и\n'
+printf '      "fatal: Needed a single revision" (--verify) или сначала печатает\n'
+printf '      аргумент и "fatal: ambiguous argument ..." (без --verify); с -q — код 1.\n'
+printf '      Всё три формы повторены дословно, сверено выше.\n'
+
+# Символический HEAD: в хранилище он разрешается через refs.list/refs/.
+printf 'ref: refs/heads/main\n' > "$ROOT/head.expected"
+same_file 'HEAD хранилища — символическая ссылка' \
+    "$ROOT/head.expected" "$ROOT/store_hist/HEAD"
+
+refused 'rev-parse HEAD~1 (переход к родителю)' "$STORE_H" rev-parse 'HEAD~1'
+refused 'rev-parse <rev>:<path>' "$STORE_H" rev-parse 'HEAD:snap.map'
+refused 'rev-parse v1^{tree} (цель тега)' "$STORE_H" rev-parse 'v1^{tree}'
+refused 'rev-parse --short (в gitsignals нет)' "$STORE_H" rev-parse --short HEAD
+
+# ---------------------------------------------------------- for-each-ref
+section 'стенд 10: for-each-ref против git'
+
+same_cmd 'for-each-ref: формат по умолчанию' "$STORE_H" "$HIST" for-each-ref
+same_cmd 'for-each-ref --format=%(refname)' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname)'
+same_cmd 'for-each-ref --format=%(refname) %(objectname)' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname) %(objectname)'
+same_cmd 'for-each-ref --format=%(refname:short)' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname:short)'
+same_cmd 'for-each-ref --format=%(objecttype)' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname) %(objecttype)'
+same_cmd 'for-each-ref --format=%(creatordate:unix) по веткам' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname) %(creatordate:unix)' refs/heads/
+same_cmd 'for-each-ref --format=x (счёт строк, как в gitsignals)' \
+    "$STORE_H" "$HIST" for-each-ref --format='x' refs/signals/ct/
+same_cmd 'for-each-ref: префикс refs/heads/' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname)' refs/heads/
+same_cmd 'for-each-ref: префикс без хвостового слэша' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname)' refs/signals/snap
+same_cmd 'for-each-ref: точное имя' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname)' refs/heads/main
+same_cmd 'for-each-ref: шаблон со * в конце' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname)' 'refs/signals/snap/snap-*'
+same_cmd 'for-each-ref: шаблон со * в середине' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname)' 'refs/signals/*/snap-1'
+same_cmd 'for-each-ref: шаблон со * не переходит через слэш' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname)' 'refs/*'
+same_cmd 'for-each-ref: шаблон ?' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname)' 'refs/heads/mai?'
+same_cmd 'for-each-ref: два шаблона (объединение)' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname)' refs/heads/ refs/tags/
+same_cmd 'for-each-ref: несуществующий префикс' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(refname)' refs/heads/nosuch/
+same_cmd 'for-each-ref: --count=1' "$STORE_H" "$HIST" \
+    for-each-ref --count=1 --format='%(refname)'
+same_cmd 'for-each-ref: --count=0 (без предела)' "$STORE_H" "$HIST" \
+    for-each-ref --count=0 --format='%(refname)'
+same_cmd 'for-each-ref: --sort=refname' "$STORE_H" "$HIST" \
+    for-each-ref --sort=refname --format='%(refname)'
+same_cmd 'for-each-ref: --sort=-refname' "$STORE_H" "$HIST" \
+    for-each-ref --sort=-refname --format='%(refname)'
+same_cmd 'for-each-ref: --sort=-committerdate --count=1 (как gitsignals)' \
+    "$STORE_H" "$HIST" \
+    for-each-ref --sort=-committerdate --count=1 --format='%(refname)' refs/signals/snap/
+same_cmd 'for-each-ref: --sort=committerdate по тегам (пустые ключи)' \
+    "$STORE_H" "$HIST" for-each-ref --sort=committerdate --format='%(refname)' refs/tags/
+same_cmd 'for-each-ref: --points-at=<sha> по веткам' \
+    "$ROOT/store_hist" "$HIST" for-each-ref --points-at="$HIST_MID" \
+    --format='%(refname)' refs/heads/
+same_cmd 'for-each-ref: unknown field name' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(nosuchatom)'
+same_cmd 'for-each-ref: unknown sort key' "$STORE_H" "$HIST" \
+    for-each-ref --sort=nosuchfield
+
+for value in nosuch -1; do
+    MINIGIT_DIR="$STORE_H" "$BIN" for-each-ref "--count=$value" > /dev/null 2>&1
+    mrc=$?
+    git -C "$HIST" for-each-ref "--count=$value" > /dev/null 2>&1
+    grc=$?
+    check_rc "for-each-ref --count=$value: код, как у git" "$mrc" "$grc"
+done
+refused 'for-each-ref %(objectname:short) (в gitsignals есть)' "$STORE_H" \
+    for-each-ref --format='%(objectname:short)'
+refused 'for-each-ref %(creatordate) (по умолчанию — не сырой)' "$STORE_H" \
+    for-each-ref --format='%(creatordate)'
+refused 'for-each-ref %(creatordate:raw)' "$STORE_H" \
+    for-each-ref --format='%(creatordate:raw)'
+refused 'for-each-ref %(*objectname) (цель тега)' "$STORE_H" \
+    for-each-ref --format='%(*objectname)'
+refused 'for-each-ref %(creatordate:unix) на тегах' "$STORE_H" \
+    for-each-ref --format='%(creatordate:unix)'
+refused 'for-each-ref --points-at с annotated тегами' "$STORE_H" \
+    for-each-ref --points-at="$HIST_HEAD" --format='%(refname)'
+
+# --------------------------------------------------------------- rev-list
+section 'стенд 11: rev-list против git (порядок, --count, --parents, диапазоны)'
+
+for name in lin merge hist; do
+    store=$ROOT/store_$name
+    repo=$FIX/$name
+    same_cmd "$name: rev-list HEAD" "$store" "$repo" rev-list HEAD
+    same_cmd "$name: rev-list --count HEAD" "$store" "$repo" rev-list --count HEAD
+    same_cmd "$name: rev-list --parents HEAD" "$store" "$repo" rev-list --parents HEAD
+    same_cmd "$name: rev-list --parents -n1 HEAD" "$store" "$repo" \
+        rev-list --parents -n1 HEAD
+    same_cmd "$name: rev-list -n 2 HEAD" "$store" "$repo" rev-list -n 2 HEAD
+    same_cmd "$name: rev-list --max-count=2 HEAD" "$store" "$repo" \
+        rev-list --max-count=2 HEAD
+done
+
+same_cmd 'hist: rev-list main release' "$STORE_H" "$HIST" rev-list main release
+same_cmd 'hist: rev-list --count main release' "$STORE_H" "$HIST" \
+    rev-list --count main release
+same_cmd 'hist: rev-list --count release..main' "$STORE_H" "$HIST" \
+    rev-list --count release..main
+same_cmd 'hist: rev-list release..main' "$STORE_H" "$HIST" rev-list release..main
+same_cmd 'hist: rev-list --count main..release' "$STORE_H" "$HIST" \
+    rev-list --count main..release
+same_cmd 'hist: rev-list ^release main' "$STORE_H" "$HIST" rev-list ^release main
+same_cmd 'hist: rev-list --parents main feature' "$STORE_H" "$HIST" \
+    rev-list --parents main feature
+same_cmd 'hist: rev-list --count --max-count=5 HEAD' "$STORE_H" "$HIST" \
+    rev-list --count --max-count=5 HEAD
+same_cmd 'hist: rev-list -n 0 HEAD' "$STORE_H" "$HIST" rev-list -n 0 HEAD
+same_cmd 'hist: rev-list несуществующего' "$STORE_H" "$HIST" rev-list nosuch
+same_cmd 'hist: rev-list --count несуществующего' "$STORE_H" "$HIST" \
+    rev-list --count nosuch
+same_cmd 'hist: rev-list --max-count=nosuch' "$STORE_H" "$HIST" \
+    rev-list --max-count=nosuch HEAD
+same_cmd 'merge: rev-list (octopus и перекос часов)' "$ROOT/store_merge" "$MERGE" \
+    rev-list HEAD
+same_cmd 'merge: rev-list --parents (порядок родителей)' "$ROOT/store_merge" \
+    "$MERGE" rev-list --parents HEAD
+same_cmd 'merge: rev-list --count first second' "$ROOT/store_merge" "$MERGE" \
+    rev-list --count first second
+same_cmd 'hist: rev-list дерева (git молча пропускает не-коммит)' \
+    "$STORE_H" "$HIST" rev-list 'HEAD^{tree}'
+refused 'hist: rev-list annotated тега (нужна цель тега)' "$STORE_H" \
+    rev-list v1
+
+# packed-refs: те же ответы, что у свободных файлов
+same_cmd 'packed: rev-parse HEAD' "$ROOT/store_hist_packed" "$HIST" rev-parse HEAD
+same_cmd 'packed: rev-parse main' "$ROOT/store_hist_packed" "$HIST" rev-parse main
+same_cmd 'packed: rev-parse v1' "$ROOT/store_hist_packed" "$HIST" rev-parse v1
+same_cmd 'packed: for-each-ref' "$ROOT/store_hist_packed" "$HIST" for-each-ref
+same_cmd 'packed: for-each-ref --format=%(refname:short)' \
+    "$ROOT/store_hist_packed" "$HIST" for-each-ref --format='%(refname:short)'
+same_cmd 'packed: rev-list HEAD' "$ROOT/store_hist_packed" "$HIST" rev-list HEAD
+same_cmd 'packed: rev-list --count HEAD' "$ROOT/store_hist_packed" "$HIST" \
+    rev-list --count HEAD
+
+# ------------------------------------- формы вызовов из gitsignals.sh
+section 'стенд 12: формы вызовов gitsignals.sh через мини-гит против git'
+
+printf 'INFO: разведка — tools/gitsignals_usage.py, лог build/gitsignals_usage.log.\n'
+printf '      Ниже каждая найденная форма выполняется мини-гитом на том же\n'
+printf '      хранилище и сверяется с git дословно.\n'
+
+GS=$ROOT/store_hist
+GS_HEAD=$(git -C "$HIST" rev-parse HEAD)
+GS_NODE=$(git -C "$HIST" rev-parse refs/signals/node/todo__1)
+GS_SNAP=$(git -C "$HIST" rev-parse refs/signals/snap/snap-2)
+
+# 1. check-ref-format "refs/signals/snap/$name" 2>/dev/null
+for name in ok-1 'bad name' 'a.lock'; do
+    MINIGIT_DIR="$GS" "$BIN" check-ref-format "refs/signals/snap/$name" \
+        > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    mrc=$?
+    git -C "$HIST" check-ref-format "refs/signals/snap/$name" \
+        > "$ROOT/git.out" 2> "$ROOT/git.err"
+    grc=$?
+    check_rc "gitsignals: check-ref-format snap/$name" "$mrc" "$grc"
+done
+
+# 2. rev-parse --verify -q "refs/signals/snap/$name"
+same_cmd 'gitsignals: rev-parse --verify -q снапшота' "$GS" "$HIST" \
+    rev-parse --verify -q refs/signals/snap/snap-1
+same_cmd 'gitsignals: rev-parse --verify -q отсутствующего снапшота' \
+    "$GS" "$HIST" rev-parse --verify -q refs/signals/snap/nosuch
+
+# 3. rev-parse "$oid^{tree}"
+same_cmd 'gitsignals: rev-parse $oid^{tree}' "$GS" "$HIST" \
+    rev-parse "$GS_NODE^{tree}"
+
+# 4. for-each-ref --format='%(refname) %(objectname)' <префикс>
+same_cmd 'gitsignals: for-each-ref refs/signals/' "$GS" "$HIST" \
+    for-each-ref --format='%(refname) %(objectname)' refs/signals/
+same_cmd 'gitsignals: for-each-ref refs/signals/node/' "$GS" "$HIST" \
+    for-each-ref --format='%(refname) %(objectname)' refs/signals/node/
+same_cmd 'gitsignals: for-each-ref refs/signals/ct/' "$GS" "$HIST" \
+    for-each-ref --format='%(refname) %(objectname)' refs/signals/ct/
+same_cmd 'gitsignals: for-each-ref refs/signals/archive/' "$GS" "$HIST" \
+    for-each-ref --format='%(refname)' refs/signals/archive/
+same_cmd 'gitsignals: for-each-ref refs/signals/archive/ --sort=refname' \
+    "$GS" "$HIST" for-each-ref --sort=refname --format='%(refname)' refs/signals/archive/
+same_cmd 'gitsignals: for-each-ref шаблон со * в середине' "$GS" "$HIST" \
+    for-each-ref --format='%(refname)' 'refs/signals/*/snap-1'
+same_cmd 'gitsignals: for-each-ref refs/signals/dct/ck.* ' "$GS" "$HIST" \
+    for-each-ref --format='%(refname)' 'refs/signals/dct/ck.*'
+
+# 5. for-each-ref --sort=-committerdate --count=1 ... refs/signals/snap/
+same_cmd 'gitsignals: последний снапшот (--sort=-committerdate --count=1)' \
+    "$GS" "$HIST" for-each-ref --sort=-committerdate --count=1 \
+    --format='%(refname)' refs/signals/snap/
+
+# 6. for-each-ref --format='x' ... | wc -l
+same_cmd 'gitsignals: счёт ct-веток (--format=x)' "$GS" "$HIST" \
+    for-each-ref --format='x' refs/signals/ct/
+
+# 7. rev-list --parents -n1 "$oid" | wc -w
+same_cmd 'gitsignals: rev-list --parents -n1' "$GS" "$HIST" \
+    rev-list --parents -n1 "$GS_SNAP"
+
+# 8. rev-list --max-count="${2:-16}" "${HEADS[$1]}"
+same_cmd 'gitsignals: rev-list --max-count=16' "$GS" "$HIST" \
+    rev-list --max-count=16 "$GS_NODE"
+
+# 9. rev-list --count "${A}..${B}"
+same_cmd 'gitsignals: rev-list --count A..B' "$GS" "$HIST" \
+    rev-list --count "$GS_SNAP..$GS_HEAD"
+same_cmd 'gitsignals: rev-list --count B..A (откат)' "$GS" "$HIST" \
+    rev-list --count "$GS_HEAD..$GS_SNAP"
+
+# 10. for-each-ref --format='%(refname:short) %(objectname:short)' — форма
+#     есть в gitsignals (команда «snaps»), но %(objectname:short) ядро не
+#     умеет: документированный отказ, а не молча другой вывод.
+refused 'gitsignals: %(objectname:short) в команде snaps' "$GS" \
+    for-each-ref --format='%(refname:short) %(objectname:short)' refs/signals/snap/
+same_cmd 'gitsignals: %(refname:short) без %(objectname:short)' "$GS" "$HIST" \
+    for-each-ref --format='%(refname:short)' refs/signals/snap/
+printf '%s\n' 'INFO: форма «snaps» из gitsignals (%(refname:short) %(objectname:short))'
+printf '%s\n' '      целиком не поддержана: сокращение SHA не считается в ядре.'
 
 # ---------------------------------------------------------------- итог
 printf '\n'

@@ -6,8 +6,9 @@ BUILD   := build
 DIR     := $(BUILD)/.dir
 OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/sha256.o $(BUILD)/b64.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/huff.o $(BUILD)/pack.o $(BUILD)/inflate.o $(BUILD)/objmodel.o $(BUILD)/refs.o $(BUILD)/odb.o $(BUILD)/packread.o $(BUILD)/deltaapply.o $(BUILD)/odbio.o $(BUILD)/history.o
 BIN     := $(BUILD)/harness
+MINIGIT := $(BUILD)/minigit
 
-.PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate check-c-call clean
+.PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate check-c-call minigit verify-minigit clean
 
 all: build
 
@@ -161,6 +162,17 @@ $(BUILD)/call_from_c: tests/call_from_c.c $(OBJS) | $(DIR)
 
 check-c-call: $(BUILD)/call_from_c
 	$(BUILD)/call_from_c
+
+# Мини-git: программа на C поверх ядра (minigit/). Ядро подключается теми
+# же ссылочными объектниками, что и в check-c-call; ABI — System V AMD64.
+$(MINIGIT): minigit/minigit.c minigit/kernel.h $(OBJS) | $(DIR)
+	$(CC) $(CFLAGS) -o $@ minigit/minigit.c $(OBJS)
+
+minigit: $(MINIGIT)
+
+# Стенд «мы против git»: git нужен только здесь, программа его не зовёт.
+verify-minigit: $(MINIGIT)
+	./minigit/verify.sh $(MINIGIT)
 
 coverage: build
 	$(PYTHON) tools/coverage.py $(BIN)

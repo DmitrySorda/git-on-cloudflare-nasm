@@ -80,7 +80,11 @@ struct store {
     uint64_t *table;        /* 2^table_bits гнёзд по 8 байт (смещение строки/-1) */
     unsigned int table_bits;/* число бит n таблицы */
     long idx_lines;         /* корректных строк индекса (odb_open) */
+    unsigned char *sorted_keys; /* срез 14: SHA объектов по 20 байт, по возрастанию */
+    size_t sorted_count;    /* число ключей представления */
 };
+
+static void store_sorted_keys(struct store *store);
 
 static void fatal(const char *fmt, ...) MG_NORETURN;
 
@@ -1707,11 +1711,40 @@ static void usage_rev_parse(void)
           stderr);
 }
 
+/* Сокращённый SHA для rev-parse --short (срез 14). Голый --short даёт
+ * длину по однозначности через odb_shortest_prefix; --short=<N> печатает
+ * ровно N hex (git: не меньше 4, не больше 40) — проверено пробой на
+ * git 2.53.0: --short=4 на хранилище с однозначностью 7 печатает 4 hex. */
+static void print_sha_short(struct store *store, const char *hex, int abbrev)
+{
+    odb_shortest_prefix_request request;
+    uint64_t length = 40;
+
+    if (abbrev > 0) {
+        length = (uint64_t)abbrev;
+        if (length > 40)
+            length = 40;
+        printf("%.*s\n", (int)length, hex);
+        return;
+    }
+    store_sorted_keys(store);
+    request.keys = (uint64_t)(uintptr_t)store->sorted_keys;
+    request.count = (uint64_t)store->sorted_count;
+    request.hex = (uint64_t)(uintptr_t)hex;
+    request.out = (uint64_t)(uintptr_t)&length;
+    if (odb_shortest_prefix(&request) != 1)
+        length = 7;
+    if (length > 40)
+        length = 40;
+    printf("%.*s\n", (int)length, hex);
+}
+
 static int cmd_rev_parse(int argc, char **argv)
 {
     int verify = 0;
     int quiet = 0;
     int end_opts = 0;
+    int short_abbrev = 0;   /* 0 — не просили, -1 — auto, N — не меньше N */
     int i;
     int nargs = 0;
     int paths = 0;
@@ -1746,9 +1779,21 @@ static int cmd_rev_parse(int argc, char **argv)
             quiet = 1;
             continue;
         }
-        if (!end_opts && (strcmp(arg, "--short") == 0
-                          || strncmp(arg, "--short=", 8) == 0
-                          || strcmp(arg, "--abbrev-ref") == 0
+        if (!end_opts && strcmp(arg, "--short") == 0) {
+            short_abbrev = -1;      /* auto: до однозначности */
+            continue;
+        }
+        if (!end_opts && strncmp(arg, "--short=", 8) == 0) {
+            long want = strtol(arg + 8, NULL, 10);
+
+            if (want < 4)
+                want = 4;           /* git не сокращает короче 4 hex */
+            if (want > 40)
+                want = 40;
+            short_abbrev = (int)want;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "--abbrev-ref") == 0
                           || strcmp(arg, "--symbolic") == 0
                           || strcmp(arg, "--symbolic-full-name") == 0
                           || strcmp(arg, "--all") == 0
@@ -1807,7 +1852,10 @@ static int cmd_rev_parse(int argc, char **argv)
                 fputs("fatal: Needed a single revision\n", stderr);
                 return 128;
             }
-            printf("%s\n", hex);
+            if (short_abbrev != 0)
+                print_sha_short(&store, hex, short_abbrev);
+            else
+                printf("%s\n", hex);
         }
     } else {
         for (i = 0; i < nargs; i++) {
@@ -1827,7 +1875,10 @@ static int cmd_rev_parse(int argc, char **argv)
                 printf("%s\n", args[i]);
                 ambiguous_argument(args[i]);
             }
-            printf("%s\n", hex);
+            if (short_abbrev != 0)
+                print_sha_short(&store, hex, short_abbrev);
+            else
+                printf("%s\n", hex);
         }
     }
     if (fflush(stdout) != 0)
@@ -2311,6 +2362,39 @@ static int ref_points_at(struct store *store, const struct ref_entry *entry,
     }
 }
 
+/* Сортированное представление индекса для сокращений SHA (срез 14).
+ * Ключи — двоичные SHA объектов по 20 байт, по возрастанию: ядро ищет
+ * позицию двоичным поиском и берёт общий префикс с соседями, поэтому один
+ * поиск стоит O(log M), а не O(M). Представление строится один раз на
+ * команду и только там, где формат просит сокращение. */
+static int sorted_key_cmp(const void *left, const void *right)
+{
+    return memcmp(left, right, 20);
+}
+
+static void store_sorted_keys(struct store *store)
+{
+    size_t lines = (size_t)store->idx_lines;
+    size_t pos = 0;
+    size_t count = 0;
+    size_t i;
+
+    if (store->sorted_keys != NULL || lines == 0)
+        return;
+    store->sorted_keys = xmalloc(lines * 20);
+    for (i = 0; i < lines && pos + 40 <= store->idx_len; i++) {
+        if (sha_hex_to_bin((const char *)store->idx + pos,
+                           store->sorted_keys + count * 20) != 1)
+            break;
+        count++;
+        while (pos < store->idx_len && store->idx[pos] != '\n')
+            pos++;
+        pos++;
+    }
+    qsort(store->sorted_keys, count, 20, sorted_key_cmp);
+    store->sorted_count = count;
+}
+
 /* Тип, даты, итог цепочки тегов и сокращение SHA — для вывода, отбора и
  * сортировки. */
 static void ref_fill(struct store *store, struct ref_entry *entry,
@@ -2356,14 +2440,15 @@ static void ref_fill(struct store *store, struct ref_entry *entry,
     if (format->needs_peel && idx.type == OBJ_TAG)
         entry_peel(store, entry, buf, cap);
     if (format->needs_short) {
-        odb_shortest_unique_request request;
+        odb_shortest_prefix_request request;
         uint64_t length = 0;
 
-        request.idx = (uint64_t)(uintptr_t)store->idx;
-        request.idx_len = store->idx_len;
+        store_sorted_keys(store);
+        request.keys = (uint64_t)(uintptr_t)store->sorted_keys;
+        request.count = (uint64_t)store->sorted_count;
         request.hex = (uint64_t)(uintptr_t)entry->sha;
         request.out = (uint64_t)(uintptr_t)&length;
-        if (odb_shortest_unique(&request) == 1 && length <= 40) {
+        if (odb_shortest_prefix(&request) == 1 && length <= 40) {
             entry->has_short = 1;
             entry->short_len = (size_t)length;
         }

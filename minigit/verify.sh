@@ -682,7 +682,12 @@ same_cmd 'rev-parse v1^{tree} (цель тега, срез 12)' "$STORE_H" "$HIS
     rev-parse 'v1^{tree}'
 same_cmd 'rev-parse --verify v1^{tree}' "$STORE_H" "$HIST" \
     rev-parse --verify 'v1^{tree}'
-refused 'rev-parse --short (в gitsignals нет)' "$STORE_H" rev-parse --short HEAD
+same_cmd 'rev-parse --short (срез 14: сокращённый SHA)' "$STORE_H" "$HIST" \
+    rev-parse --short HEAD
+same_cmd 'rev-parse --short=12 (не короче запрошенного)' "$STORE_H" "$HIST" \
+    rev-parse --short=12 HEAD
+same_cmd 'rev-parse --short=4 (git не сокращает короче 4)' "$STORE_H" "$HIST" \
+    rev-parse --short=4 HEAD
 
 # ---------------------------------------------------------- for-each-ref
 section 'стенд 10: for-each-ref против git'
@@ -1462,6 +1467,29 @@ same_str 'смешанный случай: свободный файл побе�
 printf 'INFO: смешанный случай: packed %s, свободный %s — победил свободный\n' \
     "${PACKED_SHA%????????????????????????????????}" \
     "${LOOSE_SHA%????????????????????????????????}"
+
+# ------------------------------- стенд 18: сокращённые SHA на масштабе
+section 'стенд 18: сокращённые SHA на 10 000 ссылках (срез 14)'
+
+# Хранилище стенда 17 — то же самое: второе построение не нужно.
+git -C "$SCALE_GIT" for-each-ref --format='%(refname) %(objectname:short)' refs/blobs/* \
+    > "$ROOT/short_git.txt"
+MINIGIT_DIR="$SCALE_STORE" "$BIN" for-each-ref --format='%(refname) %(objectname:short)' \
+    refs/blobs/* > "$ROOT/short_ours.txt"
+same_file 'стенд 18: сокращения по 10 000 ссылок дословно' \
+    "$ROOT/short_git.txt" "$ROOT/short_ours.txt"
+
+same_str 'стенд 18: rev-parse --short HEAD' \
+    "$(git -C "$SCALE_GIT" rev-parse --short HEAD)" \
+    "$(MINIGIT_DIR="$SCALE_STORE" "$BIN" rev-parse --short HEAD)"
+
+t_ours=$(time_ms env MINIGIT_DIR="$SCALE_STORE" "$BIN" for-each-ref \
+    --format='%(refname) %(objectname:short)' 'refs/blobs/*')
+t_git=$(time_ms git -C "$SCALE_GIT" for-each-ref \
+    --format='%(refname) %(objectname:short)' 'refs/blobs/*')
+printf 'INFO: 10 000 ссылок, %%(objectname:short): наш %s мс, git %s мс\n' "$t_ours" "$t_git"
+check_condition 'стенд 18: сокращения на 10 000 быстрее 300 мс' \
+    "$([ "$t_ours" -le 300 ] && echo 0 || echo 1)"
 
 # ---------------------------------------------------------------- итог
 printf '\n'

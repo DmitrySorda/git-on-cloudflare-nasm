@@ -403,6 +403,36 @@ typedef struct {
 
 extern long odb_resolve_deref(const odb_resolve_deref_request *request);
 
+/* Обёртки среза 14 со структурным выходом: те же функции, но тип цели
+ * (у регистровых версий он в RDX) кладётся в поле результата — C его видит.
+ * tag_target_s: {0: тело, 8: длина, 16: буфер 20, 24: адрес типа (u64)}.
+ * odb_resolve_deref_s: поля 0..80 как у odb_resolve_deref, 88 — адрес типа. */
+typedef struct {
+    uint64_t body;      /* 0: тело annotated tag */
+    uint64_t len;       /* 8: его длина */
+    uint64_t sha;       /* 16: буфер на 20 байт */
+    uint64_t type_out;  /* 24: адрес типа цели (u64) */
+} tag_target_s_request;
+
+extern long tag_target_s(const tag_target_s_request *request);
+
+typedef struct {
+    uint64_t idx;       /* 0: содержимое objects.idx */
+    uint64_t idx_len;   /* 8: его длина */
+    uint64_t table;     /* 16: таблица гнёзд */
+    uint64_t bits;      /* 24: число бит n */
+    uint64_t hex;       /* 32: 40 строчных hex */
+    uint64_t sha;       /* 40: буфер на 20 байт */
+    uint64_t steps;     /* 48: предел разыменований тегов */
+    uint64_t cb;        /* 56: odb_read_callback */
+    uint64_t ctx;       /* 64: контекст callback'а */
+    uint64_t buf;       /* 72: буфер тела тега */
+    uint64_t cap;       /* 80: вместимость буфера */
+    uint64_t type_out;  /* 88: адрес типа итогового объекта (u64) */
+} odb_resolve_deref_s_request;
+
+extern long odb_resolve_deref_s(const odb_resolve_deref_s_request *request);
+
 /* odb_shortest_unique: src/odb.asm, метка odb_shortest_unique.
  * {0: idx, 8: длина idx, 16: 40 hex, 24: адрес u64-результата}.
  * RAX = 1 — в результате длина кратчайшего однозначного префикса (правило
@@ -416,6 +446,22 @@ typedef struct {
 } odb_shortest_unique_request;
 
 extern long odb_shortest_unique(const odb_shortest_unique_request *request);
+
+/* odb_shortest_prefix: src/odb.asm, метка odb_shortest_prefix (срез 14).
+ * {0: ключи — 20 байт * N по возрастанию, 8: N, 16: 40 hex,
+ *  24: адрес u64-результата}. RAX = 1 — в результате длина L (hex);
+ * 0 — объекта нет в наборе; -1 — неверные данные (пустой набор или не hex).
+ * Сортированное представление строит вызывающий: ядро только находит объект
+ * двоичным поиском и удлиняет префикс до общего с соседями. Это убирает N·M
+ * линейного перебора в odb_shortest_unique. */
+typedef struct {
+    uint64_t keys;      /* 0: отсортированные ключи по 20 байт */
+    uint64_t count;     /* 8: число ключей */
+    uint64_t hex;       /* 16: 40 строчных hex */
+    uint64_t out;       /* 24: адрес u64-результата */
+} odb_shortest_prefix_request;
+
+extern long odb_shortest_prefix(const odb_shortest_prefix_request *request);
 
 /* odb_find_prefix: src/odb.asm, метка odb_find_prefix.
  * {0: idx, 8: длина idx, 16: префикс hex, 24: длина префикса,

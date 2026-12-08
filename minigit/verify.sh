@@ -1327,6 +1327,142 @@ same_str 'срез 12: у мини-гита — x и x (долг: правило
 printf 'INFO: расхождение %%(refname:short) при heads/x и tags/x — долг среза 12\n'
 printf '      (правило удлинения имён в ядре не живёт), зафиксировано выше.\n' 
 
+# ------------------------------------------------- стенд 17: масштаб (срез 13)
+section 'стенд 17: масштаб — 10 000 блобов и ссылок на них (срез 13)'
+
+# Хранилище строится детерминированно и одним прогоном git на каждый шаг:
+# 10 000 блобов через hash-object --stdin-paths, 10 000 ссылок через
+# update-ref --stdin. Git нужен только стенду — мини-гит его не зовёт.
+SCALE_GIT=$ROOT/scale.git
+SCALE_STORE=$ROOT/store_scale
+rm -rf "$SCALE_GIT" "$SCALE_STORE"
+git init -q -b main "$SCALE_GIT"
+check_condition 'стенд масштаба: репозиторий создан' $?
+for n in 1 2 3 4 5; do
+    git -C "$SCALE_GIT" -c "$IDENTITY" -c "$IDENTITY_NAME" \
+        commit -q --allow-empty -m "scale $n"
+done
+check_condition 'стенд масштаба: цепочка из 5 коммитов' $?
+
+rm -rf "$ROOT/scale_src"
+mkdir -p "$ROOT/scale_src"
+python3 - "$ROOT/scale_src" <<'PY'
+import pathlib
+import sys
+
+target = pathlib.Path(sys.argv[1])
+for number in range(1, 10001):
+    (target / ("b%05d" % number)).write_text("blob %05d\n" % number,
+                                             encoding="utf-8")
+PY
+check_condition 'стенд масштаба: 10 000 исходников блобов' $?
+
+( cd "$ROOT/scale_src" && ls b* \
+    | git --git-dir="$SCALE_GIT/.git" hash-object -w --stdin-paths ) \
+    > "$ROOT/scale_shas.txt" 2> "$ROOT/scale_hash.err"
+check_condition 'стенд масштаба: 10 000 блобов записаны git' $?
+n_blobs=$(grep -c '' "$ROOT/scale_shas.txt" || true)
+same_str 'стенд масштаба: блобов столько же, сколько исходников' 10000 "$n_blobs"
+
+python3 - "$ROOT/scale_shas.txt" > "$ROOT/scale_refs.txt" <<'PY'
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    shas = [line.strip() for line in handle if line.strip()]
+for number, sha in enumerate(shas, 1):
+    print("update refs/blobs/b%05d %s" % (number, sha))
+PY
+git -C "$SCALE_GIT" update-ref --stdin < "$ROOT/scale_refs.txt"
+check_condition 'стенд масштаба: 10 000 ссылок refs/blobs/*' $?
+git -C "$SCALE_GIT" pack-refs --all --prune
+check_condition 'стенд масштаба: ссылки упакованы' $?
+# В packed-refs первая строка — шапка «# pack-refs with: …»: считаем только ссылки.
+n_packed=$(grep -vc '^#' "$SCALE_GIT/.git/packed-refs" || true)
+printf 'ссылок в packed-refs масштаба: %s\n' "$n_packed"
+same_str 'стенд масштаба: в packed-refs все ссылки' \
+    "$(git -C "$SCALE_GIT" show-ref | wc -l | tr -d ' ')" "$n_packed"
+
+make_refs_store "$SCALE_GIT" "$SCALE_STORE" packed
+check_condition 'стенд масштаба: хранилище собрано' $?
+[ -s "$SCALE_STORE/packed-refs" ]
+check_condition 'стенд масштаба: packed-refs хранилища не пуст' $?
+
+SHORT_SCALE=$(git -C "$SCALE_GIT" rev-parse --short HEAD)
+printf 'сокращённый SHA для стенда: %s\n' "$SHORT_SCALE"
+
+same_str 'масштаб: rev-parse HEAD' \
+    "$(git -C "$SCALE_GIT" rev-parse HEAD)" \
+    "$(MINIGIT_DIR="$SCALE_STORE" "$BIN" rev-parse HEAD)"
+same_str 'масштаб: rev-parse --verify <сокращённый>' \
+    "$(git -C "$SCALE_GIT" rev-parse --verify "$SHORT_SCALE")" \
+    "$(MINIGIT_DIR="$SCALE_STORE" "$BIN" rev-parse --verify "$SHORT_SCALE")"
+same_str 'масштаб: rev-list --count HEAD' \
+    "$(git -C "$SCALE_GIT" rev-list --count HEAD)" \
+    "$(MINIGIT_DIR="$SCALE_STORE" "$BIN" rev-list --count HEAD)"
+
+git -C "$SCALE_GIT" for-each-ref \
+    --format='%(refname) %(objectname)' > "$ROOT/scale_git.txt"
+MINIGIT_DIR="$SCALE_STORE" "$BIN" for-each-ref \
+    --format='%(refname) %(objectname)' > "$ROOT/scale_ours.txt"
+same_file 'масштаб: for-each-ref по 10 000 ссылок дословно' \
+    "$ROOT/scale_git.txt" "$ROOT/scale_ours.txt"
+
+# Время — одним способом для обеих сторон: date +%s%N вокруг команды.
+time_ms() {
+    local start end
+    start=$(date +%s%N)
+    "$@" > /dev/null 2>&1
+    end=$(date +%s%N)
+    echo $(( (end - start) / 1000000 ))
+}
+
+t_ours=$(time_ms env MINIGIT_DIR="$SCALE_STORE" "$BIN" rev-parse HEAD)
+t_git=$(time_ms git -C "$SCALE_GIT" rev-parse HEAD)
+printf 'INFO: 10 000 ссылок: rev-parse HEAD — наш %s мс, git %s мс\n' \
+    "$t_ours" "$t_git"
+check_condition 'масштаб: rev-parse HEAD быстрее 300 мс' \
+    "$([ "$t_ours" -le 300 ] && echo 0 || echo 1)"
+
+t_ours=$(time_ms env MINIGIT_DIR="$SCALE_STORE" "$BIN" rev-list --count HEAD)
+t_git=$(time_ms git -C "$SCALE_GIT" rev-list --count HEAD)
+printf 'INFO: 10 000 ссылок: rev-list --count HEAD — наш %s мс, git %s мс\n' \
+    "$t_ours" "$t_git"
+check_condition 'масштаб: rev-list --count HEAD быстрее 300 мс' \
+    "$([ "$t_ours" -le 300 ] && echo 0 || echo 1)"
+printf 'INFO: форма %%(objectname:short) по 10 000 ссылкам в стенд не включена:\n'
+printf '      сокращение в ядре линейно по индексу — отдельный срез.\n'
+
+# Смешанный случай: ссылка есть и свободным файлом, и в packed-refs,
+# значения разные; у git свободный файл побеждает.
+MIXED=$ROOT/mixed
+MIXED_STORE=$ROOT/store_mixed
+rm -rf "$MIXED" "$MIXED_STORE"
+git init -q -b main "$MIXED"
+git -C "$MIXED" -c "$IDENTITY" -c "$IDENTITY_NAME" \
+    commit -q --allow-empty -m 'packed value'
+PACKED_SHA=$(git -C "$MIXED" rev-parse HEAD)
+git -C "$MIXED" -c "$IDENTITY" -c "$IDENTITY_NAME" \
+    commit -q --allow-empty -m 'loose value'
+LOOSE_SHA=$(git -C "$MIXED" rev-parse HEAD)
+git -C "$MIXED" update-ref refs/heads/mix "$PACKED_SHA"
+git -C "$MIXED" pack-refs --all --prune
+mkdir -p "$MIXED/.git/refs/heads"
+printf '%s\n' "$LOOSE_SHA" > "$MIXED/.git/refs/heads/mix"
+
+python3 "$MAKE_STORE" "$MIXED" "$MIXED_STORE" > "$ROOT/make_store_mixed.log" 2>&1
+check_condition 'смешанный случай: хранилище собрано' $?
+cp "$MIXED/.git/HEAD" "$MIXED_STORE/HEAD"
+printf '%s refs/heads/main\n' "$LOOSE_SHA" > "$MIXED_STORE/packed-refs"
+printf '%s refs/heads/mix\n' "$PACKED_SHA" >> "$MIXED_STORE/packed-refs"
+mkdir -p "$MIXED_STORE/refs/heads"
+printf '%s\n' "$LOOSE_SHA" > "$MIXED_STORE/refs/heads/mix"
+same_str 'смешанный случай: свободный файл побеждает packed-refs' \
+    "$(git -C "$MIXED" rev-parse refs/heads/mix)" \
+    "$(MINIGIT_DIR="$MIXED_STORE" "$BIN" rev-parse refs/heads/mix)"
+printf 'INFO: смешанный случай: packed %s, свободный %s — победил свободный\n' \
+    "${PACKED_SHA%????????????????????????????????}" \
+    "${LOOSE_SHA%????????????????????????????????}"
+
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

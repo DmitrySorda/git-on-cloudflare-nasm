@@ -8,12 +8,16 @@
  * результат — RAX.
  *
  * Функции, возвращающие несколько значений в регистрах (odb_idx_find,
- * odb_idx_hash_find, tree_next_entry), из C напрямую не вызвать: C видит
- * только RAX. Поэтому у ядра есть обёртки со структурным выходом
- * (src/capi.asm): odb_idx_find_s, odb_idx_hash_find_s, tree_next_entry_s —
- * они вызывают функцию ядра и раскладывают четыре регистра в структуру.
- * Ассемблерных мостов в minigit.c нет ни одного: для aarch64 они непригодны,
- * а обёртки живут в самом ядре.
+ * odb_idx_hash_find, tree_next_entry, ref_parse_loose, refs_next_packed,
+ * commit_next_parent, tag_field, ref_short_name), из C напрямую не вызвать:
+ * C видит только RAX. Поэтому у ядра есть обёртки со структурным выходом
+ * (src/capi.asm): odb_idx_find_s, odb_idx_hash_find_s, tree_next_entry_s
+ * (срез 9) и ref_parse_loose_s, refs_next_packed_s, commit_next_parent_s,
+ * tag_field_s, ref_short_name_s (срез 11) — они вызывают функцию ядра и
+ * раскладывают регистры в структуру. Ассемблерных мостов в minigit.c нет ни
+ * одного: для aarch64 они непригодны, а обёртки живут в самом ядре.
+ * Регистровые версии этих функций объявлений здесь не имеют: minigit.c
+ * вызывает их только через обёртки (docs/CONTRACT.md, обязательство 18).
  */
 #ifndef MINIGIT_KERNEL_H
 #define MINIGIT_KERNEL_H
@@ -189,37 +193,16 @@ struct kernel_tree_entry {
     uint64_t sha;       /* 24: R9, адрес 20 байт SHA */
 };
 
-/* ---- функции ядра без обёрток со структурным выходом (срез 10) ----
+/* ---- функции ядра, которые C зовёт напрямую (результат — только RAX) ----
  *
  * У этих функций часть результата приходит в регистрах, которых C не видит
- * (RCX, R8, R9, RDX). Обёрток в src/capi.asm для них нет, ассемблерных
- * мостов в minigit.c нет по условию переносимости, поэтому вызывающий берёт
- * из результата только RAX, а остальное выводит из собственных входных
- * данных или из указателя RAX (см. отчёт среза 10: обёртки ref_parse_loose_s,
- * ref_short_name_s, refs_next_packed_s, commit_next_parent_s, tag_field_s
- * нужны отдельной задачей в ядре). */
+ * (RCX, R8, R9, RDX), поэтому вызывать из minigit их нельзя: для них ниже
+ * объявлены обёртки со структурным выходом (срез 11). Здесь остались только
+ * функции, у которых весь результат — RAX. */
 
 /* ref_name_valid: src/refs.asm. RDI = имя, RSI = длина. RAX = 1 / 0 —
  * правила check_refname_format без флагов (нужен хотя бы один '/'). */
 extern long ref_name_valid(const void *name, uint64_t len);
-
-/* ref_parse_loose: src/refs.asm. RDI = содержимое файла ссылки, RSI = длина,
- * RDX = буфер на 20 байт. RAX = 0 — не ссылка; 1 — RDX заполнен;
- * 2 — символическая ссылка (имя цели — в RCX/R8, из C не видно). */
-extern long ref_parse_loose(const void *content, uint64_t len, void *sha20);
-
-/* refs_next_packed: src/refs.asm. RDI = содержимое packed-refs, RSI = длина,
- * RDX = курсор — АДРЕС начала строки в буфере (0 в первый раз; функция
- * сравнивает его с концом буфера). RAX = указатель на 40 hex записи, иначе 0.
- * Имя записи — за пробелом после этих 40 hex до конца строки (контракт
- * функции: [RAX + 40] == ' ', имя — остаток строки). */
-extern long refs_next_packed(const void *packed, uint64_t len, uint64_t cursor);
-
-/* commit_next_parent: src/history.asm. RDI = тело коммита, RSI = длина,
- * RDX = курсор. RAX = указатель на 40 hex родителя в теле, 0 — родителей
- * больше нет. Строка родителя — ровно "parent " + 40 hex, поэтому курсор
- * следующего вызова — RAX + 40 за переводом строки. */
-extern long commit_next_parent(const void *body, uint64_t len, uint64_t cursor);
 
 /* commit_committer_time: src/history.asm. RDI = тело коммита, RSI = длина.
  * RAX = секунды Unix из строки committer; -1 — строки нет. */
@@ -269,5 +252,184 @@ typedef struct {
 } tree_next_entry_s_request;
 
 extern long tree_next_entry_s(const tree_next_entry_s_request *request);
+
+/* ---- срез 11 (docs/CONTRACT.md, обязательство 18) ---------------------
+ *
+ * Пять обёрток со структурным выходом для функций ссылок, родителей и
+ * тегов, плюс функции, которых C раньше не видел вовсе: пояс времени,
+ * цель тега, разыменование цепочки тегов, сокращение SHA и поиск по
+ * префиксу. */
+
+/* Результат ref_parse_loose_s: вид (RAX) и цель символической ссылки. */
+struct kernel_loose_ref {
+    uint64_t kind;      /* 0: 0 — не ссылка, 1 — 40 hex, 2 — символическая */
+    uint64_t target;    /* 8: указатель на имя цели (вид 2) */
+    uint64_t target_len;/* 16: длина имени цели */
+};
+
+/* ref_parse_loose_s: src/capi.asm, метка ref_parse_loose_s.
+ * {0: содержимое файла ссылки, 8: длина, 16: буфер на 20 байт,
+ *  24: адрес struct kernel_loose_ref}. RAX = вид (0/1/2). */
+typedef struct {
+    uint64_t content;   /* 0: содержимое файла ссылки */
+    uint64_t len;       /* 8: его длина */
+    uint64_t sha;       /* 16: буфер на 20 байт (вид 1) */
+    uint64_t out;       /* 24: struct kernel_loose_ref * */
+} ref_parse_loose_s_request;
+
+extern long ref_parse_loose_s(const ref_parse_loose_s_request *request);
+
+/* Результат refs_next_packed_s: 40 hex, имя и длина имени записи. */
+struct kernel_packed_ref {
+    uint64_t hex;       /* 0: указатель на 40 hex в буфере packed-refs */
+    uint64_t name;      /* 8: указатель на имя записи */
+    uint64_t name_len;  /* 16: длина имени до конца строки */
+};
+
+/* refs_next_packed_s: src/capi.asm, метка refs_next_packed_s.
+ * {0: packed-refs, 8: длина, 16: адрес u64-курсора (вход и выход),
+ *  24: адрес struct kernel_packed_ref}. RAX = 1 — запись; 0 — конец. */
+typedef struct {
+    uint64_t packed;    /* 0: содержимое packed-refs */
+    uint64_t len;       /* 8: его длина */
+    uint64_t cursor;    /* 16: адрес u64-курсора (вход и выход) */
+    uint64_t out;       /* 24: struct kernel_packed_ref * */
+} refs_next_packed_s_request;
+
+extern long refs_next_packed_s(const refs_next_packed_s_request *request);
+
+/* Результат commit_next_parent_s: указатель на 40 hex родителя. */
+struct kernel_parent {
+    uint64_t hex;       /* 0: указатель на 40 hex в теле коммита */
+};
+
+/* commit_next_parent_s: src/capi.asm, метка commit_next_parent_s.
+ * {0: тело коммита, 8: длина, 16: адрес u64-курсора (вход и выход),
+ *  24: адрес struct kernel_parent}. RAX = 1 — родитель; 0 — больше нет. */
+typedef struct {
+    uint64_t body;      /* 0: тело коммита */
+    uint64_t len;       /* 8: его длина */
+    uint64_t cursor;    /* 16: адрес u64-курсора (вход и выход) */
+    uint64_t out;       /* 24: struct kernel_parent * */
+} commit_next_parent_s_request;
+
+extern long commit_next_parent_s(const commit_next_parent_s_request *request);
+
+/* Результат tag_field_s: значение поля и его длина. */
+struct kernel_field {
+    uint64_t value;     /* 0: указатель на значение в теле */
+    uint64_t len;       /* 8: длина значения до конца строки */
+};
+
+/* tag_field_s: src/capi.asm, метка tag_field_s.
+ * {0: тело, 8: длина, 16: ключевое слово, 24: длина слова,
+ *  32: адрес struct kernel_field}. RAX = 1 — поле есть; 0 — нет. */
+typedef struct {
+    uint64_t body;      /* 0: тело annotated tag */
+    uint64_t len;       /* 8: его длина */
+    uint64_t keyword;   /* 16: ключевое слово */
+    uint64_t keyword_len;/* 24: его длина */
+    uint64_t out;       /* 32: struct kernel_field * */
+} tag_field_s_request;
+
+extern long tag_field_s(const tag_field_s_request *request);
+
+/* ref_short_name_s: src/capi.asm, метка ref_short_name_s.
+ * {0: полное имя, 8: длина, 16: адрес struct kernel_field}.
+ * Результат — последний компонент после '/'; RAX = 1 — имя верно; 0 — нет. */
+typedef struct {
+    uint64_t name;      /* 0: полное имя ссылки */
+    uint64_t len;       /* 8: его длина */
+    uint64_t out;       /* 16: struct kernel_field * */
+} ref_short_name_s_request;
+
+extern long ref_short_name_s(const ref_short_name_s_request *request);
+
+/* Результат ident_time: секунды, смещение пояса и признак пояса. */
+struct kernel_ident_time {
+    int64_t seconds;    /* 0: секунды Unix со знаком */
+    int64_t offset;     /* 8: смещение пояса в секундах со знаком */
+    uint64_t has_offset;/* 16: 1 — в строке было смещение, 0 — нет */
+};
+
+/* ident_time: src/history.asm, метка ident_time.
+ * {0: тело коммита или тега, 8: длина, 16: ключевое слово
+ *  (committer/author/tagger), 24: его длина, 32: адрес результата}.
+ * RAX = 1 — строка найдена и разобрана; 0 — нет (результат обнулён).
+ * Правило пояса — как у git: часы = число/100, минуты = число%100. */
+typedef struct {
+    uint64_t body;      /* 0: тело коммита или тега */
+    uint64_t len;       /* 8: его длина */
+    uint64_t keyword;   /* 16: ключевое слово */
+    uint64_t keyword_len;/* 24: его длина */
+    uint64_t out;       /* 32: struct kernel_ident_time * */
+} ident_time_request;
+
+extern long ident_time(const ident_time_request *request);
+
+/* tag_target: src/odb.asm, метка tag_target.
+ * {0: тело annotated tag, 8: длина, 16: буфер на 20 байт}.
+ * RAX = 1 — в буфере SHA непосредственной цели (тип цели ядро отдаёт в RDX,
+ * которого C не видит: тип берётся из objects.idx); 0 — не тег или полей
+ * object/type нет. */
+typedef struct {
+    uint64_t body;      /* 0: тело annotated tag */
+    uint64_t len;       /* 8: его длина */
+    uint64_t sha;       /* 16: буфер на 20 байт */
+} tag_target_request;
+
+extern long tag_target(const tag_target_request *request);
+
+/* odb_resolve_deref: src/odb.asm, метка odb_resolve_deref.
+ * {0: idx, 8: длина idx, 16: таблица, 24: число бит n, 32: 40 hex,
+ *  40: буфер на 20 байт, 48: предел шагов, 56: callback чтения,
+ *  64: контекст callback'а, 72: буфер тела тега, 80: вместимость}.
+ * RAX = 1 — в буфере SHA итогового объекта (тип — в RDX, не виден: берём из
+ * индекса); 0 — объекта нет; -1 — неверные данные; -2 — предел шагов;
+ * -3 — отказ callback. */
+typedef struct {
+    uint64_t idx;       /* 0: содержимое objects.idx */
+    uint64_t idx_len;   /* 8: его длина */
+    uint64_t table;     /* 16: таблица гнёзд */
+    uint64_t bits;      /* 24: число бит n */
+    uint64_t hex;       /* 32: 40 строчных hex */
+    uint64_t sha;       /* 40: буфер на 20 байт */
+    uint64_t steps;     /* 48: предел разыменований тегов */
+    uint64_t cb;        /* 56: odb_read_callback */
+    uint64_t ctx;       /* 64: контекст callback'а */
+    uint64_t buf;       /* 72: буфер тела тега */
+    uint64_t cap;       /* 80: вместимость буфера */
+} odb_resolve_deref_request;
+
+extern long odb_resolve_deref(const odb_resolve_deref_request *request);
+
+/* odb_shortest_unique: src/odb.asm, метка odb_shortest_unique.
+ * {0: idx, 8: длина idx, 16: 40 hex, 24: адрес u64-результата}.
+ * RAX = 1 — в результате длина кратчайшего однозначного префикса (правило
+ * core.abbrev=auto: не меньше 7, затем до однозначности); 0 — объекта нет;
+ * -1 — неверная строка индекса. */
+typedef struct {
+    uint64_t idx;       /* 0: содержимое objects.idx */
+    uint64_t idx_len;   /* 8: его длина */
+    uint64_t hex;       /* 16: 40 строчных hex */
+    uint64_t out;       /* 24: адрес u64-результата */
+} odb_shortest_unique_request;
+
+extern long odb_shortest_unique(const odb_shortest_unique_request *request);
+
+/* odb_find_prefix: src/odb.asm, метка odb_find_prefix.
+ * {0: idx, 8: длина idx, 16: префикс hex, 24: длина префикса,
+ *  32: буфер на 20 байт}. RAX = число совпадений (0/1/2 и больше —
+ * неоднозначно; при одном заполнен буфер); -1 — неверная строка индекса;
+ * -2 — префикс короче 4 hex или не hex. */
+typedef struct {
+    uint64_t idx;       /* 0: содержимое objects.idx */
+    uint64_t idx_len;   /* 8: его длина */
+    uint64_t prefix;    /* 16: префикс hex */
+    uint64_t prefix_len;/* 24: его длина */
+    uint64_t sha;       /* 32: буфер на 20 байт */
+} odb_find_prefix_request;
+
+extern long odb_find_prefix(const odb_find_prefix_request *request);
 
 #endif /* MINIGIT_KERNEL_H */

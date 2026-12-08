@@ -981,8 +981,22 @@ struct ref_entry {
     int resolved;               /* 1 — цель известна (sha заполнен) */
     unsigned type;              /* тип объекта в objects.idx, 0 — объекта нет */
     uint64_t size;              /* размер тела объекта */
-    int has_time;               /* 1 — время коммитера известно */
-    int64_t time;               /* секунды Unix времени коммитера */
+    /* Время из строки идентификации — ядром (ident_time): у коммита это
+     * committer, у annotated tag — tagger. Прочие типы дат не имеют. */
+    int has_committer;          /* 1 — строка committer разобрана */
+    int64_t committer_time;     /* секунды Unix */
+    int64_t committer_off;      /* смещение пояса в секундах со знаком */
+    int committer_off_set;      /* 1 — пояс в строке был */
+    int has_tagger;             /* 1 — строка tagger разобрана */
+    int64_t tagger_time;
+    int64_t tagger_off;
+    int tagger_off_set;
+    /* Итог цепочки тегов (ядро: tag_target шаг за шагом). */
+    int has_peel;               /* 1 — peel_sha заполнен */
+    char peel_sha[41];
+    unsigned peel_type;
+    int has_short;              /* 1 — short_len посчитан ядром */
+    size_t short_len;           /* %(objectname:short): длина префикса */
 };
 
 struct refset {
@@ -1078,34 +1092,32 @@ static void refset_put(struct refset *set, const char *name, size_t name_len,
     }
 }
 
-/* Имя цели символической ссылки. Ядро (ref_parse_loose) уже ответило «2» и
- * обрезало концевые пробелы, но указатель и длину отдаёт в RCX/R8 — из C их
- * не видно (обёртки ref_parse_loose_s нет). Поэтому цель берётся из самого
- * файла: после "ref:" и пробелов до конца содержимого, и проверяется тем же
- * ядром — ref_name_valid. Префикс "ref:" пишет и init (та же строка HEAD). */
-static const char *symbolic_target(const unsigned char *content, uint64_t len,
-                                   size_t *out_len)
+/* Разбор файла ссылки обёрткой ядра (ref_parse_loose_s): вид 0/1/2 и, у
+ * символической ссылки, указатель и длина имени цели. Имя цели проверяется
+ * ref_name_valid — ровно так же, как это делал прежний обход файла в C;
+ * своя копия «ref: …» в C больше не разбирается. */
+static long parse_loose_ref(const unsigned char *content, uint64_t len,
+                            unsigned char bin[20], const char **target,
+                            size_t *target_len)
 {
-    uint64_t end = len;
-    uint64_t begin = 4;
+    ref_parse_loose_s_request request;
+    struct kernel_loose_ref ref;
 
-    while (end > 0) {
-        unsigned char last = content[end - 1];
-
-        if (last != '\n' && last != '\r' && last != ' ' && last != '\t')
-            break;
-        end--;
+    memset(&ref, 0, sizeof(ref));
+    request.content = (uint64_t)(uintptr_t)content;
+    request.len = len;
+    request.sha = (uint64_t)(uintptr_t)bin;
+    request.out = (uint64_t)(uintptr_t)&ref;
+    ref_parse_loose_s(&request);
+    *target = NULL;
+    *target_len = 0;
+    if (ref.kind == 2 && ref.target != 0
+        && ref_name_valid((const void *)(uintptr_t)ref.target,
+                          ref.target_len) == 1) {
+        *target = (const char *)(uintptr_t)ref.target;
+        *target_len = (size_t)ref.target_len;
     }
-    if (end < 4 || memcmp(content, "ref:", 4) != 0)
-        return NULL;
-    while (begin < end && (content[begin] == ' ' || content[begin] == '\t'))
-        begin++;
-    if (begin >= end)
-        return NULL;
-    if (ref_name_valid(content + begin, end - begin) != 1)
-        return NULL;
-    *out_len = (size_t)(end - begin);
-    return (const char *)content + begin;
+    return (long)ref.kind;
 }
 
 static void refs_load_file(struct refset *set, const char *path,
@@ -1114,23 +1126,21 @@ static void refs_load_file(struct refset *set, const char *path,
     uint64_t len = 0;
     unsigned char *content = read_file_if_exists(path, &len);
     unsigned char bin[20];
+    const char *target;
+    size_t target_len;
     long kind;
 
     if (content == NULL)
         return;
-    kind = ref_parse_loose(content, len, bin);
+    kind = parse_loose_ref(content, len, bin, &target, &target_len);
     if (kind == 1) {
         char hex[41];
 
         hex[40] = '\0';
         if (sha_bin_to_hex(bin, hex) == 1)
             refset_put(set, name, strlen(name), hex, NULL, 0, 0);
-    } else if (kind == 2) {
-        size_t target_len = 0;
-        const char *target = symbolic_target(content, len, &target_len);
-
-        if (target != NULL)
-            refset_put(set, name, strlen(name), NULL, target, target_len, 0);
+    } else if (kind == 2 && target != NULL) {
+        refset_put(set, name, strlen(name), NULL, target, target_len, 0);
     }
     free(content);
 }
@@ -1165,12 +1175,10 @@ static void refs_load_dir(struct refset *set, const char *path,
     closedir(handle);
 }
 
-/* packed-refs: записи перечисляет ядро (refs_next_packed). Имя записи лежит
- * за пробелом после 40 hex до конца строки — так устроена строка по
- * контракту функции; длину имени (R9) C не видит, поэтому имя читается до
- * конца строки. Курсор ядра — АДРЕС начала следующей строки (не смещение:
- * функция сравнивает его с концом буфера), поэтому и в C курсор — адрес;
- * байт за '\n' — начало следующей строки. */
+/* packed-refs: записи перечисляет ядро (refs_next_packed_s): в результате
+ * 40 hex, указатель на имя и длина имени до конца строки. Курсор ядра —
+ * u64, его адрес передаётся в запросе (вход и выход); C в его значение не
+ * заглядывает и арифметики по нему не делает. */
 static void refs_load_packed(struct refset *set, const char *dir)
 {
     char *path = join_path(dir, "packed-refs");
@@ -1182,31 +1190,23 @@ static void refs_load_packed(struct refset *set, const char *dir)
     if (content == NULL)
         return;
     for (;;) {
-        long found = refs_next_packed(content, len, cursor);
-        uint64_t offset;
-        const char *hex;
-        const char *name;
-        size_t name_len;
+        refs_next_packed_s_request request;
+        struct kernel_packed_ref packed;
         unsigned char bin[20];
         char normalized[41];
 
-        if (found == 0)
+        request.packed = (uint64_t)(uintptr_t)content;
+        request.len = len;
+        request.cursor = (uint64_t)(uintptr_t)&cursor;
+        request.out = (uint64_t)(uintptr_t)&packed;
+        if (refs_next_packed_s(&request) != 1)
             break;
-        offset = (uint64_t)found - (uint64_t)(uintptr_t)content;
-        if (offset + 41 > len)
-            break;
-        hex = (const char *)(uintptr_t)found;
-        name = hex + 41;
-        name_len = strcspn(name, "\n");
-        offset = offset + 41 + (uint64_t)name_len;
-        cursor = (uint64_t)(uintptr_t)(content + offset);
-        if (sha_hex_to_bin(hex, bin) == 1) {
+        if (sha_hex_to_bin((const char *)(uintptr_t)packed.hex, bin) == 1) {
             normalized[40] = '\0';
             if (sha_bin_to_hex(bin, normalized) == 1)
-                refset_put(set, name, name_len, normalized, NULL, 0, 1);
+                refset_put(set, (const char *)(uintptr_t)packed.name,
+                           (size_t)packed.name_len, normalized, NULL, 0, 1);
         }
-        if (offset >= len)
-            break;
     }
     free(content);
 }
@@ -1300,28 +1300,25 @@ static int head_target(struct refset *set, const char *dir, char out[41])
     uint64_t len = 0;
     unsigned char *content = read_file_if_exists(path, &len);
     unsigned char bin[20];
+    const char *target;
+    size_t target_len;
     long kind;
     int found = 0;
 
     free(path);
     if (content == NULL)
         return 0;
-    kind = ref_parse_loose(content, len, bin);
+    kind = parse_loose_ref(content, len, bin, &target, &target_len);
     if (kind == 1) {
         out[40] = '\0';
         found = sha_bin_to_hex(bin, out) == 1;
-    } else if (kind == 2) {
-        size_t target_len = 0;
-        const char *target = symbolic_target(content, len, &target_len);
+    } else if (kind == 2 && target != NULL) {
+        struct ref_entry *entry = refset_find(set, target, target_len);
 
-        if (target != NULL) {
-            struct ref_entry *entry = refset_find(set, target, target_len);
-
-            entry = ref_resolve(set, entry, 0);
-            if (entry != NULL && entry->resolved) {
-                memcpy(out, entry->sha, sizeof(entry->sha));
-                found = 1;
-            }
+        entry = ref_resolve(set, entry, 0);
+        if (entry != NULL && entry->resolved) {
+            memcpy(out, entry->sha, sizeof(entry->sha));
+            found = 1;
         }
     }
     free(content);
@@ -1347,47 +1344,130 @@ static int lookup_ref(struct refset *set, const char *dir, const char *name,
     return 0;
 }
 
-/* «<rev>^{tree}»: у коммита — его дерево (commit_tree_sha ядра), у дерева —
- * сам объект. У тега не поддержано: цель тега отдаёт tag_field, а он длину
- * поля возвращает в R8 (обёртки нет). */
-static int peel_to_tree(struct store *store, char hex[41])
-{
-    struct kernel_idx_entry entry;
-    unsigned char *body = NULL;
-    size_t cap = 0;
-    uint64_t len;
-    unsigned char bin[20];
+/* Предел разыменований тега: у git цепочка annotated tag разыменовывается до
+ * объекта, цикл отвергается. 64 — с запасом на любую разумную цепочку. */
+#define PEEL_STEPS 64
 
-    store_lookup(store, hex, &entry);
+/* Итоговый объект цепочки annotated tag — одним запросом к ядру
+ * (odb_resolve_deref): 1 — in out 40 hex итогового объекта, *type — его тип;
+ * 0 — объекта нет; отрицательное — код ядра (-1 данные, -2 предел шагов,
+ * -3 отказ чтения). Тип в RDX C не видит, поэтому тип берётся из objects.idx
+ * по итоговому SHA. Буфер тела тега растёт, пока ядро не скажет «не влезло». */
+static long resolve_deref(struct store *store, const char *hex, char out[41],
+                          unsigned *type, unsigned char **buf, size_t *cap)
+{
+    odb_resolve_deref_request request;
+    struct kernel_idx_entry entry;
+    unsigned char sha[20];
+    uint64_t tried = (uint64_t)*cap;
+    long got;
+
+    for (;;) {
+        memset(&request, 0, sizeof(request));
+        request.idx = (uint64_t)(uintptr_t)store->idx;
+        request.idx_len = store->idx_len;
+        request.table = (uint64_t)(uintptr_t)store->table;
+        request.bits = store->table_bits;
+        request.hex = (uint64_t)(uintptr_t)hex;
+        request.sha = (uint64_t)(uintptr_t)sha;
+        request.steps = PEEL_STEPS;
+        request.cb = (uint64_t)(uintptr_t)read_callback;
+        request.ctx = (uint64_t)(uintptr_t)store;
+        request.buf = (uint64_t)(uintptr_t)*buf;
+        request.cap = tried;
+        got = odb_resolve_deref(&request);
+        if (got != -1 || tried >= (4u << 20))
+            break;
+        tried = tried == 0 ? 4096 : tried * 4;
+        *buf = xrealloc(*buf, (size_t)tried);
+        *cap = (size_t)tried;
+    }
+    if (got != 1)
+        return got;
+    out[40] = '\0';
+    if (sha_bin_to_hex(sha, out) != 1)
+        return -1;
+    store_lookup(store, out, &entry);
     if (entry.found != 1)
         return 0;
-    if (entry.type == OBJ_TREE)
+    *type = (unsigned)entry.type;
+    return 1;
+}
+
+/* «<rev>^{tree}»: разыменовать цепочку тегов ядром и взять дерево итогового
+ * объекта — у коммита строку tree (commit_tree_sha), у дерева сам объект. */
+static int peel_to_tree(struct store *store, char hex[41])
+{
+    unsigned char *body = NULL;
+    size_t cap = 0;
+    unsigned char bin[20];
+    unsigned type = 0;
+    long got;
+
+    got = resolve_deref(store, hex, hex, &type, &body, &cap);
+    if (got != 1) {
+        free(body);
+        return 0;
+    }
+    if (type == OBJ_TREE) {
+        free(body);
         return 1;
-    if (entry.type != OBJ_COMMIT) {
+    }
+    if (type != OBJ_COMMIT) {
         char what[64];
 
         snprintf(what, sizeof(what), "<rev>^{tree} for %s objects",
-                 type_name(entry.type));
-        unsupported(what, "the target of a tag is not visible from C "
-                          "(tag_field returns its length in R8)");
+                 type_name(type));
+        unsupported(what, "git peels the tag chain to a blob and rejects it "
+                          "(\"expected tree type, but the object dereferences "
+                          "to blob type\"); only commits and trees have a tree");
     }
-    len = store_body(store, hex, entry.size, &body, &cap);
-    if (commit_tree_sha(body, len, bin) != 1) {
-        free(body);
-        return 0;
-    }
-    hex[40] = '\0';
-    if (sha_bin_to_hex(bin, hex) != 1) {
-        free(body);
-        return 0;
+    {
+        struct kernel_idx_entry entry;
+        unsigned char *commit_body = NULL;
+        size_t commit_cap = 0;
+        uint64_t len;
+
+        store_lookup(store, hex, &entry);
+        if (entry.found != 1) {
+            free(body);
+            return 0;
+        }
+        len = store_body(store, hex, entry.size, &commit_body, &commit_cap);
+        if (commit_tree_sha(commit_body, len, bin) != 1) {
+            free(commit_body);
+            free(body);
+            return 0;
+        }
+        free(commit_body);
     }
     free(body);
+    hex[40] = '\0';
+    if (sha_bin_to_hex(bin, hex) != 1)
+        return 0;
     return 1;
+}
+
+/* «Короткий SHA неоднозначен» — факт, который resolve_rev сообщает
+ * вызывающему: диагностику печатает он, потому что у rev-parse с --verify и
+ * без него разные строки до fatal, а с -q первая строка не печатается. */
+static int prefix_ambiguous;
+
+/* Первая строка диагностики git 2.53.0:
+ *   error: short object ID <префикс> is ambiguous
+ * Дальше git печатает «hint: The candidates are:» и по строке на кандидата
+ * («hint:   <7 hex> <тип>»), но список кандидатов ядро не отдаёт:
+ * odb_find_prefix возвращает только число совпадений. Поэтому хвост
+ * диагностики не печатается — запрос к ядру в отчёте среза 12. */
+static void prefix_ambiguous_message(const char *prefix)
+{
+    fprintf(stderr, "error: short object ID %s is ambiguous\n", prefix);
 }
 
 /* Разрешение «<rev>» в 40 hex: 1 — разрешено, 0 — нет. Кроме имён ссылок
  * принимается полный 40 hex (git 2.53 в --verify его существование не
- * проверяет) и «^{tree}» у коммита и дерева. */
+ * проверяет), сокращённый SHA (поиск по префиксу в ядре) и «^{tree}» у
+ * коммита, дерева и цепочки тегов. */
 static int resolve_rev(struct store *store, struct refset *set,
                        const char *dir, const char *arg, char out[41])
 {
@@ -1399,6 +1479,8 @@ static int resolve_rev(struct store *store, struct refset *set,
     size_t name_len = strlen(arg);
     size_t i;
     int peel_tree = 0;
+
+    prefix_ambiguous = 0;
 
     if (name_len > 7 && strcmp(arg + name_len - 7, "^{tree}") == 0) {
         peel_tree = 1;
@@ -1450,6 +1532,30 @@ static int resolve_rev(struct store *store, struct refset *set,
         if (sha_bin_to_hex((void *)buffer, out) != 1)
             return 0;
         return peel_tree ? peel_to_tree(store, out) : 1;
+    }
+    /* Сокращённый SHA: поиск по префиксу в ядре (odb_find_prefix). Правила
+     * git 2.53.0: префикс короче 4 hex не разрешается, однозначный даёт
+     * полный 40 hex, неоднозначный — отказ с кодом 128 (диагностику печатает
+     * вызывающий: у rev-parse до fatal разным бывает текст). */
+    if (name_len >= 4 && name_len < 40) {
+        odb_find_prefix_request request;
+        unsigned char bin[20];
+        long matches;
+
+        request.idx = (uint64_t)(uintptr_t)store->idx;
+        request.idx_len = store->idx_len;
+        request.prefix = (uint64_t)(uintptr_t)name;
+        request.prefix_len = name_len;
+        request.sha = (uint64_t)(uintptr_t)bin;
+        matches = odb_find_prefix(&request);
+        if (matches == 1) {
+            out[40] = '\0';
+            if (sha_bin_to_hex(bin, out) != 1)
+                return 0;
+            return peel_tree ? peel_to_tree(store, out) : 1;
+        }
+        if (matches >= 2)
+            prefix_ambiguous = 1;
     }
     return 0;
 }
@@ -1610,6 +1716,8 @@ static int cmd_rev_parse(int argc, char **argv)
             char hex[41];
 
             if (!resolve_rev(&store, &set, dir, args[i], hex)) {
+                if (prefix_ambiguous && !quiet)
+                    prefix_ambiguous_message(args[i]);
                 if (quiet)
                     return 1;
                 fputs("fatal: Needed a single revision\n", stderr);
@@ -1627,6 +1735,11 @@ static int cmd_rev_parse(int argc, char **argv)
                 continue;
             }
             if (!resolve_rev(&store, &set, dir, args[i], hex)) {
+                /* git 2.53.0: строка «error: short object ID … is ambiguous»
+                 * печатается только без -q; «fatal: ambiguous argument …» —
+                 * всегда. */
+                if (prefix_ambiguous && !quiet)
+                    prefix_ambiguous_message(args[i]);
                 printf("%s\n", args[i]);
                 ambiguous_argument(args[i]);
             }
@@ -1649,12 +1762,24 @@ enum fmt_kind {
     FMT_REFNAME,
     FMT_REFNAME_SHORT,
     FMT_OBJECTNAME,
+    FMT_OBJECTNAME_SHORT,   /* сокращённый SHA: odb_shortest_unique */
     FMT_OBJECTTYPE,
-    FMT_DATE_UNIX
+    FMT_PEEL_OBJECTNAME,    /* %(*objectname): итог цепочки тегов */
+    FMT_PEEL_OBJECTTYPE,    /* %(*objecttype) */
+    FMT_DATE_UNIX,          /* <секунды> */
+    FMT_DATE_RAW            /* <секунды> <±hhmm> */
+};
+
+/* Какое поле даты нужно полю формата и ключу сортировки. */
+enum date_field {
+    DATE_CREATOR,       /* у коммита — committer, у тега — tagger */
+    DATE_COMMITTER,     /* только строка committer (тег не разыменовывается) */
+    DATE_TAGGER         /* только строка tagger */
 };
 
 struct fmt_seg {
     int kind;
+    int date_field;     /* только у FMT_DATE_* */
     char *text;         /* только у FMT_TEXT */
     size_t len;
 };
@@ -1663,12 +1788,15 @@ struct format {
     struct fmt_seg *segs;
     size_t count;
     size_t cap;
-    int needs_date;     /* в формате есть поле даты */
+    int needs_short;    /* в формате есть %(objectname:short) */
+    int needs_peel;     /* в формате есть %(*objectname)/%(*objecttype) */
 };
 
 enum sort_field {
     SORT_REFNAME,
-    SORT_DATE
+    SORT_CREATORDATE,
+    SORT_COMMITTERDATE,
+    SORT_TAGGERDATE
 };
 
 struct sort_key {
@@ -1696,6 +1824,7 @@ static void format_add_text(struct format *format, const char *text,
         return;
     format_grow(format);
     format->segs[format->count].kind = FMT_TEXT;
+    format->segs[format->count].date_field = 0;
     format->segs[format->count].text = xmalloc(len + 1);
     memcpy(format->segs[format->count].text, text, len);
     format->segs[format->count].text[len] = '\0';
@@ -1707,16 +1836,26 @@ static void format_add_kind(struct format *format, int kind)
 {
     format_grow(format);
     format->segs[format->count].kind = kind;
+    format->segs[format->count].date_field = 0;
     format->segs[format->count].text = NULL;
     format->segs[format->count].len = 0;
     format->count++;
-    if (kind == FMT_DATE_UNIX)
-        format->needs_date = 1;
+    if (kind == FMT_OBJECTNAME_SHORT)
+        format->needs_short = 1;
+    if (kind == FMT_PEEL_OBJECTNAME || kind == FMT_PEEL_OBJECTTYPE)
+        format->needs_peel = 1;
+}
+
+/* Поле даты: вид (unix/raw) и какое поле читать. */
+static void format_add_date(struct format *format, int kind, int field)
+{
+    format_add_kind(format, kind);
+    format->segs[format->count - 1].date_field = field;
 }
 
 /* Поле %(...): что понимаем и что нет. Незнакомое поле — как у git,
- * "unknown field name"; знакомое, но требующее того, чего в ядре нет, —
- * отказ с причиной (unsupported, код 129). */
+ * "unknown field name"; знакомое, но требующее пересчёта секунд в
+ * календарную дату, — отказ с причиной (unsupported, код 129). */
 static void format_add_atom(struct format *format, const char *atom,
                             size_t len)
 {
@@ -1735,35 +1874,42 @@ static void format_add_atom(struct format *format, const char *atom,
         format_add_kind(format, FMT_REFNAME_SHORT);
     } else if (strcmp(name, "objectname") == 0) {
         format_add_kind(format, FMT_OBJECTNAME);
+    } else if (strcmp(name, "objectname:short") == 0) {
+        format_add_kind(format, FMT_OBJECTNAME_SHORT);
     } else if (strcmp(name, "objecttype") == 0) {
         format_add_kind(format, FMT_OBJECTTYPE);
-    } else if (strcmp(name, "creatordate:unix") == 0
-               || strcmp(name, "committerdate:unix") == 0) {
-        format_add_kind(format, FMT_DATE_UNIX);
+    } else if (strcmp(name, "*objectname") == 0) {
+        format_add_kind(format, FMT_PEEL_OBJECTNAME);
+    } else if (strcmp(name, "*objecttype") == 0) {
+        format_add_kind(format, FMT_PEEL_OBJECTTYPE);
+    } else if (strcmp(name, "creatordate:unix") == 0) {
+        format_add_date(format, FMT_DATE_UNIX, DATE_CREATOR);
+    } else if (strcmp(name, "creatordate:raw") == 0) {
+        format_add_date(format, FMT_DATE_RAW, DATE_CREATOR);
+    } else if (strcmp(name, "committerdate:unix") == 0) {
+        format_add_date(format, FMT_DATE_UNIX, DATE_COMMITTER);
+    } else if (strcmp(name, "committerdate:raw") == 0) {
+        format_add_date(format, FMT_DATE_RAW, DATE_COMMITTER);
+    } else if (strcmp(name, "taggerdate:unix") == 0) {
+        format_add_date(format, FMT_DATE_UNIX, DATE_TAGGER);
+    } else if (strcmp(name, "taggerdate:raw") == 0) {
+        format_add_date(format, FMT_DATE_RAW, DATE_TAGGER);
     } else if (strcmp(name, "creatordate") == 0
                || strcmp(name, "creatordate:default") == 0
-               || strcmp(name, "creatordate:raw") == 0
                || strcmp(name, "creatordate:short") == 0
                || strcmp(name, "committerdate") == 0
-               || strcmp(name, "committerdate:raw") == 0) {
+               || strcmp(name, "committerdate:default") == 0
+               || strcmp(name, "committerdate:short") == 0
+               || strcmp(name, "taggerdate") == 0
+               || strcmp(name, "taggerdate:default") == 0
+               || strcmp(name, "taggerdate:short") == 0) {
         char what[96];
 
         snprintf(what, sizeof(what), "date field '%s'", name);
-        unsupported(what, "the default and raw date formats need the committer "
-                          "timezone offset, and commit_committer_time returns "
-                          "seconds only (kernel wrapper needed); "
-                          "'creatordate:unix' works");
-    } else if (strcmp(name, "objectname:short") == 0) {
-        unsupported("field 'objectname:short'",
-                    "abbreviating a SHA is not in the kernel");
-    } else if (strcmp(name, "*objectname") == 0
-               || strcmp(name, "taggerdate") == 0
-               || strcmp(name, "taggerdate:unix") == 0) {
-        char what[96];
-
-        snprintf(what, sizeof(what), "field '%s'", name);
-        unsupported(what, "the target of an annotated tag is not visible from "
-                          "C (tag_field returns its length in R8)");
+        unsupported(what, "the default and short date formats print a calendar "
+                          "date, and turning seconds into a calendar date is "
+                          "logic that belongs to the kernel (no such function "
+                          "yet); ':raw' and ':unix' work");
     } else {
         fprintf(stderr, "fatal: unknown field name: %s\n", name);
         exit(128);
@@ -1889,28 +2035,77 @@ static int pattern_match(const char *pattern, const char *name)
     return strncmp(pattern, name, len) == 0 && name[len] == '/';
 }
 
+/* Дата записи для ключа сортировки: 1 — есть, *when — секунды.
+ * Правила git 2.53.0 (пробы build/minigit3_probe*.log):
+ *   creatordate  — у коммита committer, у annotated tag tagger;
+ *   committerdate — только строка committer, тег НЕ разыменовывается;
+ *   taggerdate   — только строка tagger, у коммита даты нет. */
+static int entry_date(const struct ref_entry *entry, int field, int64_t *when)
+{
+    if (field == DATE_CREATOR) {
+        if (entry->type == OBJ_TAG) {
+            if (!entry->has_tagger)
+                return 0;
+            *when = entry->tagger_time;
+            return 1;
+        }
+        if (!entry->has_committer)
+            return 0;
+        *when = entry->committer_time;
+        return 1;
+    }
+    if (field == DATE_COMMITTER) {
+        if (!entry->has_committer)
+            return 0;
+        *when = entry->committer_time;
+        return 1;
+    }
+    if (!entry->has_tagger)
+        return 0;
+    *when = entry->tagger_time;
+    return 1;
+}
+
+/* Порядок ключей у git 2.53.0: «When more than one --sort=<key> is given, the
+ * last key becomes the primary key» — ключи перебираются с конца (проба
+ * build/minigit3_probe4.log: --sort=-taggerdate --sort=creatordate сортирует
+ * по creatordate, а --sort=creatordate --sort=-taggerdate — по taggerdate). */
 static int sort_cmp(const struct ref_entry *a, const struct ref_entry *b)
 {
     size_t i;
 
-    for (i = 0; i < sort_key_count; i++) {
+    for (i = sort_key_count; i > 0; i--) {
         int result = 0;
 
-        if (sort_keys[i].field == SORT_REFNAME) {
+        if (sort_keys[i - 1].field == SORT_REFNAME) {
             result = strcmp(a->name, b->name);
-        } else if (!a->has_time && !b->has_time) {
-            result = 0;
-        } else if (!a->has_time) {
-            result = -1;
-        } else if (!b->has_time) {
-            result = 1;
-        } else if (a->time < b->time) {
-            result = -1;
-        } else if (a->time > b->time) {
-            result = 1;
+        } else {
+            int field = DATE_CREATOR;
+            int64_t wa = 0;
+            int64_t wb = 0;
+            int has_a;
+            int has_b;
+
+            if (sort_keys[i - 1].field == SORT_COMMITTERDATE)
+                field = DATE_COMMITTER;
+            else if (sort_keys[i - 1].field == SORT_TAGGERDATE)
+                field = DATE_TAGGER;
+            has_a = entry_date(a, field, &wa);
+            has_b = entry_date(b, field, &wb);
+            if (!has_a && !has_b) {
+                result = 0;
+            } else if (!has_a) {
+                result = -1;        /* без даты — раньше всех (проверено) */
+            } else if (!has_b) {
+                result = 1;
+            } else if (wa < wb) {
+                result = -1;
+            } else if (wa > wb) {
+                result = 1;
+            }
         }
         if (result != 0)
-            return sort_keys[i].descending ? -result : result;
+            return sort_keys[i - 1].descending ? -result : result;
     }
     /* Ничья — по имени ссылки: у git порядок вставки (отсортированный по
      * имени) сохраняется и при обратном ключе (проверено на git 2.53.0). */
@@ -1925,16 +2120,135 @@ static int sort_entry_cmp(const void *left, const void *right)
     return sort_cmp(a, b);
 }
 
-/* Тип и время коммитера — для вывода, отбора и сортировки. */
-static void ref_fill(struct store *store, struct ref_entry *entry,
+/* Время из строки идентификации тела объекта — ядром (ident_time). */
+static void ident_fill(const unsigned char *body, uint64_t len,
+                       const char *keyword, int *has, int64_t *when,
+                       int64_t *off, int *off_set)
+{
+    ident_time_request request;
+    struct kernel_ident_time time;
+
+    *has = 0;
+    *when = -1;
+    *off = 0;
+    *off_set = 0;
+    memset(&time, 0, sizeof(time));
+    request.body = (uint64_t)(uintptr_t)body;
+    request.len = len;
+    request.keyword = (uint64_t)(uintptr_t)keyword;
+    request.keyword_len = strlen(keyword);
+    request.out = (uint64_t)(uintptr_t)&time;
+    if (ident_time(&request) != 1)
+        return;
+    *has = 1;
+    *when = time.seconds;
+    *off = time.offset;
+    *off_set = (int)time.has_offset;
+}
+
+/* Один шаг разыменования цепочки тегов (ядро: tag_target):
+ * 1 — current это annotated tag, next — его цель; 0 — не тег или объекта
+ * нет; -1 — тело тега не разбирается. */
+static int peel_step(struct store *store, const char current[41], char next[41],
                      unsigned char **buf, size_t *cap)
+{
+    struct kernel_idx_entry idx;
+    tag_target_request request;
+    unsigned char bin[20];
+
+    store_lookup(store, current, &idx);
+    if (idx.found != 1 || idx.type != OBJ_TAG)
+        return 0;
+    request.len = store_body(store, current, idx.size, buf, cap);
+    request.body = (uint64_t)(uintptr_t)*buf;
+    request.sha = (uint64_t)(uintptr_t)bin;
+    if (tag_target(&request) != 1)
+        return -1;
+    next[40] = '\0';
+    if (sha_bin_to_hex(bin, next) != 1)
+        return -1;
+    return 1;
+}
+
+/* Итог цепочки annotated tag: в peel_sha/peel_type ложится последний объект
+ * цепочки (git разыменовывает теги до конца — пробы minigit3_probe3.log). */
+static int entry_peel(struct store *store, struct ref_entry *entry,
+                      unsigned char **buf, size_t *cap)
+{
+    char current[41];
+    char next[41];
+    unsigned steps = 0;
+    int step;
+
+    memcpy(current, entry->sha, sizeof(current));
+    entry->has_peel = 0;
+    while (steps < PEEL_STEPS && (step = peel_step(store, current, next, buf,
+                                                   cap)) == 1) {
+        memcpy(current, next, sizeof(current));
+        steps++;
+    }
+    if (step < 0)
+        return 0;
+    {
+        struct kernel_idx_entry idx;
+
+        store_lookup(store, current, &idx);
+        if (idx.found != 1)
+            return 0;
+        memcpy(entry->peel_sha, current, 41);
+        entry->peel_type = (unsigned)idx.type;
+        entry->has_peel = 1;
+    }
+    return 1;
+}
+
+/* --points-at: цель встречается в цепочке объектов ссылки? git 2.53.0
+ * оставляет ссылку, если цель — любой объект цепочки (она сама, цель тега,
+ * цель цели и так далее), см. build/minigit3_probe3.log. */
+static int ref_points_at(struct store *store, const struct ref_entry *entry,
+                         const char *target, unsigned char **buf, size_t *cap)
+{
+    char current[41];
+    char next[41];
+    unsigned steps = 0;
+    int step = 0;
+
+    memcpy(current, entry->sha, sizeof(current));
+    for (;;) {
+        if (strcmp(current, target) == 0)
+            return 1;
+        if (steps >= PEEL_STEPS)
+            return 0;
+        step = peel_step(store, current, next, buf, cap);
+        if (step != 1)
+            return 0;
+        memcpy(current, next, sizeof(current));
+        steps++;
+    }
+}
+
+/* Тип, даты, итог цепочки тегов и сокращение SHA — для вывода, отбора и
+ * сортировки. */
+static void ref_fill(struct store *store, struct ref_entry *entry,
+                     unsigned char **buf, size_t *cap, const struct format *format)
 {
     struct kernel_idx_entry idx;
 
     entry->type = 0;
     entry->size = 0;
-    entry->has_time = 0;
-    entry->time = -1;
+    entry->has_committer = 0;
+    entry->committer_time = -1;
+    entry->committer_off = 0;
+    entry->committer_off_set = 0;
+    entry->has_tagger = 0;
+    entry->tagger_time = -1;
+    entry->tagger_off = 0;
+    entry->tagger_off_set = 0;
+    entry->has_peel = 0;
+    entry->peel_sha[0] = '\0';
+    entry->peel_type = 0;
+    entry->has_short = 0;
+    entry->short_len = 0;
     if (!entry->resolved)
         return;
     store_lookup(store, entry->sha, &idx);
@@ -1944,13 +2258,82 @@ static void ref_fill(struct store *store, struct ref_entry *entry,
     entry->size = idx.size;
     if (idx.type == OBJ_COMMIT) {
         uint64_t len = store_body(store, entry->sha, idx.size, buf, cap);
-        long when = commit_committer_time(*buf, len);
 
-        if (when >= 0) {
-            entry->has_time = 1;
-            entry->time = (int64_t)when;
+        ident_fill(*buf, len, "committer", &entry->has_committer,
+                   &entry->committer_time, &entry->committer_off,
+                   &entry->committer_off_set);
+    } else if (idx.type == OBJ_TAG) {
+        uint64_t len = store_body(store, entry->sha, idx.size, buf, cap);
+
+        ident_fill(*buf, len, "tagger", &entry->has_tagger,
+                   &entry->tagger_time, &entry->tagger_off,
+                   &entry->tagger_off_set);
+    }
+    if (format->needs_peel && idx.type == OBJ_TAG)
+        entry_peel(store, entry, buf, cap);
+    if (format->needs_short) {
+        odb_shortest_unique_request request;
+        uint64_t length = 0;
+
+        request.idx = (uint64_t)(uintptr_t)store->idx;
+        request.idx_len = store->idx_len;
+        request.hex = (uint64_t)(uintptr_t)entry->sha;
+        request.out = (uint64_t)(uintptr_t)&length;
+        if (odb_shortest_unique(&request) == 1 && length <= 40) {
+            entry->has_short = 1;
+            entry->short_len = (size_t)length;
         }
     }
+}
+
+/* Смещение пояса так, как его печатает git в формате raw: число вида ±hhmm,
+ * напечатанное «%+05d» (пробы build/minigit3_probe2.log: тело «+9999» даёт
+ * «+9999», «+054500» — «+54500», «-0000» — «+0000»). ident_time отдаёт
+ * смещение в секундах, поэтому цифры восстанавливаются как часы*100+минуты.
+ * Это точно для любого пояса, который пишет сам git (|минуты| < 60); у тел,
+ * собранных в обход git, минуты могут быть больше 59, и тогда восстановленное
+ * число отличается — такому полю нужна функция ядра (см. отчёт среза 12). */
+static void print_raw_offset(int64_t offset, int has_offset)
+{
+    long long hours;
+    long long minutes;
+    long long number;
+
+    if (!has_offset) {
+        fputs(" +0000", stdout);    /* у git коммит без пояса даёт +0000 */
+        return;
+    }
+    hours = (long long)(offset / 3600);
+    minutes = (long long)((offset % 3600) / 60);
+    number = hours * 100 + minutes;
+    printf(" %+05lld", number);
+}
+
+/* Печать даты записи: kind — FMT_DATE_UNIX или FMT_DATE_RAW. */
+static void print_date(const struct ref_entry *entry, const struct fmt_seg *seg)
+{
+    int has = 0;
+    int64_t when = 0;
+    int64_t offset = 0;
+    int offset_set = 0;
+
+    if (seg->date_field == DATE_COMMITTER
+        || (seg->date_field == DATE_CREATOR && entry->type != OBJ_TAG)) {
+        has = entry->has_committer;
+        when = entry->committer_time;
+        offset = entry->committer_off;
+        offset_set = entry->committer_off_set;
+    } else {
+        has = entry->has_tagger;
+        when = entry->tagger_time;
+        offset = entry->tagger_off;
+        offset_set = entry->tagger_off_set;
+    }
+    if (!has)
+        return;                     /* даты нет — пустое поле, как у git */
+    printf("%" PRId64, when);
+    if (seg->kind == FMT_DATE_RAW)
+        print_raw_offset(offset, offset_set);
 }
 
 static void format_render(const struct format *format,
@@ -1975,12 +2358,30 @@ static void format_render(const struct format *format,
         case FMT_OBJECTNAME:
             fputs(entry->sha, stdout);
             break;
+        case FMT_OBJECTNAME_SHORT:
+            if (entry->has_short) {
+                if (fwrite(entry->sha, 1, entry->short_len, stdout)
+                    != entry->short_len)
+                    fatal("write error: %s", strerror(errno));
+            } else {
+                fputs(entry->sha, stdout);
+            }
+            break;
         case FMT_OBJECTTYPE:
             if (entry->type != 0)
                 fputs(type_name(entry->type), stdout);
             break;
+        case FMT_PEEL_OBJECTNAME:
+            if (entry->has_peel)
+                fputs(entry->peel_sha, stdout);
+            break;
+        case FMT_PEEL_OBJECTTYPE:
+            if (entry->has_peel)
+                fputs(type_name(entry->peel_type), stdout);
+            break;
         case FMT_DATE_UNIX:
-            printf("%" PRId64, entry->time);
+        case FMT_DATE_RAW:
+            print_date(entry, seg);
             break;
         }
     }
@@ -2035,9 +2436,12 @@ static int sort_add(const char *value)
         return 0;
     if (strcmp(value, "refname") == 0) {
         sort_keys[sort_key_count].field = SORT_REFNAME;
-    } else if (strcmp(value, "committerdate") == 0
-               || strcmp(value, "creatordate") == 0) {
-        sort_keys[sort_key_count].field = SORT_DATE;
+    } else if (strcmp(value, "committerdate") == 0) {
+        sort_keys[sort_key_count].field = SORT_COMMITTERDATE;
+    } else if (strcmp(value, "creatordate") == 0) {
+        sort_keys[sort_key_count].field = SORT_CREATORDATE;
+    } else if (strcmp(value, "taggerdate") == 0) {
+        sort_keys[sort_key_count].field = SORT_TAGGERDATE;
     } else {
         fprintf(stderr, "fatal: unknown field name: %s\n", value);
         exit(128);
@@ -2178,36 +2582,21 @@ static int cmd_for_each_ref(int argc, char **argv)
         set.count = out;
     }
     for (i = 0; i < (int)set.count; i++)
-        ref_fill(&store, &set.items[i], &buf, &cap);
+        ref_fill(&store, &set.items[i], &buf, &cap, &format);
     if (points_hex[0] != '\0') {
         size_t out = 0;
         size_t r;
 
-        /* git сверяет не только SHA ссылки, но и цель тега (--points-at
-         * разыменовывает аннотированные теги). Цель тега из C не видна
-         * (tag_field отдаёт длину поля в R8), поэтому при упакованных
-         * ссылках-тегах в наборе честный отказ, а не тихо другой список. */
+        /* git сверяет не только SHA самой ссылки, но и всю цепочку
+         * annotated tag: ссылка остаётся, если цель встречается среди
+         * объектов цепочки (проверено на git 2.53.0, build/minigit3_probe3.log:
+         * при t3 -> t2 -> t1 -> commit на --points-at=t1 остаются t1, t2 и t3).
+         * Цепочку разыменовывает ядро (tag_target шаг за шагом). */
         for (r = 0; r < set.count; r++) {
-            if (set.items[r].type == OBJ_TAG)
-                unsupported("--points-at with annotated tags",
-                            "git peels tags for --points-at, and the target "
-                            "of a tag is not visible from C (tag_field "
-                            "returns its length in R8)");
-        }
-        for (r = 0; r < set.count; r++) {
-            if (strcmp(set.items[r].sha, points_hex) == 0)
+            if (ref_points_at(&store, &set.items[r], points_hex, &buf, &cap))
                 set.items[out++] = set.items[r];
         }
         set.count = out;
-    }
-    if (format.needs_date) {
-        for (i = 0; i < (int)set.count; i++) {
-            if (set.items[i].type != OBJ_COMMIT)
-                unsupported("date fields for tag and non-commit objects",
-                            "the tagger date and the commit timezone offset "
-                            "are not visible from C (kernel wrappers needed); "
-                            "dates work for commit objects only");
-        }
     }
     if (sort_key_count > 0)
         qsort(set.items, set.count, sizeof(*set.items), sort_entry_cmp);
@@ -2367,9 +2756,9 @@ static void parent_add(struct revlist *list, const unsigned char sha[20])
     list->parent_count++;
 }
 
-/* Родители коммита из list->buf в list->parents. Курсор — свой, потому что
- * RDX ядра из C не виден; строка родителя — ровно "parent " + 40 hex, и
- * следующий курсор — байт за концом этой строки (контракт функции). */
+/* Родители коммита из list->buf в list->parents. Перечисляет их ядро
+ * (commit_next_parent_s): результат — указатель на 40 hex родителя, курсор
+ * следующего вызова — u64 по адресу из запроса. C в курсор не заглядывает. */
 static void collect_parents(struct revlist *list, const unsigned char *body,
                             uint64_t len)
 {
@@ -2377,21 +2766,19 @@ static void collect_parents(struct revlist *list, const unsigned char *body,
 
     list->parent_count = 0;
     for (;;) {
-        long found = commit_next_parent(body, len, cursor);
-        uint64_t offset;
+        commit_next_parent_s_request request;
+        struct kernel_parent parent;
         unsigned char bin[20];
 
-        if (found == 0)
+        request.body = (uint64_t)(uintptr_t)body;
+        request.len = len;
+        request.cursor = (uint64_t)(uintptr_t)&cursor;
+        request.out = (uint64_t)(uintptr_t)&parent;
+        if (commit_next_parent_s(&request) != 1)
             break;
-        offset = (uint64_t)found - (uint64_t)(uintptr_t)body;
-        if (offset + 40 > len)
-            break;
-        if (sha_hex_to_bin((const char *)(uintptr_t)found, bin) != 1)
+        if (sha_hex_to_bin((const char *)(uintptr_t)parent.hex, bin) != 1)
             break;
         parent_add(list, bin);
-        cursor = offset + 40;
-        if (cursor < len && body[cursor] == '\n')
-            cursor++;
     }
 }
 
@@ -2434,35 +2821,22 @@ static int excl_has(const struct revlist *list, const unsigned char sha[20])
     return bsearch(sha, list->excl, list->excl_count, 20, excl_cmp) != NULL;
 }
 
-/* Тип объекта по 40 hex: 0 — объекта нет в objects.idx. */
-static unsigned rev_object_type(struct store *store, const char *hex)
-{
-    struct kernel_idx_entry entry;
-
-    store_lookup(store, hex, &entry);
-    if (entry.found != 1)
-        return 0;
-    return (unsigned)entry.type;
-}
-
 /* Стартовый коммит или исключение: git 2.53.0 молча пропускает дерево и
- * блоб, а аннотированный тег разыменовывает в коммит (у нас — отказ: цель
- * тега из C не видна). */
-static int rev_accept(struct store *store, const char *hex)
+ * блоб, а цепочку annotated tag разыменовывает до итогового объекта
+ * (rev-list --count тега на коммит считает коммиты, на дерево/блоб — 0;
+ * build/minigit3_probe3.log). Разыменование — ядром (odb_resolve_deref);
+ * hex заменяется на итоговый объект цепочки. */
+static int rev_accept(struct store *store, char hex[41])
 {
-    unsigned type = rev_object_type(store, hex);
+    unsigned char *buf = NULL;
+    size_t cap = 0;
+    unsigned type = 0;
+    long got = resolve_deref(store, hex, hex, &type, &buf, &cap);
 
-    if (type == 0) {
+    free(buf);
+    if (got <= 0) {
         fprintf(stderr, "fatal: bad object %s\n", hex);
         exit(128);
-    }
-    if (type == OBJ_TAG) {
-        char what[96];
-
-        snprintf(what, sizeof(what), "rev-list start '%s' (annotated tag)", hex);
-        unsupported(what, "git peels the tag to a commit, and the target of a "
-                          "tag is not visible from C (tag_field returns its "
-                          "length in R8)");
     }
     return type == OBJ_COMMIT;
 }
@@ -2471,6 +2845,16 @@ static void usage_rev_list(void)
 {
     fputs("usage: " PROGRAM " rev-list [--count] [--parents] "
           "[-n <n>|--max-count=<n>] <commit>...\n", stderr);
+}
+
+/* Отказ разбора ревизии в rev-list: git 2.53.0 печатает те же строки, что
+ * rev-parse без --verify, — сначала диагностику неоднозначного префикса (без
+ * списка кандидатов: его ядро не отдаёт), затем «fatal: ambiguous argument». */
+static void MG_NORETURN rev_list_bad(const char *arg)
+{
+    if (prefix_ambiguous)
+        prefix_ambiguous_message(arg);
+    ambiguous_argument(arg);
 }
 
 /* minigit rev-list [--count] [--parents] [-n <n>|--max-count=<n>] <commit>... */
@@ -2577,11 +2961,13 @@ static int cmd_rev_list(int argc, char **argv)
 
         if (arg[0] == '^') {
             if (!resolve_rev(&store, &set, dir, arg + 1, hex))
-                ambiguous_argument(arg);
-            if (sha_hex_to_bin(hex, bin) != 1)
-                fatal("sha_hex_to_bin failed");
-            if (rev_accept(&store, hex))
-                memcpy(excludes + 20 * excl_count, bin, 20), excl_count++;
+                rev_list_bad(arg);
+            if (rev_accept(&store, hex)) {
+                if (sha_hex_to_bin(hex, bin) != 1)
+                    fatal("sha_hex_to_bin failed");
+                memcpy(excludes + 20 * excl_count, bin, 20);
+                excl_count++;
+            }
             continue;
         }
         {
@@ -2596,30 +2982,36 @@ static int cmd_rev_list(int argc, char **argv)
 
                 if (left_len == 0 || left_len >= sizeof(left)
                     || range[2] == '\0')
-                    ambiguous_argument(arg);
+                    rev_list_bad(arg);
                 memcpy(left, arg, left_len);
                 left[left_len] = '\0';
                 if (!resolve_rev(&store, &set, dir, left, hex))
-                    ambiguous_argument(arg);
-                if (sha_hex_to_bin(hex, bin) != 1)
-                    fatal("sha_hex_to_bin failed");
-                if (rev_accept(&store, hex))
-                    memcpy(excludes + 20 * excl_count, bin, 20), excl_count++;
+                    rev_list_bad(arg);
+                if (rev_accept(&store, hex)) {
+                    if (sha_hex_to_bin(hex, bin) != 1)
+                        fatal("sha_hex_to_bin failed");
+                    memcpy(excludes + 20 * excl_count, bin, 20);
+                    excl_count++;
+                }
                 if (!resolve_rev(&store, &set, dir, range + 2, hex))
-                    ambiguous_argument(arg);
-                if (sha_hex_to_bin(hex, bin) != 1)
-                    fatal("sha_hex_to_bin failed");
-                if (rev_accept(&store, hex))
-                    memcpy(starts + 20 * start_count, bin, 20), start_count++;
+                    rev_list_bad(arg);
+                if (rev_accept(&store, hex)) {
+                    if (sha_hex_to_bin(hex, bin) != 1)
+                        fatal("sha_hex_to_bin failed");
+                    memcpy(starts + 20 * start_count, bin, 20);
+                    start_count++;
+                }
                 continue;
             }
         }
         if (!resolve_rev(&store, &set, dir, arg, hex))
-            ambiguous_argument(arg);
-        if (sha_hex_to_bin(hex, bin) != 1)
-            fatal("sha_hex_to_bin failed");
-        if (rev_accept(&store, hex))
-            memcpy(starts + 20 * start_count, bin, 20), start_count++;
+            rev_list_bad(arg);
+        if (rev_accept(&store, hex)) {
+            if (sha_hex_to_bin(hex, bin) != 1)
+                fatal("sha_hex_to_bin failed");
+            memcpy(starts + 20 * start_count, bin, 20);
+            start_count++;
+        }
     }
 
     revlist_begin(&list, &store);

@@ -77,9 +77,15 @@ global tag_field_s
 global tag_field_s_end
 global ref_short_name_s
 global ref_short_name_s_end
+global tag_target_s
+global tag_target_s_end
+global odb_resolve_deref_s
+global odb_resolve_deref_s_end
 
 extern odb_idx_find
 extern tree_next_entry
+extern tag_target
+extern odb_resolve_deref
 extern odb_idx_hash_find
 extern ref_parse_loose
 extern refs_next_packed
@@ -272,3 +278,29 @@ ref_short_name_s:
     pop     rbx
     ret
 ref_short_name_s_end:
+
+; tag_target в структуру (срез 14): тип цели (RDX) кладётся по адресу из
+; поля 24 запроса. Буфер 20 байт по полю 16 заполняет сама tag_target.
+tag_target_s:
+    push    rbx
+    push    r12
+    mov     r12, [rdi + 24]        ; адрес результата (тип цели)
+    call    tag_target
+    mov     [r12], rdx             ; тип 1..4 (при отказе — мусор, RAX=0)
+    pop     r12
+    pop     rbx
+    ret
+tag_target_s_end:
+
+; odb_resolve_deref в структуру (срез 14): тип итогового объекта (RDX)
+; кладётся по адресу из поля 88 запроса (поля 0..80 — как у самой функции).
+odb_resolve_deref_s:
+    push    rbx
+    push    r12
+    mov     r12, [rdi + 88]        ; адрес результата (тип объекта)
+    call    odb_resolve_deref
+    mov     [r12], rdx
+    pop     r12
+    pop     rbx
+    ret
+odb_resolve_deref_s_end:

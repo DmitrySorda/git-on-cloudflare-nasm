@@ -128,6 +128,8 @@ global odb_shortest_unique
 global odb_shortest_unique_end
 global odb_find_prefix
 global odb_find_prefix_end
+global odb_shortest_prefix
+global odb_shortest_prefix_end
 global odb_resolve_deref
 global odb_resolve_deref_end
 
@@ -725,6 +727,176 @@ odb_find_prefix:
     pop     rbx
     ret
 odb_find_prefix_end:
+
+; Кратчайший однозначный префикс по ОТСОРТИРОВАННОМУ набору ключей (срез 14):
+; RDI = запрос {0: ключи (20 байт * N, по возрастанию), 8: N, 16: 40 hex,
+; 24: адрес результата}. Двоичный поиск находит объект, затем префикс
+; удлиняется до общего с соседями (LCP) плюс один hex; стартовая длина —
+; правило git, как в odb_shortest_unique.
+; RAX = 1 — найдено (в результате длина L, hex-символов); 0 — объекта нет;
+; -1 — неверные данные (пустой набор или не hex).
+odb_shortest_prefix:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 64                ; [0..19] ключ запроса, [24] lo, [32] hi,
+                                   ; [40] лучший LCP, [48] позиция
+    mov     r12, [rdi]             ; ключи
+    mov     r13, [rdi + 8]         ; N
+    mov     r14, [rdi + 16]        ; 40 hex
+    mov     r15, [rdi + 24]        ; адрес результата
+    mov     qword [r15], 0
+    test    r13, r13
+    jz      .usp_bad               ; пустой набор
+    ; 40 hex -> 20 байт в [rsp]
+    xor     ebx, ebx               ; номер байта
+.usp_byte:
+    lea     rax, [rbx + rbx]       ; позиция первого hex байта
+    movzx   edx, byte [r14 + rax]
+    or      dl, 0x20               ; 'A'-'F' считаем строчными
+    sub     edx, '0'
+    cmp     edx, 9
+    jbe     .usp_hi
+    sub     edx, 39                ; 'a' - '0' - 10
+    cmp     edx, 15
+    ja      .usp_bad               ; не hex
+.usp_hi:
+    shl     edx, 4
+    mov     ebp, edx
+    movzx   edx, byte [r14 + rax + 1]
+    or      dl, 0x20
+    sub     edx, '0'
+    cmp     edx, 9
+    jbe     .usp_lo
+    sub     edx, 39
+    cmp     edx, 15
+    ja      .usp_bad
+.usp_lo:
+    or      ebp, edx
+    mov     [rsp + rbx], bpl
+    inc     ebx
+    cmp     ebx, 20
+    jb      .usp_byte
+    ; двоичный поиск в [lo, hi)
+    mov     qword [rsp + 24], 0    ; lo
+    mov     [rsp + 32], r13        ; hi
+.usp_bs:
+    mov     rax, [rsp + 24]
+    cmp     rax, [rsp + 32]
+    jae     .usp_none              ; объекта нет
+    add     rax, [rsp + 32]
+    shr     rax, 1                 ; mid
+    mov     [rsp + 48], rax
+    imul    r9, rax, 20
+    lea     r9, [r12 + r9]         ; ключ mid
+    xor     ecx, ecx
+.usp_cmp:
+    movzx   eax, byte [r9 + rcx]
+    movzx   edx, byte [rsp + rcx]
+    cmp     eax, edx
+    jb      .usp_less              ; ключ меньше запроса
+    ja      .usp_greater           ; ключ больше запроса
+    inc     ecx
+    cmp     ecx, 20
+    jb      .usp_cmp
+    jmp     .usp_found             ; точное совпадение
+.usp_less:
+    mov     rax, [rsp + 48]
+    inc     rax
+    mov     [rsp + 24], rax
+    jmp     .usp_bs
+.usp_greater:
+    mov     rax, [rsp + 48]
+    mov     [rsp + 32], rax
+    jmp     .usp_bs
+.usp_found:
+    mov     qword [rsp + 40], 0
+    lea     rsi, [rsp]             ; ключ запроса для LCP
+    mov     rax, [rsp + 48]
+    test    rax, rax
+    jz      .usp_right
+    dec     rax
+    imul    rax, rax, 20           ; левый сосед
+    lea     rdi, [r12 + rax]
+    call    .usp_lcp
+    mov     [rsp + 40], rax
+.usp_right:
+    mov     rcx, [rsp + 48]
+    inc     rcx
+    cmp     rcx, r13
+    jae     .usp_len
+    imul    rcx, rcx, 20           ; правый сосед
+    lea     rdi, [r12 + rcx]
+    call    .usp_lcp
+    cmp     rax, [rsp + 40]
+    jbe     .usp_len
+    mov     [rsp + 40], rax
+.usp_len:
+    bsr     rcx, r13               ; msb(числа объектов)
+    add     rcx, 4
+    shr     rcx, 2                 ; (msb + 1 + 3) / 4 — стартовая длина git
+    cmp     rcx, 7
+    jae     .usp_floor
+    mov     ecx, 7                 ; нижняя граница git
+.usp_floor:
+    mov     rax, [rsp + 40]
+    inc     rax                    ; LCP + 1 — префикс уже однозначен
+    cmp     rax, rcx
+    jae     .usp_cap
+    mov     rax, rcx
+.usp_cap:
+    cmp     rax, 40
+    jbe     .usp_store
+    mov     eax, 40
+.usp_store:
+    mov     [r15], rax
+    mov     eax, 1
+    jmp     .usp_ret
+.usp_none:
+    xor     eax, eax
+    jmp     .usp_ret
+.usp_bad:
+    mov     rax, -1
+    mov     qword [r15], 0
+.usp_ret:
+    add     rsp, 64
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; Общий префикс ключа rdi с ключом запроса rsi в hex-символах; RAX — длина.
+.usp_lcp:
+    xor     ecx, ecx
+.usp_lcp_byte:
+    movzx   eax, byte [rdi + rcx]
+    movzx   edx, byte [rsi + rcx]
+    cmp     eax, edx
+    jne     .usp_lcp_diff
+    inc     ecx
+    cmp     ecx, 20
+    jb      .usp_lcp_byte
+    mov     eax, 40                ; совпали полностью
+    ret
+.usp_lcp_diff:
+    lea     eax, [rcx + rcx]       ; 2 * совпавших байт
+    movzx   edx, byte [rsi + rcx]
+    shr     edx, 4                 ; старший ниббл запроса
+    movzx   r9d, byte [rdi + rcx]
+    shr     r9d, 4                 ; старший ниббл ключа
+    cmp     edx, r9d
+    jne     .usp_lcp_ret           ; старшие нибблы разные — префикс кончился
+    inc     eax                    ; старшие нибблы совпали: ещё один hex
+.usp_lcp_ret:
+    ret
+odb_shortest_prefix_end:
+
 
 ; Разыменование цепочки annotated tag: RAX = 1 / 0 / -1 / -2 / -3.
 ; Кадр: [0..39] 40 hex текущего объекта, [48..87] запрос odb_idx_hash_find,

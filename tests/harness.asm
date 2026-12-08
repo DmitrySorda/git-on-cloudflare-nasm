@@ -87,12 +87,20 @@ extern tag_target
 extern odb_resolve_deref
 extern odb_shortest_unique
 extern odb_find_prefix
+extern odb_shortest_prefix
+extern tag_target_s
+extern odb_resolve_deref_s
 
 %include "vectors.inc"
 
 section .rodata
 ; Префиксы для отрицаний odb_find_prefix: не hex и 41 hex (длиннее SHA).
 capi_pfx_junk: db "zzzz"
+; Срез 14: 40 не-hex символов — отрицание odb_shortest_prefix.
+capi_sorted_junk: times 40 db 'z'
+; второй случай: старший ниббл верный, младший — нет.
+capi_sorted_junk_low: db '0', 'z'
+    times 38 db 0
 capi_pfx_long: times 41 db '0'
 
 ; Хранилище среза ODB IO: файлы собирает tools/vectors.py (make_store.py
@@ -282,6 +290,7 @@ capi_cursor:     resq 1          ; курсор регистровой функ�
 capi_cursor2:    resq 1          ; курсор обёртки
 capi_case:       resq 1          ; номер записи таблицы
 capi_len_out:    resq 1          ; длина префикса от odb_shortest_unique
+capi_type_out:   resq 1          ; тип цели от обёрток _s (срез 14)
 capi_deref_slots: resb 8 << CAPI_DEREF_BITS   ; таблица гнёзд хранилища тегов
 capi_body:       resb CAPI_TAG_BODY_MAX       ; буфер тела тега
 capi_buf20:      resb 24         ; 20 байт результата (SHA цели или префикса)
@@ -5572,7 +5581,7 @@ _start:
     xor     r12d, r12d
 .capi_tagt_loop:
     cmp     r12d, CAPI_TAG_COUNT
-    jae     .capi_deref_start
+    jae     .capi_tagts_start
     mov     rax, [r15]
     mov     [capi_req], rax
     mov     rax, [r15 + 8]
@@ -5599,6 +5608,44 @@ _start:
     inc     r12d
     jmp     .capi_tagt_loop
 
+    ; --- tag_target_s (срез 14): то же через структуру ---
+.capi_tagts_start:
+    lea     r15, [capi_tag_table]
+    xor     r12d, r12d
+.capi_tagts_loop:
+    cmp     r12d, CAPI_TAG_COUNT
+    jae     .capi_deref_start
+    mov     rax, [r15]
+    mov     [capi_req], rax
+    mov     rax, [r15 + 8]
+    mov     [capi_req + 8], rax
+    lea     rax, [capi_buf20]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_type_out]
+    mov     [capi_req + 24], rax
+    mov     rax, 0xAAAAAAAAAAAAAAAA
+    mov     [capi_type_out], rax
+    lea     rdi, [capi_req]
+    call    tag_target_s
+    cmp     rax, [r15 + 32]
+    jne     .o_capi_tagts_fail
+    test    rax, rax
+    jz      .capi_tagts_pass
+    mov     r11, [capi_type_out]
+    cmp     r11, [r15 + 24]         ; тип из структуры
+    jne     .o_capi_tagts_fail
+    mov     rdi, [r15 + 16]
+    lea     rsi, [capi_buf20]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_tagts_fail
+.capi_tagts_pass:
+    OCHECK capi_tagts
+    lea     r15, [r15 + 40]
+    inc     r12d
+    jmp     .capi_tagts_loop
+
     ; --- odb_resolve_deref: цепочки тегов в хранилище make_store.py ---
 .capi_deref_start:
     lea     rax, [capi_deref_idx]
@@ -5616,7 +5663,7 @@ _start:
     xor     r12d, r12d
 .capi_deref_loop:
     cmp     r12d, CAPI_DEREF_COUNT
-    jae     .capi_deref_neg_start
+    jae     .capi_derefs_start
     call    .capi_deref_fill
     lea     rdi, [capi_req]
     call    odb_resolve_deref
@@ -5637,6 +5684,39 @@ _start:
     lea     r15, [r15 + 40]
     inc     r12d
     jmp     .capi_deref_loop
+
+    ; --- odb_resolve_deref_s (срез 14): то же через структуру ---
+.capi_derefs_start:
+    lea     r15, [capi_deref_table]
+    xor     r12d, r12d
+.capi_derefs_loop:
+    cmp     r12d, CAPI_DEREF_COUNT
+    jae     .capi_deref_neg_start
+    call    .capi_deref_fill
+    lea     rax, [capi_type_out]
+    mov     [capi_req + 88], rax
+    mov     rax, 0xAAAAAAAAAAAAAAAA
+    mov     [capi_type_out], rax
+    lea     rdi, [capi_req]
+    call    odb_resolve_deref_s
+    cmp     rax, [r15 + 16]
+    jne     .o_capi_derefs_fail
+    cmp     rax, 1
+    jne     .capi_derefs_pass
+    mov     r11, [capi_type_out]
+    cmp     r11, [r15 + 24]
+    jne     .o_capi_derefs_fail
+    mov     rdi, [r15 + 32]
+    lea     rsi, [capi_buf20]
+    mov     edx, 20
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_derefs_fail
+.capi_derefs_pass:
+    OCHECK capi_derefs
+    lea     r15, [r15 + 40]
+    inc     r12d
+    jmp     .capi_derefs_loop
 
 .capi_deref_neg_start:
     ; отказ callback'а чтения тела -> -3
@@ -5805,6 +5885,124 @@ _start:
     test    eax, eax
     jz      .o_capi_edge_pfx_fail
     OCHECK capi_edge_pfx
+
+    ; --- odb_shortest_prefix (срез 14): хранилище ODB IO ---
+.capi_sorted_store_start:
+    lea     r15, [capi_sorted_store_table]
+    xor     r12d, r12d
+.capi_sorted_store_loop:
+    cmp     r12d, CAPI_SORTED_STORE_COUNT
+    jae     .capi_sorted_synth_start
+    lea     rax, [capi_sorted_store_keys]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_SORTED_STORE_KEYS
+    mov     rax, [r15]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_len_out]
+    mov     [capi_req + 24], rax
+    mov     rax, 0xAAAAAAAAAAAAAAAA
+    mov     [capi_len_out], rax
+    lea     rdi, [capi_req]
+    call    odb_shortest_prefix
+    cmp     rax, [r15 + 8]
+    jne     .o_capi_sorted_store_fail
+    mov     r11, [capi_len_out]
+    cmp     r11, [r15 + 16]
+    jne     .o_capi_sorted_store_fail
+    OCHECK capi_sorted_store
+    lea     r15, [r15 + 24]
+    inc     r12d
+    jmp     .capi_sorted_store_loop
+
+    ; --- odb_shortest_prefix: синтетика IDXHASH, сортированные ключи ---
+.capi_sorted_synth_start:
+    lea     r15, [capi_sorted_synth_table]
+    xor     r12d, r12d
+.capi_sorted_synth_loop:
+    cmp     r12d, CAPI_SORTED_SYNTH_COUNT
+    jae     .capi_sorted_dup_start
+    lea     rax, [capi_sorted_synth_keys]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_SORTED_SYNTH_KEYS
+    mov     rax, [r15]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_len_out]
+    mov     [capi_req + 24], rax
+    mov     rax, 0xAAAAAAAAAAAAAAAA
+    mov     [capi_len_out], rax
+    lea     rdi, [capi_req]
+    call    odb_shortest_prefix
+    cmp     rax, [r15 + 8]
+    jne     .o_capi_sorted_synth_fail
+    mov     r11, [capi_len_out]
+    cmp     r11, [r15 + 16]
+    jne     .o_capi_sorted_synth_fail
+    OCHECK capi_sorted_synth
+    lea     r15, [r15 + 24]
+    inc     r12d
+    jmp     .capi_sorted_synth_loop
+
+    ; повтор одного SHA в наборе: сосед совпадает целиком -> длина 40
+.capi_sorted_dup_start:
+    lea     rax, [capi_sorted_dup_keys]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], 2
+    lea     rax, [capi_sorted_dup_hex]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_len_out]
+    mov     [capi_req + 24], rax
+    mov     rax, 0xAAAAAAAAAAAAAAAA
+    mov     [capi_len_out], rax
+    lea     rdi, [capi_req]
+    call    odb_shortest_prefix
+    cmp     rax, 1
+    jne     .o_capi_sorted_dup_fail
+    cmp     qword [capi_len_out], 40
+    jne     .o_capi_sorted_dup_fail
+    OCHECK capi_sorted_dup
+
+    ; не hex в младшем ниббле — отказ -1
+    lea     rax, [capi_sorted_store_keys]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_SORTED_STORE_KEYS
+    lea     rax, [capi_sorted_junk_low]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_len_out]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    odb_shortest_prefix
+    cmp     rax, -1
+    jne     .o_capi_sorted_neg_low_fail
+    OCHECK capi_sorted_neg_low
+
+    ; пустой набор — отказ -1
+.capi_sorted_neg_start:
+    lea     rax, [capi_sorted_store_keys]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], 0
+    lea     rax, [capi_sorted_junk]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_len_out]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    odb_shortest_prefix
+    cmp     rax, -1
+    jne     .o_capi_sorted_neg_empty_fail
+    OCHECK capi_sorted_neg_empty
+
+    ; не hex при непустом наборе — отказ -1
+    lea     rax, [capi_sorted_store_keys]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_SORTED_STORE_KEYS
+    lea     rax, [capi_sorted_junk]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_len_out]
+    mov     [capi_req + 24], rax
+    lea     rdi, [capi_req]
+    call    odb_shortest_prefix
+    cmp     rax, -1
+    jne     .o_capi_sorted_neg_hex_fail
+    OCHECK capi_sorted_neg_hex
 
     ; --- odb_find_prefix: хранилище ODB IO, ожидания git ---
     lea     r15, [capi_store_prefix_table]

@@ -5038,6 +5038,34 @@ def _capi_abbrev_model(rows, query):
     return min(max(start, 7, longest + 1), 40)
 
 
+def _capi_sorted_abbrev_model(keys, query):
+    """Модель odb_shortest_prefix (срез 14): двоичный поиск по
+    сортированному набору и LCP с соседями. В отсортированном наборе
+    наибольший общий префикс достигается на соседе, поэтому правило то же,
+    что у odb_shortest_unique, но перебираются только два соседа."""
+    if not keys:
+        return (-1, 0)
+    if query not in keys:
+        return (0, 0)
+    position = keys.index(query)
+    longest = 0
+    for neighbour in (position - 1, position + 1):
+        if not 0 <= neighbour < len(keys):
+            continue
+        other = keys[neighbour]
+        common = 0
+        while common < 20 and other[common] == query[common]:
+            common += 1
+        if common == 20:
+            lcp = 40
+        else:
+            lcp = common * 2 + (1 if (other[common] >> 4)
+                                == (query[common] >> 4) else 0)
+        longest = max(longest, lcp)
+    start = max((len(keys).bit_length() + 3) // 4, 7)
+    return (1, min(40, max(start, longest + 1)))
+
+
 def _capi_index_rows(data):
     """40 hex всех строк индекса; неверная строка — AssertionError."""
     rows = []
@@ -5165,12 +5193,42 @@ def capi_prefix_vectors(odbio, idxhash):
             "note": "синтетика: " + label, "prefix": prefix,
             "length": len(prefix), "count": count,
             "sha": matched[0] if count == 1 else ""})
+    # --- odb_shortest_prefix (срез 14): отсортированное представление ---
+    # Два свидетеля на каждую длину: правило модели и ожидание git (для
+    # хранилища) либо прежняя capi-модель (для синтетики). Расхождение —
+    # остановка генерации: значит новая функция считает не то.
+    sorted_store_keys = sorted(bytes.fromhex(row) for row in store_rows)
+    sorted_synth_keys = sorted(bytes.fromhex(row) for row in synth_rows)
+    sorted_store_cases = []
+    for case in unique:
+        expect = _capi_sorted_abbrev_model(sorted_store_keys,
+                                           bytes.fromhex(case["sha"]))
+        if expect != (1, case["length"]):
+            raise AssertionError(
+                "capi: sorted-модель хранилища %s дала %r, git дал %d"
+                % (case["sha"], expect, case["length"]))
+        sorted_store_cases.append(case)
+    sorted_synth_cases = []
+    for case in synth_cases:
+        expect = _capi_sorted_abbrev_model(sorted_synth_keys,
+                                           bytes.fromhex(case["sha"]))
+        if expect != (case["expect"], case["length"]):
+            raise AssertionError(
+                "capi: sorted-модель синтетики %s дала %r, capi-модель %r"
+                % (case["sha"], expect,
+                   (case["expect"], case["length"])))
+        sorted_synth_cases.append(case)
+
     counts = {case["count"] for case in synth_prefixes}
     if counts != {1, 2}:
         raise AssertionError("capi: префиксы синтетики дают %r" % sorted(counts))
     return {"store_unique": unique, "synth_unique": synth_cases,
             "store_prefix": prefixes, "synth_prefix": synth_prefixes,
-            "store_rows": store_rows}
+            "store_rows": store_rows,
+            "sorted_store": {"keys": sorted_store_keys,
+                             "cases": sorted_store_cases},
+            "sorted_synth": {"keys": sorted_synth_keys,
+                             "cases": sorted_synth_cases}}
 
 
 def capi_edge_index(odbio):
@@ -5473,6 +5531,46 @@ def emit_capi(capi, path):
     add_bytes("capi_edge_sha", capi["edge"]["shas"][2].encode("ascii"))
     add_bytes("capi_edge_pfx", capi["edge"]["prefix"].encode("ascii"))
     add_bytes("capi_edge_pfx_sha", bytes.fromhex(capi["edge"]["shas"][0]))
+
+    # --- odb_shortest_prefix (срез 14): ключи по 20 байт и таблица длин ---
+    sorted_store = capi["prefix"]["sorted_store"]
+    sorted_synth = capi["prefix"]["sorted_synth"]
+    lines.append("%%define CAPI_SORTED_STORE_COUNT %d"
+                 % len(sorted_store["cases"]))
+    lines.append("%%define CAPI_SORTED_SYNTH_COUNT %d"
+                 % len(sorted_synth["cases"]))
+    lines.append("%%define CAPI_SORTED_STORE_KEYS %d"
+                 % len(sorted_store["keys"]))
+    lines.append("%%define CAPI_SORTED_SYNTH_KEYS %d"
+                 % len(sorted_synth["keys"]))
+    add_bytes("capi_sorted_store_keys", b"".join(sorted_store["keys"]))
+    add_bytes("capi_sorted_synth_keys", b"".join(sorted_synth["keys"]))
+    for index, case in enumerate(sorted_store["cases"]):
+        add_bytes("capi_sorted_store_hex_%d" % index,
+                  case["sha"].encode("ascii"))
+    for index, case in enumerate(sorted_synth["cases"]):
+        add_bytes("capi_sorted_synth_hex_%d" % index,
+                  case["sha"].encode("ascii"))
+    # Повтор одного SHA в наборе: сосед совпадает целиком — префикс 40 hex
+    # (в настоящем индексе такого не бывает; случай нужен, чтобы покрыть
+    # ветку полного совпадения и потолок длины).
+    first_key = sorted_store["keys"][0]
+    add_bytes("capi_sorted_dup_keys", first_key + first_key)
+    add_bytes("capi_sorted_dup_hex", first_key.hex().encode("ascii"))
+    lines.append("align 8")
+    lines.append("capi_sorted_store_table:")
+    for index, case in enumerate(sorted_store["cases"]):
+        lines.append("    dq capi_sorted_store_hex_%d" % index)
+        lines.append("    dq 1")
+        lines.append("    dq %d" % case["length"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi_sorted_synth_table:")
+    for index, case in enumerate(sorted_synth["cases"]):
+        lines.append("    dq capi_sorted_synth_hex_%d" % index)
+        lines.append("    dq %d" % case["expect"])
+        lines.append("    dq %d" % case["length"])
+
     lines.append("")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines))

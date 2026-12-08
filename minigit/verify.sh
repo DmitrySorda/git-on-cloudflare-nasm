@@ -678,7 +678,10 @@ same_file 'HEAD хранилища — символическая ссылка' 
 
 refused 'rev-parse HEAD~1 (переход к родителю)' "$STORE_H" rev-parse 'HEAD~1'
 refused 'rev-parse <rev>:<path>' "$STORE_H" rev-parse 'HEAD:snap.map'
-refused 'rev-parse v1^{tree} (цель тега)' "$STORE_H" rev-parse 'v1^{tree}'
+same_cmd 'rev-parse v1^{tree} (цель тега, срез 12)' "$STORE_H" "$HIST" \
+    rev-parse 'v1^{tree}'
+same_cmd 'rev-parse --verify v1^{tree}' "$STORE_H" "$HIST" \
+    rev-parse --verify 'v1^{tree}'
 refused 'rev-parse --short (в gitsignals нет)' "$STORE_H" rev-parse --short HEAD
 
 # ---------------------------------------------------------- for-each-ref
@@ -743,18 +746,21 @@ for value in nosuch -1; do
     grc=$?
     check_rc "for-each-ref --count=$value: код, как у git" "$mrc" "$grc"
 done
-refused 'for-each-ref %(objectname:short) (в gitsignals есть)' "$STORE_H" \
+same_cmd 'for-each-ref %(objectname:short) (срез 12)' "$STORE_H" "$HIST" \
     for-each-ref --format='%(objectname:short)'
-refused 'for-each-ref %(creatordate) (по умолчанию — не сырой)' "$STORE_H" \
-    for-each-ref --format='%(creatordate)'
-refused 'for-each-ref %(creatordate:raw)' "$STORE_H" \
+same_cmd 'for-each-ref %(creatordate:raw) (срез 12)' "$STORE_H" "$HIST" \
     for-each-ref --format='%(creatordate:raw)'
-refused 'for-each-ref %(*objectname) (цель тега)' "$STORE_H" \
+same_cmd 'for-each-ref %(*objectname) (цель тега, срез 12)' "$STORE_H" "$HIST" \
     for-each-ref --format='%(*objectname)'
-refused 'for-each-ref %(creatordate:unix) на тегах' "$STORE_H" \
+same_cmd 'for-each-ref %(creatordate:unix) на тегах (срез 12)' "$STORE_H" "$HIST" \
     for-each-ref --format='%(creatordate:unix)'
-refused 'for-each-ref --points-at с annotated тегами' "$STORE_H" \
-    for-each-ref --points-at="$HIST_HEAD" --format='%(refname)'
+same_cmd 'for-each-ref --points-at с annotated тегами (срез 12)' "$STORE_H" \
+    "$HIST" for-each-ref --points-at="$HIST_HEAD" --format='%(refname)'
+# Отложено: пересчёт секунд в календарную дату — логика, в C её писать нельзя.
+refused 'for-each-ref %(creatordate) (по умолчанию — календарь)' "$STORE_H" \
+    for-each-ref --format='%(creatordate)'
+refused 'for-each-ref %(creatordate:short) (календарь)' "$STORE_H" \
+    for-each-ref --format='%(creatordate:short)'
 
 # --------------------------------------------------------------- rev-list
 section 'стенд 11: rev-list против git (порядок, --count, --parents, диапазоны)'
@@ -799,8 +805,10 @@ same_cmd 'merge: rev-list --count first second' "$ROOT/store_merge" "$MERGE" \
     rev-list --count first second
 same_cmd 'hist: rev-list дерева (git молча пропускает не-коммит)' \
     "$STORE_H" "$HIST" rev-list 'HEAD^{tree}'
-refused 'hist: rev-list annotated тега (нужна цель тега)' "$STORE_H" \
+same_cmd 'hist: rev-list annotated тега (срез 12)' "$STORE_H" "$HIST" \
     rev-list v1
+same_cmd 'hist: rev-list --count v1 v2' "$STORE_H" "$HIST" \
+    rev-list --count v1 v2
 
 # packed-refs: те же ответы, что у свободных файлов
 same_cmd 'packed: rev-parse HEAD' "$ROOT/store_hist_packed" "$HIST" rev-parse HEAD
@@ -886,14 +894,438 @@ same_cmd 'gitsignals: rev-list --count B..A (откат)' "$GS" "$HIST" \
     rev-list --count "$GS_HEAD..$GS_SNAP"
 
 # 10. for-each-ref --format='%(refname:short) %(objectname:short)' — форма
-#     есть в gitsignals (команда «snaps»), но %(objectname:short) ядро не
-#     умеет: документированный отказ, а не молча другой вывод.
-refused 'gitsignals: %(objectname:short) в команде snaps' "$GS" \
-    for-each-ref --format='%(refname:short) %(objectname:short)' refs/signals/snap/
+#     команды «snaps» из gitsignals: срез 12 закрыл %(objectname:short)
+#     (odb_shortest_unique), поэтому форма сверяется с git целиком.
+same_cmd 'gitsignals: команда snaps (%(refname:short) %(objectname:short))' \
+    "$GS" "$HIST" for-each-ref \
+    --format='%(refname:short) %(objectname:short)' refs/signals/snap/
 same_cmd 'gitsignals: %(refname:short) без %(objectname:short)' "$GS" "$HIST" \
     for-each-ref --format='%(refname:short)' refs/signals/snap/
-printf '%s\n' 'INFO: форма «snaps» из gitsignals (%(refname:short) %(objectname:short))'
-printf '%s\n' '      целиком не поддержана: сокращение SHA не считается в ядре.'
+printf '%s\n' 'INFO: форма «snaps» из gitsignals закрыта срезом 12: сокращение'
+printf '%s\n' '      SHA считает ядро (odb_shortest_unique), вывод сверен с git.'
+
+
+# ==================== срез 12: сокращённый SHA, даты, теги ================
+#
+# Каждая форма, которая в срезе 10 была «не поддержано», а в срезе 12
+# закрыта, выполняется мини-гитом на том же хранилище и сверяется с git
+# дословно: код выхода, stdout и stderr (same_cmd). Отложенные формы
+# перечислены по имени в стенде 16 и проверяются там как отказы.
+
+section 'стенд 13: сокращённые SHA — мини-гит против git (срез 12)'
+
+TAGS=$FIX/tags
+STORE_T=$ROOT/store_tags
+make_refs_store "$TAGS" "$STORE_T"
+check_condition 'хранилище ссылок для фикстуры tags' $?
+
+# (а) %(objectname:short) на хранилищах разного числа объектов: mkfixture даёт
+#     три размера — lin 7 объектов, merge 9, hist 63 (те же хранилища, что в
+#     стендах 9-11).
+for name in lin merge hist; do
+    repo=$FIX/$name
+    store=$ROOT/store_$name
+    objects=$(git -C "$repo" cat-file --batch-all-objects \
+        --batch-check='%(objectname)' | wc -l | tr -d ' ')
+    printf 'INFO: хранилище %s — объектов %s\n' "$name" "$objects"
+    same_cmd "$name: for-each-ref %(objectname:short)" "$store" "$repo" \
+        for-each-ref --format='%(objectname:short)'
+    same_cmd "$name: for-each-ref %(refname) %(objectname:short)" \
+        "$store" "$repo" for-each-ref \
+        --format='%(refname) %(objectname:short)'
+done
+same_cmd 'tags: for-each-ref %(objectname:short)' "$STORE_T" "$TAGS" \
+    for-each-ref --format='%(objectname:short)'
+same_cmd 'packed: for-each-ref %(objectname:short)' \
+    "$ROOT/store_hist_packed" "$HIST" for-each-ref --format='%(objectname:short)'
+
+# (б) rev-parse по однозначному префиксу: длина, на которой префикс HEAD
+#     однозначен (её находит git), и длины больше неё.
+HIST_SHA=$(git -C "$HIST" rev-parse HEAD)
+uniq=4
+while [ "$uniq" -le 39 ]; do
+    if git -C "$HIST" rev-parse --verify -q "${HIST_SHA:0:$uniq}" \
+        > /dev/null 2>&1; then
+        break
+    fi
+    uniq=$((uniq + 1))
+done
+printf 'INFO: кратчайший однозначный префикс HEAD в hist — %s hex\n' "$uniq"
+for len in "$uniq" $((uniq + 1)) $((uniq + 3)); do
+    pfx=${HIST_SHA:0:$len}
+    same_cmd "hist: rev-parse ${len} hex" "$ROOT/store_hist" "$HIST" \
+        rev-parse "$pfx"
+    same_cmd "hist: rev-parse --verify ${len} hex" "$ROOT/store_hist" \
+        "$HIST" rev-parse --verify "$pfx"
+    same_cmd "hist: rev-parse --verify -q ${len} hex" "$ROOT/store_hist" \
+        "$HIST" rev-parse --verify -q "$pfx"
+    same_cmd "hist: rev-parse -q ${len} hex" "$ROOT/store_hist" "$HIST" \
+        rev-parse -q "$pfx"
+done
+TAG_SHA=$(git -C "$HIST" rev-parse v1)
+same_cmd 'hist: rev-parse --verify префикса annotated тега' "$ROOT/store_hist" \
+    "$HIST" rev-parse --verify "${TAG_SHA:0:7}"
+same_cmd 'hist: rev-parse полного 40 hex тега' "$ROOT/store_hist" "$HIST" \
+    rev-parse "$TAG_SHA"
+
+# (в) префикс короче 4 hex не разрешается (git: «Need a single revision»).
+for len in 1 2 3; do
+    pfx=${HIST_SHA:0:$len}
+    same_cmd "hist: rev-parse --verify префикса в ${len} hex (короче 4)" \
+        "$ROOT/store_hist" "$HIST" rev-parse --verify "$pfx"
+    same_cmd "hist: rev-parse --verify -q префикса в ${len} hex" \
+        "$ROOT/store_hist" "$HIST" rev-parse --verify -q "$pfx"
+    same_cmd "hist: rev-parse префикса в ${len} hex" "$ROOT/store_hist" "$HIST" \
+        rev-parse "$pfx"
+done
+
+# (г) отсутствующий префикс.
+for pfx in 000000ff 0123456789; do
+    same_cmd "hist: rev-parse отсутствующего префикса $pfx" "$ROOT/store_hist" \
+        "$HIST" rev-parse "$pfx"
+    same_cmd "hist: rev-parse --verify отсутствующего префикса $pfx" \
+        "$ROOT/store_hist" "$HIST" rev-parse --verify "$pfx"
+    same_cmd "hist: rev-parse -q отсутствующего префикса $pfx" \
+        "$ROOT/store_hist" "$HIST" rev-parse -q "$pfx"
+    same_cmd "hist: rev-parse --verify -q отсутствующего префикса $pfx" \
+        "$ROOT/store_hist" "$HIST" rev-parse --verify -q "$pfx"
+done
+
+# (д) неоднозначный префикс и коллизия 7 hex: хранилища собираются здесь же —
+#     два объекта с общим 4-hex (2 кандидата) и два с общим 7-hex.
+python3 - "$ROOT" <<'PY'
+import hashlib
+import os
+import sys
+
+root = sys.argv[1]
+
+
+def pair(width, prefix):
+    seen = {}
+    for index in range(4000000):
+        body = (prefix + " %d\n" % index).encode()
+        sha = hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest()
+        key = sha[:width]
+        other = seen.get(key)
+        if other is not None and other[0] != sha:
+            return key, other, (sha, body)
+        seen.setdefault(key, (sha, body))
+    raise SystemExit("не нашёл коллизию %d hex" % width)
+
+
+key4, (sa, ba), (sb, bb) = pair(4, "pair4")
+with open(os.path.join(root, "pair4.a"), "wb") as handle:
+    handle.write(ba)
+with open(os.path.join(root, "pair4.b"), "wb") as handle:
+    handle.write(bb)
+with open(os.path.join(root, "pair4.pfx"), "w") as handle:
+    handle.write(key4 + "\n")
+print("коллизия 4 hex: %s (%s, %s)" % (key4, sa, sb))
+
+def lcp(left, right):
+    index = 0
+    while index < 40 and left[index] == right[index]:
+        index += 1
+    return index
+
+
+# Сокращение растёт до LCP+1: нужны пары с LCP ровно 7 (8 символов) и LCP 8
+# (9 символов).
+found = {}
+seen = {}
+for index in range(8000000):
+    body = ("seven %d\n" % index).encode()
+    sha = hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest()
+    key = sha[:7]
+    other = seen.get(key)
+    if other is not None and other[0] != sha:
+        width = lcp(sha, other[0])
+        if width in (7, 8):
+            found.setdefault(width, (key, other, (sha, body)))
+            if len(found) == 2:
+                break
+    seen.setdefault(key, (sha, body))
+with open(os.path.join(root, "coll7.sha"), "w") as handle:
+    for width in (7, 8):
+        key, (sa, ba), (sb, bb) = found[width]
+        with open(os.path.join(root, "coll7.%d.a" % width), "wb") as part:
+            part.write(ba)
+        with open(os.path.join(root, "coll7.%d.b" % width), "wb") as part:
+            part.write(bb)
+        handle.write("%s\n%s\n" % (sa, sb))
+        print("коллизия 7 hex, LCP %d (%d символов): %s (%s, %s)"
+              % (width, width + 1, key, sa, sb))
+PY
+check_condition 'python3: пара объектов с общим префиксом' $?
+
+AMB=$ROOT/store_amb
+"$BIN" init "$AMB" > /dev/null
+check_rc 'init хранилища с неоднозначным префиксом: код 0' "$?" 0
+MINIGIT_DIR="$AMB" "$BIN" hash-object -w "$ROOT/pair4.a" > /dev/null
+check_rc 'hash-object -w первого объекта пары: код 0' "$?" 0
+MINIGIT_DIR="$AMB" "$BIN" hash-object -w "$ROOT/pair4.b" > /dev/null
+check_rc 'hash-object -w второго объекта пары: код 0' "$?" 0
+GIT_AMB=$ROOT/amb.git
+git init -q -b main "$GIT_AMB"
+check_rc 'git init хранилища с неоднозначным префиксом: код 0' "$?" 0
+git -C "$GIT_AMB" hash-object -w --stdin < "$ROOT/pair4.a" > /dev/null
+git -C "$GIT_AMB" hash-object -w --stdin < "$ROOT/pair4.b" > /dev/null
+check_rc 'git hash-object -w пары: код 0' "$?" 0
+PFX4=$(cat "$ROOT/pair4.pfx")
+
+# Неоднозначный префикс без -q: у git перед fatal идут «error: short object
+# ID … is ambiguous», «hint: The candidates are:» и строки кандидатов. Список
+# кандидатов ядро не отдаёт (odb_find_prefix возвращает только число
+# совпадений), поэтому stderr сверяется с точностью до строк «hint: » —
+# остальное дословно.
+MINIGIT_DIR="$AMB" "$BIN" rev-parse "$PFX4" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+mrc=$?
+git -C "$GIT_AMB" rev-parse "$PFX4" > "$ROOT/git.out" 2> "$ROOT/git.err"
+grc=$?
+check_rc 'неоднозначный префикс: код выхода' "$mrc" "$grc"
+same_file 'неоднозначный префикс: stdout' "$ROOT/git.out" "$ROOT/mg.out"
+grep -v '^hint: ' "$ROOT/git.err" > "$ROOT/git.err.nohint" || true
+same_file 'неоднозначный префикс: stderr без строк «hint: »' \
+    "$ROOT/git.err.nohint" "$ROOT/mg.err"
+same_str 'неоднозначный префикс: у git ровно 3 строки «hint» — список кандидатов' \
+    '3' "$(grep -c '^hint: ' "$ROOT/git.err" || true)"
+printf 'INFO: отложено — строки «hint: The candidates are:» и список кандидатов\n'
+printf '      (ядру нужна функция перечисления кандидатов; запрос — в отчёте).\n'
+
+# --verify: код 128, stdout пуст, stderr без «hint: » совпадает.
+MINIGIT_DIR="$AMB" "$BIN" rev-parse --verify "$PFX4" \
+    > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+mrc=$?
+git -C "$GIT_AMB" rev-parse --verify "$PFX4" \
+    > "$ROOT/git.out" 2> "$ROOT/git.err"
+grc=$?
+check_rc 'неоднозначный префикс --verify: код выхода' "$mrc" "$grc"
+same_file 'неоднозначный префикс --verify: stdout' "$ROOT/git.out" "$ROOT/mg.out"
+grep -v '^hint: ' "$ROOT/git.err" > "$ROOT/git.err.nohint" || true
+same_file 'неоднозначный префикс --verify: stderr без строк «hint: »' \
+    "$ROOT/git.err.nohint" "$ROOT/mg.err"
+
+# С -q диагностика ядра не печатается вовсе — совпадение дословное.
+same_cmd 'неоднозначный префикс с -q' "$AMB" "$GIT_AMB" rev-parse -q "$PFX4"
+same_cmd 'неоднозначный префикс --verify -q' "$AMB" "$GIT_AMB" \
+    rev-parse --verify -q "$PFX4"
+
+# То же у rev-list: git печатает те же строки, что rev-parse без --verify,
+# плюс свой список кандидатов (его ядро не отдаёт).
+MINIGIT_DIR="$AMB" "$BIN" rev-list "$PFX4" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+mrc=$?
+git -C "$GIT_AMB" rev-list "$PFX4" > "$ROOT/git.out" 2> "$ROOT/git.err"
+grc=$?
+check_rc 'неоднозначный префикс в rev-list: код выхода' "$mrc" "$grc"
+same_file 'неоднозначный префикс в rev-list: stdout' "$ROOT/git.out" "$ROOT/mg.out"
+grep -v '^hint: ' "$ROOT/git.err" > "$ROOT/git.err.nohint" || true
+same_file 'неоднозначный префикс в rev-list: stderr без строк «hint: »' \
+    "$ROOT/git.err.nohint" "$ROOT/mg.err"
+
+# (е) хранилище с коллизией 7 hex: сокращение растёт до LCP+1 — 8 символов
+#     (LCP ровно 7) и 9 символов (LCP 8).
+COL=$ROOT/store_coll7
+"$BIN" init "$COL" > /dev/null
+GIT_COL=$ROOT/coll7.git
+git init -q -b main "$GIT_COL"
+mkdir -p "$COL/refs/tags" "$GIT_COL/.git/refs/tags"
+: > "$COL/refs.list"
+index=0
+for part in "$ROOT"/coll7.7.a "$ROOT"/coll7.7.b \
+            "$ROOT"/coll7.8.a "$ROOT"/coll7.8.b; do
+    index=$((index + 1))
+    sha=$(MINIGIT_DIR="$COL" "$BIN" hash-object -w "$part")
+    check_rc "hash-object -w $part: код 0" "$?" 0
+    git_sha=$(git -C "$GIT_COL" hash-object -w --stdin < "$part")
+    same_str "SHA совпал с git ($part)" "$git_sha" "$sha"
+    name="refs/tags/c7_$index"
+    printf '%s\n' "$sha" > "$COL/$name"
+    printf '%s\t%s\n' "$sha" "$name" >> "$COL/refs.list"
+    git -C "$GIT_COL" update-ref "$name" "$sha"
+done
+check_condition 'хранилище с коллизией 7 hex собрано' $?
+MINIGIT_DIR="$COL" "$BIN" for-each-ref --format='%(refname) %(objectname:short)' \
+    > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+mrc=$?
+git -C "$GIT_COL" for-each-ref --format='%(refname) %(objectname:short)' \
+    > "$ROOT/git.out" 2> "$ROOT/git.err"
+grc=$?
+check_rc 'коллизия 7 hex: код выхода' "$mrc" "$grc"
+same_file 'коллизия 7 hex: %(objectname:short) свыше 7 символов' \
+    "$ROOT/git.out" "$ROOT/mg.out"
+printf 'INFO: коллизия 7 hex: мини-гит выдал «%s» (у git то же)\n' \
+    "$(tr '\n' ' ' < "$ROOT/mg.out")"
+same_str 'коллизия 7 hex: две длины сразу — 8 и 9 символов' '2' \
+    "$(awk '{ print length($2) }' "$ROOT/mg.out" | sort -u | grep -c . || true)"
+
+section 'стенд 14: annotated теги на commit/tree/blob и вложенные (срез 12)'
+
+TAGS_HEAD=$(git -C "$TAGS" rev-parse HEAD)
+TAGS_TREE=$(git -C "$TAGS" rev-parse 'HEAD^{tree}')
+TAGS_BLOB=$(git -C "$TAGS" rev-parse 'on_blob^{}')
+TAGS_ANNO=$(git -C "$TAGS" rev-parse anno)
+TAGS_NESTED=$(git -C "$TAGS" rev-parse nested)
+printf 'INFO: теги — anno=%s nested=%s on_tree=%s on_blob=%s\n' \
+    "$TAGS_ANNO" "$TAGS_NESTED" "$(git -C "$TAGS" rev-parse on_tree)" \
+    "$(git -C "$TAGS" rev-parse on_blob)"
+
+same_cmd 'tags: %(refname) %(objecttype) %(*objectname) %(*objecttype)' \
+    "$STORE_T" "$TAGS" for-each-ref \
+    --format='%(refname) %(objecttype) %(*objectname) %(*objecttype)'
+same_cmd 'tags: %(*objectname) у не-тегов пусто (по веткам)' "$STORE_T" "$TAGS" \
+    for-each-ref --format='%(refname) [%(*objectname)] [%(*objecttype)]' refs/heads/
+same_cmd 'tags: %(*objectname) у вложенного тега — итоговый объект' \
+    "$STORE_T" "$TAGS" for-each-ref --format='%(*objectname)' refs/tags/nested
+same_cmd 'tags: %(*objecttype) у тега на дерево' "$STORE_T" "$TAGS" \
+    for-each-ref --format='%(*objecttype)' refs/tags/on_tree
+same_cmd 'tags: %(*objecttype) у тега на блоб' "$STORE_T" "$TAGS" \
+    for-each-ref --format='%(*objecttype)' refs/tags/on_blob
+
+same_cmd 'tags: rev-parse anno^{tree}' "$STORE_T" "$TAGS" rev-parse 'anno^{tree}'
+same_cmd 'tags: rev-parse nested^{tree}' "$STORE_T" "$TAGS" \
+    rev-parse 'nested^{tree}'
+same_cmd 'tags: rev-parse on_tree^{tree}' "$STORE_T" "$TAGS" \
+    rev-parse 'on_tree^{tree}'
+same_cmd 'tags: rev-parse --verify nested^{tree}' "$STORE_T" "$TAGS" \
+    rev-parse --verify 'nested^{tree}'
+same_cmd 'tags: rev-parse --verify -q anno^{tree}' "$STORE_T" "$TAGS" \
+    rev-parse --verify -q 'anno^{tree}'
+# Отложено: у git ^{tree} от блоба — своя ошибка типа (две строки «error:
+# … expected tree type, but the object dereferences to blob type» и fatal);
+# мини-гит отвечает «не поддержано», потому что тексты git здесь не повторены.
+refused 'tags: rev-parse <блоб>^{tree} (текст git отложен)' "$STORE_T" \
+    rev-parse "$TAGS_BLOB^{tree}"
+
+same_cmd 'tags: --points-at=<коммит>' "$STORE_T" "$TAGS" for-each-ref \
+    --points-at="$TAGS_HEAD" --format='%(refname)'
+same_cmd 'tags: --points-at=<дерево>' "$STORE_T" "$TAGS" for-each-ref \
+    --points-at="$TAGS_TREE" --format='%(refname)'
+same_cmd 'tags: --points-at=<блоб>' "$STORE_T" "$TAGS" for-each-ref \
+    --points-at="$TAGS_BLOB" --format='%(refname)'
+same_cmd 'tags: --points-at=<тег anno>' "$STORE_T" "$TAGS" for-each-ref \
+    --points-at="$TAGS_ANNO" --format='%(refname)'
+same_cmd 'tags: --points-at=<вложенный тег>' "$STORE_T" "$TAGS" for-each-ref \
+    --points-at="$TAGS_NESTED" --format='%(refname)'
+same_cmd 'tags: --points-at=<сокращённый коммит>' "$STORE_T" "$TAGS" \
+    for-each-ref --points-at="${TAGS_HEAD:0:8}" --format='%(refname)'
+same_cmd 'tags: --points-at=отсутствующего объекта' "$STORE_T" "$TAGS" \
+    for-each-ref --points-at=0123456789012345678901234567890123456789 \
+    --format='%(refname)'
+same_cmd 'tags: --points-at=<дерево> по тегам' "$STORE_T" "$TAGS" \
+    for-each-ref --points-at="$TAGS_TREE" --format='%(refname:short)' refs/tags/
+
+same_cmd 'tags: rev-list --count anno' "$STORE_T" "$TAGS" rev-list --count anno
+same_cmd 'tags: rev-list --count nested' "$STORE_T" "$TAGS" \
+    rev-list --count nested
+same_cmd 'tags: rev-list --count on_tree (git пропускает)' "$STORE_T" "$TAGS" \
+    rev-list --count on_tree
+same_cmd 'tags: rev-list --count on_blob (git пропускает)' "$STORE_T" "$TAGS" \
+    rev-list --count on_blob
+same_cmd 'tags: rev-list anno' "$STORE_T" "$TAGS" rev-list anno
+same_cmd 'hist: rev-list --parents v1' "$ROOT/store_hist" "$HIST" \
+    rev-list --parents v1
+
+section 'стенд 15: даты raw/unix по поясам +0000…-1200 (срез 12)'
+
+printf 'INFO: пояса в фикстуре tags — %s\n' \
+    "$(git -C "$TAGS" for-each-ref --format='%(creatordate:raw)' refs/heads/ \
+        | tr '\n' ' ')"
+for fmt in '%(creatordate:raw)' '%(creatordate:unix)' \
+           '%(committerdate:raw)' '%(committerdate:unix)' \
+           '%(taggerdate:raw)' '%(taggerdate:unix)' \
+           '%(refname) %(creatordate:raw) %(taggerdate:raw)'; do
+    same_cmd "tags: for-each-ref $fmt" "$STORE_T" "$TAGS" \
+        for-each-ref --format="$fmt"
+done
+same_cmd 'tags: %(creatordate:raw) по веткам (пять поясов и коммит без пояса)' \
+    "$STORE_T" "$TAGS" for-each-ref --format='%(refname) %(creatordate:raw)' \
+    refs/heads/
+same_cmd 'tags: %(taggerdate:raw) по тегам' "$STORE_T" "$TAGS" \
+    for-each-ref --format='%(refname) %(taggerdate:raw)' refs/tags/
+same_cmd 'hist: %(creatordate:raw) по тегам (annotated и lightweight)' \
+    "$ROOT/store_hist" "$HIST" for-each-ref --format='%(creatordate:raw)' \
+    refs/tags/
+same_cmd 'hist: %(creatordate:unix) по всем ссылкам' "$ROOT/store_hist" "$HIST" \
+    for-each-ref --format='%(creatordate:unix)'
+same_cmd 'hist: %(taggerdate:unix) по всем ссылкам' "$ROOT/store_hist" "$HIST" \
+    for-each-ref --format='%(taggerdate:unix)'
+same_cmd 'hist: %(committerdate:raw) по всем ссылкам' "$ROOT/store_hist" "$HIST" \
+    for-each-ref --format='%(committerdate:raw)'
+same_cmd 'packed: %(creatordate:raw)' "$ROOT/store_hist_packed" "$HIST" \
+    for-each-ref --format='%(refname) %(creatordate:raw)'
+
+for key in taggerdate -taggerdate creatordate -creatordate committerdate \
+           -committerdate; do
+    same_cmd "tags: --sort=$key" "$STORE_T" "$TAGS" \
+        for-each-ref --sort="$key" --format='%(refname)'
+done
+same_cmd 'tags: --sort=taggerdate --sort=refname' "$STORE_T" "$TAGS" \
+    for-each-ref --sort=taggerdate --sort=refname --format='%(refname)'
+same_cmd 'tags: --sort=-taggerdate --sort=refname' "$STORE_T" "$TAGS" \
+    for-each-ref --sort=-taggerdate --sort=refname --format='%(refname)'
+same_cmd 'hist: --sort=creatordate по тегам' "$ROOT/store_hist" "$HIST" \
+    for-each-ref --sort=creatordate --format='%(refname)' refs/tags/
+same_cmd 'hist: --sort=-taggerdate по всем' "$ROOT/store_hist" "$HIST" \
+    for-each-ref --sort=-taggerdate --format='%(refname)'
+
+# Отложено: календарные форматы (пересчёт секунд в дату — логика ядра).
+for atom in creatordate taggerdate committerdate; do
+    refused "tags: %($atom) — календарная дата, ядру нужен пересчёт" \
+        "$STORE_T" for-each-ref --format="%($atom)"
+    refused "tags: %($atom:short) — календарная дата" "$STORE_T" \
+        for-each-ref --format="%($atom:short)"
+done
+printf 'INFO: отложены по имени: %(creatordate), %(creatordate:short),\n'
+printf '      %(taggerdate), %(taggerdate:short), %(committerdate),\n'
+printf '      %(committerdate:short), %(creatordate:default) — пересчёт секунд\n'
+printf '      в календарную дату это логика; запрос к ядру — в отчёте среза 12.\n'
+
+section 'стенд 16: покрытие форм gitsignals (срез 12)'
+
+printf 'INFO: закрыто срезом 12 (каждая форма сверена с git выше):\n'
+printf '      %%(objectname:short)                     — стенд 13\n'
+printf '      %%(creatordate:raw), %%(creatordate:unix) — стенды 10, 15\n'
+printf '      %%(taggerdate:raw), %%(taggerdate:unix)   — стенд 15\n'
+printf '      %%(committerdate:raw)                    — стенд 15\n'
+printf '      %%(*objectname), %%(*objecttype)          — стенды 10, 14\n'
+printf '      <тег>^{tree}                             — стенды 9, 14\n'
+printf '      --points-at=<sha> с тегами               — стенды 10, 14\n'
+printf '      --sort=taggerdate и -taggerdate          — стенд 15\n'
+printf '      rev-parse --verify <сокращённый> и без   — стенд 13\n'
+printf '      rev-list со стартом из annotated тега    — стенды 11, 14\n'
+printf 'INFO: отложено (нужна функция ядра либо логика в C запрещена):\n'
+printf '      %%(creatordate) и другие календарные даты — пересчёт секунд;\n'
+printf '      %%(refname:short) при одинаковом имени ветки и тега — правило git;\n'
+printf '      список кандидатов в «error: short object ID … is ambiguous»;\n'
+printf '      текст git для <блоб>^{tree}.\n'
+
+refused 'tags: %(creatordate:default) — календарная дата' "$STORE_T" \
+    for-each-ref --format='%(creatordate:default)'
+
+# Правило неоднозначности %(refname:short): если у ветки и тега одно короткое
+# имя, git удлиняет его до heads/… и tags/…. Отдельное маленькое хранилище:
+# в общей фикстуре такая пара ломала бы разрешение коротких имён (git пишет
+# «warning: refname … is ambiguous») во всех остальных сверках.
+SHRT=$ROOT/shortnames
+GIT_SHRT=$ROOT/shortnames.git
+STORE_SHRT=$ROOT/store_shortnames
+git init -q -b x "$GIT_SHRT"
+git -C "$GIT_SHRT" -c user.email=minigit@example.invalid \
+    -c user.name=minigit commit -q --allow-empty -m 'short name'
+git -C "$GIT_SHRT" update-ref refs/tags/x "$(git -C "$GIT_SHRT" rev-parse HEAD)"
+make_refs_store "$GIT_SHRT" "$STORE_SHRT"
+check_condition 'хранилище с одинаковым коротким именем ветки и тега' $?
+same_str 'срез 12: у git %(refname:short) удлиняет неоднозначное имя' \
+    'heads/x tags/x' \
+    "$(git -C "$GIT_SHRT" for-each-ref --format='%(refname:short)' \
+        | tr '\n' ' ' | sed 's/ $//')"
+same_str 'срез 12: у мини-гита — x и x (долг: правило в ядре)' \
+    'x x' \
+    "$(MINIGIT_DIR="$STORE_SHRT" "$BIN" for-each-ref \
+        --format='%(refname:short)' | tr '\n' ' ' | sed 's/ $//')"
+printf 'INFO: расхождение %%(refname:short) при heads/x и tags/x — долг среза 12\n'
+printf '      (правило удлинения имён в ядре не живёт), зафиксировано выше.\n' 
 
 # ---------------------------------------------------------------- итог
 printf '\n'

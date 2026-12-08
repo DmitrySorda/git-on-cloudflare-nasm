@@ -21,8 +21,15 @@ import sys
 
 COMMANDS = ("check-ref-format", "rev-parse", "for-each-ref", "rev-list")
 
-# Что мини-гит среза 10 умеет и чего нет. Печатается отдельным разделом:
+# Что мини-гит умеет и чего нет. Печатается отдельным разделом:
 # «не поддержано, потому что». Правится вместе с minigit.c.
+# Срез 12 перевёл мини-гит на обёртки ядра и закрыл формы, которые в срезе 10
+# стояли как «не поддержано»: %(objectname:short) (odb_shortest_unique),
+# даты :raw/:unix (ident_time), %(*objectname)/%(*objecttype), <тег>^{tree},
+# --points-at с тегами, --sort=taggerdate, rev-parse по сокращённому SHA
+# (odb_find_prefix). Отложено по-прежнему: календарные форматы дат (пересчёт
+# секунд — логика ядра), правило неоднозначности %(refname:short), список
+# кандидатов в диагностике неоднозначного префикса.
 SUPPORTED = {
     "check-ref-format": {
         "флаг --allow-onelevel": "нет: отказ 129 (в gitsignals нет)",
@@ -41,10 +48,12 @@ SUPPORTED = {
         "сокращённое имя (ветка/тег)": "да: refs/<имя>, refs/tags/<имя>, refs/heads/<имя>, "
                                        "refs/remotes/<имя>, refs/remotes/<имя>/HEAD",
         "полный 40 hex": "да",
-        "<rev>^{tree}": "да: commit_tree_sha (у коммита и дерева; у тега — отказ 129)",
+        "<rev>^{tree}": "да: odb_resolve_deref + commit_tree_sha (коммит, дерево и "
+                        "цепочка тегов; у блоба — отказ 129, текст git не повторён — срез 12)",
         "<rev>:<path>": "нет: отказ 129 (обхода дерева по пути в ядре нет)",
         "<rev>^{commit}": "нет: отказ 129 (разыменования по типу в ядре нет)",
-        "сокращённый SHA": "нет: поиска по префиксу SHA в ядре нет",
+        "сокращённый SHA": "да: odb_find_prefix (срез 12); неоднозначный префикс — 128, "
+                           "но без списка кандидатов, его ядро не отдаёт",
         "--short": "нет: отказ 129 (в gitsignals нет)",
         "--abbrev-ref": "нет: отказ 129 (в gitsignals нет)",
         "--symbolic": "нет: отказ 129 (в gitsignals нет)",
@@ -53,8 +62,8 @@ SUPPORTED = {
         "--format=…": "да",
         "--count=…": "да",
         "--points-at=…": "да",
-        "--sort=…": "да: refname, committerdate, creatordate и те же с минусом "
-                    "(taggerdate — нет: цель/дата тега не видна из C)",
+        "--sort=…": "да: refname, committerdate, creatordate, taggerdate и те же "
+                    "с минусом (taggerdate — срез 12, ident_time по телу тега)",
         "шаблон с *": "да: * в конце и в середине",
         "шаблон-префикс": "да",
         "шаблон из переменной": "да: то же сопоставление",
@@ -63,15 +72,22 @@ SUPPORTED = {
                                 "неоднозначные имена (heads/X и tags/X) не удлиняются — см. отчёт",
         "поле %(objectname)": "да",
         "поле %(objecttype)": "да",
-        "поле %(creatordate)": "НЕТ: отказ 129 — по умолчанию это не сырой формат, "
-                               "а нужен сдвиг часового пояса; работает %(creatordate:unix)",
-        "поле %(*objectname)": "нет: отказ 129 (цель тега не видна из C: tag_field -> R8)",
-        "поле %(objectname:short)": "нет: отказ 129 (сокращения SHA в ядре нет)",
+        "поле %(creatordate)": "НЕТ: отказ 129 — печатает календарную дату, а пересчёт "
+                               "секунд в дату это логика (функции ядра нет); работают "
+                               "%(creatordate:raw) и %(creatordate:unix) — срез 12",
+        "поле %(creatordate:raw)": "да: ident_time (секунды + пояс) — срез 12",
+        "поле %(creatordate:unix) на теге": "да: ident_time по строке tagger — срез 12",
+        "поле %(*objectname)": "да: tag_target/odb_resolve_deref (полное разыменование "
+                               "цепочки тегов) — срез 12",
+        "поле %(*objecttype)": "да: то же (тип итогового объекта) — срез 12",
+        "поле %(objectname:short)": "да: odb_shortest_unique (правило core.abbrev=auto) — срез 12",
         "поле %(authorname) и прочие поля": "нет (в gitsignals нет)",
     },
     "rev-list": {
         "без опций": "да: hist_pq_push/hist_pq_pop",
         "стартовый коммит": "да: тот же resolver, что у rev-parse",
+        "стартовый annotated тег": "да: odb_resolve_deref разыменовывает цепочку "
+                                   "(тег на дерево/блоб git молча пропускает) — срез 12",
         "флаг --count": "да",
         "флаг --parents": "да: commit_next_parent",
         "флаг --max-count": "да",
@@ -85,6 +101,54 @@ SUPPORTED = {
         "--objects": "нет: отказ 129 (в gitsignals нет)",
     },
 }
+
+# Покрытие срезом 12 (задача minigit-3): формы, которые в срезе 10 стояли
+# как «не поддержано», и то, что по-прежнему ждёт функцию ядра. Печатается
+# отдельным разделом; правится вместе с minigit.c и minigit/verify.sh.
+CLOSED_12 = [
+    ("%(objectname:short)",
+     "odb_shortest_unique; сверено с git на 7/9/63 объектах, на коллизии "
+     "7 hex (8-9 символов) — стенд 13"),
+    ("%(creatordate:raw), %(creatordate:unix)",
+     "ident_time: у коммита committer, у annotated tag tagger — стенды 10, 15"),
+    ("%(taggerdate:raw), %(taggerdate:unix)",
+     "ident_time по строке tagger; у не-тега поле пустое — стенд 15"),
+    ("%(committerdate:raw)",
+     "ident_time по строке committer; у тега поле пустое (тег не "
+     "разыменовывается) — стенд 15"),
+    ("%(*objectname), %(*objecttype)",
+     "tag_target/odb_resolve_deref: полное разыменование цепочки тегов; у "
+     "не-тега пусто — стенды 10, 14"),
+    ("<тег>^{tree}",
+     "odb_resolve_deref + commit_tree_sha: тег на коммит и тег на дерево — "
+     "стенды 9, 14"),
+    ("for-each-ref --points-at=<sha> с тегами",
+     "остаётся ссылка, если цель — любой объект цепочки тегов (tag_target) — "
+     "стенды 10, 14"),
+    ("--sort=taggerdate и -taggerdate",
+     "ident_time по телу тега; ссылки без даты — раньше всех (при минусе — "
+     "позже всех), ничьи по имени — стенд 15"),
+    ("rev-parse --verify <сокращённый> и <сокращённый>",
+     "odb_find_prefix: однозначный — полный SHA, отсутствующий и короткий "
+     "(< 4 hex) — как у git, неоднозначный — код 128 — стенд 13"),
+    ("rev-list со стартом из annotated тега",
+     "odb_resolve_deref: тег на коммит считается, тег на дерево/блоб git "
+     "молча пропускает — стенды 11, 14"),
+]
+
+WAIT_KERNEL_12 = [
+    ("%(creatordate), %(creatordate:short) и так же committerdate/taggerdate",
+     "печатают календарную дату: пересчёт секунд+пояс в текст — логика, в C её "
+     "писать нельзя; нужна функция ядра (запрос — в отчёте среза 12)"),
+    ("%(refname:short) при одинаковом имени ветки и тега",
+     "git удлиняет до heads/x и tags/x; правила в ядре нет (в C не пишем)"),
+    ("список кандидатов в «error: short object ID … is ambiguous»",
+     "odb_find_prefix отдаёт только число совпадений; нужна функция перечисления "
+     "кандидатов (20 байт SHA + тип на каждого)"),
+    ("точный текст git для <блоб>^{tree}",
+     "у git две строки «error: … expected tree type …» и свой код; мини-гит "
+     "отвечает «не поддержано» — нужен только текст, не ядро"),
+]
 
 STOP = "|;&\n)<>"
 
@@ -602,6 +666,18 @@ def main():
             continue
         for feature in sorted(needed_all[command]):
             say("    %-34s %s" % (feature, status_of(command, feature)))
+
+    say("")
+    say("## Покрытие срезом 12 (задача minigit-3)")
+    say("  закрыто — каждая форма сверена с git в minigit/verify.sh:")
+    for name, how in CLOSED_12:
+        say("    %s" % name)
+        say("      %s" % how)
+    say("")
+    say("  ждёт функцию ядра (сейчас «не поддержано», код 129):")
+    for name, why in WAIT_KERNEL_12:
+        say("    %s" % name)
+        say("      %s" % why)
 
     say("")
     say("## Что этим формам нужно от хранилища")

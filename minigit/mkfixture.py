@@ -11,6 +11,8 @@
           refs/remotes/origin/*, refs/signals/{snap,node,ct,archive,dct}/…
   fresh/  клон hist, у которого HEAD — символическая ссылка на
           несуществующую ветку (fresh branch)
+  tags/   пять коммитов с поясами +0000…-1200, теги annotated на commit,
+          tree, blob и вложенные, коммит без пояса (срез 12)
 
 Ссылки пишутся через git update-ref/symbolic-ref; системный git нужен только
 стенду, мини-гит его не зовёт. Печатает строки «ключ значение» для сверок.
@@ -47,20 +49,23 @@ class Repo(object):
         os.makedirs(path, exist_ok=True)
         self.git("init", "-q", "-b", "main")
 
-    def git(self, *args, data=None, when=None):
+    def git(self, *args, data=None, when=None, stamp=None):
         env = dict(self.env)
-        if when is not None:
+        if stamp is not None:
+            env["GIT_AUTHOR_DATE"] = stamp
+            env["GIT_COMMITTER_DATE"] = stamp
+        elif when is not None:
             stamp = "%d +0000" % when
             env["GIT_AUTHOR_DATE"] = stamp
             env["GIT_COMMITTER_DATE"] = stamp
         return run(list(args), cwd=self.path, env=env, data=data)
 
-    def commit(self, tree, parents, when, message):
+    def commit(self, tree, parents, when, message, stamp=None):
         args = ["commit-tree", tree]
         for parent in parents:
             args += ["-p", parent]
         args += ["-m", message]
-        return self.git(*args, when=when).strip().decode("ascii")
+        return self.git(*args, when=when, stamp=stamp).strip().decode("ascii")
 
     def empty_tree(self):
         return self.git("mktree", data=b"").strip().decode("ascii")
@@ -163,6 +168,58 @@ def build_hist(root):
     return {"head": chain[-1], "mid": chain[20], "chain20": chain[20]}
 
 
+def build_tags(root):
+    """Даты с пятью поясами и теги на commit/tree/blob/тег (срез 12).
+
+    Пояса — те, что требует стенд дат: +0000, +0300, -0530, +0545, -1200.
+    Теги: lightweight и annotated на коммит, annotated на дерево, на блоб,
+    вложенные (тег на тег) — и коммит без пояса (собран hash-object
+    --literally: git сам такой не пишет, но прочитать его обязан).
+    """
+    repo = Repo(os.path.join(root, "tags"))
+    tree = repo.empty_tree()
+    zones = [("+0000", 1700000000), ("+0300", 1700000100),
+             ("-0530", 1700000200), ("+0545", 1700000300),
+             ("-1200", 1700000400)]
+    chain = []
+    parents = []
+    for zone, when in zones:
+        sha = repo.commit(tree, parents, None, "T %s" % zone,
+                          stamp="%d %s" % (when, zone))
+        chain.append(sha)
+        parents = [sha]
+    repo.git("update-ref", "refs/heads/main", chain[-1])
+    repo.git("symbolic-ref", "HEAD", "refs/heads/main")
+    for index, name in ((1, "early"), (3, "late")):
+        repo.git("update-ref", "refs/tags/light%s" % name, chain[index])
+    repo.git("tag", "-a", "-m", "anno on commit", "anno", chain[4],
+             stamp="1700010000 +0300")
+    repo.git("tag", "-a", "-m", "anno on tree", "on_tree", tree,
+             stamp="1700020000 -0530")
+    blob = repo.git("hash-object", "-w", "--stdin",
+                    data=b"tagged blob\n").strip().decode("ascii")
+    repo.git("tag", "-a", "-m", "anno on blob", "on_blob", blob,
+             stamp="1700030000 +0545")
+    nested = repo.git("rev-parse", "anno").strip().decode("ascii")
+    repo.git("tag", "-a", "-m", "nested tag", "nested", nested,
+             stamp="1700040000 -1200")
+    nested_tree = repo.git("rev-parse", "on_tree").strip().decode("ascii")
+    repo.git("tag", "-a", "-m", "nested tree tag", "nested_tree", nested_tree,
+             stamp="1700050000 +0000")
+    # Коммит без пояса: git такой объект не пишет, но читает (creatordate в
+    # for-each-ref даёт «<секунды> +0000», а git log --date=raw — пусто).
+    body = ("tree %s\n"
+            "author hist <hist@example.invalid> 1700060000\n"
+            "committer hist <hist@example.invalid> 1700060000\n"
+            "\nno timezone\n" % tree).encode()
+    notz = repo.git("hash-object", "-t", "commit", "-w", "--literally",
+                    "--stdin", data=body).strip().decode("ascii")
+    repo.git("update-ref", "refs/heads/notz", notz)
+    return {"head": chain[-1], "blob": blob, "tree": tree, "notz": notz,
+            "anno": repo.git("rev-parse", "anno").strip().decode("ascii"),
+            "nested": repo.git("rev-parse", "nested").strip().decode("ascii")}
+
+
 def build_fresh(root):
     """Клон hist, у которого HEAD смотрит на несуществующую ветку."""
     source = os.path.join(root, "hist")
@@ -180,7 +237,7 @@ def main():
     os.makedirs(root, exist_ok=True)
     # Фикстура строится с нуля: прежние каталоги (если есть) убираем, иначе
     # повторный запуск упадёт на существующих тегах и ссылках.
-    for name in ("lin", "merge", "hist", "fresh"):
+    for name in ("lin", "merge", "hist", "fresh", "tags"):
         target = os.path.join(root, name)
         if os.path.isdir(target):
             shutil.rmtree(target)
@@ -188,12 +245,15 @@ def main():
     merge = build_merge(root)
     hist = build_hist(root)
     build_fresh(root)
+    tags = build_tags(root)
     for name, value in sorted(lin.items()):
         print("lin.%s %s" % (name, value))
     for name, value in sorted(merge.items()):
         print("merge.%s %s" % (name, value))
     for name, value in sorted(hist.items()):
         print("hist.%s %s" % (name, value))
+    for name, value in sorted(tags.items()):
+        print("tags.%s %s" % (name, value))
     return 0
 
 

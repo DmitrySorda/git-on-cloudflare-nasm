@@ -1003,6 +1003,14 @@ struct refset {
     struct ref_entry *items;
     size_t count;
     size_t cap;
+    /* Индекс имён — открытая адресация по НОМЕРАМ в items (номер + 1, 0 —
+     * ячейка пуста), вместимость — степень двойки, заполнение не выше 3/4.
+     * Это структура данных драйвера (как qsort/bsearch), а не логика git:
+     * ядро о наборе ссылок не знает. Номера, а не указатели: items переезжает
+     * при росте и сортируется в for-each-ref, поэтому после ЛЮБОЙ перестановки
+     * индекс перестраивается — refset_reindex. */
+    size_t *index;
+    size_t index_cap;
 };
 
 /* «Не поддержано»: не ошибка данных, а отсутствие возможности в мини-гите.
@@ -1033,6 +1041,77 @@ static unsigned char *read_file_if_exists(const char *path, uint64_t *out_len)
     return buf;
 }
 
+/* ------------------------------------------------------------ индекс имён --
+ *
+ * Поиск ссылки по имени за O(1) в среднем: FNV-1a по имени, открытая
+ * адресация с шагом 1, вместимость — степень двойки. В ячейке — номер
+ * элемента items + 1 (0 — ячейка пуста). Индекс перестраивается после любой
+ * перестановки items: qsort в refs_load и в for-each-ref, сжатие набора при
+ * отборе по шаблонам и по --points-at. Иначе номера ссылались бы на чужие
+ * записи: до правки поиск был линейным и перестановок не замечал.
+ */
+
+static uint64_t ref_name_hash(const char *name, size_t name_len)
+{
+    uint64_t hash = 1469598103934665603ULL;   /* FNV-1a, 64 бита */
+    size_t i;
+
+    for (i = 0; i < name_len; i++) {
+        hash ^= (unsigned char)name[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+/* Ячейка имени: занятая с тем же именем либо первая пустая. */
+static size_t refset_index_slot(const struct refset *set, const char *name,
+                                size_t name_len, uint64_t hash)
+{
+    size_t mask = set->index_cap - 1;
+    size_t slot = (size_t)hash & mask;
+
+    while (set->index[slot] != 0) {
+        const struct ref_entry *entry = &set->items[set->index[slot] - 1];
+
+        if (strlen(entry->name) == name_len
+            && memcmp(entry->name, name, name_len) == 0)
+            return slot;
+        slot = (slot + 1) & mask;
+    }
+    return slot;
+}
+
+static void refset_index_add(struct refset *set, size_t position)
+{
+    struct ref_entry *entry = &set->items[position];
+    size_t name_len = strlen(entry->name);
+    size_t slot = refset_index_slot(set, entry->name, name_len,
+                                    ref_name_hash(entry->name, name_len));
+
+    set->index[slot] = position + 1;
+}
+
+/* Перестроить индекс по текущему порядку items. Вызывать после любой
+ * перестановки: сортировки, сжатия, добавления при переполнении. */
+static void refset_reindex(struct refset *set)
+{
+    size_t cap = 16;
+    size_t i;
+
+    free(set->index);
+    set->index = NULL;
+    set->index_cap = 0;
+    if (set->count == 0)
+        return;
+    while (cap < set->count * 2)
+        cap *= 2;
+    set->index = xmalloc(cap * sizeof(*set->index));
+    memset(set->index, 0, cap * sizeof(*set->index));
+    set->index_cap = cap;
+    for (i = 0; i < set->count; i++)
+        refset_index_add(set, i);
+}
+
 static struct ref_entry *refset_slot(struct refset *set)
 {
     if (set->count == set->cap) {
@@ -1045,16 +1124,15 @@ static struct ref_entry *refset_slot(struct refset *set)
 static struct ref_entry *refset_find(struct refset *set, const char *name,
                                      size_t name_len)
 {
-    size_t i;
+    size_t slot;
 
-    for (i = 0; i < set->count; i++) {
-        struct ref_entry *entry = &set->items[i];
-
-        if (strlen(entry->name) == name_len
-            && memcmp(entry->name, name, name_len) == 0)
-            return entry;
-    }
-    return NULL;
+    if (set->count == 0 || set->index_cap == 0)
+        return NULL;
+    slot = refset_index_slot(set, name, name_len,
+                             ref_name_hash(name, name_len));
+    if (set->index[slot] == 0)
+        return NULL;
+    return &set->items[set->index[slot] - 1];
 }
 
 /* Записать ссылку; повтор с более приоритетного источника заменяет прежний. */
@@ -1075,6 +1153,11 @@ static void refset_put(struct refset *set, const char *name, size_t name_len,
         entry->name[name_len] = '\0';
         entry->sym = NULL;
         entry->sha[0] = '\0';
+        /* Новый элемент — в индекс; заполнение выше 3/4 — перестроить. */
+        if (set->index_cap == 0 || (set->count + 1) * 4 > set->index_cap * 3)
+            refset_reindex(set);
+        else
+            refset_index_add(set, set->count - 1);
     }
     entry->source = source;
     entry->resolved = 0;
@@ -1290,6 +1373,7 @@ static size_t refs_load(struct refset *set, const char *dir)
     for (i = 0; i < set->count; i++)
         ref_resolve(set, &set->items[i], 0);
     qsort(set->items, set->count, sizeof(*set->items), ref_name_cmp);
+    refset_reindex(set);   /* порядок изменился: номера в индексе устарели */
     return set->count;
 }
 
@@ -2580,6 +2664,7 @@ static int cmd_for_each_ref(int argc, char **argv)
                 free(set.items[r].name);
         }
         set.count = out;
+        refset_reindex(&set);   /* отбор сжал набор: номера в индексе устарели */
     }
     for (i = 0; i < (int)set.count; i++)
         ref_fill(&store, &set.items[i], &buf, &cap, &format);
@@ -2597,9 +2682,12 @@ static int cmd_for_each_ref(int argc, char **argv)
                 set.items[out++] = set.items[r];
         }
         set.count = out;
+        refset_reindex(&set);   /* отбор сжал набор: номера в индексе устарели */
     }
-    if (sort_key_count > 0)
+    if (sort_key_count > 0) {
         qsort(set.items, set.count, sizeof(*set.items), sort_entry_cmp);
+        refset_reindex(&set);   /* порядок изменился: номера в индексе устарели */
+    }
     for (i = 0; i < (int)set.count; i++) {
         if (count_set && count != 0 && printed >= count)
             break;

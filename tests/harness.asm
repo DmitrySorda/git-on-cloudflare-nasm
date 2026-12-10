@@ -90,6 +90,19 @@ extern odb_find_prefix
 extern odb_shortest_prefix
 extern tag_target_s
 extern odb_resolve_deref_s
+extern ident_calendar
+extern odb_prefix_candidates
+extern refs_find_packed
+extern get_bits
+extern huff_decode
+extern inf_peek
+extern inf_skip
+extern inf_fast_build
+extern inf_fast_decode
+extern inf_in
+extern inf_in_end
+extern inf_acc
+extern inf_cnt
 
 %include "vectors.inc"
 
@@ -102,6 +115,8 @@ capi_sorted_junk: times 40 db 'z'
 capi_sorted_junk_low: db '0', 'z'
     times 38 db 0
 capi_pfx_long: times 41 db '0'
+; Срез 19: поток для прямых проверок inf_peek и inf_skip (0xB5 0x1B).
+fh_peek_stream: db 0xB5, 0x1B
 
 ; Хранилище среза ODB IO: файлы собирает tools/vectors.py (make_store.py
 ; соседнего дерева), харнесс читает их системными вызовами — ядру нельзя.
@@ -132,6 +147,29 @@ test_freq: resd 24
 test_lens: resb 24
 dyn_i: resd 1
 inf_outbuf: resb 300000
+; --- БЫСТРЫЙ ХАФФМАН (срез 19): таблица, потоки и сверки двух декодеров ---
+fh_fasttab:    resd 512          ; таблица inf_fast_build (2 КБ)
+fh_sym_c:      resd FH_STEPS     ; символы канонического прохода
+fh_sym_f:      resd FH_STEPS     ; символы быстрого прохода
+fh_used_c:     resd FH_STEPS     ; израсходовано бит на шаг (канон)
+fh_used_f:     resd FH_STEPS     ; израсходовано бит на шаг (быстро)
+fh_ptr:        resq 1            ; запись текущего случая в fh_table
+fh_stream:     resq 1
+fh_stream_len: resq 1
+fh_counts:     resq 1
+fh_syms:       resq 1
+fh_sym_out:    resq 1
+fh_used_out:   resq 1
+fh_fast:       resd 1            ; 1 — inf_fast_decode, 0 — huff_decode
+fh_steps:      resd 1
+fh_code:       resd 1
+fh_steps_c:    resd 1
+fh_steps_f:    resd 1
+fh_code_c:     resd 1
+fh_code_f:     resd 1
+fh_expect_err:   resd 1
+fh_expect_steps: resd 1
+fh_expect_build: resd 1
 ; Буфер и ожидания проверок chain_find: границы блочного сравнения.
 cf_buf:      resb 40960
 cf_guard_base: resq 1
@@ -294,6 +332,9 @@ capi_type_out:   resq 1          ; тип цели от обёрток _s (ср�
 capi_deref_slots: resb 8 << CAPI_DEREF_BITS   ; таблица гнёзд хранилища тегов
 capi_body:       resb CAPI_TAG_BODY_MAX       ; буфер тела тега
 capi_buf20:      resb 24         ; 20 байт результата (SHA цели или префикса)
+capi_cal_buf:    resb CAPI_CAL_CAP ; буфер текста ident_calendar
+capi_cand_buf:   resb 20 * CAPI_CAND_CAP ; кандидаты неоднозначного префикса
+capi_rfp_out:    resq 3          ; {40 hex, имя, длина} от refs_find_packed
 capi_ctx:        resq 3          ; {данные, длина, вызовов} для callback'а
 capi_grd_ident:  resq 1          ; тело идентичности у guard-страницы
 capi_grd_tag:    resq 1          ; тело тега у guard-страницы
@@ -1482,7 +1523,259 @@ _start:
     inc     r14d
 .inf_rt_multi_adv:
     inc     r13d
+    jmp     .fh_start
+
+; --- БЫСТРЫЙ ХАФФМАН: таблица inf_fast_build против канонического разбора ---
+; Дифференциальный корпус: один и тот же битовый поток разбирают huff_decode и
+; inf_fast_decode. На каждом шаге сверяются символ и число израсходованных бит
+; (8 * загруженных байт - остаток в inf_cnt); на шаге отказа — код ошибки, а у
+; быстрого декодера ещё и -1. Поток, счётчики длин, символы и ожидания (итог
+; inf_fast_build, число шагов, код ошибки) собраны в tools/vectors.py.
+.fh_start:
+    lea     rax, [fh_table]
+    mov     [fh_ptr], rax
+.fh_next:
+    mov     rbp, [fh_ptr]
+    lea     rax, [fh_table + FH_COUNT * 40]
+    cmp     rbp, rax
+    jae     .fh_peek_start
+    mov     rax, [rbp]                ; поток
+    mov     [fh_stream], rax
+    mov     eax, [rbp + 8]
+    mov     [fh_stream_len], rax
+    mov     rax, [rbp + 16]           ; счётчики длин
+    mov     [fh_counts], rax
+    mov     rax, [rbp + 24]           ; символы
+    mov     [fh_syms], rax
+    mov     eax, [rbp + 32]
+    mov     [fh_expect_build], eax
+    mov     eax, [rbp + 36]
+    mov     [fh_expect_steps], eax
+    mov     eax, [rbp + 12]
+    mov     [fh_expect_err], eax
+
+    mov     rdi, [fh_counts]          ; таблица по счётчикам и символам
+    mov     rsi, [fh_syms]
+    lea     rdx, [fh_fasttab]
+    call    inf_fast_build
+    cmp     eax, [fh_expect_build]
+    jne     .fh_fail
+
+    mov     dword [fh_fast], 0        ; канонический проход
+    lea     rax, [fh_sym_c]
+    mov     [fh_sym_out], rax
+    lea     rax, [fh_used_c]
+    mov     [fh_used_out], rax
+    call    .fh_pass
+    mov     eax, [fh_steps]
+    mov     [fh_steps_c], eax
+    mov     eax, [fh_code]
+    mov     [fh_code_c], eax
+
+    mov     dword [fh_fast], 1        ; быстрый проход
+    lea     rax, [fh_sym_f]
+    mov     [fh_sym_out], rax
+    lea     rax, [fh_used_f]
+    mov     [fh_used_out], rax
+    call    .fh_pass
+    mov     eax, [fh_steps]
+    mov     [fh_steps_f], eax
+    mov     eax, [fh_code]
+    mov     [fh_code_f], eax
+
+    mov     eax, [fh_steps_c]         ; одинаковое число шагов и код ошибки
+    cmp     eax, [fh_steps_f]
+    jne     .fh_fail
+    cmp     eax, [fh_expect_steps]
+    jne     .fh_fail
+    mov     eax, [fh_code_c]
+    cmp     eax, [fh_code_f]
+    jne     .fh_fail
+    cmp     eax, [fh_expect_err]
+    jne     .fh_fail
+
+    xor     r8d, r8d                  ; по шагам: биты и символы
+    mov     r11d, [fh_steps_c]
+.fh_cmp:
+    cmp     r8d, r11d
+    jae     .fh_cmp_end
+    mov     eax, [fh_used_c + r8 * 4]
+    cmp     eax, [fh_used_f + r8 * 4]
+    jne     .fh_fail
+    lea     r9d, [r8 + 1]
+    cmp     r9d, r11d                 ; последний шаг?
+    jne     .fh_cmp_sym
+    cmp     dword [fh_code_c], 0      ; на шаге отказа символы разные
+    jne     .fh_cmp_next
+.fh_cmp_sym:
+    mov     eax, [fh_sym_c + r8 * 4]
+    cmp     eax, [fh_sym_f + r8 * 4]
+    jne     .fh_fail
+.fh_cmp_next:
+    inc     r8d
+    jmp     .fh_cmp
+.fh_cmp_end:
+    cmp     dword [fh_code_c], 0      ; отказа не было — сверка кончилась
+    je      .fh_ok
+    mov     r9d, r11d                 ; на шаге отказа быстрый декодер отдаёт -1
+    dec     r9d                       ; (канонический на исчерпании входа может
+    cmp     dword [fh_sym_f + r9 * 4], -1   ; успеть вернуть символ — он не в счёт)
+    jne     .fh_fail
+.fh_ok:
+    mov     byte [rbx + r13], '.'
+    jmp     .fh_adv
+.fh_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.fh_adv:
+    inc     r13d
+    add     qword [fh_ptr], 40
+    jmp     .fh_next
+
+; --- inf_peek и inf_skip: просмотр без расхода, догрузка и исчерпание ---
+.fh_peek_start:
+    lea     rax, [fh_peek_stream]     ; поток 0xB5 0x1B
+    mov     [inf_in], rax
+    lea     rax, [fh_peek_stream + 2]
+    mov     [inf_in_end], rax
+    mov     qword [inf_acc], 0
+    mov     qword [inf_cnt], 0
+    mov     dword [inf_err], 0
+    call    inf_peek                  ; девять бит просмотрены, но не съедены
+    cmp     rax, 0x1B5
+    jne     .fh_peek_bad
+    cmp     ecx, 9
+    jne     .fh_peek_bad
+    mov     esi, 8                    ; расход после просмотра — с начала потока
+    call    get_bits
+    cmp     eax, 0xB5
+    jne     .fh_peek_bad
+    mov     byte [rbx + r13], '.'
+    jmp     .fh_peek_adv
+.fh_peek_bad:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.fh_peek_adv:
+    inc     r13d
+
+    mov     esi, 3                    ; пропуск из уже лежащих бит: 0x1B >> 3 = 3
+    call    inf_skip
+    mov     esi, 3
+    call    get_bits
+    cmp     eax, 3
+    jne     .fh_skip_bad
+    mov     byte [rbx + r13], '.'
+    jmp     .fh_skip_adv
+.fh_skip_bad:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.fh_skip_adv:
+    inc     r13d
+
+    lea     rax, [fh_peek_stream]     ; пропуск с догрузкой байта из входа
+    mov     [inf_in], rax
+    lea     rax, [fh_peek_stream + 2]
+    mov     [inf_in_end], rax
+    mov     qword [inf_acc], 0
+    mov     qword [inf_cnt], 0
+    mov     dword [inf_err], 0
+    mov     esi, 5
+    call    inf_skip
+    mov     esi, 3                    ; остаток младших трёх бит 0xB5 — это 5
+    call    get_bits
+    cmp     eax, 5
+    jne     .fh_short_bad
+    mov     byte [rbx + r13], '.'
+    jmp     .fh_short_adv
+.fh_short_bad:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.fh_short_adv:
+    inc     r13d
+
+    lea     rax, [fh_peek_stream]     ; вход пуст: пропуск 5 бит даёт inf_err = 4
+    mov     [inf_in], rax
+    mov     [inf_in_end], rax
+    mov     qword [inf_acc], 0
+    mov     qword [inf_cnt], 0
+    mov     dword [inf_err], 0
+    mov     esi, 5
+    call    inf_skip
+    cmp     dword [inf_err], 4
+    jne     .fh_empty_bad
+    call    inf_peek                  ; и просмотр ничего не находит
+    test    rax, rax
+    jnz     .fh_empty_bad
+    test    ecx, ecx
+    jnz     .fh_empty_bad
+    mov     byte [rbx + r13], '.'
+    jmp     .fh_empty_adv
+.fh_empty_bad:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.fh_empty_adv:
+    inc     r13d
+    mov     dword [inf_err], 0
     jmp     .cf_start
+
+; .fh_pass: прогон одного декодера по потоку текущего случая.
+; Читает fh_stream, fh_stream_len, fh_counts, fh_syms, fh_fasttab, fh_fast.
+; Пишет fh_sym_out[], fh_used_out[] (по FH_STEPS dword), fh_steps, fh_code.
+; Состояние битов задаётся так же, как его ставит inflate_body. Сохраняет
+; rbx, rbp, r12-r15: r13/r14 снаружи — счётчики харнесса.
+.fh_pass:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, [fh_stream]
+    mov     rax, r12
+    add     rax, [fh_stream_len]
+    mov     [inf_in], r12
+    mov     [inf_in_end], rax
+    mov     qword [inf_acc], 0
+    mov     qword [inf_cnt], 0
+    mov     dword [inf_err], 0
+    xor     r13d, r13d
+    xor     r14d, r14d
+.fp_step:
+    cmp     r13d, FH_STEPS
+    jae     .fp_done
+    mov     rsi, [fh_syms]
+    mov     rdx, [fh_counts]
+    cmp     dword [fh_fast], 0
+    jne     .fp_fast
+    mov     rdi, rdx
+    call    huff_decode
+    jmp     .fp_after
+.fp_fast:
+    lea     rdi, [fh_fasttab]
+    call    inf_fast_decode
+.fp_after:
+    mov     r14d, [inf_err]
+    mov     rcx, [inf_in]             ; израсходовано бит = 8 * байт - остаток
+    sub     rcx, r12
+    shl     rcx, 3
+    sub     rcx, [inf_cnt]
+    mov     rbx, [fh_sym_out]
+    mov     [rbx + r13 * 4], eax
+    mov     rbx, [fh_used_out]
+    mov     [rbx + r13 * 4], ecx
+    inc     r13d
+    test    r14d, r14d
+    jz      .fp_step
+.fp_done:
+    mov     [fh_steps], r13d
+    mov     [fh_code], r14d
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
 
 ; --- CHAIN_FIND: блочное сравнение SSE2 и границы ---
 ; Кандидат в позиции 1024, поиск в 2048, первые 264 байта копируются из
@@ -5547,7 +5840,7 @@ _start:
     xor     r12d, r12d
 .capi_ident_ct:
     cmp     r12d, HIST_TIME_CASES
-    jae     .capi_tagt_start
+    jae     .capi_rfp_start
     mov     rax, [r15]
     mov     [capi_req], rax
     mov     rax, [r15 + 8]
@@ -5574,6 +5867,258 @@ _start:
     lea     r15, [r15 + 24]
     inc     r12d
     jmp     .capi_ident_ct
+
+
+
+
+    ; --- refs_find_packed (срез 18): двоичный поиск в отсортированном packed-refs ---
+.capi_rfp_start:
+    lea     r15, [capi_rfp_table]
+    xor     r12d, r12d
+.capi_rfp_loop:
+    cmp     r12d, CAPI_RFP_COUNT
+    jae     .capi_rfp_neg_start
+    lea     rax, [capi_rfp_text]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_RFP_TEXT_LEN
+    mov     rax, [r15]
+    mov     [capi_req + 16], rax
+    mov     rax, [r15 + 8]
+    mov     [capi_req + 24], rax
+    lea     rax, [capi_rfp_out]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    refs_find_packed
+    cmp     rax, [r15 + 16]         ; ожидаемый код 1 / 0
+    jne     .o_capi_rfp_fail
+    test    rax, rax
+    jz      .capi_rfp_pass
+    mov     rdi, [r15 + 24]         ; ожидаемые 40 hex
+    mov     rsi, [capi_rfp_out]
+    mov     edx, 40
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_rfp_fail
+    mov     rdi, [r15 + 32]         ; ожидаемое имя записи
+    mov     rsi, [capi_rfp_out + 8]
+    mov     rdx, [r15 + 40]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_rfp_fail
+    mov     r11, [capi_rfp_out + 16]
+    cmp     r11, [r15 + 40]         ; длина имени записи
+    jne     .o_capi_rfp_fail
+.capi_rfp_pass:
+    OCHECK capi_rfp
+    lea     r15, [r15 + 48]
+    inc     r12d
+    jmp     .capi_rfp_loop
+
+.capi_rfp_neg_start:
+    ; пустой буфер -> -1
+    lea     rax, [capi_rfp_text]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], 0
+    lea     rax, [capi_rfp_name_0]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 4
+    lea     rax, [capi_rfp_out]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    refs_find_packed
+    cmp     rax, -1
+    jne     .o_capi_rfp_empty_fail
+    OCHECK capi_rfp_empty
+    ; пустое имя -> -1
+    lea     rax, [capi_rfp_text]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_RFP_TEXT_LEN
+    lea     rax, [capi_rfp_name_0]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 0
+    lea     rax, [capi_rfp_out]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    refs_find_packed
+    cmp     rax, -1
+    jne     .o_capi_rfp_noname_fail
+    OCHECK capi_rfp_noname
+    ; строка '^' сразу после шапки: отступ назад попадает на не-запись
+    lea     rax, [capi_rfp_sharp_text]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_RFP_SHARP_LEN
+    lea     rax, [capi_rfp_sharp_name]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], CAPI_RFP_SHARP_NAME_LEN
+    lea     rax, [capi_rfp_out]
+    mov     [capi_req + 32], rax
+    lea     rdi, [capi_req]
+    call    refs_find_packed
+    cmp     rax, 1
+    jne     .o_capi_rfp_sharp_fail
+    lea     rdi, [capi_rfp_sharp_hex]
+    mov     rsi, [capi_rfp_out]
+    mov     edx, 40
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_rfp_sharp_fail
+    OCHECK capi_rfp_sharp
+
+    ; --- odb_prefix_candidates (срез 16): кандидаты неоднозначного префикса ---
+.capi_cand_start:
+    lea     r15, [capi_cand_table]
+    xor     r12d, r12d
+.capi_cand_loop:
+    cmp     r12d, CAPI_CAND_COUNT
+    jae     .capi_cand_neg_start
+    lea     rax, [capi_cand_keys]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_CAND_KEY_COUNT
+    mov     rax, [r15]
+    mov     [capi_req + 16], rax
+    mov     rax, [r15 + 8]
+    mov     [capi_req + 24], rax
+    lea     rax, [capi_cand_buf]
+    mov     [capi_req + 32], rax
+    mov     rax, [r15 + 16]
+    mov     [capi_req + 40], rax
+    lea     rdi, [capi_req]
+    call    odb_prefix_candidates
+    cmp     rax, [r15 + 24]         ; ожидаемое число объектов
+    jne     .o_capi_cand_fail
+    mov     rdx, [r15 + 40]         ; сколько кандидатов ждём в буфере
+    imul    rdx, rdx, 20
+    test    rdx, rdx
+    jz      .capi_cand_pass
+    mov     rdi, [r15 + 32]
+    lea     rsi, [capi_cand_buf]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_cand_fail
+.capi_cand_pass:
+    OCHECK capi_cand
+    lea     r15, [r15 + 48]
+    inc     r12d
+    jmp     .capi_cand_loop
+
+.capi_cand_neg_start:
+    ; не hex в префиксе -> -1
+    lea     rax, [capi_cand_keys]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], CAPI_CAND_KEY_COUNT
+    lea     rax, [capi_cand_pref_0]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 4
+    lea     rax, [capi_cand_buf]
+    mov     [capi_req + 32], rax
+    mov     qword [capi_req + 40], CAPI_CAND_CAP
+    ; подменяем префикс на «zzzz» через буфер ключей: пишем во временную строку
+    lea     rdi, [capi_cand_buf]
+    mov     dword [rdi], 0x7A7A7A7A     ; «zzzz»
+    mov     [capi_req + 16], rdi
+    lea     rdi, [capi_req]
+    call    odb_prefix_candidates
+    cmp     rax, -1
+    jne     .o_capi_cand_bad_fail
+    OCHECK capi_cand_bad
+    ; пустой набор -> -1
+    lea     rax, [capi_cand_keys]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], 0
+    lea     rax, [capi_cand_pref_0]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 4
+    lea     rax, [capi_cand_buf]
+    mov     [capi_req + 32], rax
+    mov     qword [capi_req + 40], CAPI_CAND_CAP
+    lea     rdi, [capi_req]
+    call    odb_prefix_candidates
+    cmp     rax, -1
+    jne     .o_capi_cand_empty_fail
+    OCHECK capi_cand_empty
+    ; повтор ключа в наборе — тот же объект: 2 объекта, а не 3
+    lea     rax, [capi_cand_dup_keys]
+    mov     [capi_req], rax
+    mov     qword [capi_req + 8], 3
+    lea     rax, [capi_cand_pref_0]
+    mov     [capi_req + 16], rax
+    mov     qword [capi_req + 24], 4
+    lea     rax, [capi_cand_buf]
+    mov     [capi_req + 32], rax
+    mov     qword [capi_req + 40], CAPI_CAND_CAP
+    lea     rdi, [capi_req]
+    call    odb_prefix_candidates
+    cmp     rax, 2
+    jne     .o_capi_cand_dup_fail
+    mov     rdi, [capi_cand_table + 32]      ; ожидания случая «aaaa» (двое)
+    lea     rsi, [capi_cand_buf]
+    mov     edx, 40
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_cand_dup_fail
+    OCHECK capi_cand_dup
+
+    ; --- ident_calendar (срез 15): секунды + пояс -> текст даты ---
+.capi_cal_start:
+    lea     r15, [capi_cal_table]
+    xor     r12d, r12d
+.capi_cal_loop:
+    cmp     r12d, CAPI_CAL_COUNT
+    jae     .capi_cal_neg_start
+    mov     rax, [r15]
+    mov     [capi_req], rax
+    mov     rax, [r15 + 8]
+    mov     [capi_req + 8], rax
+    mov     rax, [r15 + 16]
+    mov     [capi_req + 16], rax
+    lea     rax, [capi_cal_buf]
+    mov     [capi_req + 24], rax
+    mov     qword [capi_req + 32], CAPI_CAL_CAP
+    mov     rax, [r15 + 24]
+    mov     [capi_req + 40], rax
+    lea     rdi, [capi_req]
+    call    ident_calendar
+    cmp     rax, [r15 + 40]         ; длина текста
+    jne     .o_capi_cal_fail
+    mov     rdi, [r15 + 32]
+    lea     rsi, [capi_cal_buf]
+    mov     rdx, [r15 + 40]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi_cal_fail
+    OCHECK capi_cal
+    lea     r15, [r15 + 48]
+    inc     r12d
+    jmp     .capi_cal_loop
+
+.capi_cal_neg_start:
+    ; вместимости меньше 64 -> -1
+    mov     qword [capi_req], 0
+    mov     qword [capi_req + 8], 0
+    mov     qword [capi_req + 16], 1
+    lea     rax, [capi_cal_buf]
+    mov     [capi_req + 24], rax
+    mov     qword [capi_req + 32], 63
+    mov     qword [capi_req + 40], 0
+    lea     rdi, [capi_req]
+    call    ident_calendar
+    cmp     rax, -1
+    jne     .o_capi_cal_small_fail
+    OCHECK capi_cal_small
+    ; год раньше первого (выдуманный пояс) -> -2
+    mov     qword [capi_req], 0
+    mov     rax, -1000000000000
+    mov     [capi_req + 8], rax
+    mov     qword [capi_req + 16], 1
+    lea     rax, [capi_cal_buf]
+    mov     [capi_req + 24], rax
+    mov     qword [capi_req + 32], CAPI_CAL_CAP
+    mov     qword [capi_req + 40], 0
+    lea     rdi, [capi_req]
+    call    ident_calendar
+    cmp     rax, -2
+    jne     .o_capi_cal_old_fail
+    OCHECK capi_cal_old
 
     ; --- tag_target: цель и тип annotated tag ---
 .capi_tagt_start:
@@ -5729,12 +6274,12 @@ _start:
     cmp     rax, -3
     jne     .o_capi_deref_refuse_fail
     OCHECK capi_deref_refuse
-    ; вместимость буфера тела меньше тела тега -> -1
+    ; вместимость буфера тела меньше тела тега -> -4 (срез 15: отдельный код)
     call    .capi_deref_fill
     mov     qword [capi_req + 80], 8
     lea     rdi, [capi_req]
     call    odb_resolve_deref
-    cmp     rax, -1
+    cmp     rax, -4
     jne     .o_capi_deref_small_fail
     OCHECK capi_deref_small
     ; неверная строка индекса -> -1

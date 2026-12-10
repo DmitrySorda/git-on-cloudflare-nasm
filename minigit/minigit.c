@@ -2,13 +2,22 @@
  *
  * Семь команд над хранилищем формата сервера (objects.idx + objects.bin,
  * а не .git):
- *   minigit init <каталог>                            — пустое хранилище;
+ *   minigit init [-q|--quiet] [--bare] <каталог>      — пустое хранилище;
  *   minigit hash-object [-t <тип>] [-w] <файл>...     — SHA-1 объекта git;
- *   minigit cat-file (-t|-s|-p|--batch) <объект>...   — чтение объекта;
+ *   minigit cat-file (-t|-s|-p|-e) <объект>...        — чтение объекта;
+ *   minigit cat-file (--batch | --batch-check)        — потоковый опрос;
+ *   minigit cat-file <тип> <объект>                   — тело в сыром виде;
+ *   minigit cat-file … «<rev>:<path>» / «<rev>^{commit}» — путь по дереву
+ *            ревизии и разыменование по типу (срез 17);
  *   minigit check-ref-format <имя>                    — проверка имени ссылки;
  *   minigit rev-parse [--verify] [-q] <ревизия>...    — разрешение в 40 hex;
- *   minigit for-each-ref [--format/--count/--points-at/--sort] — перечисление;
- *   minigit rev-list [--count] [--parents] [-n] <коммит>... — обход истории.
+ *   minigit for-each-ref [--format/--count/--points-at/--sort] — перечисление
+ *            (поля %(refname), %(objectname)[:short], %(objecttype),
+ *             %(*objectname), %(*objecttype), %(contents), %(contents:body),
+ *             %(contents:subject),
+ *             даты creatordate/committerdate/taggerdate);
+ *   minigit rev-list [--count] [--parents] [--no-merges] [-n] <коммит>...
+ *                                                     — обход истории.
  *
  * Ссылки читаются из раскладки сервера: свободные файлы refs/…, packed-refs
  * и сводный refs.list, HEAD — символическая ссылка. Обход истории идёт
@@ -86,6 +95,24 @@ struct store {
 
 static void store_sorted_keys(struct store *store);
 
+/* Формы cat-file, которые открывают ссылки (объявлены до своего описания:
+ * cmd_cat_file разбирает аргументы раньше, чем описаны resolve_rev и ленивое
+ * чтение ссылок). Набор ссылок каждая из них открывает сама. */
+static int cat_exists(struct store *store, const char *dir, const char *name);
+static void cat_typed(struct store *store, const char *dir, int want,
+                      const char *name, unsigned char **buf, size_t *cap);
+static void cat_batch_check(struct store *store, const char *dir);
+
+static void cat_batch(struct store *store, const char *dir,
+                      unsigned char **buf, size_t *cap);
+static void cat_bad_name(const char *name) MG_NORETURN;
+
+/* Срез 17: имя вида «<rev>:<path>» или «<rev>^{…}» в 40 hex. Объявлено
+ * здесь, а описано рядом с object_hex: cat-file -t/-s/-p разбирает
+ * аргументы раньше, чем в файле появляются ссылки и resolve_rev. */
+static int cat_name_hex(struct store *store, const char *dir, const char *name,
+                        char out[41]);
+
 static void fatal(const char *fmt, ...) MG_NORETURN;
 
 static void fatal(const char *fmt, ...)
@@ -135,13 +162,14 @@ static void usage_hash_object(void)
 
 static void usage_cat_file(void)
 {
-    fputs("usage: " PROGRAM " cat-file (-t | -s | -p | --batch) <object>\n",
-          stderr);
+    fputs("usage: " PROGRAM " cat-file (-t | -s | -p | -e) <object>\n"
+          "   or: " PROGRAM " cat-file (--batch | --batch-check)\n"
+          "   or: " PROGRAM " cat-file <type> <object>\n", stderr);
 }
 
 static void usage_init(void)
 {
-    fputs("usage: " PROGRAM " init <directory>\n", stderr);
+    fputs("usage: " PROGRAM " init [-q|--quiet] [--bare] <directory>\n", stderr);
 }
 
 static void usage_main(void)
@@ -610,23 +638,65 @@ static void create_with(const char *path, const char *data, size_t len)
     close(fd);
 }
 
-/* minigit init <каталог> */
+/* minigit init [--bare] <каталог>
+ *
+ * Флаг -q/--quiet (срез 17) подавляет печать «Initialized empty …», код и
+ * файлы не меняются — как у git, где -q тоже только молчит.
+ *
+ * Флаг --bare принимается, но хранилище от него не меняется: у мини-гита нет
+ * рабочего каталога, objects.idx/objects.bin лежат прямо в каталоге, снимать
+ * слой .git не с чего. У git --bare создаёт голый репозиторий (config с
+ * bare = true, objects/, refs/, hooks/, info/), у мини-гита — те же файлы,
+ * что и у обычного init. Флаг нужен, чтобы вызов "git init --bare <каталог>"
+ * из gitsignals работал как есть.
+ */
 static int cmd_init(int argc, char **argv)
 {
     struct stat st;
-    const char *dir;
+    const char *dir = NULL;
     char *idx_path;
     char *bin_path;
     char *head_path;
     char *refs_path;
     char *list_path;
+    int bare = 0;
+    int quiet = 0;
+    int end_opts = 0;
+    int i;
 
-    if (argc != 1) {
-        usage_init();
-        return 129;
+    for (i = 0; i < argc; i++) {
+        char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--bare") == 0) {
+            bare = 1;
+            continue;
+        }
+        /* Срез 17: «git init -q» (2 вызова gitsignals). У git 2.53.0 -q
+         * подавляет ТОЛЬКО печать: «Initialized empty Git repository in …»
+         * (и «Reinitialized existing …») не появляется, код и файлы те же
+         * (пробы build/minigit5_probe_e.sh, раздел H). */
+        if (!end_opts && (strcmp(arg, "-q") == 0
+                          || strcmp(arg, "--quiet") == 0)) {
+            quiet = 1;
+            continue;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "error: unknown option `%s'\n", skip_dashes(arg));
+            usage_init();
+            return 129;
+        }
+        if (dir != NULL) {
+            usage_init();
+            return 129;
+        }
+        dir = arg;
     }
-    dir = argv[0];
-    if (dir[0] == '\0') {
+    (void)bare;                 /* хранилище мини-гита от флага не зависит */
+    if (dir == NULL || dir[0] == '\0') {
         usage_init();
         return 129;
     }
@@ -662,7 +732,8 @@ static int cmd_init(int argc, char **argv)
     if (mkdir(refs_path, 0777) != 0 && errno != EEXIST)
         fatal("cannot create directory '%s': %s", refs_path, strerror(errno));
     create_empty(list_path);
-    printf("Initialized empty " PROGRAM " repository in %s/\n", dir);
+    if (!quiet)
+        printf("Initialized empty " PROGRAM " repository in %s/\n", dir);
     return 0;
 }
 
@@ -813,14 +884,21 @@ static void print_tree(const unsigned char *body, uint64_t len)
     }
 }
 
-static void cat_one(struct store *store, const char *name, int action,
-                    unsigned char **buf, size_t *cap)
+static void cat_one(struct store *store, const char *dir, const char *name,
+                    int action, unsigned char **buf, size_t *cap)
 {
     char hex[41];
     struct kernel_idx_entry entry;
     uint64_t len;
 
-    if (!normalize_hex(name, hex)) {
+    /* Срез 17: «<rev>:<path>» и «<rev>^{…}» разрешает resolve_rev (он же
+     * печатает строку «error: … expected … type» при несовпадении типа).
+     * Прочие имена разбираются как раньше — по полному 40 hex, чтобы тексты
+     * отказов прежних стендов не менялись. */
+    if (strchr(name, ':') != NULL || strstr(name, "^{") != NULL) {
+        if (!cat_name_hex(store, dir, name, hex))
+            cat_bad_name(name);     /* текст про путь или про имя — как у git */
+    } else if (!normalize_hex(name, hex)) {
         fprintf(stderr, "fatal: Not a valid object name %s\n", name);
         exit(128);
     }
@@ -853,40 +931,14 @@ static void cat_one(struct store *store, const char *name, int action,
     }
 }
 
-/* minigit cat-file --batch: <sha> <тип> <размер>, тело, перевод строки. */
-static void cat_batch(struct store *store, unsigned char **buf, size_t *cap)
-{
-    char *line = NULL;
-    size_t line_cap = 0;
-    ssize_t got;
-
-    while ((got = getline(&line, &line_cap, stdin)) != -1) {
-        size_t len = (size_t)got;
-        char hex[41];
-        struct kernel_idx_entry entry;
-        uint64_t body_len;
-
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
-            line[--len] = '\0';
-        if (!normalize_hex(line, hex)) {
-            printf("%s missing\n", line);
-            continue;
-        }
-        store_lookup(store, hex, &entry);
-        if (entry.found != 1) {
-            printf("%s missing\n", line);
-            continue;
-        }
-        body_len = store_body(store, hex, entry.size, buf, cap);
-        printf("%s %s %" PRIu64 "\n", hex, type_name(entry.type), entry.size);
-        if (fwrite(*buf, 1, (size_t)body_len, stdout) != (size_t)body_len)
-            fatal("write error: %s", strerror(errno));
-        fputc('\n', stdout);
-    }
-    free(line);
-}
-
-/* minigit cat-file (-t|-s|-p|--batch) <объект>... */
+/* minigit cat-file (-t|-s|-p|-e) <объект>...
+ *          | cat-file (--batch | --batch-check)
+ *          | cat-file <тип> <объект>
+ *
+ * Без флага режима git 2.53.0 понимает cat-file единственным способом:
+ * <тип> <объект>, и требует ровно два аргумента (пробы
+ * build/minigit4_probe_type.log: "fatal: only two arguments allowed in
+ * <type> <object> mode, not 1" и "fatal: invalid object type \"bogus\""). */
 static int cmd_cat_file(int argc, char **argv)
 {
     int action = 0;
@@ -896,8 +948,11 @@ static int cmd_cat_file(int argc, char **argv)
     int nobj = 0;
     char **objects = xmalloc(sizeof(char *) * (size_t)(argc > 0 ? argc : 1));
     struct store store;
+    const char *dir = store_dir();
     unsigned char *buf = NULL;
     size_t cap = 0;
+    int exists = 0;
+    int result = 0;
 
     for (i = 0; i < argc; i++) {
         char *arg = argv[i];
@@ -915,8 +970,12 @@ static int cmd_cat_file(int argc, char **argv)
                 want = 's';
             else if (strcmp(arg, "-p") == 0)
                 want = 'p';
+            else if (strcmp(arg, "-e") == 0)
+                want = 'e';
             else if (strcmp(arg, "--batch") == 0)
                 want = 'b';
+            else if (strcmp(arg, "--batch-check") == 0)
+                want = 'c';
             else {
                 fprintf(stderr, "error: unknown option `%s'\n",
                         skip_dashes(arg));
@@ -924,6 +983,13 @@ static int cmd_cat_file(int argc, char **argv)
                 return 129;
             }
             if (action != 0) {
+                /* Две batch-формы вместе — свой текст git 2.53.0. */
+                if ((action == 'b' || action == 'c')
+                    && (want == 'b' || want == 'c')) {
+                    fputs("error: only one batch option may be specified\n",
+                          stderr);
+                    return 129;
+                }
                 fprintf(stderr,
                         "error: options '%s' and '%s' cannot be used together\n",
                         action_arg, arg);
@@ -937,11 +1003,31 @@ static int cmd_cat_file(int argc, char **argv)
         objects[nobj++] = arg;
     }
     if (action == 0) {
-        usage_cat_file();
-        return 129;
+        if (nobj != 2) {
+            fprintf(stderr, "fatal: only two arguments allowed in <type> "
+                    "<object> mode, not %d\n", nobj);
+            usage_cat_file();
+            return 129;
+        }
+        if (type_code(objects[0]) == 0) {
+            fprintf(stderr, "fatal: invalid object type \"%s\"\n", objects[0]);
+            return 128;
+        }
+        action = 'T';
     }
-    if (action == 'b') {
+    if (action == 'b' || action == 'c') {
         if (nobj != 0) {
+            fputs("fatal: batch modes take no arguments\n", stderr);
+            usage_cat_file();
+            return 129;
+        }
+    } else if (action == 'e') {
+        if (nobj == 0) {
+            fprintf(stderr, "fatal: <object> required with '%s'\n", action_arg);
+            return 129;
+        }
+        if (nobj > 1) {
+            fputs("fatal: too many arguments\n", stderr);
             usage_cat_file();
             return 129;
         }
@@ -950,19 +1036,26 @@ static int cmd_cat_file(int argc, char **argv)
         return 129;
     }
 
-    store_open(&store, store_dir(), 0);
+    store_open(&store, dir, 0);
     if (action == 'b') {
-        cat_batch(&store, &buf, &cap);
+        cat_batch(&store, dir, &buf, &cap);
+    } else if (action == 'c') {
+        cat_batch_check(&store, dir);
+    } else if (action == 'e') {
+        exists = cat_exists(&store, dir, objects[0]);
+    } else if (action == 'T') {
+        cat_typed(&store, dir, type_code(objects[0]), objects[1], &buf, &cap);
     } else {
         for (i = 0; i < nobj; i++)
-            cat_one(&store, objects[i], action, &buf, &cap);
+            cat_one(&store, dir, objects[i], action, &buf, &cap);
     }
     if (fflush(stdout) != 0)
         fatal("write error: %s", strerror(errno));
     free(buf);
     close(store.idx_fd);
     close(store.bin_fd);
-    return 0;
+    result = (action == 'e' && !exists) ? 1 : 0;
+    return result;
 }
 
 /* ---------------------------------------------------------------- ссылки --
@@ -1001,6 +1094,12 @@ struct ref_entry {
     unsigned peel_type;
     int has_short;              /* 1 — short_len посчитан ядром */
     size_t short_len;           /* %(objectname:short): длина префикса */
+    /* %(contents…): сообщение коммита или annotated тега — три поля одного
+     * разбора (body_split). NULL — сообщения нет (блоб, дерево, объект без
+     * сообщения). */
+    char *contents;     /* %(contents): всё после заголовков */
+    char *subject;      /* %(contents:subject): первый абзац одной строкой */
+    char *tail_body;    /* %(contents:body): всё после первого абзаца */
 };
 
 struct refset {
@@ -1381,8 +1480,263 @@ static size_t refs_load(struct refset *set, const char *dir)
     return set->count;
 }
 
+/* ---- ленивое чтение ссылок (срез 15) ----
+ *
+ * Точечным командам (rev-parse и rev-list) нужна ОДНА ссылка, а refs_load
+ * читает весь набор: на 60 000 ссылок это 73 мс против 1,7 мс у git.
+ * Ленивый путь ищет по порядку источников — свободный файл refs/<имя>,
+ * packed-refs, refs.list — и набор не строит; for-each-ref по-прежнему
+ * читает всё (он показывает все ссылки).
+ *
+ * Разбор строк packed-refs остаётся в ядре (refs_next_packed_s): C знает
+ * только поля результата, ни «hex + 41», ни курсоров. Порядок файла не
+ * проверяется: сначала перебор с ранним выходом (git пишет packed-refs
+ * отсортированным и сообщает это в шапке файла), а если так ничего не
+ * нашлось — полный перебор без выхода. Поэтому отсортированный файл даёт
+ * быстрый ответ, а любой другой — верный.
+ */
+
+#define REF_CHAIN_MAX 8
+
+struct lazy_refs {
+    const char *dir;
+    unsigned char *packed;  /* содержимое packed-refs (или NULL) */
+    uint64_t packed_len;
+    int packed_state;       /* 0 — не открывали, 1 — прочитан, -1 — нет */
+    unsigned char *list;    /* содержимое refs.list (или NULL) */
+    uint64_t list_len;
+    int list_state;
+};
+
+static void lazy_reset(struct lazy_refs *lazy, const char *dir)
+{
+    memset(lazy, 0, sizeof(*lazy));
+    lazy->dir = dir;
+}
+
+static void lazy_release(struct lazy_refs *lazy)
+{
+    free(lazy->packed);
+    free(lazy->list);
+    memset(lazy, 0, sizeof(*lazy));
+}
+
+/* Сравнение имён ссылок побайтно: как strcmp, но длины известны. */
+static int name_cmp(const char *left, size_t left_len, const char *right,
+                    size_t right_len)
+{
+    size_t common = left_len < right_len ? left_len : right_len;
+    int result = memcmp(left, right, common);
+
+    if (result != 0)
+        return result;
+    if (left_len == right_len)
+        return 0;
+    return left_len < right_len ? -1 : 1;
+}
+
+/* Содержимое файла хранилища с кэшем на время команды: 1 — файл есть. */
+static int lazy_file(struct lazy_refs *lazy, const char *name,
+                     unsigned char **content, uint64_t *len, int *state)
+{
+    char *path;
+
+    if (*state == 0) {
+        path = join_path(lazy->dir, name);
+        *content = read_file_if_exists(path, len);
+        free(path);
+        *state = *content != NULL ? 1 : -1;
+    }
+    return *state == 1;
+}
+
+/* 40 hex записи в out — с приведением к строчным тем же ядром, что и
+ * refs_load_packed (поведение прежнего пути не меняется). */
+static int copy_hex(const char *hex, char out[41])
+{
+    unsigned char bin[20];
+    char normalized[41];
+
+    if (sha_hex_to_bin(hex, bin) != 1)
+        return 0;
+    normalized[40] = '\0';
+    if (sha_bin_to_hex(bin, normalized) != 1)
+        return 0;
+    memcpy(out, normalized, sizeof(normalized));
+    return 1;
+}
+
+/* Шапка packed-refs сообщает, отсортирован ли файл: git пишет
+ * «# pack-refs with: … sorted». Признак ищется в первой строке (до 200 байт);
+ * без шапки или без слова «sorted» идём перебором. */
+static int packed_sorted(const struct lazy_refs *lazy)
+{
+    static const char word[] = "sorted";
+    uint64_t limit = lazy->packed_len < 200 ? lazy->packed_len : 200;
+    uint64_t i;
+
+    if (lazy->packed_len == 0 || lazy->packed[0] != '#')
+        return 0;
+    for (i = 0; i + sizeof(word) - 1 <= limit; i++)
+        if (memcmp(lazy->packed + i, word, sizeof(word) - 1) == 0)
+            return 1;
+    return 0;
+}
+
+/* Поиск в packed-refs. Отсортированный файл — двоичным поиском в ядре
+ * (refs_find_packed, O(log N)); иначе перебор ядром с ранним выходом по
+ * порядку и, при промахе, полный перебор (верно при любом порядке). */
+static int packed_find(struct lazy_refs *lazy, const char *name,
+                       size_t name_len, char out[41])
+{
+    int pass;
+
+    if (!lazy_file(lazy, "packed-refs", &lazy->packed, &lazy->packed_len,
+                   &lazy->packed_state))
+        return 0;
+    if (packed_sorted(lazy)) {
+        refs_find_packed_request request;
+        struct kernel_packed_ref found;
+        long got;
+
+        request.packed = (uint64_t)(uintptr_t)lazy->packed;
+        request.len = lazy->packed_len;
+        request.name = (uint64_t)(uintptr_t)name;
+        request.name_len = name_len;
+        request.out = (uint64_t)(uintptr_t)&found;
+        got = refs_find_packed(&request);
+        if (got == 1)
+            return copy_hex((const char *)(uintptr_t)found.hex, out);
+        return 0;                   /* промах при отсортированном файле — точный */
+    }
+    for (pass = 0; pass < 2; pass++) {
+        uint64_t cursor = 0;
+
+        for (;;) {
+            refs_next_packed_s_request request;
+            struct kernel_packed_ref packed;
+            int cmp;
+
+            request.packed = (uint64_t)(uintptr_t)lazy->packed;
+            request.len = lazy->packed_len;
+            request.cursor = (uint64_t)(uintptr_t)&cursor;
+            request.out = (uint64_t)(uintptr_t)&packed;
+            if (refs_next_packed_s(&request) != 1)
+                break;
+            cmp = name_cmp(name, name_len,
+                           (const char *)(uintptr_t)packed.name,
+                           (size_t)packed.name_len);
+            if (cmp == 0) {
+                if (copy_hex((const char *)(uintptr_t)packed.hex, out))
+                    return 1;
+                continue;   /* строка с тем же именем, но битым hex */
+            }
+            if (pass == 0 && cmp < 0)
+                break;          /* имя перешло за цель: файл отсортирован */
+        }
+    }
+    return 0;
+}
+
+/* Поиск в refs.list сервера: строки «<40 hex>\t<имя>», как в refs_load_list
+ * (формат сервера; своих правил имён здесь нет). Ранний выход тот же. */
+static int list_find(struct lazy_refs *lazy, const char *name,
+                     size_t name_len, char out[41])
+{
+    int pass;
+
+    if (!lazy_file(lazy, "refs.list", &lazy->list, &lazy->list_len,
+                   &lazy->list_state))
+        return 0;
+    for (pass = 0; pass < 2; pass++) {
+        uint64_t pos = 0;
+
+        while (pos < lazy->list_len) {
+            uint64_t end = pos;
+
+            while (end < lazy->list_len && lazy->list[end] != '\n')
+                end++;
+            if (end > pos + 41
+                && (lazy->list[pos + 40] == '\t'
+                    || lazy->list[pos + 40] == ' ')) {
+                int cmp = name_cmp(name, name_len,
+                                   (const char *)lazy->list + pos + 41,
+                                   (size_t)(end - pos - 41));
+
+                if (cmp == 0) {
+                    if (copy_hex((const char *)lazy->list + pos, out))
+                        return 1;
+                    pos = end + 1;      /* строка с битым hex — дальше */
+                    continue;
+                }
+                if (pass == 0 && cmp < 0)
+                    break;      /* имя перешло за цель: файл отсортирован */
+            }
+            pos = end + 1;
+        }
+    }
+    return 0;
+}
+
+/* Ссылка по полному имени без чтения всего набора. Порядок источников как у
+ * refs_load: свободный файл (0), packed-refs (1), refs.list (2). Имя цели
+ * символической ссылки проверяет ref_name_valid — то же ядро, что и у
+ * refs_load_file; имена с «..»/без '/' до файла не доходят (иначе ленивый
+ * путь открывал бы файлы вне хранилища, чего прежний путь не делал). */
+static int lazy_find_depth(struct lazy_refs *lazy, const char *name,
+                           size_t name_len, char out[41], int depth)
+{
+    char file[4096];
+    unsigned char bin[20];
+    const char *target;
+    size_t target_len;
+    long kind;
+
+    if (depth > REF_CHAIN_MAX || name_len == 0 || name_len >= sizeof(file))
+        return 0;
+    memcpy(file, name, name_len);
+    file[name_len] = '\0';
+    if (ref_name_valid(file, name_len) == 1) {
+        char *path = join_path(lazy->dir, file);
+        uint64_t len = 0;
+        unsigned char *content = read_file_if_exists(path, &len);
+
+        free(path);
+        if (content != NULL) {
+            kind = parse_loose_ref(content, len, bin, &target, &target_len);
+            if (kind == 1) {
+                out[40] = '\0';
+                if (sha_bin_to_hex(bin, out) == 1) {
+                    free(content);
+                    return 1;
+                }
+                free(content);
+                return 0;
+            }
+            if (kind == 2 && target != NULL) {
+                /* Имя цели смотрит в content: спускаемся, пока буфер жив. */
+                int found = lazy_find_depth(lazy, target, target_len, out,
+                                           depth + 1);
+
+                free(content);
+                return found;
+            }
+            free(content);
+        }
+    }
+    if (packed_find(lazy, name, name_len, out))
+        return 1;
+    return list_find(lazy, name, name_len, out);
+}
+
+static int lazy_find(struct lazy_refs *lazy, const char *name, size_t name_len,
+                     char out[41])
+{
+    return lazy_find_depth(lazy, name, name_len, out, 0);
+}
 /* Цель HEAD: 1 — 40 hex в out; 0 — HEAD нет или он не разрешается (unborn). */
-static int head_target(struct refset *set, const char *dir, char out[41])
+static int head_target(struct refset *set, struct lazy_refs *lazy,
+                       const char *dir, char out[41])
 {
     char *path = join_path(dir, "HEAD");
     uint64_t len = 0;
@@ -1401,12 +1755,16 @@ static int head_target(struct refset *set, const char *dir, char out[41])
         out[40] = '\0';
         found = sha_bin_to_hex(bin, out) == 1;
     } else if (kind == 2 && target != NULL) {
-        struct ref_entry *entry = refset_find(set, target, target_len);
+        if (set != NULL) {
+            struct ref_entry *entry = refset_find(set, target, target_len);
 
-        entry = ref_resolve(set, entry, 0);
-        if (entry != NULL && entry->resolved) {
-            memcpy(out, entry->sha, sizeof(entry->sha));
-            found = 1;
+            entry = ref_resolve(set, entry, 0);
+            if (entry != NULL && entry->resolved) {
+                memcpy(out, entry->sha, sizeof(entry->sha));
+                found = 1;
+            }
+        } else {
+            found = lazy_find(lazy, target, target_len, out);
         }
     }
     free(content);
@@ -1416,13 +1774,16 @@ static int head_target(struct refset *set, const char *dir, char out[41])
 /* Поиск ссылки по имени: сначала само имя, затем правила git
  * (ref_rev_parse_rules): refs/, refs/tags/, refs/heads/, refs/remotes/ и
  * refs/remotes/<имя>/HEAD. «HEAD» — файл HEAD хранилища. */
-static int lookup_ref(struct refset *set, const char *dir, const char *name,
-                      size_t name_len, char out[41])
+static int lookup_ref(struct refset *set, struct lazy_refs *lazy,
+                      const char *dir, const char *name, size_t name_len,
+                      char out[41])
 {
     struct ref_entry *entry;
 
     if (name_len == 4 && memcmp(name, "HEAD", 4) == 0)
-        return head_target(set, dir, out);
+        return head_target(set, lazy, dir, out);
+    if (set == NULL)
+        return lazy_find(lazy, name, name_len, out);
     entry = refset_find(set, name, name_len);
     entry = ref_resolve(set, entry, 0);
     if (entry != NULL && entry->resolved) {
@@ -1437,19 +1798,35 @@ static int lookup_ref(struct refset *set, const char *dir, const char *name,
 #define PEEL_STEPS 64
 
 /* Итоговый объект цепочки annotated tag — одним запросом к ядру
- * (odb_resolve_deref): 1 — in out 40 hex итогового объекта, *type — его тип;
- * 0 — объекта нет; отрицательное — код ядра (-1 данные, -2 предел шагов,
- * -3 отказ чтения). Тип в RDX C не видит, поэтому тип берётся из objects.idx
- * по итоговому SHA. Буфер тела тега растёт, пока ядро не скажет «не влезло». */
+ * (odb_resolve_deref_s, срез 14): 1 — in out 40 hex итогового объекта,
+ * *type — его тип из структуры результата (RDX регистровой версии C не
+ * видит, поэтому второй запрос в индекс больше не нужен); 0 — объекта нет;
+ * -1 — неверные данные; -2 — предел шагов; -3 — отказ чтения; -4 — тело
+ * тега не влезло во вместимость (срез 15: раньше «не влезло» сливалось с
+ * -1, и драйвер зря повторял запрос на битых данных). Повтор — только на
+ * -4; предел повторов — 12. */
 static long resolve_deref(struct store *store, const char *hex, char out[41],
                           unsigned *type, unsigned char **buf, size_t *cap)
 {
-    odb_resolve_deref_request request;
-    struct kernel_idx_entry entry;
+    odb_resolve_deref_s_request request;
+    struct kernel_idx_entry start;
     unsigned char sha[20];
-    uint64_t tried = (uint64_t)*cap;
+    uint64_t target_type = 0;
+    uint64_t tried;
+    int attempts = 0;
     long got;
 
+    /* Вместимость стартового буфера — по размеру тела самого объекта, если
+     * это тег: тело тега маленькое, и повторов «не влезло» тогда не бывает.
+     * Нужно это потому, что -1 у odb_resolve_deref значит и «данные битые»,
+     * и «не влезло» (долг CONTRACT п. 19б, коды разводит срез ядра). */
+    store_lookup(store, hex, &start);
+    if (start.found == 1 && start.type == OBJ_TAG
+        && (uint64_t)*cap < start.size + 1) {
+        *cap = (size_t)(start.size + 1);
+        *buf = xrealloc(*buf, *cap);
+    }
+    tried = (uint64_t)*cap;
     for (;;) {
         memset(&request, 0, sizeof(request));
         request.idx = (uint64_t)(uintptr_t)store->idx;
@@ -1463,9 +1840,11 @@ static long resolve_deref(struct store *store, const char *hex, char out[41],
         request.ctx = (uint64_t)(uintptr_t)store;
         request.buf = (uint64_t)(uintptr_t)*buf;
         request.cap = tried;
-        got = odb_resolve_deref(&request);
-        if (got != -1 || tried >= (4u << 20))
-            break;
+        request.type_out = (uint64_t)(uintptr_t)&target_type;
+        got = odb_resolve_deref_s(&request);
+        attempts++;
+        if (got != -4 || tried >= (4u << 20) || attempts >= 12)
+            break;   /* -1 (битые данные) больше не повторяется */
         tried = tried == 0 ? 4096 : tried * 4;
         *buf = xrealloc(*buf, (size_t)tried);
         *cap = (size_t)tried;
@@ -1475,64 +1854,402 @@ static long resolve_deref(struct store *store, const char *hex, char out[41],
     out[40] = '\0';
     if (sha_bin_to_hex(sha, out) != 1)
         return -1;
-    store_lookup(store, out, &entry);
-    if (entry.found != 1)
-        return 0;
-    *type = (unsigned)entry.type;
+    *type = (unsigned)target_type;
     return 1;
 }
 
-/* «<rev>^{tree}»: разыменовать цепочку тегов ядром и взять дерево итогового
- * объекта — у коммита строку tree (commit_tree_sha), у дерева сам объект. */
-static int peel_to_tree(struct store *store, char hex[41])
+/* ----------------------------- срез 17: ^{…} и <rev>:<path> --------------
+ *
+ * Две оставшиеся формы gitsignals внутри готовых команд: cat-file -p/-t/-s/-e
+ * «$oid:путь» (три вызова) и cat-file -e «$nid^{commit}» (один). Правила сняты
+ * пробами настоящего git 2.53.0 (build/minigit5_probe_{a,b,d,e,f,g,k,l,m,n});
+ *
+ * ^{commit} и родня. Суффиксы ^{…} снимаются с конца и применяются слева
+ * направо. Тип требуемого объекта — commit, tree, blob, tag («object» — любой,
+ * ничего не снимается; пустые скобки «^{}» — цепочка тегов разыменовывается до
+ * конца ядром). Иначе объект разыменовывается ПО ОДНОМУ шагу, пока тип не
+ * совпал: шаг annotated tag — его цель (ядро: tag_target), шаг коммита — его
+ * дерево (ядро: commit_tree_sha). Отсюда два неочевидных правила git:
+ * «avc^{tag}» отдаёт сам тег (совпал сразу), а «HEAD^{blob}» говорит
+ * «dereferences to tree type» (коммит разыменовался в своё дерево).
+ * Несовпадение — две строки git и код 128:
+ *   error: <арг>: expected <тип> type, but the object dereferences to <факт>
+ *   fatal: Not a valid object name <арг>
+ * Незнакомый суффикс («HEAD^{bogus}») и обломанная цепочка тегов — просто
+ * неразрешимое имя, без строки «error:».
+ *
+ * <rev>:<path>. Ревизия — до ПЕРВОГО двоеточия (второе и дальше — уже часть
+ * пути, проба «HEAD:a.txt:x»). Цепочка annotated tag разыменовывается до
+ * конца, у коммита берётся его дерево, у дерева — само дерево; у блоба пути
+ * нет вовсе. Путь проходится по компонентам от дерева: ведущие «./»
+ * отбрасываются («HEAD:./a.txt» работает, в сообщении об ошибке их уже нет),
+ * пустой путь («HEAD:») — само дерево, хвостовой слэш («HEAD:sub/») требует,
+ * чтобы последний объект был деревом. Внутренние «.», «..» и «//» НЕ
+ * нормализуются: у git их в дереве тоже нет («HEAD:sub/../a.txt» — отказ).
+ * Ведущий «../» — отказ «не поддержано»: у git это «'<путь>' is outside
+ * repository at '<корень>':, а рабочего каталога у мини-гита нет, спросить
+ * нечего. Конечный объект по режиму записи: 040000 — дерево, 160000 — коммит
+ * подмодуля, остальное (100644, 100755, 120000) — блоб.
+ * Ненайденный путь — отказ 128 с текстом git «fatal: path '<путь>' does not
+ * exist in '<ревизия>'» для ВСЕХ форм, включая -e (у отсутствующего объекта
+ * -e даёт код 1 и тишину, у отсутствующего пути — 128 и этот текст).
+ * Второй текст того же места у git («path '<путь>' exists on disk, but not in
+ * '<ревизия>'») выбирается по lstat рабочего каталога; рабочего каталога у
+ * мини-гита нет, поэтому печатается всегда первый (см. отчёт среза 17).
+ *
+ * Обход дерева — на ядре: тела деревьев читает odb_get_hashed, записи
+ * перечисляет tree_next_entry_s. Имя записи сравнивается memcmp здесь, в
+ * драйвере: результат tree_find_entry (режим в R8, SHA в R9) из C не виден,
+ * обёртки со структурным выходом у неё нет, а заводить её в ядре этот срез не
+ * вправе. Сравнение побайтное и без нормализации — ровно как в tree_find_entry.
+ */
+
+static int peel_step(struct store *store, const char current[41], char next[41],
+                     unsigned char **buf, size_t *cap);
+static int resolve_rev(struct store *store, struct refset *set,
+                       struct lazy_refs *lazy, const char *dir, const char *arg,
+                       char out[41]);
+
+/* Печаталась ли строка «error: … expected … type, but … dereferences to …».
+ * Нужна потому, что rev-parse и rev-list БЕЗ --verify разрешают аргумент
+ * дважды (как ревизию и как путь) и потому печатают эту строку дважды
+ * (пробы build/minigit5_probe_n.log, N08 и N12). */
+static int peel_mismatch;
+static char peel_error[4096];
+
+static void peel_error_again(void)
 {
-    unsigned char *body = NULL;
+    if (peel_mismatch && peel_error[0] != '\0')
+        fputs(peel_error, stderr);
+}
+
+/* Тип объекта по имени суффикса ^{…}; 0 — имени такого типа нет. */
+static int suffix_type(const char *suffix, size_t len)
+{
+    if (len == 6 && memcmp(suffix, "commit", 6) == 0)
+        return (int)OBJ_COMMIT;
+    if (len == 4 && memcmp(suffix, "tree", 4) == 0)
+        return (int)OBJ_TREE;
+    if (len == 4 && memcmp(suffix, "blob", 4) == 0)
+        return (int)OBJ_BLOB;
+    if (len == 3 && memcmp(suffix, "tag", 3) == 0)
+        return (int)OBJ_TAG;
+    return 0;
+}
+
+/* Один суффикс ^{…}: 1 — объект найден и приведён к типу, 0 — нет (тогда
+ * либо напечатана строка «error:», либо имя просто не разрешается).
+ * arg — аргумент целиком, как его дали: он печатается в строке «error:» о
+ * несовпадении типа. base — имя ревизии без суффиксов: его печатает git,
+ * когда у annotated tag нет объекта-цели («error: missing object referenced
+ * by '<base>'», пробы build/minigit5_probe_p.log). */
+static int peel_apply(struct store *store, const char *arg, const char *base,
+                      const char *suffix, size_t suffix_len, char hex[41])
+{
+    unsigned char *buf = NULL;
     size_t cap = 0;
-    unsigned char bin[20];
-    unsigned type = 0;
-    long got;
+    struct kernel_idx_entry idx;
+    unsigned type;
+    unsigned steps = 0;
+    int want;
 
-    got = resolve_deref(store, hex, hex, &type, &body, &cap);
-    if (got != 1) {
-        free(body);
+    if (suffix_len == 0) {
+        /* ^{} — цепочка annotated tag разыменовывается до конца, шаг за
+         * шагом: только так видно, что цель тега в хранилище отсутствует, —
+         * у git это отдельная строка «error: missing object referenced by». */
+        for (;;) {
+            char next[41];
+
+            store_lookup(store, hex, &idx);
+            if (idx.found != 1 || idx.type != OBJ_TAG)
+                break;
+            if (peel_step(store, hex, next, &buf, &cap) != 1)
+                break;
+            store_lookup(store, next, &idx);
+            if (idx.found != 1) {
+                free(buf);
+                snprintf(peel_error, sizeof(peel_error),
+                         "error: missing object referenced by '%s'\n", base);
+                fputs(peel_error, stderr);
+                peel_mismatch = 1;
+                return 0;
+            }
+            memcpy(hex, next, sizeof(next));
+            if (++steps >= PEEL_STEPS)
+                break;
+        }
+        free(buf);
+        store_lookup(store, hex, &idx);
+        return idx.found == 1;
+    }
+    if (suffix_len == 6 && memcmp(suffix, "object", 6) == 0)
+        return 1;               /* «любой объект»: снимать нечего */
+    want = suffix_type(suffix, suffix_len);
+    if (want == 0)
+        return 0;               /* у git это просто неразрешимое имя */
+    store_lookup(store, hex, &idx);
+    if (idx.found != 1)
         return 0;
-    }
-    if (type == OBJ_TREE) {
-        free(body);
-        return 1;
-    }
-    if (type != OBJ_COMMIT) {
-        char what[64];
+    type = (unsigned)idx.type;
+    while ((int)type != want && steps++ < PEEL_STEPS) {
+        if (type == OBJ_TAG) {
+            char next[41];
 
-        snprintf(what, sizeof(what), "<rev>^{tree} for %s objects",
-                 type_name(type));
-        unsupported(what, "git peels the tag chain to a blob and rejects it "
-                          "(\"expected tree type, but the object dereferences "
-                          "to blob type\"); only commits and trees have a tree");
-    }
-    {
-        struct kernel_idx_entry entry;
-        unsigned char *commit_body = NULL;
-        size_t commit_cap = 0;
-        uint64_t len;
+            if (peel_step(store, hex, next, &buf, &cap) != 1) {
+                free(buf);
+                return 0;
+            }
+            memcpy(hex, next, sizeof(next));
+        } else if (type == OBJ_COMMIT) {
+            unsigned char bin[20];
+            uint64_t len = store_body(store, hex, idx.size, &buf, &cap);
 
-        store_lookup(store, hex, &entry);
-        if (entry.found != 1) {
-            free(body);
+            if (commit_tree_sha(buf, len, bin) != 1) {
+                free(buf);
+                return 0;
+            }
+            hex[40] = '\0';
+            if (sha_bin_to_hex(bin, hex) != 1) {
+                free(buf);
+                return 0;
+            }
+        } else {
+            break;              /* блоб и дерево дальше не разыменовываются */
+        }
+        store_lookup(store, hex, &idx);
+        if (idx.found != 1) {
+            free(buf);
             return 0;
         }
-        len = store_body(store, hex, entry.size, &commit_body, &commit_cap);
-        if (commit_tree_sha(commit_body, len, bin) != 1) {
-            free(commit_body);
-            free(body);
+        type = (unsigned)idx.type;
+    }
+    free(buf);
+    if ((int)type != want) {
+        /* ^{tree} от не-дерева — единственное место, где ожидание стенда 14
+         * («не поддержано», код 129) расходится с текстом git. Оно снимается
+         * отдельным срезом вместе со своим ожиданием; здесь сохранено, чтобы
+         * прежние сверки не менялись. */
+        if (want == (int)OBJ_TREE) {
+            char what[64];
+
+            snprintf(what, sizeof(what), "<rev>^{tree} for %s objects",
+                     type_name((uint64_t)type));
+            unsupported(what, "git peels the tag chain to a blob and rejects "
+                              "it (\"expected tree type, but the object "
+                              "dereferences to blob type\"); only commits and "
+                              "trees have a tree");
+        }
+        snprintf(peel_error, sizeof(peel_error),
+                 "error: %s: expected %s type, but the object dereferences to "
+                 "%s type\n", arg, type_name((uint64_t)want),
+                 type_name((uint64_t)type));
+        fputs(peel_error, stderr);
+        peel_mismatch = 1;
+        return 0;
+    }
+    return 1;
+}
+
+/* Тип объекта по режиму записи дерева (tree_mode_type — то же для печати). */
+static unsigned mode_type(uint64_t mode)
+{
+    uint64_t kind = mode & 0170000u;
+
+    if (kind == 0040000u)
+        return OBJ_TREE;
+    if (kind == 0160000u)
+        return OBJ_COMMIT;
+    return OBJ_BLOB;
+}
+
+/* Запись дерева по имени: 1 — найдено (SHA в out, режим в *mode), 0 — нет
+ * или это не дерево. Тело дерева читает odb_get_hashed, записи перечисляет
+ * tree_next_entry_s, имена сравниваются побайтно (см. шапку среза). */
+static int tree_entry_find(struct store *store, const char *tree_hex,
+                           const char *name, size_t name_len, char out[41],
+                           uint64_t *mode, unsigned char **buf, size_t *cap)
+{
+    struct kernel_idx_entry idx;
+    tree_next_entry_s_request request;
+    struct kernel_tree_entry entry;
+    uint64_t cursor = 0;
+    uint64_t len;
+    long rc;
+
+    store_lookup(store, tree_hex, &idx);
+    if (idx.found != 1 || idx.type != OBJ_TREE)
+        return 0;
+    len = store_body(store, tree_hex, idx.size, buf, cap);
+    request.body = (uint64_t)(uintptr_t)*buf;
+    request.len = len;
+    request.cursor = (uint64_t)(uintptr_t)&cursor;
+    request.out = (uint64_t)(uintptr_t)&entry;
+    for (;;) {
+        rc = tree_next_entry_s(&request);
+        if (rc == 0)
+            return 0;
+        if (rc < 0)
+            fatal("tree object is malformed");
+        if (entry.name_len == (uint64_t)name_len
+            && memcmp((const void *)(uintptr_t)entry.name, name,
+                      name_len) == 0) {
+            *mode = entry.mode;
+            out[40] = '\0';
+            if (sha_bin_to_hex((const void *)(uintptr_t)entry.sha, out) != 1)
+                fatal("sha_bin_to_hex failed");
+            return 1;
+        }
+    }
+}
+
+/* «Такого пути в ревизии нет» — факт, который resolve_rev сообщает
+ * вызывающему: у форм одного объекта это отказ 128 с текстом git
+ * «fatal: path '<путь>' does not exist in '<ревизия>'», у batch-форм —
+ * «<вход> missing» и код 0, у rev-parse без --verify — сначала аргумент на
+ * stdout, потом отказ, а у rev-parse --verify — «fatal: Needed a single
+ * revision» БЕЗ строки про путь (пробы build/minigit5_probe_p.log). Поэтому
+ * текст готовится здесь, а печатает его тот, кто знает свою форму.
+ *
+ * Путь печатается так, как остался после отбрасывания ведущих «./»
+ * (проба: «HEAD:./nosuch» -> «path 'nosuch' does not exist in 'HEAD'»). */
+static int path_missing;
+static char path_error[16384];
+
+static int path_absent(const char *path, const char *rev)
+{
+    snprintf(path_error, sizeof(path_error),
+             "fatal: path '%s' does not exist in '%s'\n", path, rev);
+    path_missing = 1;
+    return 0;
+}
+
+/* <rev>:<path> в 40 hex объекта, на который указывает путь: 1 — разрешено,
+ * 0 — ревизия не разрешилась (текст печатает вызывающий, как и для прочих
+ * имён); ненайденный путь — отказ 128 прямо здесь (path_absent). */
+static int path_resolve(struct store *store, struct refset *set,
+                        struct lazy_refs *lazy, const char *dir,
+                        const char *arg, char out[41])
+{
+    const char *colon = strchr(arg, ':');
+    const char *path;
+    char *rev;
+    char hex[41];
+    char next[41];
+    unsigned char *buf = NULL;
+    size_t cap = 0;
+    struct kernel_idx_entry idx;
+    unsigned type;
+    unsigned steps = 0;
+
+    rev = xmalloc((size_t)(colon - arg) + 1);
+    memcpy(rev, arg, (size_t)(colon - arg));
+    rev[colon - arg] = '\0';
+    path = colon + 1;
+
+    /* Пустая ревизия («:путь») у git — обращение к индексу, а не к ревизии. */
+    if (rev[0] == '\0') {
+        free(rev);
+        unsupported("':<path>'",
+                    "an empty <rev> means the index; minigit has no index and "
+                    "gitsignals.sh does not use this form");
+    }
+    if (!resolve_rev(store, set, lazy, dir, rev, hex)) {
+        free(rev);
+        return 0;
+    }
+    /* От дерева ревизии: цепочка тегов — до конца, коммит — своё дерево. */
+    store_lookup(store, hex, &idx);
+    if (idx.found != 1) {
+        free(rev);
+        return 0;
+    }
+    type = (unsigned)idx.type;
+    while (type == OBJ_TAG && steps++ < PEEL_STEPS) {
+        if (peel_step(store, hex, next, &buf, &cap) != 1)
+            break;
+        memcpy(hex, next, sizeof(next));
+        store_lookup(store, hex, &idx);
+        if (idx.found != 1)
+            break;
+        type = (unsigned)idx.type;
+    }
+    if (type == OBJ_COMMIT) {
+        unsigned char bin[20];
+        uint64_t len = store_body(store, hex, idx.size, &buf, &cap);
+
+        if (commit_tree_sha(buf, len, bin) != 1) {
+            free(buf);
+            free(rev);
             return 0;
         }
-        free(commit_body);
+        hex[40] = '\0';
+        if (sha_bin_to_hex(bin, hex) != 1) {
+            free(buf);
+            free(rev);
+            return 0;
+        }
+        type = OBJ_TREE;
     }
-    free(body);
-    hex[40] = '\0';
-    if (sha_bin_to_hex(bin, hex) != 1)
-        return 0;
+    /* Ведущие «./» — отбрасываются, ведущий «../» — путь вне хранилища. */
+    while (path[0] == '.' && path[1] == '/')
+        path += 2;
+    if (path[0] == '.' && path[1] == '.' && (path[2] == '/' || path[2] == '\0')) {
+        char what[4096];
+
+        free(buf);
+        snprintf(what, sizeof(what), "<rev>:<path> (%s)", arg);
+        free(rev);
+        unsupported(what, "a leading '../' makes the path leave the work tree "
+                          "(\"'<path>' is outside repository at '<root>' at "
+                          "git); minigit has no work tree");
+    }
+    if (path[0] != '\0') {
+        const char *rest = path;
+        int absent = (type != OBJ_TREE);   /* у блоба пути нет вовсе */
+
+        while (!absent) {
+            const char *slash = strchr(rest, '/');
+            size_t len = slash != NULL ? (size_t)(slash - rest) : strlen(rest);
+            uint64_t mode = 0;
+            int trailing;
+
+            if (len == 0) {
+                /* «/», «//», «sub//b.txt»: пустой компонент у git не находится */
+                absent = 1;
+                break;
+            }
+            if (!tree_entry_find(store, hex, rest, len, next, &mode, &buf,
+                                 &cap)) {
+                absent = 1;
+                break;
+            }
+            trailing = (slash != NULL && slash[1] == '\0');
+            if (slash == NULL || trailing) {
+                /* хвостовой слэш требует дерева: «HEAD:a.txt/» — отказ */
+                absent = trailing && mode_type(mode) != OBJ_TREE;
+                if (!absent)
+                    memcpy(hex, next, sizeof(next));
+                break;
+            }
+            if (mode_type(mode) != OBJ_TREE) {
+                /* середина пути — не дерево: «HEAD:a.txt/x» — отказ */
+                absent = 1;
+                break;
+            }
+            memcpy(hex, next, sizeof(next));
+            rest = slash + 1;
+        }
+        if (absent) {
+            int rc = path_absent(path, rev);   /* текст печатает вызывающий */
+
+            free(buf);
+            free(rev);
+            return rc;
+        }
+    }
+    free(buf);
+    free(rev);
+    memcpy(out, hex, 41);
     return 1;
 }
 
@@ -1541,23 +2258,73 @@ static int peel_to_tree(struct store *store, char hex[41])
  * без него разные строки до fatal, а с -q первая строка не печатается. */
 static int prefix_ambiguous;
 
-/* Первая строка диагностики git 2.53.0:
+/* Диагностика неоднозначного префикса — как у git 2.53.0:
  *   error: short object ID <префикс> is ambiguous
- * Дальше git печатает «hint: The candidates are:» и по строке на кандидата
- * («hint:   <7 hex> <тип>»), но список кандидатов ядро не отдаёт:
- * odb_find_prefix возвращает только число совпадений. Поэтому хвост
- * диагностики не печатается — запрос к ядру в отчёте среза 12. */
-static void prefix_ambiguous_message(const char *prefix)
+ *   hint: The candidates are:
+ *   hint:   <abbrev> <тип>            (по строке на кандидата, все, по SHA)
+ * Кандидатов находит ядро (odb_prefix_candidates) в отсортированном наборе;
+ * сокращение — odb_shortest_prefix по тому же набору. */
+static void prefix_ambiguous_message(struct store *store, const char *prefix)
 {
+    odb_prefix_candidates_request request;
+    unsigned char *candidates;
+    size_t capacity = 8;
+    long count;
+    long i;
+
     fprintf(stderr, "error: short object ID %s is ambiguous\n", prefix);
+    store_sorted_keys(store);
+    candidates = xmalloc(capacity * 20);
+    for (;;) {
+        request.keys = (uint64_t)(uintptr_t)store->sorted_keys;
+        request.count = (uint64_t)store->sorted_count;
+        request.prefix = (uint64_t)(uintptr_t)prefix;
+        request.prefix_len = (uint64_t)strlen(prefix);
+        request.out = (uint64_t)(uintptr_t)candidates;
+        request.out_cap = (uint64_t)capacity;
+        count = odb_prefix_candidates(&request);
+        if (count < 0 || (size_t)count <= capacity)
+            break;
+        capacity = (size_t)count;
+        candidates = xrealloc(candidates, capacity * 20);
+    }
+    if (count < 0) {
+        free(candidates);
+        return;                     /* набор уже проверен: сюда не попадаем */
+    }
+    fputs("hint: The candidates are:\n", stderr);
+    for (i = 0; i < count; i++) {
+        char hex[41];
+        char name[64];
+        odb_shortest_prefix_request shortest;
+        struct kernel_idx_entry entry;
+        uint64_t length = 0;
+
+        hex[40] = '\0';
+        if (sha_bin_to_hex(candidates + 20 * i, hex) != 1)
+            continue;
+        store_lookup(store, hex, &entry);
+        shortest.keys = (uint64_t)(uintptr_t)store->sorted_keys;
+        shortest.count = (uint64_t)store->sorted_count;
+        shortest.hex = (uint64_t)(uintptr_t)hex;
+        shortest.out = (uint64_t)(uintptr_t)&length;
+        if (odb_shortest_prefix(&shortest) != 1 || length == 0 || length > 40)
+            length = 40;
+        memcpy(name, hex, (size_t)length);
+        name[length] = '\0';
+        fprintf(stderr, "hint:   %s %s\n", name,
+                entry.found == 1 ? type_name(entry.type) : "unknown");
+    }
+    free(candidates);
 }
 
 /* Разрешение «<rev>» в 40 hex: 1 — разрешено, 0 — нет. Кроме имён ссылок
  * принимается полный 40 hex (git 2.53 в --verify его существование не
- * проверяет), сокращённый SHA (поиск по префиксу в ядре) и «^{tree}» у
- * коммита, дерева и цепочки тегов. */
+ * проверяет), сокращённый SHA (поиск по префиксу в ядре), «<rev>:<path>»
+ * (path_resolve) и суффиксы «^{…}» (peel_apply — срез 17). */
 static int resolve_rev(struct store *store, struct refset *set,
-                       const char *dir, const char *arg, char out[41])
+                       struct lazy_refs *lazy, const char *dir, const char *arg,
+                       char out[41])
 {
     static const char *const prefixes[] = {
         "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/",
@@ -1566,37 +2333,60 @@ static int resolve_rev(struct store *store, struct refset *set,
     char name[4096];
     size_t name_len = strlen(arg);
     size_t i;
-    int peel_tree = 0;
+    int peel_count = 0;
+    struct {
+        const char *text;       /* что внутри скобок: "commit", "", ... */
+        size_t len;
+    } peels[8];
 
     prefix_ambiguous = 0;
+    peel_mismatch = 0;
+    peel_error[0] = '\0';
+    path_missing = 0;
+    path_error[0] = '\0';
 
-    if (name_len > 7 && strcmp(arg + name_len - 7, "^{tree}") == 0) {
-        peel_tree = 1;
-        name_len -= 7;
-    } else if (name_len > 2 && strstr(arg, "^{") != NULL) {
-        char what[4096];
+    /* «<rev>:<path>» — путь по дереву ревизии; разделяет ПЕРВОЕ двоеточие. */
+    if (strchr(arg, ':') != NULL)
+        return path_resolve(store, set, lazy, dir, arg, out);
 
-        snprintf(what, sizeof(what), "%s", arg);
-        unsupported(what, "only ^{tree} peeling is implemented; type "
-                          "dereference needs a kernel wrapper");
-    } else if (peel_tree == 0
-               && (strchr(arg, '~') != NULL
-                   || (strchr(arg, '^') != NULL && strstr(arg, "^{") == NULL))) {
-        char what[4096];
+    /* Суффиксы «^{…}»: снимаются с конца, применяются слева направо. */
+    while (peel_count < (int)(sizeof(peels) / sizeof(peels[0]))
+           && name_len >= 3 && arg[name_len - 1] == '}') {
+        size_t open = 0;
+        size_t k;
+        int found = 0;
 
-        snprintf(what, sizeof(what), "revision suffix in '%s'", arg);
-        unsupported(what, "parent navigation ('~N', '^N') is not implemented; "
-                          "pass a full SHA or a ref name");
-    } else if (strchr(arg, ':') != NULL && strncmp(arg, "refs/", 5) != 0) {
-        char what[4096];
-
-        snprintf(what, sizeof(what), "<rev>:<path> (%s)", arg);
-        unsupported(what, "walking a tree by path is not in the kernel");
+        for (k = 0; k + 2 < name_len; k++) {
+            if (arg[k] == '^' && arg[k + 1] == '{') {
+                open = k;
+                found = 1;
+            }
+        }
+        if (!found)
+            break;
+        peels[peel_count].text = arg + open + 2;
+        peels[peel_count].len = name_len - 1 - (open + 2);
+        peel_count++;
+        name_len = open;
     }
     if (name_len >= sizeof(name))
         return 0;
     memcpy(name, arg, name_len);
     name[name_len] = '\0';
+
+    if (strstr(name, "^{") != NULL) {
+        char what[4096];
+
+        snprintf(what, sizeof(what), "%s", arg);
+        unsupported(what, "no more than 8 '^{…}' suffixes are peeled at once");
+    }
+    if (strchr(name, '~') != NULL || strchr(name, '^') != NULL) {
+        char what[4096];
+
+        snprintf(what, sizeof(what), "revision suffix in '%s'", arg);
+        unsupported(what, "parent navigation ('~N', '^N') is not implemented; "
+                          "pass a full SHA or a ref name");
+    }
 
     for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
         size_t prefix_len = strlen(prefixes[i]);
@@ -1606,20 +2396,20 @@ static int resolve_rev(struct store *store, struct refset *set,
             return 0;
         memcpy(buffer, prefixes[i], prefix_len);
         memcpy(buffer + prefix_len, name, name_len + 1);
-        if (lookup_ref(set, dir, buffer, full_len, out))
-            return peel_tree ? peel_to_tree(store, out) : 1;
+        if (lookup_ref(set, lazy, dir, buffer, full_len, out))
+            goto resolved;
         if (i + 1 == sizeof(prefixes) / sizeof(prefixes[0])
             && full_len + 5 < sizeof(buffer)) {
             memcpy(buffer + full_len, "/HEAD", 6);
-            if (lookup_ref(set, dir, buffer, full_len + 5, out))
-                return peel_tree ? peel_to_tree(store, out) : 1;
+            if (lookup_ref(set, lazy, dir, buffer, full_len + 5, out))
+                goto resolved;
         }
     }
     if (name_len == 40 && sha_hex_to_bin(name, (void *)buffer) == 1) {
         out[40] = '\0';
         if (sha_bin_to_hex((void *)buffer, out) != 1)
             return 0;
-        return peel_tree ? peel_to_tree(store, out) : 1;
+        goto resolved;
     }
     /* Сокращённый SHA: поиск по префиксу в ядре (odb_find_prefix). Правила
      * git 2.53.0: префикс короче 4 hex не разрешается, однозначный даёт
@@ -1640,12 +2430,20 @@ static int resolve_rev(struct store *store, struct refset *set,
             out[40] = '\0';
             if (sha_bin_to_hex(bin, out) != 1)
                 return 0;
-            return peel_tree ? peel_to_tree(store, out) : 1;
+            goto resolved;
         }
         if (matches >= 2)
             prefix_ambiguous = 1;
     }
     return 0;
+
+resolved:
+    /* Суффиксы — в порядке текста: peels[peel_count - 1] самый левый. */
+    for (i = (size_t)peel_count; i-- > 0; ) {
+        if (!peel_apply(store, arg, name, peels[i].text, peels[i].len, out))
+            return 0;
+    }
+    return 1;
 }
 
 /* Отказ «такого объекта/ревизии нет» — текст git 2.53.0 дословно. */
@@ -1657,6 +2455,211 @@ static void MG_NORETURN ambiguous_argument(const char *arg)
             "Use '--' to separate paths from revisions, like this:\n"
             "'git <command> [<revision>...] -- [<file>...]'\n", arg);
     exit(128);
+}
+
+/* ---------------------------------- cat-file: -e, --batch-check, <тип> <объект>
+ *
+ * Три формы cat-file, которые зовёт gitsignals. Все три сначала разрешают
+ * имя объекта: полный 40 hex, имя ссылки, HEAD, сокращённый SHA — то, что
+ * драйвер уже умеет (resolve_rev). Тип и размер объекта берутся из
+ * objects.idx, тело — odb_get_hashed; своих правил git здесь нет.
+ */
+
+/* Имя объекта в 40 hex: полный SHA или ревизия, которую умеет resolve_rev.
+ * 1 — разрешено, 0 — имени нет. */
+static int object_hex(struct store *store, struct lazy_refs *lazy,
+                      const char *dir, const char *name, char out[41])
+{
+    if (normalize_hex(name, out))
+        return 1;
+    return resolve_rev(store, NULL, lazy, dir, name, out);
+}
+
+/* Срез 17: имя вида «<rev>:<path>» или «<rev>^{…}» в 40 hex — через
+ * resolve_rev; ленивое чтение ссылок здесь своё, как у прочих форм cat-file. */
+static int cat_name_hex(struct store *store, const char *dir, const char *name,
+                        char out[41])
+{
+    struct lazy_refs lazy;
+    int got;
+
+    lazy_reset(&lazy, dir);
+    got = object_hex(store, &lazy, dir, name, out);
+    lazy_release(&lazy);
+    return got;
+}
+
+/* Отказ формы <тип> <объект> — как у git 2.53.0: "bad file" и код 128.
+ * Печатается аргумент в том виде, в каком его дали (имя ссылки или SHA). */
+static void MG_NORETURN cat_bad_file(const char *name)
+{
+    fprintf(stderr, "fatal: git cat-file %s: bad file\n", name);
+    exit(128);
+}
+
+/* Имя, которое не разрешается ни в SHA, ни в ссылку, — отказ, как у git
+ * 2.53.0 (у cat-file он один и тот же для всех форм). Срез 17: если имя было
+ * «<rev>:<path>» и не нашёлся сам путь, у git другой текст — строка про путь. */
+static void MG_NORETURN cat_bad_name(const char *name)
+{
+    if (path_missing)
+        fputs(path_error, stderr);
+    else
+        fprintf(stderr, "fatal: Not a valid object name %s\n", name);
+    exit(128);
+}
+
+/* minigit cat-file -e <объект>: 1 — объект есть (код 0, тишина), 0 — нет
+ * (код 1, тишина). Так у git 2.53.0: у отсутствующего 40 hex код 1 и ни
+ * строки, у неразрешимого имени — 128 и "Not a valid object name". */
+static int cat_exists(struct store *store, const char *dir, const char *name)
+{
+    struct lazy_refs lazy;
+    char hex[41];
+    struct kernel_idx_entry entry;
+    int exists;
+
+    lazy_reset(&lazy, dir);
+    if (!object_hex(store, &lazy, dir, name, hex))
+        cat_bad_name(name);
+    store_lookup(store, hex, &entry);
+    exists = entry.found == 1;
+    lazy_release(&lazy);
+    return exists;
+}
+
+/* minigit cat-file <тип> <объект>: тело объекта в СЫРОМ виде (дерево не
+ * разворачивается, как у -p). Тип сверяется с самим объектом: у
+ * "cat-file tag <annotated тег>" совпадение уже есть, и цепочка не
+ * разыменовывается. Иначе цепочку annotated tag разыменовывает ядро целиком
+ * (odb_resolve_deref) и тип берётся у последнего объекта цепочки, а коммит
+ * для типа tree заменяется своим деревом — как у git 2.53.0 (пробы
+ * build/minigit4_probe_type2.log). Всё остальное — "bad file". */
+static void cat_typed(struct store *store, const char *dir, int want,
+                      const char *name, unsigned char **buf, size_t *cap)
+{
+    struct lazy_refs lazy;
+    struct kernel_idx_entry entry;
+    char hex[41];
+    unsigned type = 0;
+    long got;
+
+    lazy_reset(&lazy, dir);
+    if (!object_hex(store, &lazy, dir, name, hex))
+        cat_bad_name(name);
+    lazy_release(&lazy);
+    store_lookup(store, hex, &entry);
+    if (entry.found != 1)
+        cat_bad_file(name);
+    type = entry.type;
+    if ((int)type != want) {
+        got = resolve_deref(store, hex, hex, &type, buf, cap);
+        if (got != 1)
+            cat_bad_file(name);
+    }
+    if ((int)type != want) {
+        unsigned char bin[20];
+        char tree_hex[41];
+        uint64_t len;
+
+        if (type != OBJ_COMMIT || want != (int)OBJ_TREE)
+            cat_bad_file(name);
+        store_lookup(store, hex, &entry);
+        if (entry.found != 1)
+            cat_bad_file(name);
+        len = store_body(store, hex, entry.size, buf, cap);
+        if (commit_tree_sha(*buf, len, bin) != 1)
+            cat_bad_file(name);
+        tree_hex[40] = '\0';
+        if (sha_bin_to_hex(bin, tree_hex) != 1)
+            cat_bad_file(name);
+        memcpy(hex, tree_hex, sizeof(tree_hex));
+    }
+    store_lookup(store, hex, &entry);
+    if (entry.found != 1 || (int)entry.type != want)
+        cat_bad_file(name);
+    {
+        uint64_t len = store_body(store, hex, entry.size, buf, cap);
+
+        if (fwrite(*buf, 1, (size_t)len, stdout) != (size_t)len)
+            fatal("write error: %s", strerror(errno));
+    }
+}
+
+/* minigit cat-file --batch: <sha> <тип> <размер>, тело, перевод строки.
+ * Срез 17: строка входа разрешается так же, как аргумент одиночных форм
+ * (object_hex: SHA, имя ссылки, «<rev>:<path>», «<rev>^{…}»); ненайденный
+ * путь — «<вход> missing», а не отказ (так у git). */
+static void cat_batch(struct store *store, const char *dir,
+                      unsigned char **buf, size_t *cap)
+{
+    struct lazy_refs lazy;
+    char *line = NULL;
+    size_t line_cap = 0;
+    ssize_t got;
+
+    lazy_reset(&lazy, dir);
+    while ((got = getline(&line, &line_cap, stdin)) != -1) {
+        size_t len = (size_t)got;
+        char hex[41];
+        struct kernel_idx_entry entry;
+        uint64_t body_len;
+
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = '\0';
+        if (!object_hex(store, &lazy, dir, line, hex)) {
+            printf("%s missing\n", line);
+            continue;
+        }
+        store_lookup(store, hex, &entry);
+        if (entry.found != 1) {
+            printf("%s missing\n", line);
+            continue;
+        }
+        body_len = store_body(store, hex, entry.size, buf, cap);
+        printf("%s %s %" PRIu64 "\n", hex, type_name(entry.type), entry.size);
+        if (fwrite(*buf, 1, (size_t)body_len, stdout) != (size_t)body_len)
+            fatal("write error: %s", strerror(errno));
+        fputc('\n', stdout);
+    }
+    lazy_release(&lazy);
+    free(line);
+}
+
+/* minigit cat-file --batch-check: на строку stdin — "<sha> <тип> <размер>",
+ * а на отсутствующий или неразрешимый объект — "<строка> missing". Строка
+ * повторяется дословно (с хвостовыми пробелами), код выхода 0 даже при
+ * "missing" — как у git 2.53.0 (пробы build/minigit4_probe_bc.log). */
+static void cat_batch_check(struct store *store, const char *dir)
+{
+    struct lazy_refs lazy;
+    char *line = NULL;
+    size_t line_cap = 0;
+    ssize_t got;
+
+    lazy_reset(&lazy, dir);
+    /* Ненайденный путь здесь — «<вход> missing» и код 0, как у git: строка
+     * про путь не печатается, путь просто не разрешается. */
+    while ((got = getline(&line, &line_cap, stdin)) != -1) {
+        size_t len = (size_t)got;
+        char hex[41];
+        struct kernel_idx_entry entry;
+
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+            line[--len] = '\0';
+        if (!object_hex(store, &lazy, dir, line, hex)) {
+            printf("%s missing\n", line);
+            continue;
+        }
+        store_lookup(store, hex, &entry);
+        if (entry.found != 1) {
+            printf("%s missing\n", line);
+            continue;
+        }
+        printf("%s %s %" PRIu64 "\n", hex, type_name(entry.type), entry.size);
+    }
+    free(line);
+    lazy_release(&lazy);
 }
 
 /* minigit check-ref-format <refname> */
@@ -1750,7 +2753,7 @@ static int cmd_rev_parse(int argc, char **argv)
     int paths = 0;
     char **args;
     char *path_flags;
-    struct refset set;
+    struct lazy_refs lazy;
     struct store store;
     const char *dir = store_dir();
 
@@ -1821,7 +2824,7 @@ static int cmd_rev_parse(int argc, char **argv)
     if (!verify && nargs == 0)
         return 0;   /* git rev-parse без аргументов ничего не печатает */
     store_open(&store, dir, 0);
-    refs_load(&set, dir);
+    lazy_reset(&lazy, dir);
     if (verify) {
         /* Ревизии считаются до "--": "rev-parse --verify HEAD --" у git
          * работает, а "rev-parse --verify -- HEAD" — нет. */
@@ -1844,9 +2847,9 @@ static int cmd_rev_parse(int argc, char **argv)
         {
             char hex[41];
 
-            if (!resolve_rev(&store, &set, dir, args[i], hex)) {
+            if (!resolve_rev(&store, NULL, &lazy, dir, args[i], hex)) {
                 if (prefix_ambiguous && !quiet)
-                    prefix_ambiguous_message(args[i]);
+                    prefix_ambiguous_message(&store, args[i]);
                 if (quiet)
                     return 1;
                 fputs("fatal: Needed a single revision\n", stderr);
@@ -1866,13 +2869,22 @@ static int cmd_rev_parse(int argc, char **argv)
                 printf("%s\n", args[i]);
                 continue;
             }
-            if (!resolve_rev(&store, &set, dir, args[i], hex)) {
+            if (!resolve_rev(&store, NULL, &lazy, dir, args[i], hex)) {
                 /* git 2.53.0: строка «error: short object ID … is ambiguous»
                  * печатается только без -q; «fatal: ambiguous argument …» —
-                 * всегда. */
+                 * всегда. Строку «error: … expected … type» git без --verify
+                 * печатает ДВАЖДЫ (аргумент разрешается и как ревизия, и как
+                 * путь) — peel_error_again повторяет её. */
                 if (prefix_ambiguous && !quiet)
-                    prefix_ambiguous_message(args[i]);
+                    prefix_ambiguous_message(&store, args[i]);
+                peel_error_again();
                 printf("%s\n", args[i]);
+                if (path_missing) {
+                    /* у git rev-parse без --verify после аргумента печатает
+                     * именно строку про путь, а не «ambiguous argument» */
+                    fputs(path_error, stderr);
+                    exit(128);
+                }
                 ambiguous_argument(args[i]);
             }
             if (short_abbrev != 0)
@@ -1885,6 +2897,7 @@ static int cmd_rev_parse(int argc, char **argv)
         fatal("write error: %s", strerror(errno));
     free(args);
     free(path_flags);
+    lazy_release(&lazy);
     close(store.idx_fd);
     close(store.bin_fd);
     return 0;
@@ -1899,10 +2912,15 @@ enum fmt_kind {
     FMT_OBJECTNAME,
     FMT_OBJECTNAME_SHORT,   /* сокращённый SHA: odb_shortest_unique */
     FMT_OBJECTTYPE,
+    FMT_CONTENTS_SUBJECT,   /* %(contents:subject): тема сообщения */
+    FMT_CONTENTS,           /* %(contents): сообщение целиком */
+    FMT_CONTENTS_BODY,      /* %(contents:body): всё после темы */
     FMT_PEEL_OBJECTNAME,    /* %(*objectname): итог цепочки тегов */
     FMT_PEEL_OBJECTTYPE,    /* %(*objecttype) */
     FMT_DATE_UNIX,          /* <секунды> */
-    FMT_DATE_RAW            /* <секунды> <±hhmm> */
+    FMT_DATE_RAW,           /* <секунды> <±hhmm> */
+    FMT_DATE_DEFAULT,       /* «Www Mmm D HH:MM:SS YYYY ±hhmm» */
+    FMT_DATE_SHORT          /* «YYYY-MM-DD» */
 };
 
 /* Какое поле даты нужно полю формата и ключу сортировки. */
@@ -1925,6 +2943,8 @@ struct format {
     size_t cap;
     int needs_short;    /* в формате есть %(objectname:short) */
     int needs_peel;     /* в формате есть %(*objectname)/%(*objecttype) */
+    int needs_subject;  /* в формате есть %(contents:subject) */
+    int needs_contents; /* в формате есть %(contents) или %(contents:body) */
 };
 
 enum sort_field {
@@ -1979,6 +2999,10 @@ static void format_add_kind(struct format *format, int kind)
         format->needs_short = 1;
     if (kind == FMT_PEEL_OBJECTNAME || kind == FMT_PEEL_OBJECTTYPE)
         format->needs_peel = 1;
+    if (kind == FMT_CONTENTS_SUBJECT)
+        format->needs_subject = 1;
+    if (kind == FMT_CONTENTS || kind == FMT_CONTENTS_BODY)
+        format->needs_contents = 1;
 }
 
 /* Поле даты: вид (unix/raw) и какое поле читать. */
@@ -2013,6 +3037,24 @@ static void format_add_atom(struct format *format, const char *atom,
         format_add_kind(format, FMT_OBJECTNAME_SHORT);
     } else if (strcmp(name, "objecttype") == 0) {
         format_add_kind(format, FMT_OBJECTTYPE);
+    } else if (strcmp(name, "contents:subject") == 0) {
+        format_add_kind(format, FMT_CONTENTS_SUBJECT);
+    } else if (strcmp(name, "contents:body") == 0) {
+        format_add_kind(format, FMT_CONTENTS_BODY);
+    } else if (strncmp(name, "contents:", 9) == 0) {
+        /* Остальные поля %(contents:…) у git есть, здесь их нет: отказ
+         * текстом git 2.53.0, а не молчаливое "unknown field name".
+         * (%(contents:short) у git 2.53.0 тоже нет — та же строка, проба
+         * build/minigit5_probe_f.log, I10.) */
+        fprintf(stderr, "fatal: unrecognized %%(contents) argument: %s\n",
+                name + 9);
+        exit(128);
+    } else if (strcmp(name, "contents") == 0) {
+        format_add_kind(format, FMT_CONTENTS);
+    } else if (strcmp(name, "*contents:subject") == 0) {
+        unsupported("%(*contents:subject)",
+                    "the subject of the peeled object is not used by "
+                    "gitsignals; only %(contents:subject) is implemented");
     } else if (strcmp(name, "*objectname") == 0) {
         format_add_kind(format, FMT_PEEL_OBJECTNAME);
     } else if (strcmp(name, "*objecttype") == 0) {
@@ -2030,21 +3072,20 @@ static void format_add_atom(struct format *format, const char *atom,
     } else if (strcmp(name, "taggerdate:raw") == 0) {
         format_add_date(format, FMT_DATE_RAW, DATE_TAGGER);
     } else if (strcmp(name, "creatordate") == 0
-               || strcmp(name, "creatordate:default") == 0
-               || strcmp(name, "creatordate:short") == 0
-               || strcmp(name, "committerdate") == 0
-               || strcmp(name, "committerdate:default") == 0
-               || strcmp(name, "committerdate:short") == 0
-               || strcmp(name, "taggerdate") == 0
-               || strcmp(name, "taggerdate:default") == 0
-               || strcmp(name, "taggerdate:short") == 0) {
-        char what[96];
-
-        snprintf(what, sizeof(what), "date field '%s'", name);
-        unsupported(what, "the default and short date formats print a calendar "
-                          "date, and turning seconds into a calendar date is "
-                          "logic that belongs to the kernel (no such function "
-                          "yet); ':raw' and ':unix' work");
+               || strcmp(name, "creatordate:default") == 0) {
+        format_add_date(format, FMT_DATE_DEFAULT, DATE_CREATOR);
+    } else if (strcmp(name, "creatordate:short") == 0) {
+        format_add_date(format, FMT_DATE_SHORT, DATE_CREATOR);
+    } else if (strcmp(name, "committerdate") == 0
+               || strcmp(name, "committerdate:default") == 0) {
+        format_add_date(format, FMT_DATE_DEFAULT, DATE_COMMITTER);
+    } else if (strcmp(name, "committerdate:short") == 0) {
+        format_add_date(format, FMT_DATE_SHORT, DATE_COMMITTER);
+    } else if (strcmp(name, "taggerdate") == 0
+               || strcmp(name, "taggerdate:default") == 0) {
+        format_add_date(format, FMT_DATE_DEFAULT, DATE_TAGGER);
+    } else if (strcmp(name, "taggerdate:short") == 0) {
+        format_add_date(format, FMT_DATE_SHORT, DATE_TAGGER);
     } else {
         fprintf(stderr, "fatal: unknown field name: %s\n", name);
         exit(128);
@@ -2079,45 +3120,110 @@ static void format_parse(struct format *format, const char *spec)
         format_add_text(format, spec + text_start, i - text_start);
 }
 
-/* %(refname:short): git снимает известные префиксы. Своей проверки имён
- * здесь нет — имя уже полное и проверенное ядром; правило сокращения взято
- * из проб git 2.53.0: refs/heads/X и refs/tags/X → X; refs/remotes/<r>/X →
- * <r>/X; refs/remotes/<r>/HEAD → <r>; остальное — без "refs/".
- * Неоднозначные имена (есть и refs/heads/X, и refs/tags/X) git удлиняет до
- * heads/X и tags/X — этого правила здесь нет (см. отчёт среза 10). */
-static const char *short_refname(const char *name)
+/* Все имена ссылок набора — для проверки неоднозначности %(refname:short):
+ * git сверяет кандидата со ВСЕМ набором, а не с отфильтрованным выводом. */
+static const char **all_ref_names;
+static size_t all_ref_names_count;
+
+static int ref_name_ptr_cmp(const void *left, const void *right)
+{
+    const char *a = *(const char *const *)left;
+    const char *b = *(const char *const *)right;
+
+    return strcmp(a, b);
+}
+
+static int ref_name_exists(const char *name)
+{
+    const char *key = name;
+
+    if (all_ref_names == NULL || all_ref_names_count == 0)
+        return 0;
+    return bsearch(&key, all_ref_names, all_ref_names_count,
+                   sizeof(*all_ref_names), ref_name_ptr_cmp) != NULL;
+}
+
+/* Неоднозначен ли кандидат: по другому правилу из него получается ДРУГАЯ
+ * существующая ссылка (сама ссылка refname не считается). */
+static int short_ambiguous(const char *candidate, size_t candidate_len,
+                           const char *refname)
 {
     static const char *const prefixes[] = {
-        "refs/heads/", "refs/tags/", "refs/remotes/",
+        "refs/heads/", "refs/tags/", "refs/remotes/", "refs/",
     };
-    static char buffer[4096];
+    char full[4096];
+    size_t refname_len = strlen(refname);
     size_t i;
 
     for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-        size_t len = strlen(prefixes[i]);
+        size_t prefix_len = strlen(prefixes[i]);
+        size_t full_len = prefix_len + candidate_len;
 
-        if (strncmp(name, prefixes[i], len) == 0) {
-            const char *rest = name + len;
+        if (full_len >= sizeof(full))
+            continue;
+        memcpy(full, prefixes[i], prefix_len);
+        memcpy(full + prefix_len, candidate, candidate_len);
+        full[full_len] = '\0';
+        if (full_len == refname_len && memcmp(full, refname, full_len) == 0)
+            continue;               /* это сама ссылка */
+        if (ref_name_exists(full))
+            return 1;
+    }
+    /* правило refs/remotes/<кандидат>/HEAD */
+    if (13 + candidate_len + 5 < sizeof(full)) {
+        size_t full_len = 13 + candidate_len + 5;
 
-            if (i == 2) {
-                size_t rest_len = strlen(rest);
+        memcpy(full, "refs/remotes/", 13);
+        memcpy(full + 13, candidate, candidate_len);
+        memcpy(full + 13 + candidate_len, "/HEAD", 5);
+        full[full_len] = '\0';
+        if (full_len != refname_len
+            && ref_name_exists(full))
+            return 1;
+    }
+    return 0;
+}
 
-                if (rest_len > 5
-                    && strcmp(rest + rest_len - 5, "/HEAD") == 0) {
-                    size_t keep = rest_len - 5;
+/* %(refname:short) — как у git 2.53.0 (пробы build/probe_shortref{,2,3}.log):
+ * кандидаты снимаются по порядку — refs/remotes/<x>/HEAD -> <x>,
+ * refs/heads/X -> X, refs/tags/X -> X, refs/remotes/X -> X, refs/X -> X;
+ * берётся первый, который не даёт другой существующей ссылки по правилам
+ * git; если не подошёл ни один — имя печатается целиком
+ * (refs/heads/x при живых refs/tags/x и refs/heads/heads/x). */
+static const char *short_refname(const char *name)
+{
+    static char buffer[4096];
+    static const char *const prefixes[] = {
+        "refs/heads/", "refs/tags/", "refs/remotes/", "refs/",
+    };
+    size_t len = strlen(name);
+    size_t i;
 
-                    if (keep < sizeof(buffer)) {
-                        memcpy(buffer, rest, keep);
-                        buffer[keep] = '\0';
-                        return buffer;
-                    }
-                }
-            }
-            return rest;
+    /* 1. refs/remotes/<x>/HEAD -> <x> */
+    if (len > 13 + 5 && strncmp(name, "refs/remotes/", 13) == 0
+        && strcmp(name + len - 5, "/HEAD") == 0) {
+        size_t middle = len - 13 - 5;
+
+        if (middle > 0 && middle < sizeof(buffer)) {
+            memcpy(buffer, name + 13, middle);
+            buffer[middle] = '\0';
+            if (!short_ambiguous(buffer, middle, name))
+                return buffer;
         }
     }
-    if (strncmp(name, "refs/", 5) == 0)
-        return name + 5;
+    /* 2..5: heads, tags, remotes, refs — по порядку git */
+    for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        size_t prefix_len = strlen(prefixes[i]);
+
+        if (len <= prefix_len || strncmp(name, prefixes[i], prefix_len) != 0)
+            continue;
+        if (len - prefix_len >= sizeof(buffer))
+            return name;
+        memcpy(buffer, name + prefix_len, len - prefix_len);
+        buffer[len - prefix_len] = '\0';
+        if (!short_ambiguous(buffer, len - prefix_len, name))
+            return buffer;
+    }
     return name;
 }
 
@@ -2395,6 +3501,84 @@ static void store_sorted_keys(struct store *store)
     store->sorted_count = count;
 }
 
+/* Копия куска тела с NUL на конце (поля %(contents…) — это указатели). */
+static char *copy_bytes(const unsigned char *from, uint64_t count)
+{
+    char *text = xmalloc((size_t)count + 1);
+
+    if (count > 0)
+        memcpy(text, from, (size_t)count);
+    text[count] = '\0';
+    return text;
+}
+
+/* Разбор сообщения объекта (коммита или annotated tag) — правила git 2.53.0,
+ * снятые пробами build/minigit5_probe_{f,g,k,l,m}.log:
+ *   * сообщение — байты после пустой строки, которой кончаются заголовки;
+ *     ведущие ПУСТЫЕ строки (только '\n') пропускаются, а строка из одних
+ *     пробелов пустой не считается (проба M-w1: у сообщения «   \n\nзаголовок»
+ *     %(contents) начинается с «   \n\nзаголовок», а %(contents:body) —
+ *     с «заголовок»);
+ *   * %(contents) — всё оттуда до конца тела, байт в байт (хвостовые
+ *     переводы строк и хвостовые пробелы сохранены);
+ *   * %(contents:subject) — первый абзац: строки до первой пустой строки,
+ *     склеенные ОДНИМ пробелом; хвостовые пробелы строк сохранены;
+ *   * %(contents:body) — всё после этого абзаца, ведущие пустые строки
+ *     пропущены; если абзац дошёл до конца тела — пусто.
+ * У блоба и дерева сообщения нет: все три поля остаются NULL (печатать
+ * нечего), как у git. */
+static void body_split(const unsigned char *body, uint64_t len, char **contents,
+                       char **subject, char **tail_body)
+{
+    uint64_t pos;
+    uint64_t i = 0;
+    uint64_t paragraph_end = len;
+    size_t cap = 32;
+    size_t out = 0;
+    char *text;
+    int started = 0;
+
+    /* Заголовки кончаются парой переводов строки; без неё сообщения нет. */
+    while (i + 1 < len && !(body[i] == '\n' && body[i + 1] == '\n'))
+        i++;
+    if (i + 1 >= len)
+        return;
+    pos = i + 2;
+    while (pos < len && body[pos] == '\n')
+        pos++;
+    *contents = copy_bytes(body + pos, len - pos);
+
+    text = xmalloc(cap);
+    text[0] = '\0';
+    for (;;) {
+        uint64_t end = pos;
+
+        if (pos >= len)
+            break;
+        while (end < len && body[end] != '\n')
+            end++;
+        if (end == pos) {           /* пустая строка — конец абзаца */
+            paragraph_end = end + 1;
+            break;
+        }
+        while (out + (size_t)(end - pos) + 2 > cap) {
+            cap *= 2;
+            text = xrealloc(text, cap);
+        }
+        if (started)
+            text[out++] = ' ';
+        memcpy(text + out, body + pos, (size_t)(end - pos));
+        out += (size_t)(end - pos);
+        text[out] = '\0';
+        started = 1;
+        pos = end + 1;
+    }
+    *subject = text;
+    while (paragraph_end < len && body[paragraph_end] == '\n')
+        paragraph_end++;
+    *tail_body = copy_bytes(body + paragraph_end, len - paragraph_end);
+}
+
 /* Тип, даты, итог цепочки тегов и сокращение SHA — для вывода, отбора и
  * сортировки. */
 static void ref_fill(struct store *store, struct ref_entry *entry,
@@ -2417,6 +3601,9 @@ static void ref_fill(struct store *store, struct ref_entry *entry,
     entry->peel_type = 0;
     entry->has_short = 0;
     entry->short_len = 0;
+    entry->contents = NULL;
+    entry->subject = NULL;
+    entry->tail_body = NULL;
     if (!entry->resolved)
         return;
     store_lookup(store, entry->sha, &idx);
@@ -2424,18 +3611,22 @@ static void ref_fill(struct store *store, struct ref_entry *entry,
         return;
     entry->type = (unsigned)idx.type;
     entry->size = idx.size;
-    if (idx.type == OBJ_COMMIT) {
+    if (idx.type == OBJ_COMMIT || idx.type == OBJ_TAG) {
+        /* Тело читается один раз: из него и дата (ident_time), и тема
+         * сообщения (%(contents:subject)). */
         uint64_t len = store_body(store, entry->sha, idx.size, buf, cap);
 
-        ident_fill(*buf, len, "committer", &entry->has_committer,
-                   &entry->committer_time, &entry->committer_off,
-                   &entry->committer_off_set);
-    } else if (idx.type == OBJ_TAG) {
-        uint64_t len = store_body(store, entry->sha, idx.size, buf, cap);
-
-        ident_fill(*buf, len, "tagger", &entry->has_tagger,
-                   &entry->tagger_time, &entry->tagger_off,
-                   &entry->tagger_off_set);
+        if (idx.type == OBJ_COMMIT)
+            ident_fill(*buf, len, "committer", &entry->has_committer,
+                       &entry->committer_time, &entry->committer_off,
+                       &entry->committer_off_set);
+        else
+            ident_fill(*buf, len, "tagger", &entry->has_tagger,
+                       &entry->tagger_time, &entry->tagger_off,
+                       &entry->tagger_off_set);
+        if (format->needs_subject || format->needs_contents)
+            body_split(*buf, len, &entry->contents, &entry->subject,
+                       &entry->tail_body);
     }
     if (format->needs_peel && idx.type == OBJ_TAG)
         entry_peel(store, entry, buf, cap);
@@ -2455,36 +3646,42 @@ static void ref_fill(struct store *store, struct ref_entry *entry,
     }
 }
 
-/* Смещение пояса так, как его печатает git в формате raw: число вида ±hhmm,
- * напечатанное «%+05d» (пробы build/minigit3_probe2.log: тело «+9999» даёт
- * «+9999», «+054500» — «+54500», «-0000» — «+0000»). ident_time отдаёт
- * смещение в секундах, поэтому цифры восстанавливаются как часы*100+минуты.
- * Это точно для любого пояса, который пишет сам git (|минуты| < 60); у тел,
- * собранных в обход git, минуты могут быть больше 59, и тогда восстановленное
- * число отличается — такому полю нужна функция ядра (см. отчёт среза 12). */
-static void print_raw_offset(int64_t offset, int has_offset)
+/* Текст от ядра (ident_calendar): длина или отрицательный код.
+ * Вид 0 — полная дата, 1 — «YYYY-MM-DD», 2 — только пояс «±hhmm». */
+static long calendar_text(int64_t seconds, int64_t offset, int has_offset,
+                          int format, char out[64])
 {
-    long long hours;
-    long long minutes;
-    long long number;
+    ident_calendar_request request;
 
-    if (!has_offset) {
-        fputs(" +0000", stdout);    /* у git коммит без пояса даёт +0000 */
-        return;
-    }
-    hours = (long long)(offset / 3600);
-    minutes = (long long)((offset % 3600) / 60);
-    number = hours * 100 + minutes;
-    printf(" %+05lld", number);
+    memset(&request, 0, sizeof(request));
+    request.seconds = (uint64_t)seconds;
+    request.offset = (uint64_t)offset;
+    request.has_offset = (uint64_t)(has_offset != 0);
+    request.buf = (uint64_t)(uintptr_t)out;
+    request.cap = 64;
+    request.format = (uint64_t)format;
+    return ident_calendar(&request);
 }
 
-/* Печать даты записи: kind — FMT_DATE_UNIX или FMT_DATE_RAW. */
+/* Отказ ядра: «до эпохи» — как у git 2.53.0 (fatal и код 128); прочее —
+ * внутренняя ошибка (вместимости 64 хватает любой дате). */
+static void calendar_fatal(long code)
+{
+    if (code == -2)
+        fatal("Timestamp before Unix epoch");
+    fatal("ident_calendar = %ld", code);
+}
+
+/* Печать даты записи: unix, raw (секунды + пояс от ядра), полный текст и
+ * «YYYY-MM-DD». Всё, что считает календарь, — в ядре. */
 static void print_date(const struct ref_entry *entry, const struct fmt_seg *seg)
 {
+    char text[64];
     int has = 0;
     int64_t when = 0;
     int64_t offset = 0;
     int offset_set = 0;
+    long got;
 
     if (seg->date_field == DATE_COMMITTER
         || (seg->date_field == DATE_CREATOR && entry->type != OBJ_TAG)) {
@@ -2500,9 +3697,23 @@ static void print_date(const struct ref_entry *entry, const struct fmt_seg *seg)
     }
     if (!has)
         return;                     /* даты нет — пустое поле, как у git */
-    printf("%" PRId64, when);
-    if (seg->kind == FMT_DATE_RAW)
-        print_raw_offset(offset, offset_set);
+    if (seg->kind == FMT_DATE_UNIX) {
+        printf("%" PRId64, when);
+        return;
+    }
+    if (seg->kind == FMT_DATE_RAW) {
+        printf("%" PRId64 " ", when);
+        got = calendar_text(0, offset, offset_set, 2, text);
+        if (got < 0)
+            calendar_fatal(got);
+        fwrite(text, 1, (size_t)got, stdout);
+        return;
+    }
+    got = calendar_text(when, offset, offset_set,
+                        seg->kind == FMT_DATE_SHORT ? 1 : 0, text);
+    if (got < 0)
+        calendar_fatal(got);
+    fwrite(text, 1, (size_t)got, stdout);
 }
 
 static void format_render(const struct format *format,
@@ -2540,6 +3751,18 @@ static void format_render(const struct format *format,
             if (entry->type != 0)
                 fputs(type_name(entry->type), stdout);
             break;
+        case FMT_CONTENTS_SUBJECT:
+            if (entry->subject != NULL)
+                fputs(entry->subject, stdout);
+            break;
+        case FMT_CONTENTS:
+            if (entry->contents != NULL)
+                fputs(entry->contents, stdout);
+            break;
+        case FMT_CONTENTS_BODY:
+            if (entry->tail_body != NULL)
+                fputs(entry->tail_body, stdout);
+            break;
         case FMT_PEEL_OBJECTNAME:
             if (entry->has_peel)
                 fputs(entry->peel_sha, stdout);
@@ -2550,6 +3773,8 @@ static void format_render(const struct format *format,
             break;
         case FMT_DATE_UNIX:
         case FMT_DATE_RAW:
+        case FMT_DATE_DEFAULT:
+        case FMT_DATE_SHORT:
             print_date(entry, seg);
             break;
         }
@@ -2728,9 +3953,17 @@ static int cmd_for_each_ref(int argc, char **argv)
 
     store_open(&store, dir, 0);
     refs_load(&set, dir);
+    /* Имена всех ссылок — до фильтрации: %(refname:short) сверяет кандидата
+     * со всем набором, как git (пробы build/probe_shortref3.log). */
+    all_ref_names = xmalloc(sizeof(*all_ref_names) * (set.count ? set.count : 1));
+    for (i = 0; i < (int)set.count; i++)
+        all_ref_names[i] = xstrdup(set.items[i].name);
+    all_ref_names_count = set.count;
+    qsort(all_ref_names, all_ref_names_count, sizeof(*all_ref_names),
+          ref_name_ptr_cmp);
     points_hex[0] = '\0';
     if (points_at != NULL
-        && !resolve_rev(&store, &set, dir, points_at, points_hex))
+        && !resolve_rev(&store, &set, NULL, dir, points_at, points_hex))
         ambiguous_argument(points_at);
 
     /* Шаблоны: ссылка остаётся, если совпала хотя бы с одним. */
@@ -2743,10 +3976,14 @@ static int cmd_for_each_ref(int argc, char **argv)
 
             for (i = 0; !keep && i < npatterns; i++)
                 keep = pattern_match(patterns[i], set.items[r].name);
-            if (keep)
+            if (keep) {
                 set.items[out++] = set.items[r];
-            else
+            } else {
                 free(set.items[r].name);
+                free(set.items[r].contents);
+                free(set.items[r].subject);
+                free(set.items[r].tail_body);
+            }
         }
         set.count = out;
         refset_reindex(&set);   /* отбор сжал набор: номера в индексе устарели */
@@ -2783,6 +4020,11 @@ static int cmd_for_each_ref(int argc, char **argv)
         fatal("write error: %s", strerror(errno));
     free(buf);
     free(patterns);
+    for (i = 0; i < (int)all_ref_names_count; i++)
+        free((char *)all_ref_names[i]);
+    free(all_ref_names);
+    all_ref_names = NULL;
+    all_ref_names_count = 0;
     close(store.idx_fd);
     close(store.bin_fd);
     return 0;
@@ -3016,25 +4258,32 @@ static int rev_accept(struct store *store, char hex[41])
 
 static void usage_rev_list(void)
 {
-    fputs("usage: " PROGRAM " rev-list [--count] [--parents] "
+    fputs("usage: " PROGRAM " rev-list [--count] [--parents] [--no-merges] "
           "[-n <n>|--max-count=<n>] <commit>...\n", stderr);
 }
 
 /* Отказ разбора ревизии в rev-list: git 2.53.0 печатает те же строки, что
  * rev-parse без --verify, — сначала диагностику неоднозначного префикса (без
  * списка кандидатов: его ядро не отдаёт), затем «fatal: ambiguous argument». */
-static void MG_NORETURN rev_list_bad(const char *arg)
+static void MG_NORETURN rev_list_bad(struct store *store, const char *arg)
 {
     if (prefix_ambiguous)
-        prefix_ambiguous_message(arg);
+        prefix_ambiguous_message(store, arg);
+    peel_error_again();     /* как у git: без --verify суффикс пробуется дважды */
+    if (path_missing) {
+        fputs(path_error, stderr);      /* у git rev-list — та же строка про путь */
+        exit(128);
+    }
     ambiguous_argument(arg);
 }
 
-/* minigit rev-list [--count] [--parents] [-n <n>|--max-count=<n>] <commit>... */
+/* minigit rev-list [--count] [--parents] [--no-merges]
+ *                    [-n <n>|--max-count=<n>] <commit>... */
 static int cmd_rev_list(int argc, char **argv)
 {
     int count_only = 0;
     int with_parents = 0;
+    int no_merges = 0;
     int end_opts = 0;
     int i;
     int nrevs = 0;
@@ -3045,7 +4294,7 @@ static int cmd_rev_list(int argc, char **argv)
     size_t excl_count = 0;
     int64_t max_count = -1;
     uint64_t printed = 0;
-    struct refset set;
+    struct lazy_refs lazy;
     struct store store;
     struct revlist list;
     const char *dir = store_dir();
@@ -3064,6 +4313,10 @@ static int cmd_rev_list(int argc, char **argv)
         }
         if (!end_opts && strcmp(arg, "--parents") == 0) {
             with_parents = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-merges") == 0) {
+            no_merges = 1;
             continue;
         }
         if (!end_opts) {
@@ -3124,7 +4377,7 @@ static int cmd_rev_list(int argc, char **argv)
     }
 
     store_open(&store, dir, 0);
-    refs_load(&set, dir);
+    lazy_reset(&lazy, dir);
     starts = xmalloc((size_t)nrevs * 20);
     excludes = xmalloc((size_t)nrevs * 20);
     for (i = 0; i < nrevs; i++) {
@@ -3133,8 +4386,8 @@ static int cmd_rev_list(int argc, char **argv)
         const char *arg = revs[i];
 
         if (arg[0] == '^') {
-            if (!resolve_rev(&store, &set, dir, arg + 1, hex))
-                rev_list_bad(arg);
+            if (!resolve_rev(&store, NULL, &lazy, dir, arg + 1, hex))
+                rev_list_bad(&store, arg);
             if (rev_accept(&store, hex)) {
                 if (sha_hex_to_bin(hex, bin) != 1)
                     fatal("sha_hex_to_bin failed");
@@ -3155,19 +4408,19 @@ static int cmd_rev_list(int argc, char **argv)
 
                 if (left_len == 0 || left_len >= sizeof(left)
                     || range[2] == '\0')
-                    rev_list_bad(arg);
+                    rev_list_bad(&store, arg);
                 memcpy(left, arg, left_len);
                 left[left_len] = '\0';
-                if (!resolve_rev(&store, &set, dir, left, hex))
-                    rev_list_bad(arg);
+                if (!resolve_rev(&store, NULL, &lazy, dir, left, hex))
+                    rev_list_bad(&store, arg);
                 if (rev_accept(&store, hex)) {
                     if (sha_hex_to_bin(hex, bin) != 1)
                         fatal("sha_hex_to_bin failed");
                     memcpy(excludes + 20 * excl_count, bin, 20);
                     excl_count++;
                 }
-                if (!resolve_rev(&store, &set, dir, range + 2, hex))
-                    rev_list_bad(arg);
+                if (!resolve_rev(&store, NULL, &lazy, dir, range + 2, hex))
+                    rev_list_bad(&store, arg);
                 if (rev_accept(&store, hex)) {
                     if (sha_hex_to_bin(hex, bin) != 1)
                         fatal("sha_hex_to_bin failed");
@@ -3177,8 +4430,8 @@ static int cmd_rev_list(int argc, char **argv)
                 continue;
             }
         }
-        if (!resolve_rev(&store, &set, dir, arg, hex))
-            rev_list_bad(arg);
+        if (!resolve_rev(&store, NULL, &lazy, dir, arg, hex))
+            rev_list_bad(&store, arg);
         if (rev_accept(&store, hex)) {
             if (sha_hex_to_bin(hex, bin) != 1)
                 fatal("sha_hex_to_bin failed");
@@ -3219,29 +4472,34 @@ static int cmd_rev_list(int argc, char **argv)
             break;
         if (excl_has(&list, sha))
             continue;
-        if (max_count == 0)
-            break;
         hex_of(sha, hex);
         len = revlist_body(&list, hex);
         collect_parents(&list, list.buf, len);
-        if (!count_only) {
-            fputs(hex, stdout);
-            if (with_parents) {
-                size_t p;
+        /* --no-merges отсеивает только ВЫВОД: обход идёт через слияния
+         * дальше, --count и -n считают напечатанное (git 2.53.0,
+         * build/minigit4_probe_nm.log). */
+        if (!(no_merges && list.parent_count > 1)) {
+            if (max_count == 0)
+                break;
+            if (!count_only) {
+                fputs(hex, stdout);
+                if (with_parents) {
+                    size_t p;
 
-                for (p = 0; p < list.parent_count; p++) {
-                    char parent_hex[41];
+                    for (p = 0; p < list.parent_count; p++) {
+                        char parent_hex[41];
 
-                    hex_of(list.parents + 20 * p, parent_hex);
-                    fputc(' ', stdout);
-                    fputs(parent_hex, stdout);
+                        hex_of(list.parents + 20 * p, parent_hex);
+                        fputc(' ', stdout);
+                        fputs(parent_hex, stdout);
+                    }
                 }
+                fputc('\n', stdout);
             }
-            fputc('\n', stdout);
+            printed++;
+            if (max_count > 0 && printed >= (uint64_t)max_count)
+                break;
         }
-        printed++;
-        if (max_count > 0 && printed >= (uint64_t)max_count)
-            break;
         for (i = 0; i < (int)list.parent_count; i++) {
             const unsigned char *parent = list.parents + 20 * i;
             char parent_hex[41];
@@ -3266,6 +4524,7 @@ static int cmd_rev_list(int argc, char **argv)
     free(starts);
     free(excludes);
     free(revs);
+    lazy_release(&lazy);
     free(list.seen);
     free(list.excl_table);
     free(list.excl);

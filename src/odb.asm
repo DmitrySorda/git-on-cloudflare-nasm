@@ -66,6 +66,15 @@
 ;               стартовая длина < 40. Сравнение hex без учёта регистра, как у git
 ;               (OR 0x20 достаточно для 0-9a-fA-F); повторы одной строки
 ;               (тот же SHA дважды) — один объект, а не два.
+;   odb_prefix_candidates (срез 16): RDI = запрос {0: ключи (20 байт × N
+;               по возрастанию), 8: N, 16: префикс hex, 24: длина префикса в
+;               hex (4..40), 32: буфер результата (20 байт × M), 40: M}.
+;               RAX = сколько ОБЪЕКТОВ начинаются с префикса (повтор ключа —
+;               тот же объект); в буфер идут первые min(RAX, M) по
+;               возрастанию; -1 — пустой набор, длина вне 4..40 или в
+;               префиксе не hex. Кандидаты в отсортированном наборе — один
+;               интервал, его и находит двоичный поиск; строки диагностики
+;               печатает драйвер.
 ;   odb_find_prefix (срез 11): RDI = запрос {0: objects.idx, 8: длина,
 ;               16: префикс hex, 24: длина префикса, 32: буфер на 20 байт}.
 ;               RAX = число совпадений: 0 — нет, 1 — одно (буфер заполнен
@@ -87,7 +96,9 @@
 ;               буфере двоичный SHA итогового объекта, RDX = его тип;
 ;               0 — объекта нет (на любом шаге); -1 — неверные данные
 ;               (неверная строка индекса, неверный 40 hex, тело тега не
-;               разбирается tag_target или не влезает во вместимость);
+;               разбирается tag_target);
+;               -4 — тело тега не влезло во вместимость буфера (вызывающий
+;               повторяет с буфером больше; раньше сливалось с -1, срез 15);
 ;               -2 — предел шагов (цепочка тегов длиннее предела или цикл);
 ;               -3 — отказ callback'а (отрицательный ответ или дочитано не
 ;               столько, сколько просили). Предел шагов — наибольшее число
@@ -128,6 +139,8 @@ global odb_shortest_unique
 global odb_shortest_unique_end
 global odb_find_prefix
 global odb_find_prefix_end
+global odb_prefix_candidates
+global odb_prefix_candidates_end
 global odb_shortest_prefix
 global odb_shortest_prefix_end
 global odb_resolve_deref
@@ -728,6 +741,203 @@ odb_find_prefix:
     ret
 odb_find_prefix_end:
 
+; --- odb_prefix_candidates (срез 16): весь интервал объектов с префиксом ---
+;
+; RDI = запрос {0: ключи (20 байт × N, по возрастанию), 8: N,
+;               16: префикс hex, 24: длина префикса в hex (4..40),
+;               32: буфер результата (20 байт × M), 40: M — его вместимость}.
+; RAX = сколько ОБЪЕКТОВ начинаются с префикса (повтор ключа в наборе — тот же
+; объект, считается один раз); в буфер записаны первые min(RAX, M) из них в
+; порядке возрастания ключей. -1 — неверные данные: пустой набор, длина
+; префикса вне 4..40 или в префиксе не hex.
+;
+; Зачем: git 2.53.0 в диагностике неоднозначного префикса печатает
+; «hint: The candidates are:» и по строке на кандидата («hint:   <7 hex> <тип>»,
+; все кандидаты, по возрастанию SHA). Кандидаты в отсортированном наборе идут
+; подряд — это интервал, его и находит двоичный поиск; форматирование строк —
+; дело драйвера.
+
+odb_prefix_candidates:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 128               ; [0..20] префикс байтами, [24] полных байт,
+                                   ; [32] нечётный ниббл, [40] lo, [48] hi,
+                                   ; [56] совпадений, [64] буфер, [72] M,
+                                   ; [80..99] предыдущий кандидат
+    mov     r12, [rdi]             ; ключи
+    mov     r13, [rdi + 8]         ; N
+    mov     r14, [rdi + 16]        ; префикс hex
+    mov     r15, [rdi + 24]        ; его длина
+    test    r13, r13
+    jz      .opc_bad               ; пустой набор
+    cmp     r15, 4
+    jb      .opc_bad               ; короче 4 hex
+    cmp     r15, 40
+    ja      .opc_bad               ; длиннее SHA
+    mov     rbx, [rdi + 32]        ; буфер результата
+    mov     rbp, [rdi + 40]        ; его вместимость
+    ; hex -> байты в [rsp]
+    xor     ecx, ecx               ; номер hex-символа
+.opc_hex:
+    mov     rax, rcx
+    shr     rax, 1                 ; байт префикса: номер hex / 2
+    movzx   edx, byte [r14 + rcx]
+    or      dl, 0x20               ; 'A'-'F' как строчные
+    sub     edx, '0'
+    cmp     edx, 9
+    jbe     .opc_nib
+    sub     edx, 39                ; 'a' - '0' - 10
+    cmp     edx, 15
+    ja      .opc_bad               ; не hex
+.opc_nib:
+    test    cl, 1
+    jnz     .opc_low
+    shl     edx, 4                 ; старший ниббл
+    mov     [rsp + rax], dl
+    jmp     .opc_hex_next
+.opc_low:
+    or      [rsp + rax], dl
+.opc_hex_next:
+    inc     ecx
+    cmp     rcx, r15
+    jb      .opc_hex
+    mov     rax, r15
+    shr     rax, 1
+    mov     [rsp + 24], rax        ; полных байт
+    mov     rcx, r15
+    and     rcx, 1
+    mov     [rsp + 32], rcx        ; нечётный ниббл
+    ; двоичный поиск нижней границы [lo, hi)
+    mov     qword [rsp + 40], 0
+    mov     [rsp + 48], r13
+.opc_bs:
+    mov     rax, [rsp + 40]
+    cmp     rax, [rsp + 48]
+    jae     .opc_scan              ; lo == hi — интервал найден
+    add     rax, [rsp + 48]
+    shr     rax, 1                 ; mid
+    mov     [rsp + 104], rax
+    imul    r9, rax, 20
+    lea     r9, [r12 + r9]         ; ключ mid
+    xor     ecx, ecx
+.opc_cmp:
+    cmp     rcx, [rsp + 24]
+    jae     .opc_cmp_odd
+    movzx   eax, byte [r9 + rcx]
+    movzx   edx, byte [rsp + rcx]
+    cmp     eax, edx
+    jb      .opc_less
+    ja      .opc_greater
+    inc     ecx
+    jmp     .opc_cmp
+.opc_cmp_odd:
+    cmp     qword [rsp + 32], 0
+    je      .opc_greater           ; префикс покрыл ключ целиком — ключ больше
+    movzx   eax, byte [r9 + rcx]
+    and     eax, 0xF0              ; ниббл ключа
+    movzx   edx, byte [rsp + rcx]
+    cmp     eax, edx
+    jb      .opc_less
+    ; равенство нибблов: ключ не меньше префикса
+.opc_greater:
+    mov     rax, [rsp + 104]
+    mov     [rsp + 48], rax
+    jmp     .opc_bs
+.opc_less:
+    mov     rax, [rsp + 104]
+    inc     rax
+    mov     [rsp + 40], rax
+    jmp     .opc_bs
+    ; перебор интервала
+.opc_scan:
+    mov     qword [rsp + 56], 0    ; совпадений
+    mov     qword [rsp + 112], 0   ; был ли предыдущий кандидат
+.opc_scan_loop:
+    mov     rax, [rsp + 40]
+    cmp     rax, r13
+    jae     .opc_done
+    imul    r9, rax, 20
+    lea     r9, [r12 + r9]
+    xor     ecx, ecx
+.opc_match:
+    cmp     rcx, [rsp + 24]
+    jae     .opc_match_odd
+    movzx   eax, byte [r9 + rcx]
+    movzx   edx, byte [rsp + rcx]
+    cmp     eax, edx
+    jne     .opc_done              ; префикс кончился
+    inc     ecx
+    jmp     .opc_match
+.opc_match_odd:
+    cmp     qword [rsp + 32], 0
+    je      .opc_hit
+    movzx   eax, byte [r9 + rcx]
+    and     eax, 0xF0
+    movzx   edx, byte [rsp + rcx]
+    cmp     eax, edx
+    jne     .opc_done
+.opc_hit:
+    ; повтор того же ключа — тот же объект
+    cmp     qword [rsp + 112], 0
+    je      .opc_new
+    xor     ecx, ecx
+.opc_same:
+    movzx   eax, byte [r9 + rcx]
+    cmp     al, [rsp + 80 + rcx]
+    jne     .opc_new
+    inc     ecx
+    cmp     ecx, 20
+    jb      .opc_same
+    jmp     .opc_next             ; тот же объект — пропускаем
+.opc_new:
+    mov     qword [rsp + 112], 1
+    xor     ecx, ecx
+.opc_keep:
+    mov     al, [r9 + rcx]
+    mov     [rsp + 80 + rcx], al
+    inc     ecx
+    cmp     ecx, 20
+    jb      .opc_keep
+    mov     rax, [rsp + 56]
+    inc     rax
+    mov     [rsp + 56], rax        ; совпадений стало на одно больше
+    dec     rax                    ; номер записи (с нуля)
+    cmp     rax, rbp
+    jae     .opc_next              ; буфер полон — считаем дальше, но не пишем
+    imul    rax, rax, 20
+    add     rax, rbx
+    xor     ecx, ecx
+.opc_store:
+    mov     dl, [r9 + rcx]
+    mov     [rax + rcx], dl
+    inc     ecx
+    cmp     ecx, 20
+    jb      .opc_store
+.opc_next:
+    mov     rax, [rsp + 40]
+    inc     rax
+    mov     [rsp + 40], rax
+    jmp     .opc_scan_loop
+.opc_done:
+    mov     rax, [rsp + 56]
+    jmp     .opc_ret
+.opc_bad:
+    mov     rax, -1
+.opc_ret:
+    add     rsp, 128
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+odb_prefix_candidates_end:
+
 ; Кратчайший однозначный префикс по ОТСОРТИРОВАННОМУ набору ключей (срез 14):
 ; RDI = запрос {0: ключи (20 байт * N, по возрастанию), 8: N, 16: 40 hex,
 ; 24: адрес результата}. Двоичный поиск находит объект, затем префикс
@@ -948,7 +1158,7 @@ odb_resolve_deref:
     jae     .odr_limit             ; предел шагов исчерпан
     mov     r8, [rsp + 120]
     cmp     r8, r15
-    ja      .odr_bad               ; тело тега не влезло в переданный буфер
+    ja      .odr_short             ; тело тега не влезло в переданный буфер
     mov     rdi, [rbx + 64]        ; контекст callback'а
     mov     rsi, [rsp + 112]       ; смещение тела
     mov     rdx, r14               ; буфер тела
@@ -978,6 +1188,9 @@ odb_resolve_deref:
     jmp     .odr_ret
 .odr_limit:
     mov     rax, -2
+    jmp     .odr_ret
+.odr_short:
+    mov     rax, -4                ; «не влезло» — отдельный код (срез 15)
     jmp     .odr_ret
 .odr_bad:
     mov     rax, -1

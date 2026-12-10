@@ -29,6 +29,15 @@
 ;                       осталось. Строки '#' и '^' и пустые строки
 ;                       пропускаются; строка без 40 hex, пробела и имени
 ;                       тоже пропускается.
+;   refs_find_packed (срез 18): RDI = запрос {0: содержимое packed-refs,
+;                       8: длина, 16: имя, 24: длина имени, 32: адрес
+;                       результата {40 hex, имя, длина имени}}. RAX = 1 —
+;                       запись найдена (результат заполнен); 0 — нет;
+;                       -1 — пустой буфер или имя. Файл должен быть
+;                       отсортирован по имени (git пишет это в шапке);
+;                       двоичный поиск по границам строк, строки '#', '^'
+;                       и пустые пропускаются. Вызывающий при
+;                       неотсортированном файле идёт перебором.
 ;   odb_idx_parse_line: RDI = начало строки, RSI = конец данных. RAX = 0 —
 ;                       строка неверна; иначе RAX = указатель на 40 hex,
 ;                       RDX = тип (1..4), RCX = смещение, R8 = размер.
@@ -51,6 +60,8 @@ global ref_short_name
 global ref_short_name_end
 global refs_next_packed
 global refs_next_packed_end
+global refs_find_packed
+global refs_find_packed_end
 global odb_idx_parse_line
 global odb_idx_parse_line_end
 
@@ -343,6 +354,195 @@ refs_next_packed:
     mov     rdx, r10
     ret
 refs_next_packed_end:
+
+; --- refs_find_packed (срез 18): ссылка в отсортированном packed-refs за O(log N) ---
+;
+; RDI = запрос {0: содержимое packed-refs, 8: длина, 16: имя, 24: длина имени,
+;               32: адрес результата {0: указатель на 40 hex, 8: указатель на
+;               имя записи, 16: длина имени}}.
+; RAX = 1 — найдено (результат заполнен); 0 — записи нет; -1 — неверный
+; запрос (пустой буфер или пустое имя).
+;
+; Предполагается, что файл отсортирован по имени (git пишет это в шапке
+; «# pack-refs with: … sorted»); проверку шапки делает вызывающий — при
+; неотсортированном файле он идёт последовательным перебором
+; (refs_next_packed_s). Двоичный поиск идёт по байтовым границам строк:
+; проба — середина интервала, затем начало и конец строки, в которую попало
+; смещение; строки шапки '#', разыменования '^' и пустые пропускаются
+; (прыжком вперёд, границы интервала при этом не теряются). Строка записи —
+; «40 hex, пробел, имя» до конца строки.
+
+
+; Ссылочная ли строка [r8, r9): RAX = 1 / 0. Портит rax, rcx, r10, r11.
+; Макрос, а не подпрограмма: call сдвигает rsp, и кадровые слоты вызывающего
+; (start, end) съезжают.
+%macro RFP_REF_LINE 0
+    mov     rax, r9
+    sub     rax, r8
+    cmp     rax, 42
+    jb      %%no
+    movzx   eax, byte [rbx + r8]
+    cmp     al, '#'
+    je      %%no
+    cmp     al, '^'
+    je      %%no
+    lea     r11, [ref_hex]
+    lea     r10, [rbx + r8]
+    xor     ecx, ecx
+%%hex:
+    movzx   eax, byte [r10 + rcx]
+    movzx   eax, byte [r11 + rax]
+    test    eax, eax
+    jz      %%no
+    inc     ecx
+    cmp     ecx, 40
+    jb      %%hex
+    cmp     byte [r10 + 40], ' '
+    jne     %%no
+    mov     eax, 1
+    jmp     %%done
+%%no:
+    xor     eax, eax
+%%done:
+%endmacro
+
+refs_find_packed:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 48                ; [0] lo, [8] hi, [16] mid, [24] start,
+                                   ; [32] end, [40] результат
+    mov     rbx, [rdi]             ; содержимое packed-refs
+    mov     r12, [rdi + 8]         ; длина
+    mov     r13, [rdi + 16]        ; имя
+    mov     r14, [rdi + 24]        ; длина имени
+    mov     r15, [rdi + 32]        ; адрес результата
+    test    r12, r12
+    jz      .rfp_bad               ; пустой буфер
+    test    r14, r14
+    jz      .rfp_bad               ; пустое имя
+    mov     qword [rsp + 0], 0     ; lo — начало строки
+    mov     [rsp + 8], r12         ; hi — граница интервала
+.rfp_loop:
+    mov     rax, [rsp + 0]
+    cmp     rax, [rsp + 8]
+    jae     .rfp_none              ; интервал пуст — записи нет
+    ; середина интервала
+    mov     rcx, [rsp + 8]
+    sub     rcx, rax
+    shr     rcx, 1
+    add     rcx, rax
+    ; начало строки, в которую попала середина
+    mov     r8, rcx
+.rfp_back:
+    cmp     r8, [rsp + 0]
+    jbe     .rfp_back_done
+    cmp     byte [rbx + r8 - 1], 10
+    je      .rfp_back_done
+    dec     r8
+    jmp     .rfp_back
+.rfp_back_done:
+    mov     [rsp + 24], r8         ; start
+    mov     r9, r8
+.rfp_fwd:
+    cmp     r9, [rsp + 8]
+    jae     .rfp_fwd_done
+    cmp     byte [rbx + r9], 10
+    je      .rfp_fwd_done
+    inc     r9
+    jmp     .rfp_fwd
+.rfp_fwd_done:
+    mov     [rsp + 32], r9         ; end (без '\n')
+    mov     r8, [rsp + 24]
+    mov     r9, [rsp + 32]
+    RFP_REF_LINE
+    test    rax, rax
+    jnz     .rfp_cmp_line
+    ; не ссылочная. Строка '^' — разыменование: её имя у строки выше, поэтому
+    ; сравниваем предыдущую строку. Шапка '#' и мусор считаются «меньше».
+    movzx   eax, byte [rbx + r8]
+    cmp     al, '^'
+    jne     .rfp_less
+    cmp     r8, [rsp + 0]
+    jbe     .rfp_less              ; отступать некуда
+    mov     r9, r8
+    dec     r9
+.rfp_prev:
+    cmp     r9, [rsp + 0]
+    jbe     .rfp_prev_done
+    cmp     byte [rbx + r9 - 1], 10
+    je      .rfp_prev_done
+    dec     r9
+    jmp     .rfp_prev
+.rfp_prev_done:
+    mov     [rsp + 24], r9         ; начало предыдущей строки
+    mov     rax, r8
+    dec     rax
+    mov     [rsp + 32], rax        ; её конец (её '\n')
+    mov     r8, [rsp + 24]
+    mov     r9, [rsp + 32]
+    RFP_REF_LINE
+    test    rax, rax
+    jz      .rfp_less
+    ; сравнить строку из [rsp+24], [rsp+32] с искомым именем
+.rfp_cmp_line:
+    mov     r8, [rsp + 24]
+    lea     rdi, [rbx + r8 + 41]   ; имя записи
+    mov     r9, [rsp + 32]
+    sub     r9, r8
+    sub     r9, 41                 ; длина имени записи
+    xor     ecx, ecx
+.rfp_cmp:
+    cmp     rcx, r14
+    jae     .rfp_cmp_line_done     ; имя-цель кончилось
+    cmp     rcx, r9
+    jae     .rfp_less              ; запись короче цели — она меньше
+    movzx   eax, byte [rdi + rcx]
+    movzx   edx, byte [r13 + rcx]
+    cmp     eax, edx
+    jb      .rfp_less
+    ja      .rfp_greater
+    inc     ecx
+    jmp     .rfp_cmp
+.rfp_cmp_line_done:
+    cmp     rcx, r9
+    jne     .rfp_less              ; запись длиннее цели — она больше
+    ; нашли
+    mov     r8, [rsp + 24]
+    lea     rax, [rbx + r8]        ; 40 hex
+    mov     [r15 + 0], rax
+    lea     rax, [rbx + r8 + 41]   ; имя записи
+    mov     [r15 + 8], rax
+    mov     [r15 + 16], r9
+    mov     eax, 1
+    jmp     .rfp_ret
+.rfp_less:
+    mov     rax, [rsp + 32]
+    inc     rax
+    mov     [rsp + 0], rax
+    jmp     .rfp_loop
+.rfp_greater:
+    mov     rax, [rsp + 24]
+    mov     [rsp + 8], rax
+    jmp     .rfp_loop
+.rfp_none:
+    xor     eax, eax
+    jmp     .rfp_ret
+.rfp_bad:
+    mov     rax, -1
+.rfp_ret:
+    add     rsp, 48
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+refs_find_packed_end:
 
 ; Строка objects.idx "<sha40> <тип> <смещение> <размер>": RAX, RDX, RCX, R8.
 odb_idx_parse_line:

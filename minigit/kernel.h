@@ -334,6 +334,22 @@ typedef struct {
 
 extern long tag_field_s(const tag_field_s_request *request);
 
+/* refs_find_packed (срез 18): src/refs.asm, метка refs_find_packed.
+ * {0: содержимое packed-refs, 8: длина, 16: имя, 24: длина имени,
+ *  32: адрес struct kernel_packed_ref}. RAX = 1 — запись найдена; 0 — нет;
+ * -1 — пустой буфер или имя. Файл должен быть отсортирован по имени (git
+ * пишет это в шапке); строки '#', '^' и пустые пропускаются. Вызывающий при
+ * неотсортированном файле идёт перебором (refs_next_packed_s). */
+typedef struct {
+    uint64_t packed;    /* 0: содержимое packed-refs */
+    uint64_t len;       /* 8: его длина */
+    uint64_t name;      /* 16: имя */
+    uint64_t name_len;  /* 24: длина имени */
+    uint64_t out;       /* 32: struct kernel_packed_ref * */
+} refs_find_packed_request;
+
+extern long refs_find_packed(const refs_find_packed_request *request);
+
 /* ref_short_name_s: src/capi.asm, метка ref_short_name_s.
  * {0: полное имя, 8: длина, 16: адрес struct kernel_field}.
  * Результат — последний компонент после '/'; RAX = 1 — имя верно; 0 — нет. */
@@ -367,6 +383,24 @@ typedef struct {
 
 extern long ident_time(const ident_time_request *request);
 
+/* ident_calendar (срез 15): src/history.asm, метка ident_calendar.
+ * {0: секунды (int64, неотрицательные — как у ident_time), 8: пояс в секундах
+ *  (int64, со знаком), 16: 1 — пояс был, 24: буфер, 32: вместимость (нужна
+ *  не меньше 64), 40: вид (0 — «Www Mmm D HH:MM:SS YYYY ±hhmm», 1 — «YYYY-MM-DD»,
+ *  2 — только пояс «±hhmm»)}. RAX = длина текста без NUL; -1 — вместимости
+ * меньше 64; -2 — дату не представить (локальное время раньше эпохи; git
+ * 2.53.0 в этом случае печатает «fatal: Timestamp before Unix epoch»). */
+typedef struct {
+    uint64_t seconds;   /* 0: секунды Unix (int64) */
+    uint64_t offset;    /* 8: пояс в секундах со знаком (int64) */
+    uint64_t has_offset;/* 16: 1 — пояс был, 0 — нет */
+    uint64_t buf;       /* 24: буфер текста */
+    uint64_t cap;       /* 32: вместимость (не меньше 64) */
+    uint64_t format;    /* 40: 0 полный, 1 дата, 2 только пояс */
+} ident_calendar_request;
+
+extern long ident_calendar(const ident_calendar_request *request);
+
 /* tag_target: src/odb.asm, метка tag_target.
  * {0: тело annotated tag, 8: длина, 16: буфер на 20 байт}.
  * RAX = 1 — в буфере SHA непосредственной цели (тип цели ядро отдаёт в RDX,
@@ -386,7 +420,8 @@ extern long tag_target(const tag_target_request *request);
  *  64: контекст callback'а, 72: буфер тела тега, 80: вместимость}.
  * RAX = 1 — в буфере SHA итогового объекта (тип — в RDX, не виден: берём из
  * индекса); 0 — объекта нет; -1 — неверные данные; -2 — предел шагов;
- * -3 — отказ callback. */
+ * -3 — отказ callback; -4 — тело тега не влезло во вместимость (срез 15:
+ * раньше этот случай сливался с -1). */
 typedef struct {
     uint64_t idx;       /* 0: содержимое objects.idx */
     uint64_t idx_len;   /* 8: его длина */
@@ -477,5 +512,22 @@ typedef struct {
 } odb_find_prefix_request;
 
 extern long odb_find_prefix(const odb_find_prefix_request *request);
+
+/* odb_prefix_candidates (срез 16): src/odb.asm, метка odb_prefix_candidates.
+ * {0: ключи (20 байт × N по возрастанию), 8: N, 16: префикс hex, 24: длина
+ *  префикса в hex (4..40), 32: буфер результата (20 байт × M), 40: M}.
+ * RAX = сколько ОБЪЕКТОВ начинаются с префикса (повтор ключа — тот же
+ * объект); в буфер идут первые min(RAX, M) по возрастанию; -1 — пустой
+ * набор, длина вне 4..40 или в префиксе не hex. */
+typedef struct {
+    uint64_t keys;      /* 0: ключи по 20 байт, по возрастанию */
+    uint64_t count;     /* 8: N */
+    uint64_t prefix;    /* 16: префикс hex */
+    uint64_t prefix_len;/* 24: длина префикса в hex (4..40) */
+    uint64_t out;       /* 32: буфер результата (20 байт × M) */
+    uint64_t out_cap;   /* 40: M — вместимость буфера */
+} odb_prefix_candidates_request;
+
+extern long odb_prefix_candidates(const odb_prefix_candidates_request *request);
 
 #endif /* MINIGIT_KERNEL_H */

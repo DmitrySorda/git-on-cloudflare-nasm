@@ -25,10 +25,34 @@
 ;                   литералов/длин и расстояний в .bss.
 ;   inf_stored:     разжимает блок BTYPE=00 от текущей битовой позиции.
 ;   inf_copy_match: EDI = длина, ESI = расстояние; копирование с перекрытием.
+;   inf_fast_build: RDI = счётчики длин (16 dword, индексы 1..15),
+;                   RSI = символы (dword, канонический порядок),
+;                   RDX = таблица 512 записей по 4 байта (символ в младших
+;                   16 битах, длина кода в битах 16..23, 0 — длиннее 9 бит).
+;                   RAX = 1; 0 — счётчики переполняют Крафта (таблица
+;                   обнуляется, все коды уходят в медленный путь).
+;   inf_fast_decode: RDI = таблица, RSI = символы, RDX = счётчики длин.
+;                   Один просмотр таблицы после просмотра до 9 бит без
+;                   расхода; код длиннее 9 бит и хвост короче 9 бит — прежний
+;                   канонический huff_decode с НЕизрасходованными битами.
+;                   RAX = символ; -1 — код не найден (inf_err = 5) или вход
+;                   исчерпан (inf_err = 4).
+;   inf_peek:       RAX = до 9 бит потока (младший бит первым), ECX = сколько
+;                   их реально есть; биты не расходуются, за inf_in_end не
+;                   читается.
+;   inf_skip:       ESI = сколько бит израсходовать (догружает байты из входа;
+;                   при исчерпании ставит inf_err = 4 и тратит остаток).
 ;
 ; Состояние лежит в .bss: inf_in, inf_in_end, inf_acc, inf_cnt, inf_out,
 ; inf_out_start, inf_out_end, inf_err. Биты читаются младшим первым; коды
 ; Хаффмана собираются старшим битом первым, как требует DEFLATE.
+;
+; inf_in, inf_in_end, inf_acc, inf_cnt — состояние битового входа; оно
+; экспортировано, чтобы харнесс мог задать поток и сверить израсходованные
+; биты (8 * загруженных байт - остаток в inf_cnt) у двух декодеров.
+; Инвариант: биты выше inf_cnt в inf_acc нулевые, поэтому inf_peek и inf_skip
+; догружают байты сдвигом на inf_cnt и логическим ИЛИ. Значение inf_cnt после
+; просмотра может быть больше 8 (до 16).
 ;
 ; Коды ошибок inf_err: 1 — заголовок zlib, 2 — BTYPE=3, 3 — NLEN не равен
 ; ~LEN, 4 — вход исчерпан, 5 — неверный код Хаффмана, 6 — расстояние дальше
@@ -60,7 +84,19 @@ global inf_stored
 global inf_stored_end
 global inf_copy_match
 global inf_copy_match_end
+global inf_fast_build
+global inf_fast_build_end
+global inf_fast_decode
+global inf_fast_decode_end
+global inf_peek
+global inf_peek_end
+global inf_skip
+global inf_skip_end
 global inf_err
+global inf_in
+global inf_in_end
+global inf_acc
+global inf_cnt
 
 extern adler32_update
 extern len_base
@@ -70,6 +106,11 @@ extern dist_extra
 
 section .bss
 align 64
+; Быстрые таблицы разбора кодов (срез 19): 512 записей по 4 байта на
+; литералы/длины и на расстояния. Стоят в начале .bss — так они выровнены
+; на 64 байта. Перестраиваются после inf_fixed_tables/inf_dynamic_tables.
+inf_fast_lit:   resd 512
+inf_fast_dist:  resd 512
 inf_in:         resq 1
 inf_in_end:     resq 1
 inf_acc:        resq 1
@@ -96,6 +137,24 @@ fx_len:         resd 1
 section .rodata align=16
 inf_cl_order:
     db 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+
+; Обращение восьми бит: inf_rev8[i] — байт i старшим битом вперёд. Биты в
+; inf_acc лежат младшим первым, поэтому просмотренных 9 бит дают код в
+; обратном порядке; inf_fast_build обращает код при раскладке в таблицу
+; (rev9(v) = (rev8(v & 0xFF) << 1) | (v >> 8)), и в горячем пути обращения нет.
+align 16
+inf_rev8:
+%assign inf_rev_i 0
+%rep 256
+  %assign inf_rev_v inf_rev_i
+  %assign inf_rev_r 0
+  %rep 8
+    %assign inf_rev_r inf_rev_r * 2 + (inf_rev_v & 1)
+    %assign inf_rev_v inf_rev_v / 2
+  %endrep
+  db inf_rev_r
+  %assign inf_rev_i inf_rev_i + 1
+%endrep
 
 section .text align=16
 
@@ -175,6 +234,221 @@ huff_decode:
     pop     r12
     ret
 huff_decode_end:
+
+; --- Быстрая таблица разбора кодов (срез 19) ---
+;
+; Один просмотр таблицы вместо канонического цикла «до 15 итераций»:
+; inf_fast_build раскладывает канонические коды в таблицу 512 записей по
+; 4 байта (по записи на каждое 9-битное значение), inf_fast_decode берёт
+; 9 бит без расхода и по записи узнаёт символ и длину кода.
+
+; inf_peek: RAX = до 9 бит потока (младший бит первым), ECX = сколько их
+; реально есть (0..9). Биты не расходуются; за inf_in_end не читается.
+; Меняет rax, rcx, rdx, r8.
+inf_peek:
+    mov     r8d, 9
+.pk_fill:
+    cmp     qword [inf_cnt], 9
+    jae     .pk_have
+    mov     rdx, [inf_in]
+    cmp     rdx, [inf_in_end]
+    jae     .pk_have
+    movzx   eax, byte [rdx]
+    inc     rdx
+    mov     [inf_in], rdx
+    mov     rcx, [inf_cnt]
+    shl     rax, cl
+    or      [inf_acc], rax
+    add     qword [inf_cnt], 8
+    jmp     .pk_fill
+.pk_have:
+    mov     rax, [inf_acc]
+    and     rax, 0x1FF
+    mov     rcx, [inf_cnt]
+    cmp     rcx, 9
+    jb      .pk_ret
+    mov     ecx, r8d
+.pk_ret:
+    ret
+inf_peek_end:
+
+; inf_skip: израсходовать ESI бит; при исчерпании входа inf_err = 4, и
+; тратится столько, сколько осталось.
+; Меняет rax, rcx, rdx, rsi, r8.
+inf_skip:
+    mov     r8d, esi
+.sk_fill:
+    cmp     qword [inf_cnt], r8
+    jae     .sk_take
+    mov     rdx, [inf_in]
+    cmp     rdx, [inf_in_end]
+    jae     .sk_short
+    movzx   eax, byte [rdx]
+    inc     rdx
+    mov     [inf_in], rdx
+    mov     rcx, [inf_cnt]
+    shl     rax, cl
+    or      [inf_acc], rax
+    add     qword [inf_cnt], 8
+    jmp     .sk_fill
+.sk_short:
+    mov     dword [inf_err], 4
+.sk_take:
+    mov     rcx, r8
+    cmp     qword [inf_cnt], rcx
+    jae     .sk_shift
+    mov     rcx, [inf_cnt]
+.sk_shift:
+    shr     qword [inf_acc], cl
+    sub     qword [inf_cnt], rcx
+    ret
+inf_skip_end:
+
+; inf_fast_build: RDI = счётчики длин (16 dword, индексы 1..15),
+; RSI = символы в каноническом порядке (dword), RDX = таблица (512 dword).
+; Запись: младшие 16 бит — символ, биты 16..23 — длина кода L, остальное 0.
+; Таблица индексируется 9 просмотренными битами, а они лежат в inf_acc младшим
+; битом первым: код в девятибитном значении s идёт обратным порядком, поэтому
+; код длины L < 9 занимает записи s = reverse_L(code) + t * (1 << L) — блок с
+; шагом 1 << L. Это и есть rev9(code << (9-L)) из контракта среза, записанный
+; так, как биты реально читаются. При L > 9 записи не заполняются (длина 0 —
+; медленный путь).
+; RAX = 1; 0 — счётчики переполняют Крафта (таблица обнуляется целиком).
+; Меняет rax, rcx, rdx, rsi, rdi, r8-r11.
+inf_fast_build:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi                ; счётчики длин
+    mov     r13, rsi                ; символы
+    mov     r14, rdx                ; таблица
+    mov     rdi, r14
+    xor     eax, eax
+    mov     ecx, 512
+    rep     stosd                   ; незанятые записи остаются с длиной 0
+    xor     r15d, r15d              ; канонический код
+    xor     r8d, r8d                ; индекс в массиве символов
+    mov     r9d, 1                  ; длина кода
+.fb_len:
+    mov     r10d, [r12 + r9 * 4]    ; сколько кодов этой длины
+    mov     ecx, r9d
+    mov     r11, 1
+    shl     r11, cl                 ; предел Крафта: 1 << длина
+    mov     rax, r15
+    add     rax, r10
+    cmp     rax, r11
+    ja      .fb_overflow
+    test    r10d, r10d
+    jz      .fb_next_len
+.fb_sym:
+    movzx   eax, word [r13 + r8 * 4]
+    cmp     r9d, 9
+    ja      .fb_long
+    mov     rdx, r15                ; код
+    and     edx, 0xFF
+    movzx   edx, byte [inf_rev8 + rdx]
+    shl     edx, 8                  ; rev8(младший байт кода)
+    mov     ecx, r15d
+    shr     ecx, 8
+    shl     ecx, 7                  ; 0x80, если девятый бит кода установлен
+    or      edx, ecx                ; rev16(код)
+    mov     ecx, 16
+    sub     ecx, r9d
+    shr     edx, cl                 ; первая запись: rev9(код << (9 - длина))
+    mov     ecx, r9d
+    mov     ebx, 1
+    shl     ebx, cl                 ; шаг: 1 << длина
+    mov     ecx, r9d
+    shl     ecx, 16
+    or      eax, ecx                ; запись: символ | длина << 16
+.fb_fill:
+    mov     [r14 + rdx * 4], eax
+    add     rdx, rbx
+    cmp     rdx, 512
+    jb      .fb_fill
+.fb_long:
+    inc     r15                     ; следующий канонический код
+    inc     r8d                     ; следующий символ
+    dec     r10d
+    jnz     .fb_sym
+.fb_next_len:
+    shl     r15, 1                  ; первый код следующей длины
+    inc     r9d
+    cmp     r9d, 15
+    jbe     .fb_len
+    mov     eax, 1
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.fb_overflow:
+    mov     rdi, r14                ; записи до места ошибки уже заполнены
+    xor     eax, eax
+    mov     ecx, 512
+    rep     stosd
+    xor     eax, eax
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+inf_fast_build_end:
+
+; inf_fast_decode: RDI = таблица, RSI = символы, RDX = счётчики длин.
+; RAX = символ; -1 — код не найден (inf_err = 5) или вход исчерпан (inf_err = 4).
+; Медленный путь — прежний канонический huff_decode с НЕизрасходованными
+; битами: запись с длиной 0 (код длиннее 9 бит, незанятое значение) и хвост
+; короче 9 бит.
+; Меняет rax, rcx, rdx, rsi, rdi, r8-r11.
+inf_fast_decode:
+    ; Тела inf_peek и inf_skip встроены: в горячем пути три вызова (peek, skip,
+    ; возврат) и сохранение регистров дороже самого просмотра таблицы. Замер
+    ; A/B на build/prof_copy: text 184 -> 199, rep 244 -> 258, mixed 240 -> 253
+    ; МБ/с. Сами inf_peek и inf_skip остаются вызываемыми и проверяются
+    ; харнессом напрямую.
+.fd_fill:
+    cmp     qword [inf_cnt], 9
+    jae     .fd_have
+    mov     r11, [inf_in]
+    cmp     r11, [inf_in_end]
+    jae     .fd_slow
+    movzx   eax, byte [r11]
+    inc     r11
+    mov     [inf_in], r11
+    mov     rcx, [inf_cnt]
+    shl     rax, cl
+    or      [inf_acc], rax
+    add     qword [inf_cnt], 8
+    jmp     .fd_fill
+.fd_have:
+    mov     rax, [inf_acc]
+    and     eax, 0x1FF
+    mov     r8d, [rdi + rax * 4]     ; запись таблицы для этих 9 бит
+    mov     r9d, r8d
+    shr     r9d, 16
+    movzx   r9d, r9b                 ; длина кода
+    test    r9d, r9d
+    jz      .fd_slow
+    mov     rcx, r9
+    shr     qword [inf_acc], cl      ; израсходовать длину кода
+    sub     qword [inf_cnt], rcx
+    movzx   eax, r8w                 ; символ
+    ret
+.fd_slow:
+    mov     rdi, rdx                 ; счётчики длин
+    call    huff_decode              ; символы остались в rsi, биты не тронуты
+    cmp     dword [inf_err], 0
+    jne     .fd_err
+    ret
+.fd_err:
+    mov     eax, -1
+    ret
+inf_fast_decode_end:
 
 ; Таблицы фиксированного блока: длины литералов 0..287 по RFC 1951. Символы
 ; 286 и 287 получают восьмибитные коды 0xC6 и 0xC7: без них канонические коды
@@ -613,12 +887,26 @@ inflate_body:
     jmp     .if_next
 .if_fixed:
     call    inf_fixed_tables
+    jmp     .if_tables
+.if_tables:
+    ; быстрые таблицы по тем же счётчикам и символам, что собрали построители
+    lea     rdi, [inf_lit_counts]
+    lea     rsi, [inf_lit_sym]
+    lea     rdx, [inf_fast_lit]
+    call    inf_fast_build
+    lea     rdi, [inf_dist_counts]
+    lea     rsi, [inf_dist_sym]
+    lea     rdx, [inf_fast_dist]
+    call    inf_fast_build
 .if_sym:
     cmp     dword [inf_err], 0
     jne     .if_bad
-    lea     rdi, [inf_lit_counts]
+    lea     rdi, [inf_fast_lit]
     lea     rsi, [inf_lit_sym]
-    call    huff_decode
+    lea     rdx, [inf_lit_counts]
+    call    inf_fast_decode
+    cmp     dword [inf_err], 0
+    jne     .if_bad
     cmp     eax, 256
     je      .if_next
     jb      .if_lit
@@ -631,9 +919,12 @@ inflate_body:
     movzx   edx, word [len_base + r9 * 2]
     add     eax, edx
     mov     [fx_len], eax
-    lea     rdi, [inf_dist_counts]
+    lea     rdi, [inf_fast_dist]
     lea     rsi, [inf_dist_sym]
-    call    huff_decode
+    lea     rdx, [inf_dist_counts]
+    call    inf_fast_decode
+    cmp     dword [inf_err], 0
+    jne     .if_bad
     mov     r9d, [dist_base + rax * 4]
     movzx   esi, byte [dist_extra + rax]
     call    get_bits
@@ -651,7 +942,7 @@ inflate_body:
     jmp     .if_sym
 .if_dyn:
     call    inf_dynamic_tables
-    jmp     .if_sym
+    jmp     .if_tables
 .if_lit_bad:
     mov     dword [inf_err], 5
     jmp     .if_bad

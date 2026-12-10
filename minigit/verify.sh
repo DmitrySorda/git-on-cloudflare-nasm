@@ -677,7 +677,10 @@ same_file 'HEAD хранилища — символическая ссылка' 
     "$ROOT/head.expected" "$ROOT/store_hist/HEAD"
 
 refused 'rev-parse HEAD~1 (переход к родителю)' "$STORE_H" rev-parse 'HEAD~1'
-refused 'rev-parse <rev>:<path>' "$STORE_H" rev-parse 'HEAD:snap.map'
+# Срез 17: <rev>:<path> реализован — отказ сменился сверкой с git. Пути
+# snap.map в дереве истории нет (деревья пустые), поэтому обе стороны дают
+# «fatal: path 'snap.map' does not exist in 'HEAD'» и код 128.
+same_cmd 'rev-parse <rev>:<path> (срез 17)' "$STORE_H" "$HIST" rev-parse 'HEAD:snap.map'
 same_cmd 'rev-parse v1^{tree} (цель тега, срез 12)' "$STORE_H" "$HIST" \
     rev-parse 'v1^{tree}'
 same_cmd 'rev-parse --verify v1^{tree}' "$STORE_H" "$HIST" \
@@ -761,11 +764,16 @@ same_cmd 'for-each-ref %(creatordate:unix) на тегах (срез 12)' "$STOR
     for-each-ref --format='%(creatordate:unix)'
 same_cmd 'for-each-ref --points-at с annotated тегами (срез 12)' "$STORE_H" \
     "$HIST" for-each-ref --points-at="$HIST_HEAD" --format='%(refname)'
-# Отложено: пересчёт секунд в календарную дату — логика, в C её писать нельзя.
-refused 'for-each-ref %(creatordate) (по умолчанию — календарь)' "$STORE_H" \
+same_cmd 'for-each-ref %(creatordate) (срез 15)' "$STORE_H" "$HIST" \
     for-each-ref --format='%(creatordate)'
-refused 'for-each-ref %(creatordate:short) (календарь)' "$STORE_H" \
+same_cmd 'for-each-ref %(creatordate:short) (срез 15)' "$STORE_H" "$HIST" \
     for-each-ref --format='%(creatordate:short)'
+same_cmd 'for-each-ref %(creatordate:default) (срез 15)' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(creatordate:default)'
+same_cmd 'for-each-ref %(taggerdate) по тегам (срез 15)' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(taggerdate)' refs/tags/
+same_cmd 'for-each-ref %(committerdate) (срез 15)' "$STORE_H" "$HIST" \
+    for-each-ref --format='%(committerdate)' refs/heads/
 
 # --------------------------------------------------------------- rev-list
 section 'стенд 11: rev-list против git (порядок, --count, --parents, диапазоны)'
@@ -1079,54 +1087,21 @@ git -C "$GIT_AMB" hash-object -w --stdin < "$ROOT/pair4.b" > /dev/null
 check_rc 'git hash-object -w пары: код 0' "$?" 0
 PFX4=$(cat "$ROOT/pair4.pfx")
 
-# Неоднозначный префикс без -q: у git перед fatal идут «error: short object
-# ID … is ambiguous», «hint: The candidates are:» и строки кандидатов. Список
-# кандидатов ядро не отдаёт (odb_find_prefix возвращает только число
-# совпадений), поэтому stderr сверяется с точностью до строк «hint: » —
-# остальное дословно.
-MINIGIT_DIR="$AMB" "$BIN" rev-parse "$PFX4" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-mrc=$?
-git -C "$GIT_AMB" rev-parse "$PFX4" > "$ROOT/git.out" 2> "$ROOT/git.err"
-grc=$?
-check_rc 'неоднозначный префикс: код выхода' "$mrc" "$grc"
-same_file 'неоднозначный префикс: stdout' "$ROOT/git.out" "$ROOT/mg.out"
-grep -v '^hint: ' "$ROOT/git.err" > "$ROOT/git.err.nohint" || true
-same_file 'неоднозначный префикс: stderr без строк «hint: »' \
-    "$ROOT/git.err.nohint" "$ROOT/mg.err"
-same_str 'неоднозначный префикс: у git ровно 3 строки «hint» — список кандидатов' \
-    '3' "$(grep -c '^hint: ' "$ROOT/git.err" || true)"
-printf 'INFO: отложено — строки «hint: The candidates are:» и список кандидатов\n'
-printf '      (ядру нужна функция перечисления кандидатов; запрос — в отчёте).\n'
-
-# --verify: код 128, stdout пуст, stderr без «hint: » совпадает.
-MINIGIT_DIR="$AMB" "$BIN" rev-parse --verify "$PFX4" \
-    > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-mrc=$?
-git -C "$GIT_AMB" rev-parse --verify "$PFX4" \
-    > "$ROOT/git.out" 2> "$ROOT/git.err"
-grc=$?
-check_rc 'неоднозначный префикс --verify: код выхода' "$mrc" "$grc"
-same_file 'неоднозначный префикс --verify: stdout' "$ROOT/git.out" "$ROOT/mg.out"
-grep -v '^hint: ' "$ROOT/git.err" > "$ROOT/git.err.nohint" || true
-same_file 'неоднозначный префикс --verify: stderr без строк «hint: »' \
-    "$ROOT/git.err.nohint" "$ROOT/mg.err"
+# Неоднозначный префикс (срез 16): кандидатов находит ядро
+# (odb_prefix_candidates), поэтому stderr сверяется дословно — вместе с
+# «hint: The candidates are:» и строками кандидатов.
+same_cmd 'неоднозначный префикс: stderr с кандидатами' "$AMB" "$GIT_AMB" \
+    rev-parse "$PFX4"
+same_cmd 'неоднозначный префикс --verify' "$AMB" "$GIT_AMB" \
+    rev-parse --verify "$PFX4"
 
 # С -q диагностика ядра не печатается вовсе — совпадение дословное.
 same_cmd 'неоднозначный префикс с -q' "$AMB" "$GIT_AMB" rev-parse -q "$PFX4"
 same_cmd 'неоднозначный префикс --verify -q' "$AMB" "$GIT_AMB" \
     rev-parse --verify -q "$PFX4"
 
-# То же у rev-list: git печатает те же строки, что rev-parse без --verify,
-# плюс свой список кандидатов (его ядро не отдаёт).
-MINIGIT_DIR="$AMB" "$BIN" rev-list "$PFX4" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-mrc=$?
-git -C "$GIT_AMB" rev-list "$PFX4" > "$ROOT/git.out" 2> "$ROOT/git.err"
-grc=$?
-check_rc 'неоднозначный префикс в rev-list: код выхода' "$mrc" "$grc"
-same_file 'неоднозначный префикс в rev-list: stdout' "$ROOT/git.out" "$ROOT/mg.out"
-grep -v '^hint: ' "$ROOT/git.err" > "$ROOT/git.err.nohint" || true
-same_file 'неоднозначный префикс в rev-list: stderr без строк «hint: »' \
-    "$ROOT/git.err.nohint" "$ROOT/mg.err"
+# То же у rev-list: те же строки, что у rev-parse без --verify.
+same_cmd 'неоднозначный префикс в rev-list' "$AMB" "$GIT_AMB" rev-list "$PFX4"
 
 # (е) хранилище с коллизией 7 hex: сокращение растёт до LCP+1 — 8 символов
 #     (LCP ровно 7) и 9 символов (LCP 8).
@@ -1274,17 +1249,25 @@ same_cmd 'hist: --sort=creatordate по тегам' "$ROOT/store_hist" "$HIST" \
 same_cmd 'hist: --sort=-taggerdate по всем' "$ROOT/store_hist" "$HIST" \
     for-each-ref --sort=-taggerdate --format='%(refname)'
 
-# Отложено: календарные форматы (пересчёт секунд в дату — логика ядра).
+# Календарные форматы (срез 15): пересчёт секунд и пояса делает ядро
+# (ident_calendar), поэтому все шесть форм сверяются с git.
 for atom in creatordate taggerdate committerdate; do
-    refused "tags: %($atom) — календарная дата, ядру нужен пересчёт" \
-        "$STORE_T" for-each-ref --format="%($atom)"
-    refused "tags: %($atom:short) — календарная дата" "$STORE_T" \
+    same_cmd "tags: %($atom) — полная дата" "$STORE_T" "$TAGS" \
+        for-each-ref --format="%($atom)"
+    same_cmd "tags: %($atom:short) — YYYY-MM-DD" "$STORE_T" "$TAGS" \
         for-each-ref --format="%($atom:short)"
+    same_cmd "tags: %($atom:default)" "$STORE_T" "$TAGS" \
+        for-each-ref --format="%($atom:default)"
 done
-printf 'INFO: отложены по имени: %(creatordate), %(creatordate:short),\n'
-printf '      %(taggerdate), %(taggerdate:short), %(committerdate),\n'
-printf '      %(committerdate:short), %(creatordate:default) — пересчёт секунд\n'
-printf '      в календарную дату это логика; запрос к ядру — в отчёте среза 12.\n'
+same_cmd 'tags: %(creatordate) по веткам — пять поясов и коммит без пояса' \
+    "$STORE_T" "$TAGS" for-each-ref --format='%(refname) %(creatordate)' refs/heads/
+same_cmd 'tags: %(taggerdate:short) по тегам' "$STORE_T" "$TAGS" \
+    for-each-ref --format='%(taggerdate:short)' refs/tags/
+same_cmd 'hist: %(creatordate) по тегам' "$ROOT/store_hist" "$HIST" \
+    for-each-ref --format='%(creatordate)' refs/tags/
+printf 'INFO: REFUSED_LIST — формы, отложенные по-прежнему (нужна функция ядра\n'
+printf '      или правило git): %%(refname:short) при heads/x и tags/x;\n'
+printf '      список кандидатов в «error: short object ID … is ambiguous».\n'
 
 section 'стенд 16: покрытие форм gitsignals (срез 12)'
 
@@ -1305,32 +1288,55 @@ printf '      %%(refname:short) при одинаковом имени ветк�
 printf '      список кандидатов в «error: short object ID … is ambiguous»;\n'
 printf '      текст git для <блоб>^{tree}.\n'
 
-refused 'tags: %(creatordate:default) — календарная дата' "$STORE_T" \
-    for-each-ref --format='%(creatordate:default)'
 
-# Правило неоднозначности %(refname:short): если у ветки и тега одно короткое
-# имя, git удлиняет его до heads/… и tags/…. Отдельное маленькое хранилище:
-# в общей фикстуре такая пара ломала бы разрешение коротких имён (git пишет
-# «warning: refname … is ambiguous») во всех остальных сверках.
-SHRT=$ROOT/shortnames
+# Короткие имена ссылок (срез 17): правило git — кандидат снимается по
+# порядку (refs/remotes/<x>/HEAD, refs/heads/, refs/tags/, refs/remotes/,
+# refs/) и отбрасывается, если по другому правилу из него получается ДРУГАЯ
+# существующая ссылка; если не подошёл ни один — имя печатается целиком.
+# Пробы: build/probe_shortref{,2,3,5}.log. Хранилище собрано здесь же:
+# упакованные ссылки + свободный символический refs/remotes/origin/HEAD.
 GIT_SHRT=$ROOT/shortnames.git
 STORE_SHRT=$ROOT/store_shortnames
-git init -q -b x "$GIT_SHRT"
-git -C "$GIT_SHRT" -c user.email=minigit@example.invalid \
-    -c user.name=minigit commit -q --allow-empty -m 'short name'
-git -C "$GIT_SHRT" update-ref refs/tags/x "$(git -C "$GIT_SHRT" rev-parse HEAD)"
-make_refs_store "$GIT_SHRT" "$STORE_SHRT"
-check_condition 'хранилище с одинаковым коротким именем ветки и тега' $?
-same_str 'срез 12: у git %(refname:short) удлиняет неоднозначное имя' \
-    'heads/x tags/x' \
-    "$(git -C "$GIT_SHRT" for-each-ref --format='%(refname:short)' \
-        | tr '\n' ' ' | sed 's/ $//')"
-same_str 'срез 12: у мини-гита — x и x (долг: правило в ядре)' \
-    'x x' \
-    "$(MINIGIT_DIR="$STORE_SHRT" "$BIN" for-each-ref \
-        --format='%(refname:short)' | tr '\n' ' ' | sed 's/ $//')"
-printf 'INFO: расхождение %%(refname:short) при heads/x и tags/x — долг среза 12\n'
-printf '      (правило удлинения имён в ядре не живёт), зафиксировано выше.\n' 
+rm -rf "$GIT_SHRT" "$STORE_SHRT"
+git init -q -b main "$GIT_SHRT"
+git -C "$GIT_SHRT" -c "$IDENTITY" -c "$IDENTITY_NAME" \
+    commit -q --allow-empty -m 'short names'
+SHORT_SHA=$(git -C "$GIT_SHRT" rev-parse HEAD)
+check_condition 'короткие имена: репозиторий создан' $?
+git -C "$GIT_SHRT" update-ref refs/heads/x "$SHORT_SHA"
+git -C "$GIT_SHRT" tag x "$SHORT_SHA"
+git -C "$GIT_SHRT" update-ref refs/heads/a/b "$SHORT_SHA"
+git -C "$GIT_SHRT" tag a/b "$SHORT_SHA"
+git -C "$GIT_SHRT" update-ref refs/heads/plain "$SHORT_SHA"
+git -C "$GIT_SHRT" update-ref refs/heads/plain2 "$SHORT_SHA"
+git -C "$GIT_SHRT" tag plain2 "$SHORT_SHA"
+git -C "$GIT_SHRT" update-ref refs/heads/heads/x "$SHORT_SHA"
+git -C "$GIT_SHRT" update-ref refs/heads/signals/only "$SHORT_SHA"
+git -C "$GIT_SHRT" update-ref refs/signals/only "$SHORT_SHA"
+git -C "$GIT_SHRT" update-ref refs/signals/snap/snap-1 "$SHORT_SHA"
+git -C "$GIT_SHRT" update-ref refs/remotes/origin/main "$SHORT_SHA"
+git -C "$GIT_SHRT" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+git -C "$GIT_SHRT" pack-refs --all --prune
+check_condition 'короткие имена: ссылки собраны' $?
+python3 "$MAKE_STORE" "$GIT_SHRT" "$STORE_SHRT" > "$ROOT/make_store_shrt.log" 2>&1
+check_condition 'короткие имена: хранилище собрано' $?
+cp "$GIT_SHRT/.git/packed-refs" "$STORE_SHRT/packed-refs"
+rm -rf "$STORE_SHRT/refs"
+cp -a "$GIT_SHRT/.git/refs" "$STORE_SHRT/refs"
+cp "$GIT_SHRT/.git/HEAD" "$STORE_SHRT/HEAD"
+same_cmd 'короткие имена: %(refname) %(refname:short) по всем ссылкам' \
+    "$STORE_SHRT" "$GIT_SHRT" for-each-ref \
+    --format='%(refname) %(refname:short)'
+for name in refs/heads/x refs/tags/x refs/heads/a/b refs/tags/a/b \
+            refs/heads/signals/only refs/signals/only \
+            refs/remotes/origin/HEAD refs/remotes/origin/main \
+            refs/signals/snap/snap-1 refs/heads/plain refs/heads/plain2 \
+            refs/tags/plain2 refs/heads/heads/x; do
+    same_cmd "короткие имена: $name" "$STORE_SHRT" "$GIT_SHRT" \
+        for-each-ref --format='%(refname:short)' "$name"
+done
+printf 'INFO: %%(refname:short) — закрыто срезом 17 (правило git в драйвере);\n'
+printf '      неоднозначность сверяется со ВСЕМ набором ссылок, не с выводом.\n'
 
 # ------------------------------------------------- стенд 17: масштаб (срез 13)
 section 'стенд 17: масштаб — 10 000 блобов и ссылок на них (срез 13)'
@@ -1491,6 +1497,497 @@ printf 'INFO: 10 000 ссылок, %%(objectname:short): наш %s мс, git %s 
 check_condition 'стенд 18: сокращения на 10 000 быстрее 300 мс' \
     "$([ "$t_ours" -le 300 ] && echo 0 || echo 1)"
 
+# ==================== срез 15: ленивое чтение ссылок ======================
+#
+# Точечные команды (rev-parse, rev-list) больше не читают весь набор: они
+# ищут ссылку по порядку источников — свободный файл, packed-refs, refs.list.
+# Стенд проверяет каждый источник отдельно, их приоритет, цепочки
+# символических ссылок, имена с «..» и предел времени на 10 000 ссылок.
+
+section 'стенд 19: ленивое чтение ссылок (срез 15)'
+
+# (а) Хранилище серверного формата: только refs.list — ни refs/, ни packed-refs.
+LISTONLY=$ROOT/store_listonly
+rm -rf "$LISTONLY"
+cp -a "$ROOT/store_hist" "$LISTONLY"
+rm -rf "$LISTONLY/refs" "$LISTONLY/packed-refs"
+mkdir -p "$LISTONLY/refs"
+[ -s "$LISTONLY/refs.list" ]
+check_condition 'только refs.list: файл на месте' $?
+same_cmd 'только refs.list: rev-parse HEAD' "$LISTONLY" "$HIST" rev-parse HEAD
+same_cmd 'только refs.list: rev-parse main' "$LISTONLY" "$HIST" rev-parse main
+same_cmd 'только refs.list: rev-parse origin/main' "$LISTONLY" "$HIST" \
+    rev-parse origin/main
+same_cmd 'только refs.list: rev-parse --verify v1' "$LISTONLY" "$HIST" \
+    rev-parse --verify v1
+same_cmd 'только refs.list: rev-parse отсутствующей ссылки' "$LISTONLY" "$HIST" \
+    rev-parse refs/heads/nosuch
+same_cmd 'только refs.list: rev-list --count HEAD' "$LISTONLY" "$HIST" \
+    rev-list --count HEAD
+same_cmd 'только refs.list: rev-list main release' "$LISTONLY" "$HIST" \
+    rev-list main release
+
+# (б) Приоритет источников: свободный файл побеждает packed-refs (тот же
+#     смешанный случай, что в стенде 17, но теперь через точечные команды).
+same_cmd 'смешанный: rev-parse refs/heads/mix' "$MIXED_STORE" "$MIXED" \
+    rev-parse refs/heads/mix
+same_cmd 'смешанный: rev-parse mix' "$MIXED_STORE" "$MIXED" rev-parse mix
+same_cmd 'смешанный: rev-list --count mix' "$MIXED_STORE" "$MIXED" \
+    rev-list --count mix
+same_cmd 'смешанный: rev-parse refs/heads/main (только packed)' "$MIXED_STORE" \
+    "$MIXED" rev-parse refs/heads/main
+
+# (в) Ссылка, стоящая в packed-refs последней, и отсутствующая ссылка:
+#     ранний выход по порядку и полный перебор после него.
+same_cmd 'packed: rev-parse последней по порядку ссылки' \
+    "$ROOT/store_hist_packed" "$HIST" rev-parse refs/tags/v2
+same_cmd 'packed: rev-parse отсутствующей ссылки (полный перебор)' \
+    "$ROOT/store_hist_packed" "$HIST" rev-parse refs/heads/zzz
+same_cmd 'packed: rev-list --count HEAD' "$ROOT/store_hist_packed" "$HIST" \
+    rev-list --count HEAD
+
+# (г) Цепочка символических ссылок внутри refs/: b -> a -> main.
+CHAIN=$ROOT/chain
+CHAIN_STORE=$ROOT/store_chain
+rm -rf "$CHAIN" "$CHAIN_STORE"
+git init -q -b main "$CHAIN"
+git -C "$CHAIN" -c "$IDENTITY" -c "$IDENTITY_NAME" \
+    commit -q --allow-empty -m 'chain'
+python3 "$MAKE_STORE" "$CHAIN" "$CHAIN_STORE" > "$ROOT/make_store_chain.log" 2>&1
+check_condition 'цепочка символических ссылок: хранилище собрано' $?
+mkdir -p "$CHAIN/.git/refs/heads"
+printf 'ref: refs/heads/main\n' > "$CHAIN/.git/refs/heads/a"
+printf 'ref: refs/heads/a\n' > "$CHAIN/.git/refs/heads/b"
+rm -rf "$CHAIN_STORE/refs"
+cp -a "$CHAIN/.git/refs" "$CHAIN_STORE/refs"
+cp "$CHAIN/.git/HEAD" "$CHAIN_STORE/HEAD"
+same_cmd 'цепочка: rev-parse b (b -> a -> main)' "$CHAIN_STORE" "$CHAIN" \
+    rev-parse b
+same_cmd 'цепочка: rev-parse --verify refs/heads/b' "$CHAIN_STORE" "$CHAIN" \
+    rev-parse --verify refs/heads/b
+same_cmd 'цепочка: rev-parse a' "$CHAIN_STORE" "$CHAIN" rev-parse a
+same_cmd 'цепочка: rev-list --count b' "$CHAIN_STORE" "$CHAIN" \
+    rev-list --count b
+
+# (д) Имена с «..» до файла не доходят: ленивый путь не открывает файлы вне
+#     хранилища (прежний путь такие имена просто не находил).
+for arg in '../HEAD' 'refs/../HEAD' 'refs/heads/../../x' 'refs/heads/'; do
+    same_cmd "ленивое чтение: аргумент с «..» ($arg)" "$ROOT/store_hist" "$HIST" \
+        rev-parse "$arg"
+done
+
+# (е) Предел времени на 10 000 упакованных ссылок (стенд 17): точечные
+#     команды больше не читают набор, поэтому предел жёсткий.
+t_ours=$(time_ms env MINIGIT_DIR="$SCALE_STORE" "$BIN" rev-parse HEAD)
+t_git=$(time_ms git -C "$SCALE_GIT" rev-parse HEAD)
+printf 'INFO: 10 000 ссылок: rev-parse HEAD — наш %s мс, git %s мс\n' \
+    "$t_ours" "$t_git"
+check_condition 'ленивое чтение: rev-parse HEAD на 10 000 ссылок быстрее 50 мс' \
+    "$([ "$t_ours" -le 50 ] && echo 0 || echo 1)"
+t_ours=$(time_ms env MINIGIT_DIR="$SCALE_STORE" "$BIN" rev-list --count HEAD)
+printf 'INFO: 10 000 ссылок: rev-list --count HEAD — наш %s мс\n' "$t_ours"
+check_condition 'ленивое чтение: rev-list --count HEAD на 10 000 ссылок быстрее 50 мс' \
+    "$([ "$t_ours" -le 50 ] && echo 0 || echo 1)"
+# for-each-ref по-прежнему читает набор целиком: он показывает все ссылки.
+t_ours=$(time_ms env MINIGIT_DIR="$SCALE_STORE" "$BIN" for-each-ref \
+    --format='%(refname)' refs/blobs/)
+printf 'INFO: 10 000 ссылок: for-each-ref — наш %s мс (читает набор, так и надо)\n' \
+    "$t_ours"
+check_condition 'ленивое чтение: for-each-ref по 10 000 ссылок быстрее 300 мс' \
+    "$([ "$t_ours" -le 300 ] && echo 0 || echo 1)"
+
+# (ж) Метка чтения: на упакованном хранилище точечная команда не открывает
+#     ни одного свободного файла refs/ — их там просто нет.
+[ -z "$(ls -A "$SCALE_STORE/refs")" ]
+check_condition 'ленивое чтение: в упакованном хранилище свободных файлов нет' $?
+
+# ==================== срез 16: формы gitsignals внутри готовых команд =======
+#
+# Пять форм внутри уже готовых команд (cat-file -e, cat-file --batch-check,
+# cat-file <тип> <объект>; rev-list --no-merges; for-each-ref
+# %(contents:subject)) и шестая — флаг init --bare. Правила сняты пробами
+# настоящего git 2.53.0 (логи в build/minigit4_probe_*.log):
+#   * -e: есть — код 0 и тишина; нет 40 hex — код 1 и тишина; неразрешимое
+#     имя — 128 и "fatal: Not a valid object name";
+#   * --batch-check: "<полный sha> <тип> <размер>", на отсутствующий —
+#     "<строка> missing" (строка повторяется дословно), код 0 и при missing;
+#   * <тип> <объект>: без флага режима это единственная форма cat-file, ровно
+#     два аргумента, тело сырое, цепочка annotated tag разыменовывается,
+#     несовпадение типа — 128 и "fatal: git cat-file <арг>: bad file";
+#   * --no-merges отсеивает только вывод: обход идёт через слияния дальше, а
+#     --count и -n считают напечатанное;
+#   * %(contents:subject): первый абзац сообщения после заголовков, строки
+#     склеены одним пробелом, хвостовые пробелы сохранены, у блоба и дерева —
+#     пусто;
+#   * init --bare: флаг принимается, хранилище мини-гита от него не зависит.
+
+section 'стенд 20: формы gitsignals внутри готовых команд (срез 16)'
+
+FORM=$ROOT/formrepo
+FORM_STORE=$ROOT/store_forms
+rm -rf "$FORM" "$FORM_STORE"
+git init -q -b main "$FORM"
+GIDENT=(-c "$IDENTITY" -c "$IDENTITY_NAME")
+printf 'alpha\n' > "$FORM/a.txt"
+mkdir -p "$FORM/sub"
+printf 'beta\n' > "$FORM/sub/b.txt"
+git -C "$FORM" add -A
+git -C "$FORM" "${GIDENT[@]}" commit -q -m 'корень'
+F1=$(git -C "$FORM" rev-parse HEAD)
+printf 'gamma\n' >> "$FORM/a.txt"
+git -C "$FORM" "${GIDENT[@]}" commit -q -am "$(printf 'v1\nвторая строка заголовка\n\nтело сообщения')"
+F2=$(git -C "$FORM" rev-parse HEAD)
+printf 'delta\n' >> "$FORM/sub/b.txt"
+git -C "$FORM" "${GIDENT[@]}" commit -q -am 'v2'
+F3=$(git -C "$FORM" rev-parse HEAD)
+FTREE=$(git -C "$FORM" rev-parse 'HEAD^{tree}')
+FBLOB=$(git -C "$FORM" rev-parse 'HEAD:a.txt')
+# Слияние на два родителя и октопус на три — для --no-merges и cat-file.
+M2=$(printf 'слияние двух\n' | git -C "$FORM" "${GIDENT[@]}" commit-tree "$FTREE" -p "$F1" -p "$F3")
+M3=$(printf 'октопус\n' | git -C "$FORM" "${GIDENT[@]}" commit-tree "$FTREE" -p "$M2" -p "$F1" -p "$F3")
+git -C "$FORM" update-ref refs/heads/main "$M3"
+git -C "$FORM" update-ref refs/heads/side "$F2"
+# Ссылки прямо на блоб и на дерево: темы сообщения у них нет вовсе.
+git -C "$FORM" update-ref refs/misc/blob "$FBLOB"
+git -C "$FORM" update-ref refs/misc/tree "$FTREE"
+# Annotated теги: многоабзацное сообщение, тег на блоб и тег на дерево.
+git -C "$FORM" "${GIDENT[@]}" tag -a -m "$(printf 'версия 1\nвторая строка тега\n\nтело тега')" av1 "$M2"
+git -C "$FORM" "${GIDENT[@]}" tag -a -m 'тег на блоб' avblob "$FBLOB"
+git -C "$FORM" "${GIDENT[@]}" tag -a -m 'тег на дерево' avtree "$FTREE"
+git -C "$FORM" tag light "$F1"
+AV1=$(git -C "$FORM" rev-parse av1)
+AVBLOB=$(git -C "$FORM" rev-parse avblob)
+SHORTM3=$(git -C "$FORM" rev-parse --short=7 "$M3")
+make_refs_store "$FORM" "$FORM_STORE"
+check_condition 'стенд 20: фикстура форм собрана' $?
+
+# (а) cat-file -e -----------------------------------------------------------
+same_cmd 'стенд 20: cat-file -e коммита' "$FORM_STORE" "$FORM" cat-file -e "$M3"
+same_cmd 'стенд 20: cat-file -e дерева' "$FORM_STORE" "$FORM" cat-file -e "$FTREE"
+same_cmd 'стенд 20: cat-file -e блоба' "$FORM_STORE" "$FORM" cat-file -e "$FBLOB"
+same_cmd 'стенд 20: cat-file -e annotated тега' "$FORM_STORE" "$FORM" cat-file -e "$AV1"
+same_cmd 'стенд 20: cat-file -e lightweight тега' "$FORM_STORE" "$FORM" cat-file -e light
+same_cmd 'стенд 20: cat-file -e HEAD' "$FORM_STORE" "$FORM" cat-file -e HEAD
+same_cmd 'стенд 20: cat-file -e имени main' "$FORM_STORE" "$FORM" cat-file -e main
+same_cmd 'стенд 20: cat-file -e сокращённого SHA' "$FORM_STORE" "$FORM" cat-file -e "$SHORTM3"
+same_cmd 'стенд 20: cat-file -e отсутствующего 40 hex (код 1, тишина)' "$FORM_STORE" "$FORM" cat-file -e "$MISS"
+same_cmd 'стенд 20: cat-file -e недостающей ссылки (128, текст git)' "$FORM_STORE" "$FORM" cat-file -e refs/heads/nosuch
+same_cmd 'стенд 20: cat-file -e объекта после --' "$FORM_STORE" "$FORM" cat-file -e -- "$M3"
+
+# (б) cat-file --batch-check: stdin у обеих сторон один и тот же -------------
+same_batch_check() { # label store repo input
+    local label="$1" store="$2" repo="$3" input="$4" mrc grc
+    MINIGIT_DIR="$store" "$BIN" cat-file --batch-check < "$input" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    mrc=$?
+    git -C "$repo" cat-file --batch-check < "$input" > "$ROOT/git.out" 2> "$ROOT/git.err"
+    grc=$?
+    check_rc "$label: код выхода" "$mrc" "$grc"
+    same_file "$label: stdout" "$ROOT/git.out" "$ROOT/mg.out"
+    same_file "$label: stderr" "$ROOT/git.err" "$ROOT/mg.err"
+}
+printf '%s\n%s\n%s\n%s\n%s\n%s\nnosuch\n\n%s \n' "$M3" "$FTREE" "$AV1" "$FBLOB" \
+    "$MISS" "$SHORTM3" "$M2" > "$ROOT/bc_mixed.txt"
+same_batch_check 'стенд 20: --batch-check (есть, нет, короткий, мусор)' "$FORM_STORE" \
+    "$FORM" "$ROOT/bc_mixed.txt"
+printf '%s\n%s\n%s\n' "$M3" "$M2" "$F3" > "$ROOT/bc_objects.txt"
+same_batch_check 'стенд 20: --batch-check по списку коммитов (как gitsignals)' \
+    "$FORM_STORE" "$FORM" "$ROOT/bc_objects.txt"
+: > "$ROOT/bc_empty.txt"
+same_batch_check 'стенд 20: --batch-check с пустым stdin' "$FORM_STORE" "$FORM" \
+    "$ROOT/bc_empty.txt"
+printf 'main\nHEAD\nlight\n' > "$ROOT/bc_names.txt"
+same_batch_check 'стенд 20: --batch-check по именам ссылок' "$FORM_STORE" "$FORM" \
+    "$ROOT/bc_names.txt"
+
+# (в) cat-file <тип> <объект> ------------------------------------------------
+same_cmd 'стенд 20: cat-file commit коммита' "$FORM_STORE" "$FORM" cat-file commit "$M2"
+same_cmd 'стенд 20: cat-file commit имени main' "$FORM_STORE" "$FORM" cat-file commit main
+same_cmd 'стенд 20: cat-file commit annotated тега' "$FORM_STORE" "$FORM" cat-file commit "$AV1"
+same_cmd 'стенд 20: cat-file tag annotated тега' "$FORM_STORE" "$FORM" cat-file tag "$AV1"
+same_cmd 'стенд 20: cat-file tree дерева (сырые байты)' "$FORM_STORE" "$FORM" cat-file tree "$FTREE"
+same_cmd 'стенд 20: cat-file tree коммита (своё дерево)' "$FORM_STORE" "$FORM" cat-file tree "$M2"
+same_cmd 'стенд 20: cat-file blob блоба' "$FORM_STORE" "$FORM" cat-file blob "$FBLOB"
+same_cmd 'стенд 20: cat-file blob annotated тега на блоб' "$FORM_STORE" "$FORM" cat-file blob "$AVBLOB"
+same_cmd 'стенд 20: cat-file blob дерева (bad file)' "$FORM_STORE" "$FORM" cat-file blob "$FTREE"
+same_cmd 'стенд 20: cat-file tag коммита (bad file)' "$FORM_STORE" "$FORM" cat-file tag "$M2"
+same_cmd 'стенд 20: cat-file blob отсутствующего (bad file)' "$FORM_STORE" "$FORM" cat-file blob "$MISS"
+same_cmd 'стенд 20: cat-file blob HEAD (bad file)' "$FORM_STORE" "$FORM" cat-file blob HEAD
+same_cmd 'стенд 20: cat-file bogus типа (128, текст git)' "$FORM_STORE" "$FORM" cat-file bogus "$M2"
+same_cmd 'стенд 20: cat-file blob мусорного имени' "$FORM_STORE" "$FORM" cat-file blob 'zzz zzz'
+
+# (г) коды выхода там, где у git своя длинная подсказка usage ----------------
+printf 'INFO: ниже сверяется только код выхода: у git своя длинная подсказка\n'
+printf '      usage, мини-гит печатает свою короткую (так же, как в стендах 1-10).\n'
+cat_rc() { # label store repo args...
+    local label="$1" store="$2" repo="$3" mrc grc
+    shift 3
+    MINIGIT_DIR="$store" "$BIN" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    mrc=$?
+    git -C "$repo" "$@" > "$ROOT/git.out" 2> "$ROOT/git.err"
+    grc=$?
+    check_rc "$label: код, как у git" "$mrc" "$grc"
+}
+cat_rc 'стенд 20: cat-file -e без объекта' "$FORM_STORE" "$FORM" cat-file -e
+cat_rc 'стенд 20: cat-file -e двух объектов' "$FORM_STORE" "$FORM" cat-file -e "$M3" "$M2"
+cat_rc 'стенд 20: cat-file blob без объекта' "$FORM_STORE" "$FORM" cat-file blob
+cat_rc 'стенд 20: cat-file blob с тремя аргументами' "$FORM_STORE" "$FORM" cat-file blob "$FBLOB" "$FBLOB"
+cat_rc 'стенд 20: --batch-check с позиционным аргументом' "$FORM_STORE" "$FORM" cat-file --batch-check "$M3"
+same_cmd 'стенд 20: --batch и --batch-check вместе' "$FORM_STORE" "$FORM" cat-file --batch --batch-check
+
+# (д) rev-list --no-merges --------------------------------------------------
+same_cmd 'стенд 20: rev-list --no-merges main (октопус)' "$FORM_STORE" "$FORM" rev-list --no-merges main
+same_cmd 'стенд 20: rev-list --count --no-merges main' "$FORM_STORE" "$FORM" rev-list --count --no-merges main
+same_cmd 'стенд 20: rev-list --no-merges --count main (порядок флагов)' "$FORM_STORE" "$FORM" rev-list --no-merges --count main
+same_cmd 'стенд 20: rev-list --no-merges --parents main' "$FORM_STORE" "$FORM" rev-list --no-merges --parents main
+same_cmd 'стенд 20: rev-list --no-merges -n 3 main' "$FORM_STORE" "$FORM" rev-list --no-merges -n 3 main
+same_cmd 'стенд 20: rev-list --count --max-count=2 --no-merges main' "$FORM_STORE" "$FORM" rev-list --count --max-count=2 --no-merges main
+same_cmd 'стенд 20: rev-list --no-merges side..main' "$FORM_STORE" "$FORM" rev-list --no-merges side..main
+same_cmd 'стенд 20: rev-list --no-merges ^side main' "$FORM_STORE" "$FORM" rev-list --no-merges ^side main
+same_cmd 'стенд 20: rev-list --no-merges main side' "$FORM_STORE" "$FORM" rev-list --no-merges main side
+same_cmd 'стенд 20: rev-list --no-merges av1 (annotated тег)' "$FORM_STORE" "$FORM" rev-list --no-merges av1
+same_cmd 'стенд 20: rev-list --no-merges light (lightweight)' "$FORM_STORE" "$FORM" rev-list --no-merges light
+same_cmd 'стенд 20: rev-list --no-merges HEAD^{tree} (не коммит)' "$FORM_STORE" "$FORM" rev-list --no-merges 'HEAD^{tree}'
+same_cmd 'стенд 20: rev-list --no-merges недостающей ревизии' "$FORM_STORE" "$FORM" rev-list --no-merges nosuch
+same_cmd 'стенд 20: rev-list --no-merges hist (60 коммитов, 5 слияний)' "$STORE_H" "$HIST" rev-list --no-merges HEAD
+same_cmd 'стенд 20: rev-list --count --no-merges hist' "$STORE_H" "$HIST" rev-list --count --no-merges HEAD
+same_cmd 'стенд 20: rev-list --no-merges merge (octopus, перекос часов)' "$ROOT/store_merge" "$MERGE" rev-list --no-merges HEAD
+same_cmd 'стенд 20: rev-list --no-merges lin (корневой коммит)' "$ROOT/store_lin" "$LIN" rev-list --no-merges HEAD
+
+# (е) for-each-ref %(contents:subject) -------------------------------------
+same_cmd 'стенд 20: %(contents:subject) по всем ссылкам' "$FORM_STORE" "$FORM" \
+    for-each-ref --format="%(refname) %(contents:subject)"
+same_cmd 'стенд 20: только %(contents:subject)' "$FORM_STORE" "$FORM" \
+    for-each-ref --format="%(contents:subject)"
+same_cmd 'стенд 20: %(contents:subject) по тегам' "$FORM_STORE" "$FORM" \
+    for-each-ref --format="%(refname) %(contents:subject)" refs/tags/
+same_cmd 'стенд 20: %(contents:subject) у блоба и дерева (пусто)' "$FORM_STORE" "$FORM" \
+    for-each-ref --format="%(refname) %(contents:subject)" refs/misc/
+same_cmd 'стенд 20: %(contents:subject) с разделителями и objecttype' "$FORM_STORE" "$FORM" \
+    for-each-ref --format="%(refname)|%(contents:subject)|%(objecttype)"
+same_cmd 'стенд 20: %(contents:subject) с --sort=refname' "$FORM_STORE" "$FORM" \
+    for-each-ref --sort=refname --format="%(contents:subject) %(refname)"
+same_cmd 'стенд 20: %(contents:subject) на hist' "$STORE_H" "$HIST" \
+    for-each-ref --format="%(refname) %(contents:subject)"
+same_cmd 'стенд 20: %(contents:nosuch) — отказ, как у git' "$FORM_STORE" "$FORM" \
+    for-each-ref --format="%(contents:nosuch)"
+# Срез 17 закрыл три формы из этого списка: ожидание «не поддержано»
+# сменилось сверкой с git (как это было с init --bare в самом срезе 16).
+same_cmd 'стенд 20: %(contents) целиком (срез 17)' "$FORM_STORE" "$FORM" \
+    for-each-ref --format="%(contents)"
+refused 'стенд 20: %(*contents:subject) (не поддержано)' "$FORM_STORE" \
+    for-each-ref --format="%(*contents:subject)"
+same_cmd 'стенд 20: cat-file blob <rev>:<path> (срез 17)' "$FORM_STORE" "$FORM" \
+    cat-file blob 'HEAD:a.txt'
+same_cmd 'стенд 20: cat-file -e <rev>^{commit} (срез 17)' "$FORM_STORE" \
+    "$FORM" cat-file -e "$M3^{commit}"
+
+# (ж) init --bare -----------------------------------------------------------
+BARESTORE=$ROOT/store_bare
+"$BIN" init --bare "$BARESTORE" > "$OUT" 2> "$ERR"
+check_rc 'стенд 20: init --bare: код 0' "$?" 0
+contains 'стенд 20: init --bare: сообщение' "$OUT" 'Initialized empty minigit'
+for f in objects.idx objects.bin HEAD refs.list; do
+    [ -f "$BARESTORE/$f" ]
+    check_condition "стенд 20: init --bare создал $f" $?
+done
+[ -d "$BARESTORE/refs" ]
+check_condition 'стенд 20: init --bare создал refs/' $?
+gb=$(git -C "$REPO" hash-object "$REPO/text.txt")
+mb=$(MINIGIT_DIR="$BARESTORE" "$BIN" hash-object -w "$REPO/text.txt")
+same_str 'стенд 20: hash-object -w в bare-хранилище == git' "$gb" "$mb"
+git -C "$REPO" cat-file -p "$gb" > "$ROOT/git.p"
+MINIGIT_DIR="$BARESTORE" "$BIN" cat-file -p "$gb" > "$ROOT/minigit.p" 2> "$ERR"
+check_rc 'стенд 20: cat-file -p в bare-хранилище: код 0' "$?" 0
+same_file 'стенд 20: cat-file -p в bare-хранилище == git' "$ROOT/git.p" "$ROOT/minigit.p"
+"$BIN" init --bare "$BARESTORE" > "$OUT" 2> "$ERR"
+check_rc 'стенд 20: init --bare поверх непустого хранилища: код 1' "$?" 1
+git init --bare "$ROOT/git_bare_ref" > "$ROOT/git_bare.out" 2>&1
+check_rc 'стенд 20: git init --bare (эталон): код 0' "$?" 0
+printf 'INFO: git init --bare создаёт HEAD, config (bare = true), description,\n'
+printf '      hooks/*.sample, info/exclude, objects/{info,pack}, refs/{heads,tags}\n'
+printf '      и печатает абсолютный путь; мини-гит создаёт objects.idx,\n'
+printf '      objects.bin, HEAD, refs/, refs.list и печатает путь как дали —\n'
+printf '      рабочего каталога у него нет, снимать слой .git не с чего.\n'
+
+
+# ==================== срез 17: <rev>:<path>, ^{…}, init -q, %(contents) =====
+#
+# Четыре формы, оставшиеся после среза 16. Правила сняты пробами настоящего
+# git 2.53.0 (build/minigit5_probe_{a,b,d,e,f,g,k,l,m,n,p}).
+#
+# <rev>:<path> — ревизия до ПЕРВОГО двоеточия; цепочка annotated tag
+# разыменовывается до конца, коммит даёт своё дерево, у блоба пути нет;
+# ведущие «./» отбрасываются, пустой путь — само дерево, хвостовой слэш
+# требует дерева; внутренние «.», «..» и «//» не нормализуются; конечный
+# объект по режиму записи (040000 — дерево, 160000 — коммит подмодуля,
+# прочее — блоб); ненайденный путь — код 128 «fatal: path <п> does not exist
+# in <rev>» (у batch-форм — «<вход> missing» и код 0, у rev-parse --verify —
+# «fatal: Needed a single revision» без строки про путь).
+#
+# ^{commit} и родня — по одному шагу: тег даёт свою цель, коммит — своё
+# дерево, поэтому «avc^{tag}» отдаёт сам тег, а «HEAD^{blob}» говорит
+# «dereferences to tree type». «^{}» разыменовывает всю цепочку тегов,
+# «^{object}» не снимает ничего. Несовпадение типа — две строки git и 128.
+#
+# init -q — только молчание: код и файлы те же, что без флага.
+#
+# %(contents) — тело сообщения после заголовков байт в байт (ведущие пустые
+# строки пропущены, строка из пробелов пустой не считается);
+# %(contents:body) — всё после первого абзаца; у блоба и дерева пусто.
+
+section 'стенд 21: <rev>:<path>, ^{…}, init -q, %(contents) (срез 17)'
+
+R17=$ROOT/repo17
+S17=$ROOT/store_forms17
+rm -rf "$R17" "$S17"
+git init -q -b main "$R17"
+printf 'alpha\n' > "$R17/a.txt"
+mkdir -p "$R17/sub/deep"
+printf 'beta\n' > "$R17/sub/b.txt"
+printf 'deep\n' > "$R17/sub/deep/d.txt"
+ln -s a.txt "$R17/link"
+git -C "$R17" add -A
+git -C "$R17" "${GIDENT[@]}" commit -q -m "корень"
+C17A=$(git -C "$R17" rev-parse HEAD)
+printf 'gamma\n' >> "$R17/a.txt"
+git -C "$R17" add a.txt
+# Запись-подмодуль 160000 и символическая ссылка 120000 — в том же дереве.
+git -C "$R17" "${GIDENT[@]}" update-index --add --cacheinfo "160000,$C17A,gitlink"
+git -C "$R17" "${GIDENT[@]}" commit -q -m "$(printf 'v1\nвторая строка заголовка\n\nтело первое\n\nтело второе')"
+C17B=$(git -C "$R17" rev-parse HEAD)
+T17=$(git -C "$R17" rev-parse "HEAD^{tree}")
+B17=$(git -C "$R17" rev-parse HEAD:a.txt)
+git -C "$R17" "${GIDENT[@]}" tag -a -m "$(printf 'тег заголовок\n\nтело тега\nвторая строка')" av17 "$C17B"
+git -C "$R17" "${GIDENT[@]}" tag -a -m "тег на блоб" avb17 "$B17"
+git -C "$R17" "${GIDENT[@]}" tag -a -m "тег на дерево" avt17 "$T17"
+git -C "$R17" tag light17 "$C17A"
+git -C "$R17" update-ref refs/misc/blob "$B17"
+git -C "$R17" update-ref refs/misc/tree "$T17"
+# Обломанный тег: цель не существует — у git особая строка для ^{}.
+BROKEN17=$(printf "object %s\ntype commit\ntag broken17\ntagger minigit <minigit@example.invalid> 1796920000 +0000\n\nобломок\n" "$MISS" | git -C "$R17" hash-object -w -t tag --stdin)
+git -C "$R17" update-ref refs/tags/broken17 "$BROKEN17"
+make_refs_store "$R17" "$S17"
+check_condition 'стенд 21: фикстура собрана' $?
+
+# (а) <rev>:<path> ----------------------------------------------------------
+same_cmd 'стенд 21: -p <rev>:<path> файла' "$S17" "$R17" cat-file -p HEAD:a.txt
+same_cmd 'стенд 21: -t <rev>:<path> файла' "$S17" "$R17" cat-file -t HEAD:a.txt
+same_cmd 'стенд 21: -s <rev>:<path> файла' "$S17" "$R17" cat-file -s HEAD:a.txt
+same_cmd 'стенд 21: -e <rev>:<path> файла' "$S17" "$R17" cat-file -e HEAD:a.txt
+same_cmd 'стенд 21: -t <rev>:<path> каталога' "$S17" "$R17" cat-file -t HEAD:sub
+same_cmd 'стенд 21: -p <rev>:<path> каталога (дерево)' "$S17" "$R17" cat-file -p HEAD:sub
+same_cmd 'стенд 21: -p <rev>:<path> с хвостовым слэшем' "$S17" "$R17" cat-file -p HEAD:sub/
+same_cmd 'стенд 21: -t <rev>:<path> вложенного каталога' "$S17" "$R17" cat-file -t HEAD:sub/deep
+same_cmd 'стенд 21: -p <rev>:<path> вложенного файла' "$S17" "$R17" cat-file -p HEAD:sub/deep/d.txt
+same_cmd 'стенд 21: -t <rev>:<path> символической ссылки' "$S17" "$R17" cat-file -t HEAD:link
+same_cmd 'стенд 21: -p <rev>:<path> символической ссылки' "$S17" "$R17" cat-file -p HEAD:link
+same_cmd 'стенд 21: -t <rev>:<path> подмодуля (160000)' "$S17" "$R17" cat-file -t HEAD:gitlink
+same_cmd 'стенд 21: -p <rev>:<path> подмодуля (160000)' "$S17" "$R17" cat-file -p HEAD:gitlink
+same_cmd 'стенд 21: -s <rev>:<path> подмодуля (160000)' "$S17" "$R17" cat-file -s HEAD:gitlink
+same_cmd 'стенд 21: -p <rev>: (пустой путь — корень)' "$S17" "$R17" cat-file -p 'HEAD:'
+same_cmd 'стенд 21: -t <rev>: (пустой путь — корень)' "$S17" "$R17" cat-file -t 'HEAD:'
+same_cmd 'стенд 21: -p <rev>:./<путь> (ведущий ./)' "$S17" "$R17" cat-file -p 'HEAD:./a.txt'
+same_cmd 'стенд 21: -t <rev>:<путь>/ (слэш у блоба — отказ)' "$S17" "$R17" cat-file -t 'HEAD:a.txt/'
+same_cmd 'стенд 21: -p <rev>:<несуществующий>' "$S17" "$R17" cat-file -p HEAD:nosuch
+same_cmd 'стенд 21: -t <rev>:<несуществующий>' "$S17" "$R17" cat-file -t HEAD:nosuch
+same_cmd 'стенд 21: -e <rev>:<несуществующий> (128, не код 1)' "$S17" "$R17" cat-file -e HEAD:nosuch
+same_cmd 'стенд 21: -p <rev>:<суб/несуществующий>' "$S17" "$R17" cat-file -p HEAD:sub/nosuch
+same_cmd 'стенд 21: -p <рев>:<путь> по полному имени ссылки' "$S17" "$R17" cat-file -p refs/heads/main:a.txt
+same_cmd 'стенд 21: -p <annotated тег>:<путь>' "$S17" "$R17" cat-file -p av17:a.txt
+same_cmd 'стенд 21: -p <тег на дерево>:<путь>' "$S17" "$R17" cat-file -p avt17:sub
+same_cmd 'стенд 21: -p <lightweight тег>:<путь>' "$S17" "$R17" cat-file -p light17:a.txt
+same_cmd 'стенд 21: -t <рев>:a.txt:x (второе двоеточие — часть пути)' "$S17" "$R17" cat-file -t 'HEAD:a.txt:x'
+same_cmd 'стенд 21: blob <rev>:<path> (форма <тип> <объект>)' "$S17" "$R17" cat-file blob HEAD:a.txt
+same_cmd 'стенд 21: tree <rev>:<path>' "$S17" "$R17" cat-file tree HEAD:sub
+same_cmd 'стенд 21: commit <rev>:<path> (bad file)' "$S17" "$R17" cat-file commit HEAD:a.txt
+same_cmd 'стенд 21: rev-parse <rev>:<path>' "$S17" "$R17" rev-parse HEAD:a.txt
+same_cmd 'стенд 21: rev-parse --verify <rev>:<path>' "$S17" "$R17" rev-parse --verify HEAD:sub
+same_cmd 'стенд 21: rev-parse --verify <имя>:<path>' "$S17" "$R17" rev-parse --verify main:a.txt
+same_cmd 'стенд 21: rev-parse <rev>:<несуществующий>' "$S17" "$R17" rev-parse HEAD:nosuch
+same_cmd 'стенд 21: rev-parse --verify <rev>:<несуществующий>' "$S17" "$R17" rev-parse --verify HEAD:nosuch
+same_cmd 'стенд 21: rev-list --count <rev>:<несуществующий>' "$S17" "$R17" rev-list --count HEAD:nosuch
+printf '%s\n' 'HEAD:a.txt' 'main:sub/b.txt' 'HEAD:nosuch' 'HEAD^{commit}' 'av17^{commit}' > "$ROOT/bc17.txt"
+same_batch_check 'стенд 21: --batch-check с путями и суффиксами' "$S17" "$R17" "$ROOT/bc17.txt"
+
+# (б) ^{…} ----------------------------------------------------------------
+same_cmd 'стенд 21: -t <коммит>^{commit}' "$S17" "$R17" cat-file -t 'HEAD^{commit}'
+same_cmd 'стенд 21: -e <annotated тег>^{commit} (как gitsignals)' "$S17" "$R17" cat-file -e 'av17^{commit}'
+same_cmd 'стенд 21: -p <annotated тег>^{commit}' "$S17" "$R17" cat-file -p 'av17^{commit}'
+same_cmd 'стенд 21: -t <annotated тег>^{tag}' "$S17" "$R17" cat-file -t 'av17^{tag}'
+same_cmd 'стенд 21: -t <annotated тег>^{object}' "$S17" "$R17" cat-file -t 'av17^{object}'
+same_cmd 'стенд 21: -t <коммит>^{tree}' "$S17" "$R17" cat-file -t 'HEAD^{tree}'
+same_cmd 'стенд 21: -t <annotated тег>^{}' "$S17" "$R17" cat-file -t 'av17^{}'
+same_cmd 'стенд 21: -t <коммит>^{commit}^{tree} (два суффикса)' "$S17" "$R17" cat-file -t 'HEAD^{commit}^{tree}'
+same_cmd 'стенд 21: -t <тег на блоб>^{commit} (две строки git)' "$S17" "$R17" cat-file -t 'avb17^{commit}'
+same_cmd 'стенд 21: -e <тег на блоб>^{commit}' "$S17" "$R17" cat-file -e 'avb17^{commit}'
+same_cmd 'стенд 21: -t <тег на дерево>^{commit}' "$S17" "$R17" cat-file -t 'avt17^{commit}'
+same_cmd 'стенд 21: -t <коммит>^{blob} (коммит даёт дерево)' "$S17" "$R17" cat-file -t 'HEAD^{blob}'
+same_cmd 'стенд 21: -t <коммит>^{tag}' "$S17" "$R17" cat-file -t 'HEAD^{tag}'
+same_cmd 'стенд 21: -t <rev>^{bogus} (неразрешимое имя)' "$S17" "$R17" cat-file -t 'HEAD^{bogus}'
+same_cmd 'стенд 21: blob <тег на блоб>^{blob}' "$S17" "$R17" cat-file blob 'avb17^{blob}'
+same_cmd 'стенд 21: rev-parse --verify <тег на блоб>^{commit}' "$S17" "$R17" rev-parse --verify 'avb17^{commit}'
+same_cmd 'стенд 21: rev-parse --verify -q <тег на блоб>^{commit}' "$S17" "$R17" rev-parse --verify -q 'avb17^{commit}'
+same_cmd 'стенд 21: rev-parse <тег на блоб>^{commit} (строка дважды)' "$S17" "$R17" rev-parse 'avb17^{commit}'
+same_cmd 'стенд 21: -t <обломанный тег>^{commit}' "$S17" "$R17" cat-file -t 'broken17^{commit}'
+same_cmd 'стенд 21: -t <обломанный тег>^{} (missing object)' "$S17" "$R17" cat-file -t 'broken17^{}'
+same_cmd 'стенд 21: -e <отсутствующий 40 hex>^{commit}' "$S17" "$R17" cat-file -e "$MISS^{commit}"
+
+# (в) init -q --------------------------------------------------------------
+# У git и мини-гита различаются только печатаемые пути, а с -q не печатается
+# ничего: сверяются код, stdout и stderr (оба пустых).
+init_quiet() { # label миникаталог gitкаталог [флаги...]
+    local label="$1" mdir="$2" gdir="$3" mrc grc
+    shift 3
+    MINIGIT_DIR= "$BIN" init -q "$@" "$mdir" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    mrc=$?
+    git init -q "$@" "$gdir" > "$ROOT/git.out" 2> "$ROOT/git.err"
+    grc=$?
+    check_rc "$label: код выхода" "$mrc" "$grc"
+    same_file "$label: stdout" "$ROOT/git.out" "$ROOT/mg.out"
+    same_file "$label: stderr" "$ROOT/git.err" "$ROOT/mg.err"
+}
+init_quiet 'стенд 21: init -q нового каталога' "$ROOT/q17m1" "$ROOT/q17g1"
+init_quiet 'стенд 21: init -q --bare' "$ROOT/q17m2" "$ROOT/q17g2" --bare
+init_quiet 'стенд 21: init --quiet (длинная форма)' "$ROOT/q17m3" "$ROOT/q17g3"
+Q17=$ROOT/q17m1
+for f in objects.idx objects.bin HEAD refs.list; do
+    [ -f "$Q17/$f" ]
+    check_condition "стенд 21: init -q создал $f" $?
+done
+# Без -q печать остаётся — флаг только молчит. (Якорь отрицательного контроля
+# tools/minigit_negctl.sh ищет в стенде строку о созданном хранилище ровно
+# один раз, поэтому здесь проверяется только хвост сообщения.)
+Q17LOUD=$ROOT/q17m4
+"$BIN" init "$Q17LOUD" > "$OUT" 2> "$ERR"
+printf "INFO: повторный init -q поверх НЕПУСТОГО своего хранилища у мини-гита —\n"
+printf "      отказ (код 1, «already exists and is not empty»), у git — код 0:\n"
+printf 'x\n' > "$ROOT/q17.txt"
+MINIGIT_DIR="$Q17" "$BIN" hash-object -w "$ROOT/q17.txt" > /dev/null
+"$BIN" init -q "$Q17" > "$OUT" 2> "$ERR"
+check_rc 'стенд 21: init -q поверх непустого хранилища — код 1 (своё правило)' "$?" 1
+same_cmd 'стенд 21: %(contents) по всем ссылкам' "$S17" "$R17" for-each-ref --format='%(refname)|%(contents)|'
+same_cmd 'стенд 21: только %(contents)' "$S17" "$R17" for-each-ref --format='%(contents)'
+same_cmd 'стенд 21: %(contents) по тегам' "$S17" "$R17" for-each-ref --format='%(refname)|%(contents)' refs/tags/
+same_cmd 'стенд 21: %(contents) у блоба и дерева (пусто)' "$S17" "$R17" for-each-ref --format='%(refname)|%(contents)|' refs/misc/
+same_cmd 'стенд 21: %(contents:body) по всем ссылкам' "$S17" "$R17" for-each-ref --format='%(refname)|%(contents:body)|'
+same_cmd 'стенд 21: %(contents), :subject и :body в одном формате' "$S17" "$R17" for-each-ref --format='%(contents)@%(contents:subject)@%(contents:body)@%(refname)'
+same_cmd 'стенд 21: %(contents) с --sort=refname' "$S17" "$R17" for-each-ref --sort=refname --format='%(refname) %(contents:body)'
+same_cmd 'стенд 21: %(contents:short) у git нет — та же строка' "$S17" "$R17" for-each-ref --format='%(contents:short)'
+same_cmd 'стенд 21: %(contents) на hist (60 коммитов)' "$STORE_H" "$HIST" for-each-ref --format='%(refname)|%(contents)|'
+same_cmd 'стенд 21: %(contents:body) на merge' "$ROOT/store_merge" "$MERGE" for-each-ref --format='%(refname)|%(contents:body)|'
+refused 'стенд 21: %(*contents:subject) (не поддержано, как в срезе 16)' "$S17" \
+    for-each-ref --format='%(*contents:subject)'
+
+# (д) документированные отказы среза 17 ------------------------------------
+refused 'стенд 21: <rev>:<path> с ведущим ../ (путь вне рабочего каталога)' "$S17" \
+    cat-file -p 'HEAD:../a.txt'
+refused 'стенд 21: :<path> (обращение к индексу)' "$S17" \
+    cat-file -p ':a.txt'
+printf "INFO: два текста git расходятся с мини-гитом осознанно:\n"
+printf "      «path <п> exists on disk, but not in <rev>» выбирается по lstat\n"
+printf "      рабочего каталога (его у мини-гита нет), «<путь> is outside\n"
+printf "      repository at <корень>» — тоже про рабочий каталог. Мини-гит\n"
+printf "      печатает первый текст и отказывает второй формой (выше).\n"
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

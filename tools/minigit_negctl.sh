@@ -99,7 +99,7 @@ cp "$ROOT/minigit/verify.sh" "$STAND/minigit/verify.sh"
 ln -s "$ROOT/minigit/mkfixture.py" "$STAND/minigit/mkfixture.py"
 ln -s "$ROOT/minigit/minigit.c" "$STAND/minigit/minigit.c"
 ln -s "$(cd "$ROOT/../git-on-cloudflare-native" && pwd)" "$WORK/git-on-cloudflare-native"
-if ! mutate "$STAND/minigit/verify.sh" "    'x x' \\" "    'x  x' \\" refname_short; then
+if ! mutate "$STAND/minigit/verify.sh" "'Initialized empty minigit'" "'Initialized empty minigitXX'" stand20_init; then
     echo "FAIL  контроль 1: якорь мутации не найден — обновите tools/minigit_negctl.sh"
     exit 2
 fi

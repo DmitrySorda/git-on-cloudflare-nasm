@@ -415,6 +415,22 @@ class _BitWriter:
         for index in range(count - 1, -1, -1):
             self.bit((value >> index) & 1)
 
+    def raw(self):
+        """Только тело потока, без заголовка zlib."""
+        out = bytearray()
+        acc = 0
+        cnt = 0
+        for bit in self.bits:
+            acc |= bit << cnt
+            cnt += 1
+            if cnt == 8:
+                out.append(acc)
+                acc = 0
+                cnt = 0
+        if cnt:
+            out.append(acc)
+        return bytes(out)
+
     def align(self):
         while len(self.bits) % 8:
             self.bit(0)
@@ -725,6 +741,347 @@ def emit_inflate(path):
         handle.write("\n".join(lines))
 
 
+# --- быстрая таблица Хаффмана (срез 19): дифференциальный корпус ---
+
+FH_STEPS = 32
+
+
+def _fh_codes(counts):
+    """Канонические кодовые слова: [(length, code)] в порядке массива символов."""
+    codes = []
+    code = 0
+    for length in range(1, 16):
+        for _ in range(counts[length]):
+            codes.append((length, code))
+            code += 1
+        code <<= 1
+    return codes
+
+
+class _FhBits:
+    """Состояние битового входа: копия инвариантов get_bits/inf_peek/inf_skip.
+
+    inf_cnt — сколько бит лежит в inf_acc (биты выше счётчика нулевые),
+    inf_in — первый незагруженный байт. Израсходовано бит = 8 * загружено - cnt.
+    """
+
+    def __init__(self, data):
+        self.data = bytes(data)
+        self.pos = 0
+        self.acc = 0
+        self.cnt = 0
+        self.err = 0
+
+    def get_bits(self, want):
+        value = 0
+        shift = 0
+        for _ in range(want):
+            if self.cnt == 0:
+                if self.pos < len(self.data):
+                    self.acc = self.data[self.pos]
+                    self.pos += 1
+                    self.cnt = 8
+                else:
+                    self.err = 4
+            value |= (self.acc & 1) << shift
+            shift += 1
+            self.acc >>= 1
+            self.cnt -= 1
+        return value
+
+    def peek(self):
+        while self.cnt < 9 and self.pos < len(self.data):
+            self.acc |= self.data[self.pos] << self.cnt
+            self.pos += 1
+            self.cnt += 8
+        return self.acc & 0x1FF, min(self.cnt, 9)
+
+    def skip(self, want):
+        while self.cnt < want:
+            if self.pos >= len(self.data):
+                self.err = 4
+                break
+            self.acc |= self.data[self.pos] << self.cnt
+            self.pos += 1
+            self.cnt += 8
+        take = want if self.cnt >= want else self.cnt
+        self.acc >>= take
+        self.cnt -= take
+
+    def used(self):
+        return 8 * self.pos - self.cnt
+
+
+def _fh_canonical_decode(bits, counts, syms):
+    """Модель huff_decode: канонический разбор бит за битом."""
+    code = 0
+    first = 0
+    index = 0
+    length = 1
+    while True:
+        if bits.err:
+            return 0
+        code = (code << 1) | bits.get_bits(1)
+        count = counts[length]
+        if code - first < count:
+            return syms[index + (code - first)]
+        index += count
+        first = (first + count) << 1
+        length += 1
+        if length > 15:
+            bits.err = 5
+            return 0
+
+
+def _fh_reverse(value, width):
+    """Обращение младших width бит: биты в inf_acc читаются младшим первым."""
+    out = 0
+    for index in range(width):
+        if value >> index & 1:
+            out |= 1 << (width - 1 - index)
+    return out
+
+
+def _fh_build(counts, syms):
+    """Модель inf_fast_build; None — счётчики переполняют Крафта.
+
+    Просмотренные биты лежат в inf_acc младшим первым, поэтому код в
+    девятибитном значении s идёт обратным порядком: коду code длины length
+    отвечают записи s = reverse_length(code) + t * (1 << length).
+    """
+    table = [0] * 512
+    code = 0
+    index = 0
+    for length in range(1, 16):
+        count = counts[length]
+        if code + count > (1 << length):
+            return None
+        for _ in range(count):
+            symbol = syms[index]
+            index += 1
+            if length <= 9:
+                for slot in range(_fh_reverse(code, length), 512, 1 << length):
+                    table[slot] = (symbol & 0xFFFF) | (length << 16)
+            code += 1
+        code <<= 1
+    return table
+
+
+def _fh_decode(bits, table, counts, syms):
+    """Модель inf_fast_decode: просмотр таблицы либо канонический разбор."""
+    value, avail = bits.peek()
+    if avail >= 9:
+        entry = table[value]
+        length = (entry >> 16) & 0xFF
+        if length:
+            bits.skip(length)
+            return entry & 0xFFFF
+    symbol = _fh_canonical_decode(bits, counts, syms)
+    if bits.err:
+        return -1
+    return symbol
+
+
+def _fh_walk(bits, decode):
+    """До FH_STEPS шагов одним декодером: символы, израсходованные биты, ошибка."""
+    symbols = []
+    used = []
+    err = 0
+    for _ in range(FH_STEPS):
+        symbols.append(decode(bits))
+        err = bits.err
+        used.append(bits.used())
+        if err:
+            break
+    return symbols, used, err
+
+
+def _fh_stream(codes, syms, picks, truncate=None):
+    """Поток из кодов выбранных символов; truncate — обрезать до N байт."""
+    by_symbol = {}
+    for index, symbol in enumerate(syms):
+        by_symbol[symbol] = codes[index]
+    writer = _BitWriter()
+    for symbol in picks:
+        length, code = by_symbol[symbol]
+        writer.code(code, length)
+    blob = writer.raw()
+    if truncate is not None:
+        blob = blob[:truncate]
+    return blob
+
+
+def fast_huff_cases():
+    """Корпус быстрой таблицы Хаффмана: счётчики, символы и битовый поток.
+
+    Каждый случай прогоняется обоими декодерами; ожидания (число шагов до
+    отказа и код ошибки) считает модель выше, а самопроверка ниже сверяет её
+    с каноническими кодовыми словами, которые в поток и записаны.
+    """
+    import random
+    generator = random.Random(20261209)
+
+    def counts_of(lengths):
+        counts = [0] * 16
+        for length in lengths:
+            counts[length] += 1
+        return counts
+
+    cases = []
+
+    # 1. Ровно восемь бит на код: 256 кодов, таблица заполнена целиком.
+    counts = counts_of([8] * 256)
+    syms = list(range(256))
+    picks = [generator.randrange(256) for _ in range(40)]
+    cases.append(("flat8", counts, syms, picks, None))
+
+    # 2. Граница 8/9 бит: 255 кодов по 8 бит и 2 по 9 (Крафт ровно 1).
+    counts = counts_of([8] * 255 + [9] * 2)
+    syms = list(range(257))
+    picks = [255 if index % 5 == 0 else generator.randrange(255) for index in range(40)]
+    cases.append(("bound89", counts, syms, picks, None))
+
+    # 3. Длины 1..15: коды длиннее 9 бит уходят в канонический разбор.
+    counts = counts_of([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15])
+    syms = list(range(16))
+    picks = [generator.randrange(16) for _ in range(40)]
+    cases.append(("deep", counts, syms, picks, None))
+
+    # 4. Смесь коротких и длинных кодов.
+    counts = counts_of([2] + [3] * 2 + [6] * 3 + [8] * 4 + [10] * 5 + [12] * 6 + [14] * 7)
+    syms = list(range(sum(counts)))
+    picks = [generator.randrange(len(syms)) for _ in range(40)]
+    cases.append(("mix", counts, syms, picks, None))
+
+    # 5. Хвост потока: три байта на коды до трёх бит — последние шаги идут
+    #    медленным путём (меньше девяти бит до конца входа).
+    counts = counts_of([1, 2, 3, 3])
+    syms = list(range(4))
+    picks = [generator.randrange(4) for _ in range(40)]
+    cases.append(("tail", counts, syms, picks, 3))
+
+    # 6. Один байт входа и пустой вход.
+    counts = counts_of([8] * 256)
+    syms = list(range(256))
+    picks = [generator.randrange(256) for _ in range(8)]
+    cases.append(("one_byte", counts[:], syms[:], picks, 1))
+    cases.append(("empty", counts[:], syms[:], [], 0))
+
+    # 7. Отказ: единственный код длины 1, а поток целиком из единиц.
+    counts = [0] * 16
+    counts[1] = 1
+    syms = [7]
+    cases.append(("refuse", counts, syms, [], None, b"\xFF\xFF\xFF\xFF"))
+
+    # 8. Переполнение Крафта: три кода длины 1 при пределе два — таблица не
+    #    строится, все коды идут каноническим разбором.
+    counts = [0] * 16
+    counts[1] = 3
+    syms = [1, 2, 3]
+    cases.append(("overflow", counts, syms, [], None, b"\x00\x00\x00"))
+
+    vectors = []
+    for case in cases:
+        name, counts, syms, picks, truncate = case[:5]
+        fixed_stream = case[5] if len(case) > 5 else None
+        if fixed_stream is None:
+            stream = _fh_stream(_fh_codes(counts), syms, picks, truncate)
+        else:
+            stream = fixed_stream
+        table = _fh_build(counts, syms)
+        fast_ok = 1 if table is not None else 0
+        canon_syms, canon_used, canon_err = _fh_walk(_FhBits(stream),
+                                                     lambda bits: _fh_canonical_decode(bits, counts, syms))
+        if table is None:
+            table = [0] * 512
+        fast_syms, fast_used, fast_err = _fh_walk(_FhBits(stream),
+                                                  lambda bits: _fh_decode(bits, table, counts, syms))
+        if canon_err != fast_err or canon_used != fast_used:
+            raise SystemExit("быстрый Хаффман %s: декодеры разошлись (%r/%r, %r/%r)" % (
+                name, canon_err, fast_err, canon_used, fast_used))
+        if picks:
+            # шаг отказа символом не считается: на нём декодер вернул 0/-1
+            limit = len(canon_syms) - 1 if canon_err else len(canon_syms)
+            limit = min(limit, len(picks))
+            if canon_syms[:limit] != picks[:limit]:
+                raise SystemExit("быстрый Хаффман %s: канонический разбор дал %r, а в поток "
+                                 "записаны %r" % (name, canon_syms[:limit], picks[:limit]))
+        if table is not None and fast_ok:
+            for index, symbol in enumerate(syms):
+                length, code = _fh_codes(counts)[index]
+                if length > 9:
+                    continue
+                entry = table[_fh_reverse(code, length)]
+                if (entry & 0xFFFF) != symbol or ((entry >> 16) & 0xFF) != length:
+                    raise SystemExit("быстрый Хаффман %s: запись таблицы %d не сошлась" % (
+                        name, code << (9 - length)))
+        vectors.append({
+            "name": name,
+            "stream": stream,
+            "counts": counts,
+            "syms": syms,
+            "expect_err": canon_err,
+            "expect_steps": len(canon_syms),
+            "fast_ok": fast_ok,
+            "symbols": canon_syms,
+            "used": canon_used,
+        })
+    return vectors
+
+
+def print_fast_huff(vectors):
+    print("")
+    print("БЫСТРЫЙ ХАФФМАН (дифференциальный корпус):")
+    for vector in vectors:
+        symbols = vector["symbols"]
+        tail = "отказ %d на шаге %d" % (vector["expect_err"], vector["expect_steps"]) \
+            if vector["expect_err"] else "шагов %d" % vector["expect_steps"]
+        print("  %-8s счётчиков %-3d символов %-3d поток=%-4d таблица=%d %s" % (
+            vector["name"], sum(vector["counts"]), len(vector["syms"]),
+            len(vector["stream"]), vector["fast_ok"], tail))
+
+
+def emit_fast_huff(path):
+    vectors = fast_huff_cases()
+    lines = []
+    lines.append("")
+    lines.append("; --- БЫСТРЫЙ ХАФФМАН (срез 19) ---")
+    lines.append("%%define FH_COUNT %d" % len(vectors))
+    lines.append("%%define FH_STEPS %d" % FH_STEPS)
+    for index, vector in enumerate(vectors):
+        lines.append("%%define FH_SYMS_%d %d" % (index, len(vector["syms"])))
+    lines.append("section .rodata align=16")
+    for index, vector in enumerate(vectors):
+        lines.append("fh_stream_%d:" % index)
+        blob = vector["stream"] if vector["stream"] else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+        lines.append("fh_counts_%d:" % index)
+        for offset in range(0, 16, 8):
+            chunk = vector["counts"][offset:offset + 8]
+            lines.append("    dd " + ", ".join(str(value) for value in chunk))
+        lines.append("fh_syms_%d:" % index)
+        blob = vector["syms"] if vector["syms"] else [0]
+        for offset in range(0, len(blob), 8):
+            chunk = blob[offset:offset + 8]
+            lines.append("    dd " + ", ".join(str(value) for value in chunk))
+    lines.append("")
+    lines.append("align 16")
+    lines.append("fh_table:")
+    for index, vector in enumerate(vectors):
+        lines.append("    dq fh_stream_%d" % index)
+        lines.append("    dd %d" % len(vector["stream"]))
+        lines.append("    dd %d" % vector["expect_err"])
+        lines.append("    dq fh_counts_%d" % index)
+        lines.append("    dq fh_syms_%d" % index)
+        lines.append("    dd %d" % vector["fast_ok"])
+        lines.append("    dd %d" % vector["expect_steps"])
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
 def emit_delta_pack(path):
     base, target = delta_pack_objects()
     delta = delta_model(base, target)
@@ -989,6 +1346,8 @@ def main():
     deltas = delta_vectors()
     print_delta(deltas)
     print_inflate(inflate_cases())
+    fh_vectors = fast_huff_cases()
+    print_fast_huff(fh_vectors)
     if args.out:
         emit_inc(rows, args.out)
         emit_ofs(ofs_rows, args.out)
@@ -1009,6 +1368,7 @@ def main():
         base, target, delta = emit_delta_pack(args.out)
         emit_huff(args.out)
         emit_inflate(args.out)
+        emit_fast_huff(args.out)
         print("")
         print("ПАК С ДЕЛЬТОЙ: база %d байт, цель %d байт, дельта %d байт" % (
             len(base), len(target), len(delta)))
@@ -5272,6 +5632,109 @@ def capi_edge_index(odbio):
             "prefix": prefix}
 
 
+CALENDAR_CASES = [
+    {"seconds": 0, "offset": 0, "flag": 1, "format": 0,
+     "text": b"Thu Jan 1 00:00:00 1970 +0000", "note": "эпоха"},
+    {"seconds": 1, "offset": 0, "flag": 1, "format": 0,
+     "text": b"Thu Jan 1 00:00:01 1970 +0000", "note": "секунда после эпохи"},
+    {"seconds": 1709164800, "offset": 0, "flag": 1, "format": 0,
+     "text": b"Thu Feb 29 00:00:00 2024 +0000", "note": "високосный 2024"},
+    {"seconds": 951782400, "offset": 0, "flag": 1, "format": 0,
+     "text": b"Tue Feb 29 00:00:00 2000 +0000", "note": "високосный 2000"},
+    {"seconds": 1699999500, "offset": 10800, "flag": 1, "format": 0,
+     "text": b"Wed Nov 15 01:05:00 2023 +0300", "note": "пояс +0300"},
+    {"seconds": 1699999500, "offset": -19800, "flag": 1, "format": 0,
+     "text": b"Tue Nov 14 16:35:00 2023 -0530", "note": "пояс -0530"},
+    {"seconds": 1699999500, "offset": 20700, "flag": 1, "format": 0,
+     "text": b"Wed Nov 15 03:50:00 2023 +0545", "note": "пояс +0545"},
+    {"seconds": 1699999500, "offset": -43200, "flag": 1, "format": 0,
+     "text": b"Tue Nov 14 10:05:00 2023 -1200", "note": "пояс -1200"},
+    {"seconds": 2147483647, "offset": 0, "flag": 1, "format": 0,
+     "text": b"Tue Jan 19 03:14:07 2038 +0000", "note": "предел int32"},
+    {"seconds": 4102444800, "offset": 0, "flag": 1, "format": 0,
+     "text": b"Fri Jan 1 00:00:00 2100 +0000", "note": "2100 не високосный"},
+    {"seconds": 1672876800, "offset": 0, "flag": 1, "format": 0,
+     "text": b"Thu Jan 5 00:00:00 2023 +0000", "note": "однозначный день"},
+    {"seconds": 253402300799, "offset": 0, "flag": 1, "format": 0,
+     "text": b"Fri Dec 31 23:59:59 9999 +0000", "note": "предел года"},
+    {"seconds": 1700000000, "offset": 0, "flag": 0, "format": 0,
+     "text": b"Tue Nov 14 22:13:20 2023 +0000", "note": "без пояса"},
+    {"seconds": 1699999500, "offset": 10800, "flag": 1, "format": 1,
+     "text": b"2023-11-15", "note": "вид 1: дата"},
+    {"seconds": 0, "offset": 0, "flag": 1, "format": 1,
+     "text": b"1970-01-01", "note": "вид 1: эпоха"},
+    {"seconds": 253402300799, "offset": 0, "flag": 1, "format": 1,
+     "text": b"9999-12-31", "note": "вид 1: предел года"},
+    {"seconds": 1699999500, "offset": 10800, "flag": 1, "format": 2,
+     "text": b"+0300", "note": "вид 2: +0300"},
+    {"seconds": 1699999500, "offset": -19800, "flag": 1, "format": 2,
+     "text": b"-0530", "note": "вид 2: -0530"},
+    {"seconds": 1699999500, "offset": 0, "flag": 0, "format": 2,
+     "text": b"+0000", "note": "вид 2: пояса нет"},
+    {"seconds": 0, "offset": -300, "flag": 1, "format": 2,
+     "text": b"-0005", "note": "вид 2: только минуты"},
+]
+
+CAND_KEYS = [
+    "0000000000000000000000000000000000000000",
+    "aaaa000000000000000000000000000000000001",
+    "aaaa000000000000000000000000000000000002",
+    "aaaa000000000000000000000000000000000003",
+    "aaaa000000000000000000000000000000000005",
+    "aaab000000000000000000000000000000000004",
+]
+
+CAND_CASES = [
+    {"prefix": "aaaa", "cap": 8, "count": 4,
+     "cands": CAND_KEYS[1:5], "note": "4 объекта с префиксом aaaa"},
+    {"prefix": "aaab", "cap": 8, "count": 1,
+     "cands": [CAND_KEYS[5]], "note": "один объект с префиксом aaab"},
+    {"prefix": "aaaa0", "cap": 8, "count": 4,
+     "cands": CAND_KEYS[1:5], "note": "нечётная длина префикса (5 hex)"},
+    {"prefix": "0000", "cap": 8, "count": 1,
+     "cands": [CAND_KEYS[0]], "note": "первый ключ набора"},
+    {"prefix": "aaaa", "cap": 2, "count": 4,
+     "cands": CAND_KEYS[1:3], "note": "вместимость 2: счёт тот же, записаны двое"},
+    {"prefix": CAND_KEYS[5], "cap": 8, "count": 1,
+     "cands": [CAND_KEYS[5]], "note": "полные 40 hex — один объект"},
+    {"prefix": "cccc", "cap": 8, "count": 0,
+     "cands": [], "note": "префикса нет в наборе"},
+]
+
+
+RFP_LINES = [
+    ("1111111111111111111111111111111111111111", "refs/heads/aaa"),
+    ("2222222222222222222222222222222222222222", "refs/heads/mmm"),
+    ("3333333333333333333333333333333333333333", "refs/heads/zzz"),
+    ("4444444444444444444444444444444444444444", "refs/tags/t1"),
+    (None, "^5555555555555555555555555555555555555555"),
+    ("6666666666666666666666666666666666666666", "refs/tags/t2"),
+]
+
+NL = chr(10)
+RFP_TEXT = (b"# pack-refs with: peeled fully-peeled sorted" + NL.encode() + b"".join(((sha + " " + name).encode() + NL.encode()) if sha is not None else (name.encode() + NL.encode()) for sha, name in RFP_LINES))
+
+RFP_SHARP_NAME = "refs/heads/a"
+RFP_SHARP_SHA = "7777777777777777777777777777777777777777"
+RFP_SHARP_TEXT = (b"# pack-refs with: peeled fully-peeled sorted" + NL.encode()
+                  + b"^" + b"5555555555555555555555555555555555555555" + NL.encode()
+                  + RFP_SHARP_SHA.encode() + b" " + RFP_SHARP_NAME.encode() + NL.encode())
+
+RFP_CASES = [
+    {"name": "refs/heads/aaa", "expect": 1, "note": "первая запись"},
+    {"name": "refs/heads/mmm", "expect": 1, "note": "средняя запись"},
+    {"name": "refs/heads/zzz", "expect": 1, "note": "третья запись"},
+    {"name": "refs/tags/t1", "expect": 1,
+     "note": "перед строкой разыменования '^'"},
+    {"name": "refs/tags/t2", "expect": 1, "note": "последняя запись"},
+    {"name": "refs/heads/aa", "expect": 0, "note": "раньше первой"},
+    {"name": "refs/heads/l", "expect": 0, "note": "между записями"},
+    {"name": "refs/tags/zz", "expect": 0, "note": "после последней"},
+    {"name": "refs/tags/t2-extra-long-name", "expect": 0,
+     "note": "имя длиннее записи"},
+]
+
+
 def capi_vectors(odbio, idxhash):
     """Срез 11: ident_time, tag_target, разыменование и сокращения SHA."""
     script = os.path.join(
@@ -5308,6 +5771,10 @@ def capi_vectors(odbio, idxhash):
         body_max = max(body_max, max(len(case["body"]) for case in tags["tags"]))
         return {
             "ident": ident,
+            "calendar": {"cases": CALENDAR_CASES},
+            "candidates": {"keys": CAND_KEYS, "cases": CAND_CASES},
+            "packed_find": {"text": RFP_TEXT, "cases": RFP_CASES,
+                            "lines": RFP_LINES},
             "tags": tags,
             "prefix": prefixes,
             "edge": edge,
@@ -5351,6 +5818,15 @@ def emit_capi(capi, path):
     lines.append("")
     lines.append("; --- CAPI (срез 11): обёртки, пояс, цель тега, префиксы ---")
     lines.append("%%define CAPI_IDENT_COUNT %d" % len(capi["ident"]["cases"]))
+    lines.append("%%define CAPI_CAL_COUNT %d" % len(capi["calendar"]["cases"]))
+    lines.append("%define CAPI_CAL_CAP 128")
+    lines.append("%%define CAPI_CAND_KEY_COUNT %d" % len(CAND_KEYS))
+    lines.append("%%define CAPI_CAND_COUNT %d" % len(CAND_CASES))
+    lines.append("%define CAPI_CAND_CAP 8")
+    lines.append("%%define CAPI_RFP_COUNT %d" % len(RFP_CASES))
+    lines.append("%%define CAPI_RFP_TEXT_LEN %d" % len(RFP_TEXT))
+    lines.append("%%define CAPI_RFP_SHARP_LEN %d" % len(RFP_SHARP_TEXT))
+    lines.append("%%define CAPI_RFP_SHARP_NAME_LEN %d" % len(RFP_SHARP_NAME))
     lines.append("%%define CAPI_TAG_COUNT %d" % len(capi["tags"]["tags"]))
     lines.append("%%define CAPI_TAG_BODY_MAX %d" % capi["body_max"])
     lines.append("%%define CAPI_DEREF_STORE_IDX_LEN %d"
@@ -5419,6 +5895,79 @@ def emit_capi(capi, path):
         lines.append("    dq %d" % case["seconds"])
         lines.append("    dq %d" % case["offset"])
         lines.append("    dq %d" % case["flag"])
+    lines.append("")
+
+    # --- refs_find_packed (срез 18) ---
+    add_bytes("capi_rfp_text", RFP_TEXT)
+    add_bytes("capi_rfp_sharp_text", RFP_SHARP_TEXT)
+    add_bytes("capi_rfp_sharp_name", RFP_SHARP_NAME.encode("ascii"))
+    add_bytes("capi_rfp_sharp_hex", RFP_SHARP_SHA.encode("ascii"))
+    fills = {}
+    for sha, name in RFP_LINES:
+        if sha is not None:
+            fills[name] = sha
+    for index, case in enumerate(RFP_CASES):
+        add_bytes("capi_rfp_name_%d" % index, case["name"].encode("ascii"))
+        if case["expect"] == 1:
+            add_bytes("capi_rfp_hex_%d" % index,
+                      fills[case["name"]].encode("ascii"))
+            add_bytes("capi_rfp_got_%d" % index, case["name"].encode("ascii"))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi_rfp_table:")
+    for index, case in enumerate(RFP_CASES):
+        lines.append("    dq capi_rfp_name_%d" % index)
+        lines.append("    dq %d" % len(case["name"]))
+        lines.append("    dq %d" % case["expect"])
+        if case["expect"] == 1:
+            lines.append("    dq capi_rfp_hex_%d" % index)
+            lines.append("    dq capi_rfp_got_%d" % index)
+            lines.append("    dq %d" % len(case["name"]))
+        else:
+            lines.append("    dq 0")
+            lines.append("    dq 0")
+            lines.append("    dq 0")
+    lines.append("")
+
+    # --- odb_prefix_candidates (срез 16) ---
+    keys_blob = b"".join(bytes.fromhex(key) for key in CAND_KEYS)
+    add_bytes("capi_cand_keys", keys_blob)
+    dup_blob = b"".join(bytes.fromhex(key) for key in
+                        (CAND_KEYS[1], CAND_KEYS[1], CAND_KEYS[2]))
+    add_bytes("capi_cand_dup_keys", dup_blob)
+    for index, case in enumerate(CAND_CASES):
+        add_bytes("capi_cand_pref_%d" % index, case["prefix"].encode("ascii"))
+        if case["cands"]:
+            add_bytes("capi_cand_exp_%d" % index,
+                      b"".join(bytes.fromhex(sha) for sha in case["cands"]))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi_cand_table:")
+    for index, case in enumerate(CAND_CASES):
+        lines.append("    dq capi_cand_pref_%d" % index)
+        lines.append("    dq %d" % len(case["prefix"]))
+        lines.append("    dq %d" % case["cap"])
+        lines.append("    dq %d" % case["count"])
+        if case["cands"]:
+            lines.append("    dq capi_cand_exp_%d" % index)
+        else:
+            lines.append("    dq 0")
+        lines.append("    dq %d" % len(case["cands"]))
+    lines.append("")
+
+    # --- ident_calendar (срез 15) ---
+    for index, case in enumerate(capi["calendar"]["cases"]):
+        add_bytes("capi_cal_text_%d" % index, case["text"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi_cal_table:")
+    for index, case in enumerate(capi["calendar"]["cases"]):
+        lines.append("    dq %d" % case["seconds"])
+        lines.append("    dq %d" % case["offset"])
+        lines.append("    dq %d" % case["flag"])
+        lines.append("    dq %d" % case["format"])
+        lines.append("    dq capi_cal_text_%d" % index)
+        lines.append("    dq %d" % len(case["text"]))
     lines.append("")
 
     # --- tag_target ---

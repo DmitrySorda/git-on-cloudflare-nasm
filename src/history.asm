@@ -80,6 +80,8 @@ global commit_committer_time
 global commit_committer_time_end
 global ident_time
 global ident_time_end
+global ident_calendar
+global ident_calendar_end
 global hist_seen
 global hist_seen_end
 global hist_pq_push
@@ -88,6 +90,11 @@ global hist_pq_pop
 global hist_pq_pop_end
 
 extern commit_next_sha
+
+; Таблицы имён для ident_calendar: по три байта на запись, без NUL.
+section .rodata align=16
+ic_weekdays: db "SunMonTueWedThuFriSat"
+ic_months:   db "JanFebMarAprMayJunJulAugSepOctNovDec"
 
 section .text align=16
 
@@ -372,6 +379,359 @@ ident_time:
     pop     rbx
     ret
 ident_time_end:
+
+
+; --- ident_calendar (срез 15): секунды + пояс -> текст календарной даты ---
+;
+; Запрос: {0: секунды (int64, неотрицательные — как у ident_time),
+;          8: пояс в секундах (int64, со знаком), 16: 1 — пояс был,
+;          24: буфер, 32: вместимость (нужна не меньше 64), 40: вид:
+;            0 — «Www Mmm D HH:MM:SS YYYY +hhmm»;
+;            1 — «YYYY-MM-DD»;
+;            2 — только пояс, «+hhmm»}.
+; RAX = длина текста без NUL (NUL пишется); -1 — вместимости меньше 64;
+; -2 — дату не представить: локальное время раньше эпохи (git 2.53.0 в этом
+; случае пишет «fatal: Timestamp before Unix epoch») или год раньше первого
+; (только у выдуманного пояса из тела, собранного в обход git).
+;
+; Правила git 2.53.0 (пробы build/minigit3_probe5.log, LC_ALL=C): локальное
+; время = секунды + пояс, календарь — по UTC от локального времени; день
+; недели: 1970-01-01 — четверг; день месяца печатается без заполнения нулём
+; («Jan 5»), год — без заполнения (вид 0) и с заполнением до 4 цифр (вид 1);
+; пояс — «%+05d» от числа hhmm (часы = n/100, минуты = n%100), у нуля знак
+; «+»; коммит без пояса даёт «+0000».
+
+%define IC_FRAME 192
+
+; Записать rax десятичным без заполнения нулями (минимум одна цифра).
+%macro IC_EMIT_DEC_PLAIN 0
+    lea     r9, [rsp + 188]
+    xor     r8d, r8d
+    mov     r10, 10
+%%digits:
+    xor     edx, edx
+    div     r10
+    add     edx, '0'
+    dec     r9
+    mov     [r9], dl
+    inc     r8d
+    test    rax, rax
+    jnz     %%digits
+    inc     r8d
+%%copy_loop:
+    dec     r8d
+    jz      %%done
+    mov     al, [r9]
+    mov     [r12 + r14], al
+    inc     r14
+    inc     r9
+    jmp     %%copy_loop
+%%done:
+%endmacro
+
+; Записать rax десятичным, минимум ecx цифр (заполнение «0»), в буфер по
+; [r12 + r14]; r14 растёт. Портит rax, rcx, rdx, r8, r9, r10.
+%macro IC_EMIT_DEC 0
+    lea     r9, [rsp + 188]        ; конец заготовки (20 байт в кадре)
+    xor     r8d, r8d               ; цифр пока нет
+    mov     r10, 10
+%%digits:
+    xor     edx, edx
+    div     r10
+    add     edx, '0'
+    dec     r9
+    mov     [r9], dl
+    inc     r8d
+    test    rax, rax
+    jnz     %%digits
+%%pad:
+    cmp     r8d, ecx
+    jae     %%copy
+    dec     r9
+    mov     byte [r9], '0'
+    inc     r8d
+    jmp     %%pad
+%%copy:
+    inc     r8d                    ; счётчик цифр + 1: цикл do-while
+%%copy_loop:
+    dec     r8d
+    jz      %%done
+    mov     al, [r9]
+    mov     [r12 + r14], al
+    inc     r14
+    inc     r9
+    jmp     %%copy_loop
+%%done:
+%endmacro
+
+ident_calendar:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, IC_FRAME
+    mov     rbx, rdi
+    mov     r12, [rbx + 24]        ; буфер
+    mov     r13, [rbx + 32]        ; вместимость
+    xor     r14d, r14d             ; курсор
+    cmp     r13, 64
+    jb      .ic_small
+    mov     rax, [rbx + 40]        ; вид
+    mov     [rsp + 24], rax
+    cmp     rax, 2
+    je      .ic_off_only
+    ; локальное время = секунды + (пояс, если он был)
+    mov     rax, [rbx]
+    xor     ecx, ecx
+    cmp     qword [rbx + 16], 0
+    je      .ic_no_offset
+    mov     rcx, [rbx + 8]
+.ic_no_offset:
+    add     rax, rcx
+    js      .ic_unrepresentable    ; до эпохи git пишет fatal (см. шапку)
+    ; дни = локальное / 86400, секунды суток = остаток
+    xor     edx, edx
+    mov     rcx, 86400
+    div     rcx
+    mov     [rsp + 0], rax         ; дни от 1970-01-01
+    mov     [rsp + 8], rdx         ; секунды суток
+    ; гражданская дата из числа дней (Hinnant): z = дни + 719468
+    add     rax, 719468
+    js      .ic_unrepresentable
+    xor     edx, edx
+    mov     rcx, 146097
+    div     rcx
+    mov     [rsp + 16], rax        ; era
+    mov     [rsp + 32], rdx        ; doe
+    ; yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365
+    mov     r8, [rsp + 32]
+    mov     rax, r8
+    xor     edx, edx
+    mov     rcx, 1460
+    div     rcx
+    mov     r9, r8
+    sub     r9, rax
+    mov     rax, r8
+    xor     edx, edx
+    mov     rcx, 36524
+    div     rcx
+    add     r9, rax
+    mov     rax, r8
+    xor     edx, edx
+    mov     rcx, 146096
+    div     rcx
+    sub     r9, rax
+    mov     rax, r9
+    xor     edx, edx
+    mov     rcx, 365
+    div     rcx
+    mov     [rsp + 40], rax        ; yoe
+    ; год = yoe + era*400
+    mov     rcx, [rsp + 16]
+    imul    rcx, rcx, 400
+    add     rcx, rax
+    mov     [rsp + 48], rcx
+    ; doy = doe - (365*yoe + yoe/4 - yoe/100)
+    mov     r8, [rsp + 40]         ; yoe
+    imul    rcx, r8, 365
+    mov     rax, r8
+    shr     rax, 2                 ; yoe/4
+    add     rcx, rax
+    mov     rax, r8
+    xor     edx, edx
+    mov     r9, 100
+    div     r9                     ; yoe/100
+    sub     rcx, rax
+    mov     rax, [rsp + 32]        ; doe
+    sub     rax, rcx
+    mov     [rsp + 56], rax        ; doy
+    ; mp = (5*doy + 2)/153
+    imul    rcx, rax, 5
+    add     rcx, 2
+    mov     rax, rcx
+    xor     edx, edx
+    mov     r9, 153
+    div     r9
+    mov     [rsp + 64], rax        ; mp
+    ; день = doy - (153*mp + 2)/5 + 1
+    imul    rcx, rax, 153
+    add     rcx, 2
+    mov     rax, rcx
+    xor     edx, edx
+    mov     r9, 5
+    div     r9
+    mov     rcx, [rsp + 56]
+    sub     rcx, rax
+    inc     rcx
+    mov     [rsp + 72], rcx        ; день месяца
+    ; месяц = mp + (mp < 10 ? 3 : -9); год += (месяц <= 2)
+    mov     rax, [rsp + 64]
+    cmp     rax, 10
+    jb      .ic_mp_early
+    sub     rax, 9
+    jmp     .ic_mp_done
+.ic_mp_early:
+    add     rax, 3
+.ic_mp_done:
+    mov     [rsp + 80], rax        ; месяц
+    mov     rcx, [rsp + 48]
+    cmp     rax, 2
+    ja      .ic_year_done
+    inc     rcx
+.ic_year_done:
+    mov     [rsp + 88], rcx        ; год
+    ; день недели: (дни + 4) mod 7 (1970-01-01 — четверг)
+    mov     rax, [rsp + 0]
+    add     rax, 4
+    xor     edx, edx
+    mov     rcx, 7
+    div     rcx
+    mov     [rsp + 96], rdx
+    ; --- вид 1: «YYYY-MM-DD» ---
+    cmp     qword [rsp + 24], 1
+    jne     .ic_full
+    mov     rax, [rsp + 88]
+    IC_EMIT_DEC_PLAIN
+    mov     byte [r12 + r14], '-'
+    inc     r14
+    mov     rax, [rsp + 80]
+    mov     ecx, 2
+    IC_EMIT_DEC
+    mov     byte [r12 + r14], '-'
+    inc     r14
+    mov     rax, [rsp + 72]
+    mov     ecx, 2
+    IC_EMIT_DEC
+    jmp     .ic_finish
+    ; --- вид 0: «Www Mmm D HH:MM:SS YYYY +hhmm» ---
+.ic_full:
+    lea     r11, [ic_weekdays]
+    mov     rax, [rsp + 96]
+    lea     rax, [rax + rax * 2]
+    mov     cx, [r11 + rax]
+    mov     [r12 + r14], cx
+    mov     cl, [r11 + rax + 2]
+    mov     [r12 + r14 + 2], cl
+    add     r14, 3
+    mov     byte [r12 + r14], ' '
+    inc     r14
+    lea     r11, [ic_months]
+    mov     rax, [rsp + 80]
+    dec     rax
+    lea     rax, [rax + rax * 2]
+    mov     cx, [r11 + rax]
+    mov     [r12 + r14], cx
+    mov     cl, [r11 + rax + 2]
+    mov     [r12 + r14 + 2], cl
+    add     r14, 3
+    mov     byte [r12 + r14], ' '
+    inc     r14
+    mov     rax, [rsp + 72]
+    IC_EMIT_DEC_PLAIN
+    mov     byte [r12 + r14], ' '
+    inc     r14
+    ; часы, минуты, секунды суток
+    mov     rax, [rsp + 8]
+    xor     edx, edx
+    mov     rcx, 3600
+    div     rcx
+    mov     [rsp + 104], rax       ; часы
+    mov     rax, rdx
+    xor     edx, edx
+    mov     rcx, 60
+    div     rcx
+    mov     [rsp + 112], rax       ; минуты
+    mov     [rsp + 120], rdx       ; секунды
+    mov     rax, [rsp + 104]
+    mov     ecx, 2
+    IC_EMIT_DEC
+    mov     byte [r12 + r14], ':'
+    inc     r14
+    mov     rax, [rsp + 112]
+    mov     ecx, 2
+    IC_EMIT_DEC
+    mov     byte [r12 + r14], ':'
+    inc     r14
+    mov     rax, [rsp + 120]
+    mov     ecx, 2
+    IC_EMIT_DEC
+    mov     byte [r12 + r14], ' '
+    inc     r14
+    mov     rax, [rsp + 88]
+    IC_EMIT_DEC_PLAIN
+    ; --- пояс: «%+05d» от числа hhmm ---
+.ic_offset_part:
+    mov     byte [r12 + r14], ' '
+    inc     r14
+.ic_off_only:
+    mov     rax, [rbx + 8]         ; пояс в секундах
+    mov     r15, [rbx + 16]        ; был ли пояс
+    test    r15, r15
+    jz      .ic_off_zero
+    cqo
+    mov     rcx, 3600
+    idiv    rcx                    ; часы (к нулю), остаток
+    mov     r8, rax                ; часы со знаком
+    mov     rax, rdx
+    cqo
+    mov     rcx, 60
+    idiv    rcx                    ; минуты со знаком
+    mov     r9, rax                ; минуты со знаком
+    imul    rcx, r8, 100
+    add     rcx, r9                ; число hhmm со знаком
+    jmp     .ic_off_sign
+.ic_off_zero:
+    xor     ecx, ecx               ; пояса нет — «+0000»
+    xor     r8d, r8d
+    xor     r9d, r9d
+.ic_off_sign:
+    test    rcx, rcx
+    jns     .ic_off_plus
+    mov     byte [r12 + r14], '-'
+    jmp     .ic_off_sign_done
+.ic_off_plus:
+    mov     byte [r12 + r14], '+'
+.ic_off_sign_done:
+    inc     r14
+    mov     rax, r8
+    test    rax, rax
+    jns     .ic_off_h_ok
+    neg     rax
+.ic_off_h_ok:
+    mov     [rsp + 128], rax        ; |часы| (макрос портит r8/r9)
+    mov     rax, r9
+    test    rax, rax
+    jns     .ic_off_m_ok
+    neg     rax
+.ic_off_m_ok:
+    mov     [rsp + 136], rax        ; |минуты|
+    mov     rax, [rsp + 128]
+    mov     ecx, 2
+    IC_EMIT_DEC
+    mov     rax, [rsp + 136]
+    mov     ecx, 2
+    IC_EMIT_DEC
+.ic_finish:
+    mov     byte [r12 + r14], 0    ; NUL после текста
+    mov     rax, r14
+    jmp     .ic_ret
+.ic_small:
+    mov     rax, -1
+    jmp     .ic_ret
+.ic_unrepresentable:
+    mov     rax, -2
+.ic_ret:
+    add     rsp, IC_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+ident_calendar_end:
 
 ; Таблица «уже видели»: RAX = 1 был / 0 вставлен / -1 полна.
 hist_seen:

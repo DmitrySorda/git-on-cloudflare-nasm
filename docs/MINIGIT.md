@@ -1,0 +1,109 @@
+# Мини-git: цели и состояние
+
+Цели зафиксированы по решению владельца 2026-12-10. До этого они жили
+только в задачах срезов (tasks/minigit-*.md) и разделах 37–43 PROTOCOL.
+Этот файл — единственное место, где цель проекта записана целиком.
+
+## 1. Цель проекта (со слов владельца)
+
+1. Кросс-платформенное приложение: не только Linux x86-64, но и мобильные
+   платформы (aarch64/ARM, Android, iOS).
+2. Меньше и быстрее git.
+3. Тот же семантический функционал, что у git, с теми же названиями
+   команд и подкоманд.
+4. Объём функционала задаёт фактическое потребление первого потребителя —
+   скрипта ~/Projects/gitsignals/gitsignals.sh (5391 строка, 348 КБ).
+
+## 2. Что и сколько зовёт gitsignals (замер 2026-12-10)
+
+Скан сохраняемыми скриптами build/scan_git_usage.py и
+build/scan_git_forms.py с учётом продолжений строк по обратному слешу; строки
+комментариев и echo/printf из счёта исключены: 149 вызовов git,
+23 подкоманды.
+
+| подкоманда | вызовов | состояние в мини-гите |
+| --- | --- | --- |
+| cat-file | 33 | есть; нет -e, --batch-check, <тип> <объект>, <rev>:<path> |
+| for-each-ref | 27 | есть; нет %(contents:subject) |
+| rev-parse | 18 | есть |
+| update-ref | 13 | нет |
+| rev-list | 11 | есть; нет --no-merges |
+| log | 7 | нет |
+| merge-base | 7 | нет |
+| hash-object | 5 | есть |
+| remote | 5 | нет |
+| mktree | 4 | нет |
+| init | 3 | есть; нет --bare |
+| bundle | 3 | нет |
+| commit-tree | 2 | нет |
+| count-objects | 2 | нет |
+| fast-import | 1 | нет |
+| pack-refs | 1 | нет |
+| gc | 1 | нет |
+| check-ref-format | 1 | есть |
+| show | 1 | нет |
+| ls-tree | 1 | нет |
+| fetch | 1 | нет |
+| push | 1 | нет |
+| fsck | 1 | нет |
+| **итого** | **149** | 7 подкоманд, 98 вызовов |
+
+Поля for-each-ref: %(refname) 24, %(objectname) 8, %(contents:subject) 2,
+%(committerdate:unix) 1, %(refname:short) 1, %(objectname:short) 1.
+Формы rev-parse: --verify -q 14, без флагов 4. cat-file: -p 16, -s 4,
+без флагов 4, -t 3, --batch 3, -e 2, --batch-check 1. update-ref: --stdin 7,
+без флагов 5, -d 1. hash-object: -w --stdin 3, -w 2. init: -q 2, --bare 1.
+
+## 3. Состояние на 2026-12-10
+
+- Команды: init (-q, --bare), hash-object (-t, -w), cat-file (-t|-s|-p|-e|
+  --batch|--batch-check|<тип> <объект>, <rev>:<path>, ^{…}), check-ref-format,
+  rev-parse (--verify, -q, --short, ^{tree}/^{commit}, сокращённый SHA,
+  <rev>:<path>), for-each-ref (--format с %(contents)/%(contents:body)/
+  %(contents:subject), --sort, --count, --points-at), rev-list (--count,
+  --parents, -n, --max-count, --no-merges, ^rev, A..B).
+- Покрытие потребления: 7 подкоманд из 23 — 98 вызовов из 149 (65,8 %); все 98
+  поддержаны дословно: срез 16 закрыл cat-file -e/--batch-check/<тип>,
+  rev-list --no-merges, %(contents:subject), init --bare; срез 17 — <rev>:<path>,
+  <rev>^{commit}, init -q, %(contents). Остаются 16 подкоманд и 51 вызов.
+- Главный разрыв: хранилище мини-гита — objects.idx + objects.bin (формат
+  сервера), а НЕ .git. На настоящем репозитории gitsignals мини-гит не
+  запустится, даже на готовых командах.
+- Платформа: ядро — NASM, -f elf64, System V AMD64 (5595 инструкций);
+  драйвер — portable C без __asm__, ввод-вывод через pread/pwrite; сборка
+  make + nasm -f elf64; бинарник build/minigit — 154 216 байт, ELF x86-64,
+  glibc. Целей под aarch64, Android, iOS, Windows, macOS нет ни одной.
+- Стенд и проверки: make verify-minigit — PASS 1634 сверки (стенд 20 среза
+  16 добавил 191, стенд 21 среза 17 — 225); make test — 2309 точек, 0 F;
+  make check-c-call — 21/0;
+  make gate по reports/coverage.md — 5595 из 5595 инструкций, 106 функций, PASS.
+- Скорость (замерено): cat-file --batch на 1000 объектах 0,0032 с против
+  0,0292 у git; for-each-ref на 60 000 ссылок 0,176 с против 1,134;
+  rev-parse HEAD после среза 15 — 0,0029 с против 0,0017 (медленнее).
+- Дерево git: HEAD a1e46b0 (2026-12-08, срез 14); в рабочем дереве
+  незакоммичены срезы 15 (ленивое чтение ссылок, ident_calendar), 16 (формы
+  готовых команд) и 17 (<rev>:<path>, ^{…}, init -q, %(contents));
+  документация — разделы 44–47 PROTOCOL.
+
+## 4. Порядок закрытия разрыва
+
+1. Формы внутри уже готовых команд — ВЫПОЛНЕНО срезами 16 и 17: все 98 вызовов
+   реализованных семи подкоманд поддержаны (docs/PROTOCOL.md, разделы 46–47).
+2. Запись ссылок: update-ref (--stdin 7, -d 1, без флагов 5), затем
+   pack-refs (1).
+3. Чтение настоящего .git (только чтение: objects, refs) — без этого
+   подмена git на его реальных репозиториях невозможна.
+4. История и вывод: log (7), merge-base --is-ancestor (6), show (1),
+   ls-tree (1).
+5. Сборка объектов: mktree (4), commit-tree (2), fast-import (1).
+6. Транспорт и обслуживание: remote (5), bundle (3), fetch (1), push (1),
+   gc (1), count-objects (2), fsck (1).
+7. Кросс-платформа: порт ядра и цели сборки под aarch64, Android, iOS,
+   Windows, macOS — без этого цель «кросс-платформенное» не выполнена.
+
+## 5. Как проверяется
+
+Каждая новая форма — стендом «мы против git» (minigit/verify.sh):
+дословная сверка stdout и кода выхода с git 2.53.0 на настоящем git.
+Покрытие ядра — make gate (100 % инструкций); нагрузки — tools/heat_count.py;
+отрицательные контроли — tools/minigit_negctl.sh.

@@ -17,7 +17,10 @@
  *             %(contents:subject),
  *             даты creatordate/committerdate/taggerdate);
  *   minigit rev-list [--count] [--parents] [--no-merges] [-n] <коммит>...
- *                                                     — обход истории.
+ *                                                     — обход истории;
+ *   minigit update-ref <ref> <new> [<old>] | -d <ref> [<old>] | --stdin
+ *            — запись ссылок: свободный файл, refs.list, packed-refs; --stdin
+ *            со строками update/create/delete — одна транзакция (срез 18).
  *
  * Ссылки читаются из раскладки сервера: свободные файлы refs/…, packed-refs
  * и сводный refs.list, HEAD — символическая ссылка. Обход истории идёт
@@ -183,7 +186,9 @@ static void usage_main(void)
           "   check-ref-format  Check a reference name\n"
           "   rev-parse         Pick out and massage parameters\n"
           "   for-each-ref      Output information on each ref\n"
-          "   rev-list          List commit objects in reverse chronological order\n", stderr);
+          "   rev-list          List commit objects in reverse chronological order\n"
+          "   update-ref        Update the object name stored in a ref safely\n",
+          stderr);
 }
 
 /* Имя незнакомого флага без ведущих дефисов — как печатает git. */
@@ -4537,6 +4542,921 @@ static int cmd_rev_list(int argc, char **argv)
     return 0;
 }
 
+/* ------------------------------------------------- update-ref (срез 18) ----
+ *
+ * gitsignals зовёт запись ссылок 13 раз: "update-ref <ref> <new>",
+ * "update-ref <ref> <new> <old>" (сверка старого значения), "update-ref -d
+ * <ref>" и "update-ref --stdin" со строками update/create/delete.
+ *
+ * Чтение ссылок не меняется: свободный файл refs/<имя> > packed-refs >
+ * refs.list (refs_load и lazy_find). Запись оставляет хранилище
+ * самосогласованным:
+ *   update/create — свободный файл "<40 hex>\n" (временный в корне
+ *     хранилища и rename), строка refs.list заменяется, а если её нет —
+ *     дописывается;
+ *     packed-refs НЕ переписывается: у него приоритет ниже свободного файла,
+ *     прежнее значение остаётся в нём мёртвым грузом до pack-refs — так же
+ *     поступает git (проба M1: обновление упакованной ветки даёт свободный
+ *     файл, packed-refs не меняется);
+ *   delete (и новое значение из 40 нулей) — снимается свободный файл, строка
+ *     refs.list и запись packed-refs вместе со следующей строкой "^<sha>"
+ *     (peeled) — как у git (проба M3).
+ *
+ * --stdin — одна транзакция: сначала разбор ВСЕХ строк (синтаксис, имена,
+ * значения, повторы), затем проверка всех изменений без записи, затем запись;
+ * при любой ошибке не пишется ничего (пробы N13, N14, N16, AH).
+ *
+ * Символические ссылки разворачиваются: "update-ref HEAD <sha>" меняет ветку,
+ * а файл HEAD не трогает (проба H1), "-d HEAD" удаляет цель (проба P1).
+ * "--no-deref" — честный отказ (129): записывать sha прямо в HEAD у мини-гита
+ * незачем, gitsignals символических ссылок в update-ref не зовёт.
+ *
+ * Ритуал записи проще, чем у git, и это отличие названо: нет lock-файла
+ * refs/<имя>.lock (git берёт его на время записи), нет reflog (git создаёт и
+ * дописывает .git/logs/refs/...), нет fsync. Атомарность для читателя даёт
+ * rename временного файла: видно либо прежнее тело, либо новое.
+ */
+
+static void usage_update_ref(void)
+{
+    fputs("usage: " PROGRAM " update-ref <refname> <new-oid> [<old-oid>]\n"
+          "   or: " PROGRAM " update-ref -d <refname> [<old-oid>]\n"
+          "   or: " PROGRAM " update-ref --stdin\n", stderr);
+}
+
+/* Форма вызова: у трёх форм разная обёртка текста отказа (пробы C2, E5, N7):
+ * одной командой update — "fatal: update_ref failed for ref '…': <деталь>"
+ * и код 128, одной командой -d — "error: <деталь>" и код 1, --stdin —
+ * "fatal: <деталь>" и код 128. */
+enum {
+    REF_CTX_UPDATE,             /* update-ref <ref> <new> [<old>] */
+    REF_CTX_DELETE,             /* update-ref -d <ref> [<old>]    */
+    REF_CTX_STDIN               /* update-ref --stdin             */
+};
+
+/* Вид изменения в транзакции. */
+enum {
+    REF_VERB_UPDATE,
+    REF_VERB_CREATE,
+    REF_VERB_DELETE
+};
+
+/* Одно изменение ссылки: строка --stdin или единственная форма одной
+ * командой. target — имя после разворота символических ссылок, по нему идёт
+ * и проверка, и запись. */
+struct ref_change {
+    int verb;
+    char *name;                 /* имя, как передано */
+    char *target;               /* имя-цель (после разворота "ref: …") */
+    int has_new;
+    char new_hex[41];
+    int has_old;
+    char old_hex[41];
+};
+
+static void ref_fail(int ctx, const char *name, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (ctx == REF_CTX_UPDATE)
+        fprintf(stderr, "fatal: update_ref failed for ref '%s': ", name);
+    else if (ctx == REF_CTX_DELETE)
+        fputs("error: ", stderr);
+    else
+        fputs("fatal: ", stderr);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+}
+/* Накопитель байтов для переписывания refs.list и packed-refs целиком. */
+struct bytebuf {
+    unsigned char *data;
+    size_t len;
+    size_t cap;
+};
+
+static void bytebuf_add(struct bytebuf *buf, const void *data, size_t len)
+{
+    if (buf->len + len > buf->cap) {
+        size_t want = buf->cap > 0 ? buf->cap : 256;
+
+        while (want < buf->len + len)
+            want *= 2;
+        buf->data = xrealloc(buf->data, want);
+        buf->cap = want;
+    }
+    if (len > 0)
+        memcpy(buf->data + buf->len, data, len);
+    buf->len += len;
+}
+
+/* Каталоги под путь файла (refs/heads/topic/x и подобные). */
+static void mkdir_parents(const char *path)
+{
+    char *copy = xstrdup(path);
+    char *slash = strrchr(copy, '/');
+
+    if (slash != NULL && slash != copy) {
+        *slash = '\0';
+        mkdir_p(copy);
+    }
+    free(copy);
+}
+
+/* Записать файл через временный и rename: читатель видит либо прежнее тело,
+ * либо новое, недописанного — никогда. Временный лежит в КОРНЕ хранилища:
+ * каталог refs/ временными файлами не засоряется (иначе читатель на миг
+ * увидел бы «refs/heads/x.<временный>» как ссылку, а брошенный после сбоя
+ * файл так и остался бы лишней ссылкой), а rename в пределах дерева
+ * хранилища — та же файловая система. */
+static unsigned long write_seq;
+
+static void write_atomic(const char *dir, const char *path, const void *data,
+                         size_t len)
+{
+    char *tmp = xmalloc(strlen(dir) + 48);
+    size_t done = 0;
+    int fd;
+
+    sprintf(tmp, "%s/.mgtmp.%ld.%lu", dir, (long)getpid(), ++write_seq);
+    mkdir_parents(path);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0)
+        fatal("cannot create '%s': %s", tmp, strerror(errno));
+    while (done < len) {
+        ssize_t n = write(fd, (const char *)data + done, len - done);
+
+        if (n < 0) {
+            int saved = errno;
+
+            if (saved == EINTR)
+                continue;
+            close(fd);
+            fatal("cannot write '%s': %s", tmp, strerror(saved));
+        }
+        done += (size_t)n;
+    }
+    if (close(fd) != 0)
+        fatal("cannot write '%s': %s", tmp, strerror(errno));
+    if (rename(tmp, path) != 0) {
+        int saved = errno;
+
+        free(tmp);
+        fatal("cannot rename '%s': %s", path, strerror(saved));
+    }
+    free(tmp);
+}
+
+/* Годное имя ссылки. HEAD — особая символическая ссылка хранилища (git её в
+ * update-ref разрешает, проба H1). Остальные имена — правила ядра
+ * ref_name_valid (docs/CONTRACT.md, п. 16: хотя бы один '/'). Имя без "refs/"
+ * git пишет в корень .git (проба K1: update-ref main2 создаёт .git/main2) —
+ * такого места у мини-гита нет, поэтому такие имена отвергаются; расхождение
+ * названо в отчёте среза. */
+static int ref_name_ok(const char *name, size_t len)
+{
+    if (len == 4 && memcmp(name, "HEAD", 4) == 0)
+        return 1;
+    return ref_name_valid(name, len) == 1;
+}
+
+/* Имя лежит в refs/ либо это HEAD. Отдельная проверка git у удаления (проба
+ * AQ: "delete REFS/heads/zz" — "refusing to update ref with bad name"). */
+static int ref_name_under_refs(const char *name, size_t len)
+{
+    if (len == 4 && memcmp(name, "HEAD", 4) == 0)
+        return 1;
+    return len > 5 && memcmp(name, "refs/", 5) == 0;
+}
+
+/* Имя учитывается в сводном refs.list сервера: только refs/…, без HEAD —
+ * этот файл перечисляет ссылки, а HEAD символическая и в списке не живёт. */
+static int ref_name_listed(const char *name, size_t len)
+{
+    return len > 5 && memcmp(name, "refs/", 5) == 0;
+}
+
+/* Имя-цель: цепочка "ref: <имя>" разворачивается, предел — как у чтения
+ * ссылок (REF_CHAIN_MAX). Файла нет или он не символический — имя уже
+ * конкретное. */
+static char *ref_effective_name(const char *dir, const char *name)
+{
+    char *current = xstrdup(name);
+    int depth;
+
+    for (depth = 0; depth <= REF_CHAIN_MAX; depth++) {
+        char *path = join_path(dir, current);
+        uint64_t len = 0;
+        unsigned char *content = read_file_if_exists(path, &len);
+        unsigned char bin[20];
+        const char *target = NULL;
+        size_t target_len = 0;
+        long kind;
+        char *next;
+
+        free(path);
+        if (content == NULL)
+            break;
+        kind = parse_loose_ref(content, len, bin, &target, &target_len);
+        if (kind != 2 || target == NULL) {
+            free(content);
+            break;
+        }
+        next = xmalloc(target_len + 1);
+        memcpy(next, target, target_len);
+        next[target_len] = '\0';
+        free(content);
+        free(current);
+        current = next;
+    }
+    return current;
+}
+/* Значение ссылки — имя объекта, как у git: полный 40 hex, сокращённый SHA
+ * или имя ревизии (пробы X1, X3: git разрешает "main" и "HEAD"). Разрешение —
+ * общая функция resolve_rev: правила префиксов и поиск по индексу ядра, своих
+ * правил в драйвере нет. 1 — 40 hex в out; 0 — не разрешилось. */
+static int ref_value_hex(struct store *store, const char *dir, const char *arg,
+                         size_t len, char out[41])
+{
+    char buffer[4096];
+    struct lazy_refs lazy;
+    int found;
+
+    if (len == 0 || len >= sizeof(buffer))
+        return 0;
+    memcpy(buffer, arg, len);
+    buffer[len] = '\0';
+    lazy_reset(&lazy, dir);
+    found = resolve_rev(store, NULL, &lazy, dir, buffer, out);
+    lazy_release(&lazy);
+    return found == 1;
+}
+
+/* Все нули — "ссылки быть не должно" (git: old-oid из нулей). */
+static int hex_is_null(const char hex[41])
+{
+    int i;
+
+    for (i = 0; i < 40; i++)
+        if (hex[i] != '0')
+            return 0;
+    return 1;
+}
+
+/* refs.list сервера: строки "<40 hex><TAB><имя>". Обновление заменяет строку
+ * этого имени (или дописывает её в конец), удаление — вычёркивает; прочие
+ * строки копируются байт в байт. hex == NULL — удаление. */
+static void list_update(const char *dir, const char *name, const char *hex)
+{
+    char *path = join_path(dir, "refs.list");
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    int existed = content != NULL;
+    size_t name_len = strlen(name);
+    struct bytebuf out;
+    uint64_t pos = 0;
+    int replaced = 0;
+
+    memset(&out, 0, sizeof(out));
+    while (pos < len) {
+        uint64_t end = pos;
+
+        while (end < len && content[end] != '\n')
+            end++;
+        if (end > pos + 41
+            && (content[pos + 40] == '\t' || content[pos + 40] == ' ')) {
+            size_t item_len = (size_t)(end - pos - 41);
+
+            if (item_len == name_len
+                && memcmp(content + pos + 41, name, name_len) == 0) {
+                if (hex != NULL) {
+                    bytebuf_add(&out, hex, 40);
+                    bytebuf_add(&out, "\t", 1);
+                    bytebuf_add(&out, name, name_len);
+                    bytebuf_add(&out, "\n", 1);
+                }
+                replaced = 1;
+                pos = end + 1;
+                continue;
+            }
+        }
+        bytebuf_add(&out, content + pos,
+                    (size_t)(end - pos) + (end < len ? 1 : 0));
+        pos = end + 1;
+    }
+    free(content);
+    if (hex != NULL && !replaced) {
+        bytebuf_add(&out, hex, 40);
+        bytebuf_add(&out, "\t", 1);
+        bytebuf_add(&out, name, name_len);
+        bytebuf_add(&out, "\n", 1);
+    }
+    if (existed || hex != NULL)
+        write_atomic(dir, path, out.data, out.len);   /* out.data может быть
+                                                         NULL при пустом теле */
+    free(out.data);
+    free(path);
+}
+
+/* packed-refs: убрать запись имени вместе со следующей строкой "^<sha>"
+ * (peeled) — так делает git (проба M3); заголовок и остальные строки
+ * сохраняются байт в байт. 1 — запись была и убрана. */
+static int packed_remove(const char *dir, const char *name)
+{
+    char *path = join_path(dir, "packed-refs");
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    size_t name_len = strlen(name);
+    struct bytebuf out;
+    uint64_t pos = 0;
+    int removed = 0;
+    int skip_peeled = 0;
+
+    if (content == NULL) {
+        free(path);
+        return 0;
+    }
+    memset(&out, 0, sizeof(out));
+    while (pos < len) {
+        uint64_t end = pos;
+
+        while (end < len && content[end] != '\n')
+            end++;
+        if (skip_peeled && end > pos && content[pos] == '^') {
+            skip_peeled = 0;
+            pos = end + 1;
+            continue;
+        }
+        skip_peeled = 0;
+        if (end > pos + 41 && content[pos] != '#'
+            && (content[pos + 40] == ' ' || content[pos + 40] == '\t')
+            && (size_t)(end - pos - 41) == name_len
+            && memcmp(content + pos + 41, name, name_len) == 0) {
+            removed = 1;
+            skip_peeled = 1;
+            pos = end + 1;
+            continue;
+        }
+        bytebuf_add(&out, content + pos,
+                    (size_t)(end - pos) + (end < len ? 1 : 0));
+        pos = end + 1;
+    }
+    free(content);
+    if (removed)
+        write_atomic(dir, path, out.data, out.len);
+    free(out.data);
+    free(path);
+    return removed;
+}
+
+/* Записать ссылку: свободный файл "<40 hex>\n" и строка refs.list. */
+static void ref_store_put(const char *dir, const char *name, const char hex[41])
+{
+    char *path = join_path(dir, name);
+    char body[42];
+
+    memcpy(body, hex, 40);
+    body[40] = '\n';
+    write_atomic(dir, path, body, sizeof(body) - 1);
+    free(path);
+    /* Сводный список сервера ведёт только refs/…: свободный файл вне refs/
+     * (git его тоже пишет рядом с refs/, проба K1) в списке не значится,
+     * иначе читатель показал бы ссылку, которой у git нет. */
+    if (ref_name_listed(name, strlen(name)))
+        list_update(dir, name, hex);
+}
+
+/* Удалить ссылку отовсюду: свободный файл, строка refs.list, запись
+ * packed-refs с peeled-строкой. Пустые каталоги остаются — читателю они не
+ * мешают (git их убирает). */
+static void ref_store_delete(const char *dir, const char *name)
+{
+    char *path = join_path(dir, name);
+
+    if (unlink(path) != 0 && errno != ENOENT)
+        fatal("cannot delete '%s': %s", path, strerror(errno));
+    free(path);
+    if (ref_name_listed(name, strlen(name)))
+        list_update(dir, name, NULL);
+    packed_remove(dir, name);
+}
+
+/* Применить изменение к хранилищу (только после успешной проверки). */
+static void change_apply(const char *dir, const struct ref_change *change)
+{
+    if (change->verb == REF_VERB_DELETE
+        || (change->has_new && hex_is_null(change->new_hex)))
+        ref_store_delete(dir, change->target);
+    else
+        ref_store_put(dir, change->target, change->new_hex);
+}
+/* Проверить изменение, ничего не записывая: 0 — годно; иначе отказ уже
+ * напечатан, код выхода — в *code. Порядок проверок как у git: сначала
+ * состояние ссылки (create на существующую, сверка старого значения), затем
+ * наличие объекта (пробы AR, AS, AJ, AL1). */
+static int change_check(struct store *store, struct lazy_refs *lazy,
+                        struct ref_change *change, int ctx, int *code)
+{
+    char current[41];
+    struct kernel_idx_entry entry;
+    int found;
+    int fail_code = ctx == REF_CTX_DELETE ? 1 : 128;
+
+    memset(current, 0, sizeof(current));
+    found = lazy_find(lazy, change->target, strlen(change->target), current);
+    if (change->verb == REF_VERB_CREATE && found) {
+        ref_fail(ctx, change->name,
+                 "cannot lock ref '%s': reference already exists",
+                 change->name);
+        *code = fail_code;
+        return -1;
+    }
+    if (change->verb != REF_VERB_CREATE && change->has_old) {
+        if (change->verb == REF_VERB_DELETE && hex_is_null(change->old_hex))
+            return 0;           /* у -d нули означают "без сверки" (проба AV2) */
+        if (change->verb == REF_VERB_UPDATE && hex_is_null(change->old_hex)) {
+            if (found) {
+                ref_fail(ctx, change->name,
+                         "cannot lock ref '%s': reference already exists",
+                         change->name);
+                *code = fail_code;
+                return -1;
+            }
+        } else if (!found) {
+            ref_fail(ctx, change->name,
+                     "cannot lock ref '%s': unable to resolve reference '%s'",
+                     change->name, change->name);
+            *code = fail_code;
+            return -1;
+        } else if (memcmp(current, change->old_hex, 40) != 0) {
+            ref_fail(ctx, change->name,
+                     "cannot lock ref '%s': is at %s but expected %s",
+                     change->name, current, change->old_hex);
+            *code = fail_code;
+            return -1;
+        }
+    }
+    if (change->verb != REF_VERB_DELETE && change->has_new
+        && !hex_is_null(change->new_hex)) {
+        store_lookup(store, change->new_hex, &entry);
+        if (entry.found == 0) {
+            ref_fail(ctx, change->name,
+                     "cannot update ref '%s': trying to write ref '%s' with "
+                     "nonexistent object %s",
+                     change->name, change->name, change->new_hex);
+            *code = fail_code;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* Значение из токена --stdin: 0 — пустой токен (нулевое значение), 1 — 40 hex
+ * в out, -1 — мусор. */
+static int parse_value(struct store *store, const char *dir,
+                       const unsigned char *input, uint64_t start,
+                       uint64_t token_len, char out[41])
+{
+    if (token_len == 0) {
+        memset(out, '0', 40);
+        out[40] = '\0';
+        return 0;
+    }
+    return ref_value_hex(store, dir, (const char *)input + start, token_len,
+                         out) ? 1 : -1;
+}
+
+/* Слово команды --stdin совпало с ожидаемым (длина и байты). */
+static int word_matches(const unsigned char *input, size_t len,
+                        const char *word)
+{
+    return strlen(word) == len && memcmp(input, word, len) == 0;
+}
+
+/* Следующий токен строки [.., line_end): разделитель — ровно один пробел
+ * (пустой токен между двумя пробелами возможен, проба BC). *cursor стоит на
+ * разделителе или на конце строки. 1 — токен есть, 0 — больше нет. */
+static int stdin_token(const unsigned char *input, uint64_t *cursor,
+                       uint64_t line_end, uint64_t *start, uint64_t *len)
+{
+    uint64_t from;
+    uint64_t to;
+
+    if (*cursor >= line_end)
+        return 0;
+    from = input[*cursor] == ' ' ? *cursor + 1 : *cursor;
+    to = from;
+    while (to < line_end && input[to] != ' ')
+        to++;
+    *start = from;
+    *len = to - from;
+    *cursor = to;
+    return 1;
+}
+/* update-ref --stdin: одна транзакция.
+ *   фаза 1 — разбор всех строк (синтаксис, имя, значения, повторы имён);
+ *   фаза 2 — проверка всех изменений по состоянию хранилища, без записи;
+ *   фаза 3 — запись.
+ * Любая ошибка на первых двух фазах означает "ничего не записано" — так же
+ * ведёт себя git (пробы N13, N14). */
+static int update_ref_stdin(struct store *store, struct lazy_refs *lazy,
+                            const char *dir)
+{
+    static const char *const verbs[] = { "update", "create", "delete" };
+    struct ref_change *list = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    uint64_t len = 0;
+    unsigned char *input = read_fd_all(STDIN_FILENO, &len);
+    uint64_t pos = 0;
+    size_t i;
+    int code = 128;
+
+    if (input == NULL)
+        fatal("cannot read standard input: %s", strerror(errno));
+    while (pos < len) {
+        char name_buf[4096];
+        uint64_t line_end = pos;
+        uint64_t cmd_end = pos;
+        uint64_t cursor;
+        uint64_t start = 0;
+        uint64_t token_len = 0;
+        struct ref_change *change;
+        int verb = -1;
+        int kind;
+        int eol;
+
+        while (line_end < len && input[line_end] != '\n')
+            line_end++;
+        eol = line_end < len;
+        if (pos == line_end) {
+            fputs("fatal: empty command in input\n", stderr);
+            goto done;
+        }
+        if (input[pos] == ' ' || input[pos] == '\t') {
+            /* Текст строки печатается вместе с её завершающим переводом
+             * строки, а fatal добавляет свой — на выходе два перевода, как у
+             * git (пробы AT, BA/BB). */
+            fprintf(stderr, "fatal: whitespace before command: %.*s%s\n",
+                    (int)(line_end - pos), (const char *)input + pos,
+                    eol ? "\n" : "");
+            goto done;
+        }
+        while (cmd_end < line_end && input[cmd_end] != ' ')
+            cmd_end++;
+        if (cmd_end < line_end) {
+            size_t word = (size_t)(cmd_end - pos);
+
+            for (i = 0; i < sizeof(verbs) / sizeof(verbs[0]); i++)
+                if (strlen(verbs[i]) == word
+                    && memcmp(verbs[i], input + pos, word) == 0)
+                    verb = (int)i;
+        }
+        if (verb < 0) {
+            size_t word = 0;
+
+            while (pos + word < line_end && input[pos + word] != ' ')
+                word++;
+            /* Команды --stdin, которых нет в gitsignals: честный отказ, а не
+             * «unknown command» — так в сообщении видно, что это не опечатка
+             * вызывающего. */
+            if (word_matches(input + pos, word, "verify")
+                || word_matches(input + pos, word, "start")
+                || word_matches(input + pos, word, "prepare")
+                || word_matches(input + pos, word, "commit")
+                || word_matches(input + pos, word, "abort")
+                || word_matches(input + pos, word, "option")
+                || word_matches(input + pos, word, "symref-update")
+                || word_matches(input + pos, word, "symref-create")
+                || word_matches(input + pos, word, "symref-delete")
+                || word_matches(input + pos, word, "symref-verify")) {
+                char what[64];
+
+                snprintf(what, sizeof(what), "update-ref --stdin command '%.*s'",
+                         (int)word, (const char *)input + pos);
+                unsupported(what, "only update/create/delete are implemented; "
+                                  "gitsignals.sh uses these three");
+            }
+            fprintf(stderr, "fatal: unknown command: %.*s%s\n",
+                    (int)(line_end - pos), (const char *)input + pos,
+                    eol ? "\n" : "");
+            goto done;
+        }
+        cursor = cmd_end;
+        if (!stdin_token(input, &cursor, line_end, &start, &token_len)
+            || token_len == 0) {
+            /* Пустой первый аргумент: у git это "missing <ref>" (проба BC). */
+            fprintf(stderr, "fatal: %s: missing <ref>\n", verbs[verb]);
+            goto done;
+        }
+        if (token_len >= sizeof(name_buf)) {
+            fprintf(stderr, "fatal: invalid ref format: %.*s\n",
+                    (int)token_len, (const char *)input + start);
+            goto done;
+        }
+        memcpy(name_buf, input + start, token_len);
+        name_buf[token_len] = '\0';
+        if (!ref_name_ok(name_buf, (size_t)token_len)) {
+            fprintf(stderr, "fatal: invalid ref format: %s\n", name_buf);
+            goto done;
+        }
+        /* Удаление git делает только в refs/ (проба AQ: "delete REFS/heads/zz"
+         * — "refusing to update ref with bad name"), а запись с именем вне
+         * refs/ кладёт в каталог хранилища рядом с refs/ (проба K1) — мини-гит
+         * пишет такой свободный файл так же, и читатель его не видит, как и
+         * у git. */
+        if (verb == REF_VERB_DELETE
+            && !ref_name_under_refs(name_buf, (size_t)token_len)) {
+            fprintf(stderr,
+                    "fatal: refusing to update ref with bad name '%s'\n",
+                    name_buf);
+            goto done;
+        }
+        for (i = 0; i < count; i++) {
+            /* Два изменения одной ссылки git отвергает уже при разборе
+             * (проба AH: create + delete одного имени). */
+            if (strlen(list[i].name) == token_len
+                && memcmp(list[i].name, name_buf, token_len) == 0) {
+                fprintf(stderr,
+                        "fatal: multiple updates for ref '%s' not allowed\n",
+                        name_buf);
+                goto done;
+            }
+        }
+        if (count == cap) {
+            cap = cap > 0 ? cap * 2 : 16;
+            list = xrealloc(list, cap * sizeof(*list));
+        }
+        change = &list[count];
+        memset(change, 0, sizeof(*change));
+        count++;
+        change->verb = verb;
+        change->name = xstrdup(name_buf);
+        change->target = ref_effective_name(dir, name_buf);
+        if (verb == REF_VERB_DELETE) {
+            /* Старое значение у delete необязательно, но если ввод кончился без
+             * перевода строки, дочитать строку нельзя — git сообщает об этом
+             * отдельным текстом (проба delete-eof). */
+            if (cursor >= line_end && !eol) {
+                fprintf(stderr, "fatal: delete %s: unexpected end of input "
+                                "when reading <old-oid>\n", name_buf);
+                goto done;
+            }
+            if (stdin_token(input, &cursor, line_end, &start, &token_len)) {
+                kind = parse_value(store, dir, input, start, token_len,
+                                   change->old_hex);
+                if (kind < 0) {
+                    fprintf(stderr,
+                            "fatal: delete %s: invalid <old-oid>: %.*s\n",
+                            name_buf, (int)token_len,
+                            (const char *)input + start);
+                    goto done;
+                }
+                if (kind == 0 || hex_is_null(change->old_hex)) {
+                    fprintf(stderr, "fatal: delete %s: zero <old-oid>\n",
+                            name_buf);
+                    goto done;
+                }
+                change->has_old = 1;
+            }
+        } else {
+            if (!stdin_token(input, &cursor, line_end, &start, &token_len)) {
+                fprintf(stderr, "fatal: %s %s: missing <new-oid>\n",
+                        verbs[verb], name_buf);
+                goto done;
+            }
+            kind = parse_value(store, dir, input, start, token_len,
+                               change->new_hex);
+            if (kind < 0) {
+                fprintf(stderr, "fatal: %s %s: invalid <new-oid>: %.*s\n",
+                        verbs[verb], name_buf, (int)token_len,
+                        (const char *)input + start);
+                goto done;
+            }
+            change->has_new = 1;
+            if (verb == REF_VERB_CREATE && hex_is_null(change->new_hex)) {
+                fprintf(stderr, "fatal: create %s: zero <new-oid>\n",
+                        name_buf);
+                goto done;
+            }
+            if (verb == REF_VERB_UPDATE && cursor >= line_end && !eol) {
+                fprintf(stderr, "fatal: update %s: unexpected end of input "
+                                "when reading <old-oid>\n", name_buf);
+                goto done;
+            }
+            if (verb == REF_VERB_UPDATE
+                && stdin_token(input, &cursor, line_end, &start, &token_len)) {
+                kind = parse_value(store, dir, input, start, token_len,
+                                   change->old_hex);
+                if (kind < 0) {
+                    fprintf(stderr,
+                            "fatal: update %s: invalid <old-oid>: %.*s\n",
+                            name_buf, (int)token_len,
+                            (const char *)input + start);
+                    goto done;
+                }
+                change->has_old = 1;
+            }
+        }
+        if (cursor < line_end) {
+            /* Лишний текст после значений, вместе с завершающим переводом
+             * строки (пробы CA, upd3). */
+            fprintf(stderr, "fatal: %s %s: extra input: %.*s%s\n",
+                    verbs[verb], name_buf, (int)(line_end - cursor),
+                    (const char *)input + cursor, eol ? "\n" : "");
+            goto done;
+        }
+        if (!eol) {
+            /* Строка без завершающего перевода строки — лишний ввод: git
+             * дочитать её не может (пробы AI, nonl-create). */
+            fprintf(stderr, "fatal: %s %s: extra input: \n", verbs[verb],
+                    name_buf);
+            goto done;
+        }
+        pos = line_end + 1;
+    }
+    for (i = 0; i < count; i++)
+        if (change_check(store, lazy, &list[i], REF_CTX_STDIN, &code) != 0)
+            goto done;
+    for (i = 0; i < count; i++)
+        change_apply(dir, &list[i]);
+    code = 0;
+done:
+    for (i = 0; i < count; i++) {
+        free(list[i].name);
+        free(list[i].target);
+    }
+    free(list);
+    free(input);
+    return code;
+}
+/* Одна ссылка одной командой: update-ref <ref> <new> [<old>] и
+ * update-ref -d <ref> [<old>]. */
+static int update_ref_one(struct store *store, struct lazy_refs *lazy,
+                          const char *dir, int delete_mode, const char *name,
+                          const char *new_arg, const char *old_arg)
+{
+    struct ref_change change;
+    int ctx = delete_mode ? REF_CTX_DELETE : REF_CTX_UPDATE;
+    int code = 0;
+
+    memset(&change, 0, sizeof(change));
+    change.verb = delete_mode ? REF_VERB_DELETE : REF_VERB_UPDATE;
+    /* Порядок как у git: сначала значения, потом имя (проба BF: на плохом
+     * имени с мусорным значением git печатает про значение). */
+    if (!delete_mode) {
+        if (!ref_value_hex(store, dir, new_arg, strlen(new_arg),
+                           change.new_hex)) {
+            fprintf(stderr, "fatal: %s: not a valid SHA1\n", new_arg);
+            return 128;
+        }
+        change.has_new = 1;
+    }
+    if (old_arg != NULL) {
+        if (!ref_value_hex(store, dir, old_arg, strlen(old_arg),
+                           change.old_hex)) {
+            fprintf(stderr, "fatal: %s: not a valid old SHA1\n", old_arg);
+            return 128;
+        }
+        change.has_old = 1;
+    }
+    if (!ref_name_ok(name, strlen(name))
+        || (delete_mode && !ref_name_under_refs(name, strlen(name)))) {
+        if (delete_mode) {
+            fprintf(stderr,
+                    "error: refusing to update ref with bad name '%s'\n", name);
+            return 1;
+        }
+        fprintf(stderr, "fatal: update_ref failed for ref '%s': refusing to "
+                        "update ref with bad name '%s'\n", name, name);
+        return 128;
+    }
+    change.name = xstrdup(name);
+    change.target = ref_effective_name(dir, name);
+    if (change_check(store, lazy, &change, ctx, &code) != 0) {
+        free(change.name);
+        free(change.target);
+        return code;
+    }
+    change_apply(dir, &change);
+    free(change.name);
+    free(change.target);
+    return 0;
+}
+
+/* minigit update-ref <ref> <new> [<old>] | -d <ref> [<old>] | --stdin
+ *
+ * Флаги git, которых нет в gitsignals, отвечают честным отказом 129:
+ * --no-deref (запись sha прямо в символическую ссылку), -z (ввод через NUL),
+ * --batch-updates/-0 (пакетная форма), --create-reflog (журнала ссылок у
+ * мини-гита нет). -m <причина> и --deref принимаются: причина живёт только в
+ * reflog, а разыменование — обычное поведение. */
+static int cmd_update_ref(int argc, char **argv)
+{
+    const char *args[3];
+    const char *dir = store_dir();
+    struct store store;
+    struct lazy_refs lazy;
+    int delete_mode = 0;
+    int stdin_mode = 0;
+    int end_opts = 0;
+    int nargs = 0;
+    int i;
+    int rc;
+
+    for (i = 0; i < argc; i++) {
+        char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--stdin") == 0) {
+            stdin_mode = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "-d") == 0) {
+            delete_mode = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "-m") == 0) {
+            if (i + 1 >= argc) {
+                fputs("error: switch `m' requires a value\n", stderr);
+                usage_update_ref();
+                return 129;
+            }
+            i++;                /* причина живёт только в reflog, его нет */
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--deref") == 0)
+            continue;           /* обычное поведение мини-гита */
+        if (!end_opts && (strcmp(arg, "--no-deref") == 0
+                          || strcmp(arg, "-z") == 0
+                          || strcmp(arg, "--batch-updates") == 0
+                          || strcmp(arg, "-0") == 0
+                          || strcmp(arg, "--create-reflog") == 0
+                          || strcmp(arg, "--no-create-reflog") == 0)) {
+            char what[64];
+
+            snprintf(what, sizeof(what), "option '%s'", arg);
+            unsupported(what, "--no-deref would write into a symbolic ref "
+                              "itself and --create-reflog has no reflog to "
+                              "write; -z and --batch-updates are not needed by "
+                              "gitsignals");
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "error: unknown option `%s'\n", skip_dashes(arg));
+            usage_update_ref();
+            return 129;
+        }
+        if (nargs == 3) {
+            usage_update_ref();
+            return 129;
+        }
+        args[nargs++] = arg;
+    }
+    if (stdin_mode) {
+        if (nargs != 0 || delete_mode) {
+            usage_update_ref();
+            return 129;
+        }
+        store_open(&store, dir, 0);
+        lazy_reset(&lazy, dir);
+        rc = update_ref_stdin(&store, &lazy, dir);
+        lazy_release(&lazy);
+        close(store.idx_fd);
+        close(store.bin_fd);
+        return rc;
+    }
+    if (delete_mode) {
+        if (nargs != 1 && nargs != 2) {
+            usage_update_ref();
+            return 129;
+        }
+        store_open(&store, dir, 0);
+        lazy_reset(&lazy, dir);
+        rc = update_ref_one(&store, &lazy, dir, 1, args[0], NULL,
+                            nargs == 2 ? args[1] : NULL);
+        lazy_release(&lazy);
+        close(store.idx_fd);
+        close(store.bin_fd);
+        return rc;
+    }
+    if (nargs != 2 && nargs != 3) {
+        usage_update_ref();
+        return 129;
+    }
+    store_open(&store, dir, 0);
+    lazy_reset(&lazy, dir);
+    rc = update_ref_one(&store, &lazy, dir, 0, args[0], args[1],
+                        nargs == 3 ? args[2] : NULL);
+    lazy_release(&lazy);
+    close(store.idx_fd);
+    close(store.bin_fd);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     const char *command;
@@ -4560,6 +5480,8 @@ int main(int argc, char **argv)
         return cmd_for_each_ref(argc - 2, argv + 2);
     if (strcmp(command, "rev-list") == 0)
         return cmd_rev_list(argc - 2, argv + 2);
+    if (strcmp(command, "update-ref") == 0)
+        return cmd_update_ref(argc - 2, argv + 2);
     fprintf(stderr, PROGRAM ": unknown command '%s'\n", command);
     usage_main();
     return 129;

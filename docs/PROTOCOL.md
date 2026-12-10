@@ -1732,3 +1732,68 @@ PASS 1634 сверки (1405 прежних + 225 стенда 21, четыре 
 теперь поддержаны (было 83 из 149 дословно, стало 98 из 149); остаются 16
 подкоманд и 51 вызов — записи ссылок, история/log, транспорт, .git-совместимость,
 кросс-платформа (docs/MINIGIT.md, раздел 4).
+
+## 48. Этап 38: мини-git — запись ссылок: update-ref (срез 18)
+
+Задача tasks/minigit-6.md: самая крупная оставшаяся подкоманда gitsignals —
+13 вызовов, пять форм (<ref> <new>, <ref> <new> <old>, -d <ref>, --stdin с
+delete/update/create). Ядро не менялось.
+
+Правила git 2.53.0, снятые пробами (build/minigit6_probe_a..i.{sh,log},
+build/t18_probe*.sh):
+- update-ref пишет свободный файл «<40hex>\n» и НЕ трогает packed-refs (у
+  упакованной ссылки остаётся старая запись — свободный файл приоритетнее);
+  -d снимает и свободный файл, и запись packed-refs вместе с peeled-строкой
+  «^<sha>»; удаление отсутствующей — код 0 и тишина;
+- CAS: несовпадение старого — 128 «fatal: update_ref failed for ref '<r>':
+  cannot lock ref '<r>': is at <cur> but expected <old>»; ссылки нет и old не
+  нули — «unable to resolve reference»; нет и old = нули — создание (0); есть и
+  old = нули — «reference already exists»; у -d несовпадение — КОД 1 и «error:»;
+  old-нули у -d означают «без сверки»;
+- --stdin: разбор всех строк, проверка всех изменений, затем применение по
+  порядку строк — CAS-промах в середине даёт 128 и НИ ОДНОЙ записи; пустой ввод
+  0; delete несуществующей 0; create на существующей 128 «reference already
+  exists»; неверная команда 128 «unknown command: …»; повторы имени 128
+  «multiple updates for ref … not allowed»; пробелы перед командой 128
+  «whitespace before command»; update без значения 128 «missing <new-oid>»;
+- отказы: объекта нет — «fatal: update_ref failed for ref '<r>': cannot update
+  ref '<r>': trying to write ref '<r>' with nonexistent object <sha>»;
+  плохое имя — «refusing to update ref with bad name '<r>'»; у -d плохое имя —
+  код 1 и «error:»; «zzzz» — «not a valid SHA1»; незнакомый флаг — 129.
+- git создаёт reflog (.git/logs/refs/…) и lock-файл refs/<имя>.lock; мини-гит
+  ни того, ни другого не делает.
+
+Сделано (minigit/minigit.c): ref_name_ok/ref_name_under_refs/ref_name_ok_не
+refs (delete только refs/), ref_effective_name (разворот «ref: …» до 8 звеньев),
+ref_value_hex (значение через resolve_rev: 40 hex, сокращение, имя ревизии),
+write_atomic (временный .mgtmp.<pid>.<n> в корне хранилища + rename),
+ref_store_put/ref_store_delete/list_update/packed_remove (refs.list —
+замена/дописывание/удаление), change_check/change_apply (проверка без записи,
+затем запись), update_ref_stdin (разбор, проверка, запись), cmd_update_ref.
+Стенд 22 (338 сверок): своя фикстура и ДВА хранилища (свободное и упакованное);
+после каждой операции — код, stdout, stderr и состояние ссылок (for-each-ref
+нашего читателя против git), плюс rev-parse изменённой ссылки, чтение копии
+хранилища, транзакционность --stdin, отсутствие временных файлов, -d HEAD.
+
+Приёмка (своим прогоном 2026-12-10): make minigit без предупреждений
+(171 800 байт); make test 2309/0 F; check-c-call 21/0; make verify-minigit —
+PASS 1972 сверки (1634 прежних без изменения ожиданий + 338 стенда 22).
+Независимые сверки оркестратора: build/accept_mg6.sh — 27 из 28 (единственное
+расхождение — намеренный отказ на имени без refs/, см. ниже), регрессы
+build/accept_mg5.sh 69/69 и build/accept_mg4b.sh 47/47. Негативные контроли:
+контроль 1 — ровно одна сверка из 1972, контроль 2 — 24 провала.
+
+Ритуал записи и осознанные расхождения: нет lock-файла, нет reflog, нет fsync
+(атомарность для читателя — rename); имя без «refs/» мини-гит отказывает 128 с
+текстом git (у хранилища сервера нет места вне refs/; git пишет .git/<имя>, а
+for-each-ref такое имя всё равно не показывает); значение в 41 hex — 128 (git
+молча обрезает); no-op update пишет свободный файл (видимое состояние то же);
+пустые каталоги ссылок после -d остаются; битый свободный файл считается
+отсутствующей ссылкой (git — «reference broken»). Не поддержано (129):
+--no-deref, -z, --stdin verify/start/prepare/commit/abort/symref-*, значения
+вида <rev>~N и <rev>^N.
+
+Итог по потреблению gitsignals: 8 подкоманд из 23, 111 вызовов из 149 (74,5 %).
+Остаются 14 подкоманд и 38 вызовов: log 7, merge-base 7, remote 5, mktree 4,
+bundle 3, commit-tree 2, count-objects 2, fast-import/gc/pack-refs/show/ls-tree/
+fetch/push/fsck по 1.

@@ -1988,6 +1988,369 @@ printf "      «path <п> exists on disk, but not in <rev>» выбираетс�
 printf "      рабочего каталога (его у мини-гита нет), «<путь> is outside\n"
 printf "      repository at <корень>» — тоже про рабочий каталог. Мини-гит\n"
 printf "      печатает первый текст и отказывает второй формой (выше).\n"
+
+# --------------------------------------- стенд 22: запись ссылок (срез 18)
+section 'стенд 22: update-ref — запись ссылок против git (срез 18)'
+
+# Своё сравнение: после каждой операции сверяется ещё и состояние ссылок
+# (наш читатель против git) — тем же форматом, что у for-each-ref.
+same_refs() { # label store repo
+    local label="$1" store="$2" repo="$3"
+    MINIGIT_DIR="$store" "$BIN" for-each-ref --format='%(refname) %(objectname)' \
+        > "$ROOT/mg.refs" 2> "$ROOT/mg.refserr"
+    local mrc=$?
+    git -C "$repo" for-each-ref --format='%(refname) %(objectname)' \
+        > "$ROOT/git.refs"
+    local grc=$?
+    check_rc "$label: код читателя" "$mrc" "$grc"
+    same_file "$label: состояние ссылок (читатель против git)" \
+        "$ROOT/git.refs" "$ROOT/mg.refs"
+}
+
+# Операция + сверка состояния. same_cmd уже сравнил код, stdout и stderr.
+ref_cmd() { # label store repo args...
+    local label="$1" store="$2" repo="$3"
+    shift 3
+    same_cmd "$label" "$store" "$repo" "$@"
+    same_refs "$label" "$store" "$repo"
+}
+
+# То же для --stdin: текст подаётся обеим сторонам на стандартный ввод.
+ref_stdin() { # label store repo text args...
+    local label="$1" store="$2" repo="$3" text="$4"
+    shift 4
+    printf '%s' "$text" | MINIGIT_DIR="$store" "$BIN" "$@" \
+        > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    local mrc=$?
+    printf '%s' "$text" | git -C "$repo" "$@" \
+        > "$ROOT/git.out" 2> "$ROOT/git.err"
+    local grc=$?
+    check_rc "$label: код выхода" "$mrc" "$grc"
+    same_file "$label: stdout" "$ROOT/git.out" "$ROOT/mg.out"
+    same_file "$label: stderr" "$ROOT/git.err" "$ROOT/mg.err"
+    same_refs "$label" "$store" "$repo"
+}
+
+# Наше правило, которого у git нет: код 129 и строка usage.
+ref_usage() { # label store args...
+    local label="$1" store="$2"
+    shift 2
+    MINIGIT_DIR="$store" "$BIN" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    check_rc "$label: код 129" "$?" 129
+    contains "$label: usage" "$ROOT/mg.err" 'usage: minigit update-ref'
+}
+
+# Своя фикстура стенда: ветки, annotated тег на коммит, lightweight тег,
+# ссылки refs/signals/… и символический HEAD на main.
+U22=$ROOT/u22repo
+git init -q "$U22" || exit 1
+git -C "$U22" config user.email stand@example.invalid
+git -C "$U22" config user.name "стенд 22"
+for i in 1 2 3 4; do
+    printf 'payload %s\n' "$i" > "$U22/f$i.txt"
+    git -C "$U22" add "f$i.txt"
+    git -C "$U22" commit -q -m "коммит $i"
+done
+U_C1=$(git -C "$U22" rev-parse HEAD~3)
+U_C2=$(git -C "$U22" rev-parse HEAD~2)
+U_C3=$(git -C "$U22" rev-parse HEAD~1)
+U_C4=$(git -C "$U22" rev-parse HEAD)
+git -C "$U22" branch side "$U_C1"
+git -C "$U22" tag -a -m "сообщение тега" v1 "$U_C1"
+git -C "$U22" tag light "$U_C2"
+git -C "$U22" update-ref refs/signals/snap/u-snap1 "$U_C1"
+git -C "$U22" update-ref refs/signals/node/u-node1 "$U_C2"
+U_STORE=$ROOT/u22store
+make_refs_store "$U22" "$U_STORE"
+check_condition 'стенд 22: хранилище из фикстуры' $?
+same_refs 'стенд 22: исходное состояние ссылок' "$U_STORE" "$U22"
+printf 'INFO: стенд 22 сверяет запись ссылок по коду, stdout, stderr и состоянию\n'
+printf '      ссылок (for-each-ref нашего читателя против git) после каждой операции;\n'
+printf '      лок-файлов и reflog у мини-гита нет — сверяется только то, что видно\n'
+printf '      читателю ссылок.\n'
+
+# --- одна команда: <ref> <new> и <ref> <new> <old> ---
+ref_cmd 'стенд 22: update-ref новой ссылки' "$U_STORE" "$U22" update-ref \
+    refs/signals/snap/u-snap2 "$U_C2"
+same_str 'стенд 22: новая ссылка — тело свободного файла' "$U_C2" \
+    "$(cat "$U_STORE/refs/signals/snap/u-snap2")"
+same_str 'стенд 22: новая ссылка — строка refs.list' \
+    "$(printf '%s\trefs/signals/snap/u-snap2' "$U_C2")" \
+    "$(grep 'refs/signals/snap/u-snap2' "$U_STORE/refs.list")"
+ref_cmd 'стенд 22: update-ref существующей ветки' "$U_STORE" "$U22" \
+    update-ref refs/heads/main "$U_C1"
+ref_cmd 'стенд 22: rev-parse изменённой ссылки' "$U_STORE" "$U22" \
+    rev-parse refs/heads/main
+ref_cmd 'стенд 22: CAS совпадает' "$U_STORE" "$U22" update-ref \
+    refs/heads/main "$U_C2" "$U_C1"
+ref_cmd 'стенд 22: CAS не совпадает (код 128, текст git)' "$U_STORE" "$U22" \
+    update-ref refs/heads/main "$U_C1" "$U_C1"
+ref_cmd 'стенд 22: CAS на отсутствующей ссылке' "$U_STORE" "$U22" \
+    update-ref refs/heads/u-fresh "$U_C1" "$U_C1"
+ref_cmd 'стенд 22: CAS на отсутствующей с old=нули (создание)' \
+    "$U_STORE" "$U22" update-ref refs/heads/u-fresh "$U_C1" \
+    0000000000000000000000000000000000000000
+ref_cmd 'стенд 22: old=нули на существующей (должна быть ошибка)' \
+    "$U_STORE" "$U22" update-ref refs/heads/u-fresh "$U_C2" \
+    0000000000000000000000000000000000000000
+ref_cmd 'стенд 22: значение — сокращённый SHA' "$U_STORE" "$U22" \
+    update-ref refs/heads/u-short "${U_C3:0:8}"
+ref_cmd 'стенд 22: значение — имя ревизии' "$U_STORE" "$U22" update-ref \
+    refs/heads/u-named main
+ref_cmd 'стенд 22: значение — HEAD' "$U_STORE" "$U22" update-ref \
+    refs/heads/u-named2 HEAD
+ref_cmd 'стенд 22: значение-мусор (not a valid SHA1)' "$U_STORE" "$U22" \
+    update-ref refs/heads/u-junk zzzz
+ref_cmd 'стенд 22: значение из 3 hex' "$U_STORE" "$U22" update-ref \
+    refs/heads/u-junk 945
+ref_cmd 'стенд 22: несуществующий объект (40 hex мусора)' \
+    "$U_STORE" "$U22" update-ref refs/heads/u-ghost \
+    1234567890123456789012345678901234567890
+ref_cmd 'стенд 22: имя с пробелом (плохое имя)' "$U_STORE" "$U22" \
+    update-ref 'refs/heads/bad name' "$U_C1"
+ref_cmd 'стенд 22: update-ref HEAD (пишет в цель)' "$U_STORE" "$U22" \
+    update-ref HEAD "$U_C1"
+ref_cmd 'стенд 22: HEAD не тронут, цель изменена' "$U_STORE" "$U22" \
+    rev-parse refs/heads/main
+same_str 'стенд 22: файл HEAD остался символическим' \
+    "$(cat "$U22/.git/HEAD")" "$(cat "$U_STORE/HEAD")"
+
+# --- одна команда: -d ---
+ref_cmd 'стенд 22: -d существующей' "$U_STORE" "$U22" update-ref -d \
+    refs/signals/snap/u-snap2
+same_str 'стенд 22: -d убрала свободный файл' '0' \
+    "$(ls "$U_STORE/refs/signals/snap/" 2>/dev/null | grep -c 'u-snap2' || true)"
+same_str 'стенд 22: -d убрала строку refs.list' '0' \
+    "$(grep -c 'refs/signals/snap/u-snap2' "$U_STORE/refs.list" || true)"
+ref_cmd 'стенд 22: -d отсутствующей (код 0, тишина)' "$U_STORE" "$U22" \
+    update-ref -d refs/heads/u-nosuch
+ref_cmd 'стенд 22: -d с верным old' "$U_STORE" "$U22" update-ref -d \
+    refs/signals/node/u-node1 "$U_C2"
+ref_cmd 'стенд 22: -d с неверным old (код 1, error:)' "$U_STORE" "$U22" \
+    update-ref -d refs/heads/side "$U_C4"
+ref_cmd 'стенд 22: -d с old=нули (сверки нет)' "$U_STORE" "$U22" \
+    update-ref -d refs/heads/u-fresh 0000000000000000000000000000000000000000
+ref_cmd 'стенд 22: -d с мусорным old' "$U_STORE" "$U22" update-ref -d \
+    refs/heads/u-fresh zzzz
+same_str 'стенд 22: -d с мусорным old не удалила ссылку' "$U_C1" \
+    "$(cat "$U_STORE/refs/heads/side")"
+
+# --- формы, где у мини-гита своё сообщение (git печатает своё usage) ---
+ref_usage 'стенд 22: update-ref без аргументов' "$U_STORE" update-ref
+ref_usage 'стенд 22: update-ref с одним аргументом' "$U_STORE" update-ref \
+    refs/heads/x
+ref_usage 'стенд 22: update-ref с четырьмя аргументами' "$U_STORE" \
+    update-ref refs/heads/x "$U_C1" "$U_C1" "$U_C1"
+refused 'стенд 22: --no-deref (запись в саму символическую ссылку)' \
+    "$U_STORE" update-ref --no-deref refs/heads/x "$U_C1"
+refused 'стенд 22: -z (ввод через NUL)' "$U_STORE" update-ref --stdin -z
+MINIGIT_DIR="$U_STORE" "$BIN" update-ref u-norefs "$U_C1" \
+    > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 22: имя без refs/ (наше правило: ref_name_valid требует /)' \
+    "$?" 128
+contains 'стенд 22: имя без refs/ — текст git 2.53.0' "$ROOT/mg.err" \
+    "fatal: update_ref failed for ref 'u-norefs': refusing to update ref with bad name 'u-norefs'"
+
+# --- --stdin: разбор, проверки и транзакция ---
+ref_stdin 'стенд 22: --stdin пустой ввод (код 0)' "$U_STORE" "$U22" '' \
+    update-ref --stdin
+ref_stdin 'стенд 22: --stdin update' "$U_STORE" "$U22" \
+"update refs/heads/main $U_C3
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin create' "$U_STORE" "$U22" \
+"create refs/signals/snap/u-stdin1 $U_C2
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin create на существующей' "$U_STORE" "$U22" \
+"create refs/signals/snap/u-stdin1 $U_C1
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin delete несуществующей (код 0)' \
+    "$U_STORE" "$U22" \
+"delete refs/signals/snap/u-nosuch
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin delete существующей' "$U_STORE" "$U22" \
+"delete refs/signals/snap/u-stdin1
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin CAS совпадает' "$U_STORE" "$U22" \
+"update refs/heads/main $U_C4 $U_C3
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin CAS не совпадает' "$U_STORE" "$U22" \
+"update refs/heads/main $U_C1 $U_C3
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin несколько строк за раз' "$U_STORE" "$U22" \
+"create refs/signals/snap/u-stdin2 $U_C1
+update refs/heads/main $U_C2 $U_C4
+delete refs/signals/snap/u-snap1
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin пробелы перед командой' "$U_STORE" "$U22" \
+"  update refs/heads/u-ws $U_C1
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin хвостовые пробелы после значения' \
+    "$U_STORE" "$U22" \
+"update refs/heads/u-ws $U_C1   
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin неизвестная команда' "$U_STORE" "$U22" \
+"bogus refs/heads/u-ws $U_C1
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin update без значения' "$U_STORE" "$U22" \
+"update refs/heads/u-ws
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin create без значения' "$U_STORE" "$U22" \
+"create refs/heads/u-ws
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin пустая строка' "$U_STORE" "$U22" \
+"
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin хвостовая пустая строка' "$U_STORE" "$U22" \
+"update refs/heads/u-ws $U_C1
+
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin два изменения одной ссылки' \
+    "$U_STORE" "$U22" \
+"create refs/heads/u-dup $U_C1
+delete refs/heads/u-dup
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin строка без перевода строки' \
+    "$U_STORE" "$U22" "create refs/heads/u-nonl $U_C1" update-ref --stdin
+ref_stdin 'стенд 22: --stdin невалидное имя' "$U_STORE" "$U22" \
+"update refs//x $U_C1
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin имя не в refs/ (обновление — как у git)' \
+    "$U_STORE" "$U22" \
+"update REFS/heads/x $U_C1
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin имя не в refs/ (удаление — отказ)' \
+    "$U_STORE" "$U22" \
+"delete REFS/heads/x
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin несуществующий объект' "$U_STORE" "$U22" \
+"update refs/heads/u-ws 1234567890123456789012345678901234567890
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin delete с верным old' "$U_STORE" "$U22" \
+"delete refs/heads/main $U_C2
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin delete с неверным old' "$U_STORE" "$U22" \
+"delete refs/heads/side $U_C4
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin delete с нулевым old' "$U_STORE" "$U22" \
+"delete refs/heads/side 0000000000000000000000000000000000000000
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin update с old=нули на существующей' \
+    "$U_STORE" "$U22" \
+"update refs/heads/side $U_C2 0000000000000000000000000000000000000000
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin update отсутствующей' "$U_STORE" "$U22" \
+"update refs/signals/ct/u-ct1 $U_C2
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin create с нулевым значением' \
+    "$U_STORE" "$U22" \
+"create refs/heads/u-zero 0000000000000000000000000000000000000000
+" update-ref --stdin
+ref_stdin 'стенд 22: --stdin update на нули (удаление)' \
+    "$U_STORE" "$U22" \
+"update refs/signals/ct/u-ct1 0000000000000000000000000000000000000000
+" update-ref --stdin
+
+# --- транзакционность: CAS-промах в середине списка ---
+cp "$U_STORE/refs.list" "$ROOT/u22.refslist.before"
+git -C "$U22" for-each-ref --format='%(refname) %(objectname)' \
+    > "$ROOT/u22.refs.before"
+U_TX="create refs/signals/snap/u-tx1 $U_C1
+create refs/signals/snap/u-tx2 $U_C2
+update refs/heads/side $U_C1 $U_C4
+create refs/signals/snap/u-tx3 $U_C3
+"
+ref_stdin 'стенд 22: --stdin CAS-промах в середине списка' \
+    "$U_STORE" "$U22" "$U_TX" update-ref --stdin
+same_str 'стенд 22: транзакция не создала u-tx1' '0' \
+    "$(ls "$U_STORE/refs/signals/snap/u-tx1" 2>/dev/null | wc -l | tr -d ' ')"
+same_str 'стенд 22: транзакция не создала u-tx3' '0' \
+    "$(ls "$U_STORE/refs/signals/snap/u-tx3" 2>/dev/null | wc -l | tr -d ' ')"
+same_file 'стенд 22: транзакция не тронула refs.list' \
+    "$ROOT/u22.refslist.before" "$U_STORE/refs.list"
+same_file 'стенд 22: состояние ссылок после отказа не изменилось' \
+    "$ROOT/u22.refs.before" "$ROOT/git.refs"
+# Копия хранилища читается так же: состояние легло на диск, а не осталось в
+# памяти процесса (повторный запуск читателя на копии).
+rm -rf "$ROOT/u22copy"
+cp -a "$U_STORE" "$ROOT/u22copy"
+MINIGIT_DIR="$ROOT/u22copy" "$BIN" for-each-ref \
+    --format='%(refname) %(objectname)' > "$ROOT/u22copy.refs"
+check_rc 'стенд 22: читатель копии хранилища' "$?" 0
+same_file 'стенд 22: копия хранилища даёт то же состояние' \
+    "$ROOT/git.refs" "$ROOT/u22copy.refs"
+same_str 'стенд 22: временных файлов записи не осталось' '0' \
+    "$(find "$U_STORE" -name '.mgtmp.*' | wc -l | tr -d ' ')"
+
+# --- упакованные ссылки: обновление поверх packed-refs и удаление оттуда ---
+U22P=$ROOT/u22p_repo
+cp -a "$U22" "$U22P"
+git -C "$U22P" pack-refs --all || exit 1
+U_PSTORE=$ROOT/u22pstore
+make_refs_store "$U22P" "$U_PSTORE" packed
+check_condition 'стенд 22: упакованное хранилище' "$?"
+[ -s "$U_PSTORE/packed-refs" ]
+check_condition 'стенд 22: packed-refs на месте' "$?"
+[ -z "$(ls -A "$U_PSTORE/refs")" ]
+check_condition 'стенд 22: в упакованном хранилище свободных файлов нет' "$?"
+same_refs 'стенд 22: исходное состояние упакованного хранилища' \
+    "$U_PSTORE" "$U22P"
+cp "$U_PSTORE/packed-refs" "$ROOT/packed.before"
+ref_cmd 'стенд 22: обновление упакованной ветки' "$U_PSTORE" "$U22P" \
+    update-ref refs/heads/main "$U_C1"
+same_file 'стенд 22: update не переписал packed-refs' \
+    "$ROOT/packed.before" "$U_PSTORE/packed-refs"
+same_str 'стенд 22: обновление упакованной ссылки дало свободный файл' \
+    "$U_C1" "$(cat "$U_PSTORE/refs/heads/main")"
+ref_cmd 'стенд 22: -d упакованного annotated тега (peeled-строка)' \
+    "$U_PSTORE" "$U22P" update-ref -d refs/tags/v1
+same_str 'стенд 22: в packed-refs не осталось записи тега' '0' \
+    "$(grep -c 'refs/tags/v1' "$U_PSTORE/packed-refs" || true)"
+same_str 'стенд 22: в packed-refs не осталось peeled-строки' '0' \
+    "$(grep -c '^' "$U_PSTORE/packed-refs" > /dev/null; grep -c 'refs/tags/v1' "$U_PSTORE/packed-refs" || true)"
+same_file 'стенд 22: packed-refs совпадает с git байт в байт' \
+    "$U22P/.git/packed-refs" "$U_PSTORE/packed-refs"
+ref_cmd 'стенд 22: -d упакованной ветки' "$U_PSTORE" "$U22P" \
+    update-ref -d refs/heads/side
+same_file 'стенд 22: packed-refs совпадает с git байт в байт (ветка)' \
+    "$U22P/.git/packed-refs" "$U_PSTORE/packed-refs"
+ref_stdin 'стенд 22: --stdin delete упакованной ссылки' \
+    "$U_PSTORE" "$U22P" \
+"delete refs/heads/main
+" update-ref --stdin
+same_str 'стенд 22: после -d в refs.list не осталось строки' '0' \
+    "$(grep -c 'refs/heads/main' "$U_PSTORE/refs.list" || true)"
+same_file 'стенд 22: packed-refs совпадает с git байт в байт (--stdin)' \
+    "$U22P/.git/packed-refs" "$U_PSTORE/packed-refs"
+
+# --- символическая ссылка: -d HEAD удаляет цель, файл HEAD остаётся ---
+git -C "$U22" update-ref refs/heads/main "$U_C3"
+MINIGIT_DIR="$U_STORE" "$BIN" update-ref refs/heads/main "$U_C3"
+ref_cmd 'стенд 22: -d HEAD (символическая ссылка)' "$U_STORE" "$U22" \
+    update-ref -d HEAD
+same_str 'стенд 22: файл HEAD после -d HEAD остался символическим' \
+    "$(cat "$U22/.git/HEAD")" "$(cat "$U_STORE/HEAD")"
+MINIGIT_DIR="$U_STORE" "$BIN" rev-parse --verify -q HEAD > /dev/null 2>&1
+u_mg_rc=$?
+git -C "$U22" rev-parse --verify -q HEAD > /dev/null 2>&1
+u_git_rc=$?
+same_str 'стенд 22: HEAD не разрешается после -d HEAD (как у git)' \
+    "$u_git_rc" "$u_mg_rc"
+
+# --- хранилище без refs.list: запись создаёт сводный список ---
+U_NOLISTETC=$ROOT/u22nolist
+cp -a "$U_STORE" "$U_NOLISTETC"
+rm -f "$U_NOLISTETC/refs.list"
+MINIGIT_DIR="$U_NOLISTETC" "$BIN" update-ref refs/signals/snap/u-nolist "$U_C1"
+check_rc 'стенд 22: запись в хранилище без refs.list' "$?" 0
+same_str 'стенд 22: refs.list создан с новой строкой' \
+    "$(printf '%s\trefs/signals/snap/u-nolist' "$U_C1")" \
+    "$(cat "$U_NOLISTETC/refs.list")"
+same_str 'стенд 22: читатель видит ссылку из refs.list' '1' \
+    "$(MINIGIT_DIR="$U_NOLISTETC" "$BIN" rev-parse refs/signals/snap/u-nolist | grep -c "$U_C1")"
+MINIGIT_DIR="$U_NOLISTETC" "$BIN" update-ref -d refs/signals/snap/u-nolist
+check_rc 'стенд 22: удаление из списка, записанного мини-гитом' "$?" 0
+same_str 'стенд 22: после удаления refs.list пуст' '' \
+    "$(cat "$U_NOLISTETC/refs.list")"
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

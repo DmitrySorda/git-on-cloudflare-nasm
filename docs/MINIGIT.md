@@ -61,36 +61,37 @@ build/scan_git_forms.py с учётом продолжений строк по �
   rev-parse (--verify, -q, --short, ^{tree}/^{commit}, сокращённый SHA,
   <rev>:<path>), for-each-ref (--format с %(contents)/%(contents:body)/
   %(contents:subject), --sort, --count, --points-at), rev-list (--count,
-  --parents, -n, --max-count, --no-merges, ^rev, A..B).
-- Покрытие потребления: 7 подкоманд из 23 — 98 вызовов из 149 (65,8 %); все 98
+  --parents, -n, --max-count, --no-merges, ^rev, A..B), update-ref (<ref> <new>,
+  <ref> <new> <old> (CAS), -d, --stdin с update/create/delete, одна транзакция).
+- Покрытие потребления: 8 подкоманд из 23 — 111 вызовов из 149 (74,5 %); все
   поддержаны дословно: срез 16 закрыл cat-file -e/--batch-check/<тип>,
   rev-list --no-merges, %(contents:subject), init --bare; срез 17 — <rev>:<path>,
-  <rev>^{commit}, init -q, %(contents). Остаются 16 подкоманд и 51 вызов.
+  <rev>^{commit}, init -q, %(contents); срез 18 — update-ref (13 вызовов).
+  Остаются 14 подкоманд и 38 вызовов.
 - Главный разрыв: хранилище мини-гита — objects.idx + objects.bin (формат
   сервера), а НЕ .git. На настоящем репозитории gitsignals мини-гит не
   запустится, даже на готовых командах.
 - Платформа: ядро — NASM, -f elf64, System V AMD64 (5595 инструкций);
   драйвер — portable C без __asm__, ввод-вывод через pread/pwrite; сборка
-  make + nasm -f elf64; бинарник build/minigit — 154 216 байт, ELF x86-64,
+  make + nasm -f elf64; бинарник build/minigit — 171 800 байт, ELF x86-64,
   glibc. Целей под aarch64, Android, iOS, Windows, macOS нет ни одной.
-- Стенд и проверки: make verify-minigit — PASS 1634 сверки (стенд 20 среза
-  16 добавил 191, стенд 21 среза 17 — 225); make test — 2309 точек, 0 F;
-  make check-c-call — 21/0;
+- Стенд и проверки: make verify-minigit — PASS 1972 сверки (стенд 20 среза
+  16 — 191, стенд 21 среза 17 — 225, стенд 22 среза 18 — 338); make test —
+  2309 точек, 0 F; make check-c-call — 21/0;
   make gate по reports/coverage.md — 5595 из 5595 инструкций, 106 функций, PASS.
 - Скорость (замерено): cat-file --batch на 1000 объектах 0,0032 с против
   0,0292 у git; for-each-ref на 60 000 ссылок 0,176 с против 1,134;
   rev-parse HEAD после среза 15 — 0,0029 с против 0,0017 (медленнее).
-- Дерево git: HEAD a1e46b0 (2026-12-08, срез 14); в рабочем дереве
-  незакоммичены срезы 15 (ленивое чтение ссылок, ident_calendar), 16 (формы
-  готовых команд) и 17 (<rev>:<path>, ^{…}, init -q, %(contents));
-  документация — разделы 44–47 PROTOCOL.
+- Дерево git: коммит 92d3e84 зафиксировал срезы 15–17; сверху в рабочем
+  дереве незакоммичен срез 18 (update-ref); документация — разделы 44–48
+  PROTOCOL.
 
 ## 4. Порядок закрытия разрыва
 
 1. Формы внутри уже готовых команд — ВЫПОЛНЕНО срезами 16 и 17: все 98 вызовов
    реализованных семи подкоманд поддержаны (docs/PROTOCOL.md, разделы 46–47).
-2. Запись ссылок: update-ref (--stdin 7, -d 1, без флагов 5), затем
-   pack-refs (1).
+2. Запись ссылок — ВЫПОЛНЕНО срезом 18 (update-ref: 13 вызовов, раздел 48).
+   Осталось: pack-refs (1) — упаковка свободных ссылок в packed-refs.
 3. Чтение настоящего .git (только чтение: objects, refs) — без этого
    подмена git на его реальных репозиториях невозможна.
 4. История и вывод: log (7), merge-base --is-ancestor (6), show (1),

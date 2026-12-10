@@ -45,17 +45,18 @@
 ## Мини-git (C поверх ядра)
 
 Каталог `minigit/`: программа на C поверх ядра — `init`, `hash-object`,
-`cat-file`, `check-ref-format`, `rev-parse`, `for-each-ref`, `rev-list`;
-хранилище — формат сервера, системный git не нужен. Обёртки ядра со
+`cat-file`, `check-ref-format`, `rev-parse`, `for-each-ref`, `rev-list`,
+`update-ref`; хранилище — формат сервера, системный git не нужен. Обёртки ядра со
 структурным выходом — `minigit/kernel.h`; сокращённый SHA, даты raw/unix,
 разыменование annotated-тегов — ядро (docs/CONTRACT.md, п. 18). Формы, которые
 зовёт первый потребитель, закрыты целиком: `<rev>:<path>`, `<rev>^{commit}`,
 `cat-file -e/--batch-check/<тип> <объект>`, `rev-list --no-merges`,
-`%(contents:subject)`/`%(contents)`, `init -q/--bare`. Стенд
-`make verify-minigit` — 1634 сверки против git; формы вызовов первого
+`%(contents:subject)`/`%(contents)`, `init -q/--bare`, запись ссылок
+(`update-ref` с CAS, `-d`, `--stdin` одной транзакцией). Стенд
+`make verify-minigit` — 1972 сверки против git; формы вызовов первого
 потребителя разбирает `tools/gitsignals_usage.py`. Цели проекта и состояние —
 `docs/MINIGIT.md`; что не дословно и что ждёт ядра — docs/PROTOCOL.md, разделы
-39–47 (в том числе потеря скорости на тысячах ссылок — `tools/realrepo_check.py`).
+39–48 (в том числе потеря скорости на тысячах ссылок — `tools/realrepo_check.py`).
 
 ## Как проверять
 
@@ -80,10 +81,11 @@
 - Векторы: `make test` — 2309 точек (эталоны zlib/hashlib/binascii и настоящий
   git для объектной модели, ссылок и деревьев — нужна установленная команда git; харнесс
   с guard-страницами против чтений за границей).
-- Мини-git: `make verify-minigit` — 1634 сверки против git (разделы
-  37–47 PROTOCOL); набор ссылок ищется за O(1) (раздел 42), сокращение SHA — по
+- Мини-git: `make verify-minigit` — 1972 сверки против git (разделы
+  37–48 PROTOCOL); набор ссылок ищется за O(1) (раздел 42), сокращение SHA — по
   отсортированному представлению (раздел 43), точечные команды читают ссылки
-  лениво (раздел 45), формы gitsignals в готовых командах — разделы 46–47;
+  лениво (раздел 45), формы gitsignals в готовых командах — разделы 46–47,
+  запись ссылок (update-ref) — раздел 48;
   `rev-parse HEAD` на 60 000 ссылок 0,0029 с против 0,0017 у git, `for-each-ref`
   быстрее git в 6 раз. Цели проекта и разрыв с git — `docs/MINIGIT.md`.
 - Разжатие: весь zlib (stored, фиксированные, динамические блоки);

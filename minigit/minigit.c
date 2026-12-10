@@ -1,6 +1,6 @@
 /* minigit — мини-git на C поверх ассемблерного ядра git-on-cloudflare-nasm.
  *
- * Семь команд над хранилищем формата сервера (objects.idx + objects.bin,
+ * Девять команд над хранилищем формата сервера (objects.idx + objects.bin,
  * а не .git):
  *   minigit init [-q|--quiet] [--bare] <каталог>      — пустое хранилище;
  *   minigit hash-object [-t <тип>] [-w] <файл>...     — SHA-1 объекта git;
@@ -21,9 +21,15 @@
  *   minigit update-ref <ref> <new> [<old>] | -d <ref> [<old>] | --stdin
  *            — запись ссылок: свободный файл, refs.list, packed-refs; --stdin
  *            со строками update/create/delete — одна транзакция (срез 18).
+ *   minigit pack-refs [--all] [--prune|--no-prune]
+ *            — упаковка ссылок: свободные файлы refs/… уезжают в packed-refs
+ *            (байт в байт как у git) и сносятся; HEAD и символические
+ *            ссылки остаются (срез 19).
  *
- * Ссылки читаются из раскладки сервера: свободные файлы refs/…, packed-refs
- * и сводный refs.list, HEAD — символическая ссылка. Обход истории идёт
+ * Ссылки читаются из раскладки сервера: свободные файлы refs/…, сводный
+ * refs.list и packed-refs (приоритет источников — в этом же порядке:
+ * refs.list — индекс сервера, packed-refs — кэш упакованного),
+ * HEAD — символическая ссылка. Обход истории идёт
  * очередью ядра (hist_pq_push/hist_pq_pop) — своего порядка в C нет.
  *
  * Ядро вызывается только через свои функции (minigit/kernel.h): SHA-1 и
@@ -187,7 +193,8 @@ static void usage_main(void)
           "   rev-parse         Pick out and massage parameters\n"
           "   for-each-ref      Output information on each ref\n"
           "   rev-list          List commit objects in reverse chronological order\n"
-          "   update-ref        Update the object name stored in a ref safely\n",
+          "   update-ref        Update the object name stored in a ref safely\n"
+          "   pack-refs         Pack heads and tags for efficient repository access\n",
           stderr);
 }
 
@@ -1428,7 +1435,7 @@ static void refs_load_list(struct refset *set, const char *dir)
                 if (sha_bin_to_hex(bin, normalized) == 1)
                     refset_put(set, (const char *)content + pos + 41,
                                (size_t)(end - pos - 41), normalized, NULL, 0,
-                               2);
+                               1);
             }
         }
         pos = end + 1;
@@ -1476,8 +1483,11 @@ static size_t refs_load(struct refset *set, const char *dir)
     memset(set, 0, sizeof(*set));
     refs_load_dir(set, refs_path, "refs");
     free(refs_path);
-    refs_load_packed(set, dir);
+    /* refs.list грузится ДО packed-refs: источники делят номер 1, а при
+     * равном номере refset_put оставляет первую запись — так индекс сервера
+     * (refs.list) приоритетнее кэша упакованного. */
     refs_load_list(set, dir);
+    refs_load_packed(set, dir);
     for (i = 0; i < set->count; i++)
         ref_resolve(set, &set->items[i], 0);
     qsort(set->items, set->count, sizeof(*set->items), ref_name_cmp);
@@ -1490,8 +1500,14 @@ static size_t refs_load(struct refset *set, const char *dir)
  * Точечным командам (rev-parse и rev-list) нужна ОДНА ссылка, а refs_load
  * читает весь набор: на 60 000 ссылок это 73 мс против 1,7 мс у git.
  * Ленивый путь ищет по порядку источников — свободный файл refs/<имя>,
- * packed-refs, refs.list — и набор не строит; for-each-ref по-прежнему
- * читает всё (он показывает все ссылки).
+ * refs.list сервера, packed-refs — и набор не строит; for-each-ref
+ * по-прежнему читает всё (он показывает все ссылки).
+ *
+ * Порядок источников (срез 19): refs.list — сводный индекс сервера, он
+ * приоритетнее packed-refs (тот — кэш упакованного, обновляемый только
+ * pack-refs, и после записи ссылки в нём остаётся прежнее значение).
+ * Прежний порядок (packed-refs выше refs.list) отдавал бы устаревшее
+ * значение ссылки, обновлённой в refs.list без свободного файла.
  *
  * Разбор строк packed-refs остаётся в ядре (refs_next_packed_s): C знает
  * только поля результата, ни «hex + 41», ни курсоров. Порядок файла не
@@ -1684,7 +1700,7 @@ static int list_find(struct lazy_refs *lazy, const char *name,
 }
 
 /* Ссылка по полному имени без чтения всего набора. Порядок источников как у
- * refs_load: свободный файл (0), packed-refs (1), refs.list (2). Имя цели
+ * refs_load: свободный файл (0), refs.list (1), packed-refs (2). Имя цели
  * символической ссылки проверяет ref_name_valid — то же ядро, что и у
  * refs_load_file; имена с «..»/без '/' до файла не доходят (иначе ленивый
  * путь открывал бы файлы вне хранилища, чего прежний путь не делал). */
@@ -1729,9 +1745,9 @@ static int lazy_find_depth(struct lazy_refs *lazy, const char *name,
             free(content);
         }
     }
-    if (packed_find(lazy, name, name_len, out))
+    if (list_find(lazy, name, name_len, out))
         return 1;
-    return list_find(lazy, name, name_len, out);
+    return packed_find(lazy, name, name_len, out);
 }
 
 static int lazy_find(struct lazy_refs *lazy, const char *name, size_t name_len,
@@ -5457,6 +5473,550 @@ static int cmd_update_ref(int argc, char **argv)
     return rc;
 }
 
+/* ---- срез 19: pack-refs ------------------------------------------------
+ *
+ * Упаковка свободных ссылок в packed-refs — последняя форма записи ссылок,
+ * которую зовёт gitsignals.sh (строка 3188: "git pack-refs --all" сразу перед
+ * gc). Правила сняты пробами настоящего git 2.53.0
+ * (build/minigit7_probe_{a,b,c,d,e,f,g}); файл пишется БАЙТ В БАЙТ так, как
+ * его пишет git:
+ *
+ *   # pack-refs with: peeled fully-peeled sorted <перевод строки>
+ *   <40 hex> <имя><перевод строки>
+ *   ^<40 hex><перевод строки>  — только если объект ссылки annotated tag;
+ *                          значение — итог разворачивания всей цепочки тегов;
+ *
+ * разделитель — один пробел, порядок строк — побайтовый strcmp по имени,
+ * хвост — перевод строки последней строки (шапка 46 байт, пустой файл — тоже
+ * она).
+ *
+ * Источники ссылок — свободные файлы refs/ и сводный refs.list сервера
+ * ("<40 hex><TAB><имя>"): на продакшн-хранилище (objects.idx + objects.bin +
+ * refs.list, каталога refs/ нет вовсе) ссылки живут ТОЛЬКО там, и pack-refs
+ * без него был бы молчаливым no-op. Приоритет при слиянии имён: свободный
+ * файл > refs.list > существующий packed-refs. После записи строки упакованных
+ * имён из refs.list вычёркиваются (файл остаётся индексом НЕупакованного;
+ * пустой refs.list — нормальное состояние), свободные файлы упакованных ссылок
+ * сносятся — читатель всё упакованное берёт из packed-refs.
+ *
+ * Что пакуется (пробы D8, D10): --all — все ссылки из свободных файлов под
+ * refs/ и из refs.list;
+ * без флагов — ТОЛЬКО свободные refs/tags/ (текст git --help про "refs that
+ * are already packed" с поведением 2.53.0 расходится — снято пробой).
+ * Символические ссылки (HEAD, refs/remotes/origin/HEAD) не пакуются, HEAD не
+ * попадает в файл никогда. Свободные файлы упакованных ссылок сносятся
+ * (по умолчанию; --no-prune оставляет их), пустые каталоги остаются — как у
+ * git. Записи существующего packed-refs сохраняются, свободный файл
+ * перекрывает запись по тому же имени (проба B5).
+ *
+ * Отказы, снятые пробами: свободный файл с мусором вместо 40 hex ("zzzz",
+ * "945", 41 hex, пустой) молча пропускается и остаётся на месте (C3);
+ * годные 40 hex без объекта — строка "error: <имя> does not point to a valid
+ * object!" на stderr, КОД 0, файл остаётся (B2, F2); тег с отсутствующей
+ * целью пакуется без peeled-строки и без ошибки (C4).
+ *
+ * Ритуал записи — как в срезе 18: временный файл .mgtmp.<pid>.<n> в корне
+ * хранилища и rename (атомарность для читателя), без lock/reflog/fsync.
+ * Порядок: сначала packed-refs, потом снос свободных файлов — оборванная на
+ * полпути команда оставляет свободный файл, а он приоритетнее packed-refs,
+ * поэтому читатель видит прежнее значение.
+ *
+ * refs.list — не только источник, но и то, что правится: строки упакованных
+ * имён из него вычёркиваются одной записью (write_atomic). Читатель смотрит
+ * свободный файл, packed-refs и refs.list — объединение источников не меняется.
+ */
+
+static void usage_pack_refs(void)
+{
+    fputs("usage: " PROGRAM " pack-refs [--all] [--prune|--no-prune]\n",
+          stderr);
+}
+
+/* Шапка файла packed-refs — 46 байт вместе с переводом строки (проба C1:
+ * пустое хранилище даёт ровно её; пробел перед переводом строки — часть
+ * шапки). */
+#define PACKED_HEADER "# pack-refs with: peeled fully-peeled sorted \n"
+
+
+/* Источник записи: чем больше, тем выше приоритет при слиянии имён —
+ * свободный файл > refs.list сервера > существующий packed-refs. DEAD —
+ * запись выбыла (объекта нет): не пакуется и не сносится. */
+enum {
+    PACK_SRC_PACKED,            /* запись существующего packed-refs */
+    PACK_SRC_LIST,              /* строка refs.list сервера */
+    PACK_SRC_LOOSE,             /* свободный файл refs/… */
+    PACK_SRC_DEAD
+};
+
+/* Одна запись будущего packed-refs. */
+struct pack_entry {
+    char *name;         /* имя ссылки целиком (refs/…) */
+    char hex[41];       /* 40 hex значения и NUL */
+    char peeled[41];    /* значение ^-строки; пусто — строки нет */
+    int source;         /* PACK_SRC_* */
+};
+
+struct pack_list {
+    struct pack_entry *items;
+    size_t count;
+    size_t cap;
+};
+
+static struct pack_entry *pack_push(struct pack_list *list, const char *name,
+                                    size_t name_len, const char hex[41],
+                                    int source)
+{
+    struct pack_entry *entry;
+
+    if (list->count == list->cap) {
+        list->cap = list->cap > 0 ? list->cap * 2 : 16;
+        list->items = xrealloc(list->items,
+                               list->cap * sizeof(*list->items));
+    }
+    entry = &list->items[list->count++];
+    entry->name = xmalloc(name_len + 1);
+    memcpy(entry->name, name, name_len);
+    entry->name[name_len] = '\0';
+    memcpy(entry->hex, hex, 41);
+    entry->peeled[0] = '\0';
+    entry->source = source;
+    return entry;
+}
+
+/* Порядок строк — побайтовый strcmp по имени (пробы B1, D7: A < a < a-b <
+ * a.b < a0 < aB; t-1 < t/1). При совпадении имени первой идёт запись с
+ * большим приоритетом (свободный файл > refs.list > packed-refs): она
+ * выигрывает при слиянии, её свободный файл и сносим после записи. */
+static int pack_entry_cmp(const void *left, const void *right)
+{
+    const struct pack_entry *a = (const struct pack_entry *)left;
+    const struct pack_entry *b = (const struct pack_entry *)right;
+    int order = strcmp(a->name, b->name);
+
+    if (order != 0)
+        return order;
+    return b->source - a->source;
+}
+
+
+/* Записи существующего packed-refs — перебором ядра (refs_next_packed_s),
+ * как в чтении ссылок: разбора строк в C нет, peeled-строки ядро
+ * пропускает. Значения нормализуются в нижний hex. */
+static void pack_load_old(struct pack_list *list, const char *dir)
+{
+    char *path = join_path(dir, "packed-refs");
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    uint64_t cursor = 0;
+
+    free(path);
+    if (content == NULL)
+        return;
+    for (;;) {
+        refs_next_packed_s_request request;
+        struct kernel_packed_ref packed;
+        unsigned char bin[20];
+        char normalized[41];
+
+        request.packed = (uint64_t)(uintptr_t)content;
+        request.len = len;
+        request.cursor = (uint64_t)(uintptr_t)&cursor;
+        request.out = (uint64_t)(uintptr_t)&packed;
+        if (refs_next_packed_s(&request) != 1)
+            break;
+        if (sha_hex_to_bin((const char *)(uintptr_t)packed.hex, bin) == 1) {
+            normalized[40] = '\0';
+            if (sha_bin_to_hex(bin, normalized) == 1)
+                pack_push(list, (const char *)(uintptr_t)packed.name,
+                          (size_t)packed.name_len, normalized,
+                          PACK_SRC_PACKED);
+        }
+    }
+    free(content);
+}
+
+/* Свободные ссылки под refs/ — обходом каталогов, как refs_load_dir.
+ * Кандидат — файл, который ядро разбирает как 40 hex (ref_parse_loose_s, вид
+ * 1) и чьё имя проходит ref_name_valid; символические ссылки и мусор
+ * пропускаются молча (пробы C3, C8, C9). Без --all пакуются только
+ * refs/tags/ (проба D10). */
+static void pack_collect_loose(struct pack_list *list, const char *path,
+                               const char *prefix, int all_mode)
+{
+    DIR *handle = opendir(path);
+    struct dirent *item;
+
+    if (handle == NULL)
+        return;
+    while ((item = readdir(handle)) != NULL) {
+        char *child;
+        char *name;
+        struct stat st;
+
+        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0)
+            continue;
+        child = join_path(path, item->d_name);
+        name = prefix[0] != '\0' ? join_path(prefix, item->d_name)
+                                 : xstrdup(item->d_name);
+        if (lstat(child, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                pack_collect_loose(list, child, name, all_mode);
+            } else if (S_ISREG(st.st_mode)) {
+                uint64_t len = 0;
+                unsigned char *content = read_file_if_exists(child, &len);
+
+                if (content != NULL) {
+                    unsigned char bin[20];
+                    const char *target = NULL;
+                    size_t target_len = 0;
+                    size_t name_len = strlen(name);
+                    char hex[41];
+
+                    hex[40] = '\0';
+                    if (parse_loose_ref(content, len, bin, &target,
+                                        &target_len) == 1
+                        && ref_name_valid(name, name_len) == 1
+                        && sha_bin_to_hex(bin, hex) == 1
+                        && (all_mode
+                            || (name_len > 10
+                                && memcmp(name, "refs/tags/", 10) == 0)))
+                        pack_push(list, name, name_len, hex,
+                                  PACK_SRC_LOOSE);
+                    free(content);
+                }
+            }
+        }
+        free(child);
+        free(name);
+    }
+    closedir(handle);
+}
+
+
+
+/* Строки refs.list сервера ("<40 hex><TAB><имя>") — второй законный источник
+ * ссылок: на продакшн-хранилище каталога refs/ нет вовсе, и ссылки живут
+ * только здесь. Приоритет ниже свободного файла и выше существующего
+ * packed-refs (см. PACK_SRC_*). Имена проверяет ref_name_valid — мусор и
+ * HEAD (у него нет "/") не пакуются; без --all берутся только refs/tags/. */
+static void pack_load_list(struct pack_list *list, const char *dir,
+                           int all_mode)
+{
+    char *path = join_path(dir, "refs.list");
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    uint64_t pos = 0;
+
+    free(path);
+    if (content == NULL)
+        return;
+    while (pos < len) {
+        uint64_t end = pos;
+
+        while (end < len && content[end] != '\n')
+            end++;
+        if (end > pos + 41
+            && (content[pos + 40] == '\t' || content[pos + 40] == ' ')) {
+            const char *name = (const char *)content + pos + 41;
+            size_t name_len = (size_t)(end - pos - 41);
+            unsigned char bin[20];
+            char hex[41];
+
+            hex[40] = '\0';
+            if (ref_name_valid(name, name_len) == 1
+                && sha_hex_to_bin((const char *)content + pos, bin) == 1
+                && sha_bin_to_hex(bin, hex) == 1
+                && (all_mode
+                    || (name_len > 10
+                        && memcmp(name, "refs/tags/", 10) == 0)))
+                pack_push(list, name, name_len, hex, PACK_SRC_LIST);
+        }
+        pos = end + 1;
+    }
+    free(content);
+}
+
+/* Имя есть среди упакованных? Список отсортирован qsort-ом, повторов нет —
+ * двоичный поиск. */
+static int pack_name_find(const struct pack_entry *items, size_t count,
+                          const char *name, size_t name_len)
+{
+    char buffer[4096];
+    size_t low = 0;
+    size_t high = count;
+
+    if (name_len == 0 || name_len >= sizeof(buffer))
+        return 0;
+    memcpy(buffer, name, name_len);
+    buffer[name_len] = '\0';
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        int order = strcmp(items[mid].name, buffer);
+
+        if (order == 0)
+            return 1;
+        if (order < 0)
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    return 0;
+}
+
+/* Вычеркнуть из refs.list строки упакованных имён: файл остаётся индексом
+ * НЕупакованных ссылок (читатель всё упакованное берёт из packed-refs, а
+ * update-ref завёл бы лишнюю строку). Пустой refs.list — нормальное
+ * состояние после упаковки; файла нет — создавать нечего. Остальные строки
+ * копируются байт в байт, запись — та же (tmp + rename). */
+static void list_drop_packed(const char *dir, const struct pack_entry *final,
+                             size_t count)
+{
+    char *path = join_path(dir, "refs.list");
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    struct bytebuf out;
+    uint64_t pos = 0;
+    int dropped = 0;
+
+    if (content == NULL) {
+        free(path);
+        return;
+    }
+    memset(&out, 0, sizeof(out));
+    while (pos < len) {
+        uint64_t end = pos;
+
+        while (end < len && content[end] != '\n')
+            end++;
+        if (end > pos + 41
+            && (content[pos + 40] == '\t' || content[pos + 40] == ' ')
+            && pack_name_find(final, count, (const char *)content + pos + 41,
+                              (size_t)(end - pos - 41))) {
+            dropped = 1;
+            pos = end + 1;
+            continue;
+        }
+        bytebuf_add(&out, content + pos,
+                    (size_t)(end - pos) + (end < len ? 1 : 0));
+        pos = end + 1;
+    }
+    free(content);
+    if (dropped)
+        write_atomic(dir, path, out.data, out.len);
+    free(out.data);
+    free(path);
+}
+/* Убрать опустевшие каталоги после сноса ссылки — как git: снимаются
+ * каталоги глубже первого уровня (refs/heads/topic, refs/remotes/origin), а
+ * сами refs/, refs/heads, refs/tags и прочие refs/<имя> остаются (проба A,
+ * раздел 3; стенд 23 сверяет наборы каталогов побайтово). */
+static void rmdir_empty_parents(const char *dir, const char *name)
+{
+    char *rel = xstrdup(name);
+    char *slash = strrchr(rel, '/');
+
+    while (slash != NULL) {
+        char *path;
+        const char *p;
+        size_t slashes = 0;
+
+        *slash = '\0';          /* каталог, в котором лежал файл */
+        for (p = rel; *p != '\0'; p++)
+            if (*p == '/')
+                slashes++;
+        if (slashes < 2)
+            break;              /* refs/heads, refs/tags — остаются */
+        path = join_path(dir, rel);
+        if (rmdir(path) != 0) {
+            free(path);
+            break;              /* каталог не пуст — выше снимать нечего */
+        }
+        free(path);
+        slash = strrchr(rel, '/');
+    }
+    free(rel);
+}
+/* minigit pack-refs [--all] [--prune|--no-prune]
+ *
+ * Формы и коды — пробы A, C5, C6. Флагов, которых нет в gitsignals
+ * (--auto, --include/--exclude с шаблонами), мини-гит не знает — честный
+ * отказ 129. -h/--help — тоже отказ со своим usage (у git usage уходит на
+ * stdout с тем же кодом 129; расхождение названо в отчёте среза). */
+static int cmd_pack_refs(int argc, char **argv)
+{
+    const char *dir = store_dir();
+    struct store store;
+    struct pack_list list;
+    struct pack_entry *final;
+    size_t final_count = 0;
+    unsigned char *peel_buf = NULL;
+    size_t peel_cap = 0;
+    struct bytebuf body;
+    char *packed_path;
+    int all_mode = 0;
+    int prune = 1;
+    int end_opts = 0;
+    size_t i;
+    int k;
+
+    for (k = 0; k < argc; k++) {
+        char *arg = argv[k];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--all") == 0) {
+            all_mode = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--prune") == 0) {
+            prune = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-prune") == 0) {
+            prune = 0;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "--auto") == 0
+                          || strcmp(arg, "--include") == 0
+                          || strcmp(arg, "--no-include") == 0
+                          || strcmp(arg, "--exclude") == 0
+                          || strcmp(arg, "--no-exclude") == 0)) {
+            char what[64];
+
+            snprintf(what, sizeof(what), "option '%s'", arg);
+            unsupported(what, "not needed by gitsignals");
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "error: unknown option `%s'\n", skip_dashes(arg));
+            usage_pack_refs();
+            return 129;
+        }
+        usage_pack_refs();      /* лишний аргумент: у git usage и 129 */
+        return 129;
+    }
+    memset(&list, 0, sizeof(list));
+    store_open(&store, dir, 0);
+    pack_load_old(&list, dir);
+    pack_load_list(&list, dir, all_mode);
+    {
+        char *refs_path = join_path(dir, "refs");
+
+        pack_collect_loose(&list, refs_path, "refs", all_mode);
+        free(refs_path);
+    }
+    /* Объект каждой НЕупакованной ссылки обязан быть в хранилище: у git иначе
+     * строка "error: <имя> does not point to a valid object!" на stderr, КОД
+     * 0, а ссылка остаётся свободной (пробы B2, F2). Для строк refs.list —
+     * то же правило: такая строка не пакуется и из списка не уходит. */
+    for (i = 0; i < list.count; i++) {
+        struct kernel_idx_entry found;
+
+        if (list.items[i].source == PACK_SRC_PACKED)
+            continue;
+        store_lookup(&store, list.items[i].hex, &found);
+        if (found.found != 1) {
+            fprintf(stderr, "error: %s does not point to a valid object!\n",
+                    list.items[i].name);
+            list.items[i].source = PACK_SRC_DEAD;
+        }
+    }
+
+    /* Выбывшие убираются из списка до сортировки: они не пакуются, не
+     * сносятся и не мешают записи того же имени из packed-refs. */
+    {
+        size_t keep = 0;
+
+        for (i = 0; i < list.count; i++) {
+            if (list.items[i].source == PACK_SRC_DEAD) {
+                free(list.items[i].name);
+                continue;
+            }
+            if (keep != i)
+                list.items[keep] = list.items[i];
+            keep++;
+        }
+        list.count = keep;
+    }
+    qsort(list.items, list.count, sizeof(*list.items), pack_entry_cmp);
+    /* Слияние: при совпадении имени первым идёт источник с большим
+     * приоритетом (свободный файл > refs.list > packed-refs) — он и
+     * выигрывает, остальные записи того же имени отбрасываются. */
+    final = xmalloc((list.count > 0 ? list.count : 1) * sizeof(*final));
+    for (i = 0; i < list.count; i++) {
+        if (final_count > 0
+            && strcmp(final[final_count - 1].name, list.items[i].name) == 0) {
+            free(list.items[i].name);
+            continue;
+        }
+        final[final_count++] = list.items[i];
+    }
+    free(list.items);
+    /* peeled-строка: только у ссылок на annotated tag, значение — итог
+     * разворачивания всей цепочки тегов (ядро, odb_resolve_deref_s). Нет
+     * объекта, оборвана цепочка или это не тег — строки нет (проба C4). */
+    for (i = 0; i < final_count; i++) {
+        struct kernel_idx_entry info;
+
+        store_lookup(&store, final[i].hex, &info);
+        if (info.found == 1 && info.type == OBJ_TAG) {
+            char peeled[41];
+            unsigned type = 0;
+
+            if (resolve_deref(&store, final[i].hex, peeled, &type,
+                              &peel_buf, &peel_cap) == 1)
+                memcpy(final[i].peeled, peeled, 41);
+        }
+    }
+    memset(&body, 0, sizeof(body));
+    bytebuf_add(&body, PACKED_HEADER, strlen(PACKED_HEADER));
+    for (i = 0; i < final_count; i++) {
+        bytebuf_add(&body, final[i].hex, 40);
+        bytebuf_add(&body, " ", 1);
+        bytebuf_add(&body, final[i].name, strlen(final[i].name));
+        bytebuf_add(&body, "\n", 1);
+        if (final[i].peeled[0] != '\0') {
+            bytebuf_add(&body, "^", 1);
+            bytebuf_add(&body, final[i].peeled, 40);
+            bytebuf_add(&body, "\n", 1);
+        }
+    }
+    packed_path = join_path(dir, "packed-refs");
+    write_atomic(dir, packed_path, body.data, body.len);
+    free(packed_path);
+    free(body.data);
+    /* Снос свободных файлов — только тех, что упакованы. Пустые каталоги
+     * глубже первого уровня убираются (как у git, проба A, раздел 3). */
+    if (prune) {
+        for (i = 0; i < final_count; i++) {
+            char *path;
+
+            if (final[i].source != PACK_SRC_LOOSE)
+                continue;
+            path = join_path(dir, final[i].name);
+            if (unlink(path) != 0 && errno != ENOENT)
+                fatal("cannot delete '%s': %s", path, strerror(errno));
+            free(path);
+            rmdir_empty_parents(dir, final[i].name);
+        }
+    }
+    /* Строки упакованных имён из refs.list вычёркиваются: файл остаётся
+     * индексом неупакованных ссылок (пустой — нормальное состояние). */
+    list_drop_packed(dir, final, final_count);
+    for (i = 0; i < final_count; i++)
+        free(final[i].name);
+    free(final);
+    free(peel_buf);
+    close(store.idx_fd);
+    close(store.bin_fd);
+    free(store.idx);
+    free(store.table);
+    free(store.idx_path);
+    free(store.bin_path);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *command;
@@ -5482,6 +6042,8 @@ int main(int argc, char **argv)
         return cmd_rev_list(argc - 2, argv + 2);
     if (strcmp(command, "update-ref") == 0)
         return cmd_update_ref(argc - 2, argv + 2);
+    if (strcmp(command, "pack-refs") == 0)
+        return cmd_pack_refs(argc - 2, argv + 2);
     fprintf(stderr, PROGRAM ": unknown command '%s'\n", command);
     usage_main();
     return 129;

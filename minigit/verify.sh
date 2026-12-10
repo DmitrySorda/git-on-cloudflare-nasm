@@ -2351,6 +2351,472 @@ MINIGIT_DIR="$U_NOLISTETC" "$BIN" update-ref -d refs/signals/snap/u-nolist
 check_rc 'стенд 22: удаление из списка, записанного мини-гитом' "$?" 0
 same_str 'стенд 22: после удаления refs.list пуст' '' \
     "$(cat "$U_NOLISTETC/refs.list")"
+# --------------------------------------- стенд 23: pack-refs (срез 19)
+section 'стенд 23: pack-refs — упаковка ссылок против git (срез 19)'
+
+# packed-refs побайтово и его размер (оба обязательны: размер ловит хвост).
+same_packed() { # label store repo
+    local label="$1" store="$2" repo="$3"
+    same_file "$label: packed-refs байт в байт" \
+        "$repo/.git/packed-refs" "$store/packed-refs"
+    same_str "$label: размер packed-refs" \
+        "$(stat -c %s "$repo/.git/packed-refs")" \
+        "$(stat -c %s "$store/packed-refs")"
+}
+
+# Раскладка ссылок: сколько свободных файлов и какие каталоги (пустые тоже).
+same_layout() { # label store repo
+    local label="$1" store="$2" repo="$3"
+    same_str "$label: свободных файлов ссылок" \
+        "$(find "$repo/.git/refs" -type f | wc -l | tr -d ' ')" \
+        "$(find "$store/refs" -type f | wc -l | tr -d ' ')"
+    (cd "$store/refs" && find . -type d | sort) > "$ROOT/mg.dirs"
+    (cd "$repo/.git/refs" && find . -type d | sort) > "$ROOT/git.dirs"
+    same_file "$label: каталоги ссылок (пустые тоже)" \
+        "$ROOT/git.dirs" "$ROOT/mg.dirs"
+}
+
+# Наше usage на неизвестный флаг: код 129 и строка usage (текст у git свой).
+pack_usage() { # label store args...
+    local label="$1" store="$2"
+    shift 2
+    MINIGIT_DIR="$store" "$BIN" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    check_rc "$label: код 129" "$?" 129
+    contains "$label: usage" "$ROOT/mg.err" 'usage: minigit pack-refs'
+}
+
+# Фикстура стенда: ветки, annotated теги (в том числе тег на тег и тег на
+# блоб), lightweight тег, refs/remotes, refs/signals, символический HEAD.
+P23=$ROOT/p23repo
+git init -q "$P23" || exit 1
+git -C "$P23" config user.email stand@example.invalid
+git -C "$P23" config user.name 'стенд 23'
+git -C "$P23" config advice.nestedTag false
+for i in 1 2 3 4; do
+    printf 'payload %s\n' "$i" > "$P23/g$i.txt"
+    git -C "$P23" add "g$i.txt"
+    git -C "$P23" commit -q -m "коммит $i"
+done
+P_C1=$(git -C "$P23" rev-parse HEAD~3)
+P_C2=$(git -C "$P23" rev-parse HEAD~2)
+P_C3=$(git -C "$P23" rev-parse HEAD~1)
+P_C4=$(git -C "$P23" rev-parse HEAD)
+git -C "$P23" branch side "$P_C1"
+git -C "$P23" branch topic/x "$P_C2"
+git -C "$P23" tag -a -m 'сообщение тега' v1 "$P_C1"
+git -C "$P23" tag -a -m 'внешний тег' outer v1
+git -C "$P23" tag light "$P_C2"
+git -C "$P23" tag -a -m 'тег на блоб' vblob "$P_C2:g1.txt"
+git -C "$P23" update-ref refs/remotes/origin/main "$P_C1"
+git -C "$P23" update-ref refs/signals/snap/p-snap1 "$P_C1"
+git -C "$P23" update-ref refs/signals/node/p-node1 "$P_C2"
+P23S=$ROOT/p23store
+make_refs_store "$P23" "$P23S"
+check_condition 'стенд 23: хранилище из фикстуры' $?
+same_refs 'стенд 23: исходное состояние ссылок' "$P23S" "$P23"
+cp "$P23S/refs.list" "$ROOT/p23.refslist.before"
+same_str 'стенд 23: до упаковки свободные файлы есть' 'да' \
+    "$([ -s "$P23S/refs/heads/main" ] && echo да || echo нет)"
+printf 'INFO: стенд 23 сравнивает packed-refs мини-гита и git БАЙТ В БАЙТ\n'
+printf '      (размер, порядок, peeled-строки, хвост), а после упаковки —\n'
+printf '      состояние ссылок, раскладку каталогов, rev-parse и чтение копии.\n'
+
+# --- первая упаковка: --all, побайтовая сверка файла и состояния ссылок ---
+same_cmd 'стенд 23: pack-refs --all' "$P23S" "$P23" pack-refs --all
+same_packed 'стенд 23: после --all' "$P23S" "$P23"
+same_layout 'стенд 23: после --all' "$P23S" "$P23"
+same_refs 'стенд 23: состояние ссылок после --all' "$P23S" "$P23"
+same_str 'стенд 23: refs.list опустел — в нём остаётся только неупакованное' \
+    '0' "$(stat -c %s "$P23S/refs.list")"
+contains 'стенд 23: шапка файла — строка git' "$P23S/packed-refs" \
+    '# pack-refs with: peeled fully-peeled sorted '
+same_str 'стенд 23: peeled-строк столько же, сколько у git' \
+    "$(grep -c '^\^' "$P23/.git/packed-refs")" \
+    "$(grep -c '^\^' "$P23S/packed-refs")"
+
+same_cmd 'стенд 23: rev-parse HEAD после упаковки' "$P23S" "$P23" rev-parse HEAD
+same_cmd 'стенд 23: rev-parse --verify v1 (annotated тег)' "$P23S" "$P23" \
+    rev-parse --verify v1
+same_cmd 'стенд 23: rev-parse outer (тег на тег)' "$P23S" "$P23" rev-parse outer
+same_cmd 'стенд 23: rev-parse --verify v1^{commit} (annotated тег)' \
+    "$P23S" "$P23" rev-parse --verify 'v1^{commit}'
+same_cmd 'стенд 23: for-each-ref по упакованным ссылкам' "$P23S" "$P23" \
+    for-each-ref --format='%(refname) %(objectname)'
+same_cmd 'стенд 23: rev-list --count HEAD после упаковки' "$P23S" "$P23" \
+    rev-list --count HEAD
+
+# --- идемпотентность: повторный --all даёт тот же файл ---
+cp "$P23S/packed-refs" "$ROOT/p23.packed.first"
+same_cmd 'стенд 23: повторный pack-refs --all' "$P23S" "$P23" pack-refs --all
+same_packed 'стенд 23: повторная упаковка' "$P23S" "$P23"
+same_file 'стенд 23: повторный --all не изменил файл' \
+    "$ROOT/p23.packed.first" "$P23S/packed-refs"
+same_refs 'стенд 23: состояние ссылок после повтора' "$P23S" "$P23"
+
+# --- -d упакованной ссылки: запись уходит вместе с peeled-строкой ---
+same_cmd 'стенд 23: update-ref -d упакованного тега v1' "$P23S" "$P23" \
+    update-ref -d refs/tags/v1
+same_packed 'стенд 23: после -d упакованного тега' "$P23S" "$P23"
+same_refs 'стенд 23: состояние ссылок после -d' "$P23S" "$P23"
+same_str 'стенд 23: записи v1 в packed-refs не осталось' '0' \
+    "$(grep -c 'refs/tags/v1' "$P23S/packed-refs" || true)"
+same_cmd 'стенд 23: update-ref -d упакованной ветки side' "$P23S" "$P23" \
+    update-ref -d refs/heads/side
+same_packed 'стенд 23: после -d упакованной ветки' "$P23S" "$P23"
+
+# --- слияние: новая свободная ссылка поверх готового packed-refs ---
+ref_cmd 'стенд 23: новая свободная ссылка после упаковки' "$P23S" "$P23" \
+    update-ref refs/signals/snap/p-snap2 "$P_C3"
+ref_cmd 'стенд 23: свободный тег поверх упакованных' "$P23S" "$P23" \
+    update-ref refs/tags/p-newtag "$P_C3"
+same_cmd 'стенд 23: pack-refs --all поверх существующего файла' "$P23S" \
+    "$P23" pack-refs --all
+same_packed 'стенд 23: слияние с существующим packed-refs' "$P23S" "$P23"
+same_layout 'стенд 23: раскладка после слияния' "$P23S" "$P23"
+same_refs 'стенд 23: состояние ссылок после слияния' "$P23S" "$P23"
+same_str 'стенд 23: в packed-refs нет повторов строк' \
+    "$(grep -v '^#' "$P23/.git/packed-refs" | grep -v '^\^' | wc -l | tr -d ' ')" \
+    "$(grep -v '^#' "$P23S/packed-refs" | grep -v '^\^' | wc -l | tr -d ' ')"
+
+# --- без флагов: пакуются только свободные refs/tags/ ---
+P23B=$ROOT/p23b_repo
+git init -q "$P23B" || exit 1
+git -C "$P23B" config user.email stand@example.invalid
+git -C "$P23B" config user.name 'стенд 23'
+git -C "$P23B" config advice.nestedTag false
+printf 'один\n' > "$P23B/b.txt"
+git -C "$P23B" add b.txt
+git -C "$P23B" commit -q -m 'коммит один'
+PB_C1=$(git -C "$P23B" rev-parse HEAD)
+printf 'два\n' > "$P23B/c.txt"
+git -C "$P23B" add c.txt
+git -C "$P23B" commit -q -m 'коммит два'
+PB_C2=$(git -C "$P23B" rev-parse HEAD)
+git -C "$P23B" branch b_side "$PB_C1"
+git -C "$P23B" tag -a -m 'тег один' t1 "$PB_C1"
+git -C "$P23B" tag t_light "$PB_C2"
+git -C "$P23B" update-ref refs/signals/ct/p-ct1 "$PB_C1"
+git -C "$P23B" update-ref refs/remotes/origin/main "$PB_C1"
+P23BS=$ROOT/p23bstore
+make_refs_store "$P23B" "$P23BS"
+check_condition 'стенд 23: второе хранилище из фикстуры' $?
+same_refs 'стенд 23: исходное состояние второго хранилища' "$P23BS" "$P23B"
+same_cmd 'стенд 23: pack-refs без флагов' "$P23BS" "$P23B" pack-refs
+same_packed 'стенд 23: без флагов' "$P23BS" "$P23B"
+same_layout 'стенд 23: раскладка без флагов' "$P23BS" "$P23B"
+same_refs 'стенд 23: состояние ссылок без флагов' "$P23BS" "$P23B"
+same_str 'стенд 23: без флагов свободная ветка осталась' 'да' \
+    "$([ -s "$P23BS/refs/heads/b_side" ] && echo да || echo нет)"
+same_str 'стенд 23: без флагов в packed-refs только теги' \
+    "$(git -C "$P23B" show-ref --tags | wc -l | tr -d ' ')" \
+    "$(grep -vc '^[#^]' "$P23BS/packed-refs" || true)"
+
+# --- --no-prune: файлы остаются, но уезжают в packed-refs ---
+ref_cmd 'стенд 23: новая ветка перед --no-prune' "$P23BS" "$P23B" \
+    update-ref refs/heads/p-keep "$PB_C2"
+same_cmd 'стенд 23: pack-refs --all --no-prune' "$P23BS" "$P23B" \
+    pack-refs --all --no-prune
+same_packed 'стенд 23: --no-prune' "$P23BS" "$P23B"
+same_layout 'стенд 23: раскладка после --no-prune' "$P23BS" "$P23B"
+same_refs 'стенд 23: состояние ссылок после --no-prune' "$P23BS" "$P23B"
+same_str 'стенд 23: --no-prune оставил свободные файлы' \
+    "$(find "$P23B/.git/refs" -type f | wc -l | tr -d ' ')" \
+    "$(find "$P23BS/refs" -type f | wc -l | tr -d ' ')"
+MINIGIT_DIR="$P23BS" "$BIN" rev-parse refs/heads/p-keep > "$ROOT/mg.out" 2>&1
+check_rc 'стенд 23: --no-prune оставил ссылку читаемой' $? 0
+
+# --- --prune (явный): свободные файлы сносятся ---
+same_cmd 'стенд 23: pack-refs --all --prune' "$P23BS" "$P23B" \
+    pack-refs --all --prune
+same_packed 'стенд 23: --prune' "$P23BS" "$P23B"
+same_layout 'стенд 23: раскладка после --prune' "$P23BS" "$P23B"
+same_refs 'стенд 23: состояние ссылок после --prune' "$P23BS" "$P23B"
+
+# --- пустое хранилище: файл из одной шапки ---
+P23E_REPO=$ROOT/p23e_repo
+git init -q "$P23E_REPO" || exit 1
+P23E_STORE=$ROOT/p23estore
+MINIGIT_DIR="$P23E_STORE" "$BIN" init "$P23E_STORE" > /dev/null 2>&1
+check_rc 'стенд 23: пустое хранилище мини-гита создано' $? 0
+same_cmd 'стенд 23: pack-refs --all на пустом хранилище' "$P23E_STORE" \
+    "$P23E_REPO" pack-refs --all
+same_packed 'стенд 23: пустое хранилище' "$P23E_STORE" "$P23E_REPO"
+same_str 'стенд 23: шапка пустого файла — 46 байт' '46' \
+    "$(stat -c %s "$P23E_STORE/packed-refs")"
+same_cmd 'стенд 23: повтор на пустом хранилище' "$P23E_STORE" "$P23E_REPO" \
+    pack-refs
+same_packed 'стенд 23: пустое хранилище, повтор' "$P23E_STORE" "$P23E_REPO"
+
+# --- битые свободные ссылки: объекта нет, мусор вместо 40 hex ---
+P23X_REPO=$ROOT/p23x_repo
+cp -a "$P23B" "$P23X_REPO"
+P23X_STORE=$ROOT/p23xstore
+cp -a "$P23BS" "$P23X_STORE"
+printf '%s\n' 1234567890123456789012345678901234567890 \
+    > "$P23X_REPO/.git/refs/heads/p-broken"
+printf '%s\n' 1234567890123456789012345678901234567890 \
+    > "$P23X_STORE/refs/heads/p-broken"
+printf 'zzzz\n' > "$P23X_REPO/.git/refs/heads/p-garbage"
+printf 'zzzz\n' > "$P23X_STORE/refs/heads/p-garbage"
+same_cmd 'стенд 23: pack-refs --all с битыми свободными ссылками' \
+    "$P23X_STORE" "$P23X_REPO" pack-refs --all
+same_packed 'стенд 23: битые ссылки' "$P23X_STORE" "$P23X_REPO"
+same_layout 'стенд 23: раскладка с битыми ссылками' "$P23X_STORE" "$P23X_REPO"
+same_refs 'стенд 23: состояние ссылок с битыми' "$P23X_STORE" "$P23X_REPO"
+contains 'стенд 23: битая ссылка — строка git про объект' \
+    "$ROOT/git.err" 'does not point to a valid object!'
+same_str 'стенд 23: сноса ссылки без объекта не было' 'да' \
+    "$([ -s "$P23X_STORE/refs/heads/p-broken" ] && echo да || echo нет)"
+same_str 'стенд 23: мусорный свободный файл на месте' 'да' \
+    "$([ -s "$P23X_STORE/refs/heads/p-garbage" ] && echo да || echo нет)"
+
+# --- символическая ссылка под refs/: не пакуется и не сносится ---
+P23Y_REPO=$ROOT/p23y_repo
+cp -a "$P23B" "$P23Y_REPO"
+P23Y_STORE=$ROOT/p23ystore
+cp -a "$P23BS" "$P23Y_STORE"
+mkdir -p "$P23Y_REPO/.git/refs/remotes/origin" \
+    "$P23Y_STORE/refs/remotes/origin"
+printf 'ref: refs/remotes/origin/main\n' \
+    > "$P23Y_REPO/.git/refs/remotes/origin/HEAD"
+printf 'ref: refs/remotes/origin/main\n' \
+    > "$P23Y_STORE/refs/remotes/origin/HEAD"
+same_cmd 'стенд 23: pack-refs --all с символической ссылкой' \
+    "$P23Y_STORE" "$P23Y_REPO" pack-refs --all
+same_packed 'стенд 23: символическая ссылка под refs/' \
+    "$P23Y_STORE" "$P23Y_REPO"
+same_layout 'стенд 23: раскладка с символической ссылкой' \
+    "$P23Y_STORE" "$P23Y_REPO"
+same_refs 'стенд 23: состояние ссылок с символической' \
+    "$P23Y_STORE" "$P23Y_REPO"
+same_str 'стенд 23: символическая ссылка осталась файлом' \
+    'ref: refs/remotes/origin/main' \
+    "$(cat "$P23Y_STORE/refs/remotes/origin/HEAD")"
+
+# --- чтение копии хранилища свежим процессом ---
+rm -rf "$ROOT/p23copy"
+cp -a "$P23S" "$ROOT/p23copy"
+MINIGIT_DIR="$ROOT/p23copy" "$BIN" for-each-ref \
+    --format='%(refname) %(objectname)' > "$ROOT/p23copy.refs"
+check_rc 'стенд 23: читатель копии упакованного хранилища' $? 0
+git -C "$P23" for-each-ref --format='%(refname) %(objectname)' \
+    > "$ROOT/p23.git.refs"
+same_file 'стенд 23: копия хранилища даёт то же состояние' \
+    "$ROOT/p23.git.refs" "$ROOT/p23copy.refs"
+same_str 'стенд 23: временных файлов записи не осталось' '0' \
+    "$(find "$P23S" "$P23BS" "$P23X_STORE" "$P23Y_STORE" -name '.mgtmp.*' | wc -l)"
+same_str 'стенд 23: в упакованном хранилище свободных файлов нет' '0' \
+    "$(find "$P23S/refs" -type f | wc -l)"
+
+# --- формы флагов: отказы ---
+pack_usage 'стенд 23: pack-refs --bogus' "$P23S" pack-refs --bogus
+pack_usage 'стенд 23: pack-refs -h' "$P23S" pack-refs -h
+pack_usage 'стенд 23: pack-refs с лишним аргументом' "$P23S" pack-refs all
+refused 'стенд 23: pack-refs --auto' "$P23S" pack-refs --auto
+refused 'стенд 23: pack-refs --include с шаблоном' "$P23S" pack-refs \
+    --include refs/tags/x
+refused 'стенд 23: pack-refs --exclude с шаблоном' "$P23S" pack-refs \
+    --exclude refs/tags/x
+
+# --- хранилище формата сервера: ссылки ТОЛЬКО в refs.list (каталога refs/ нет) ---
+# Так выглядит продакшн-хранилище: objects.idx + objects.bin + refs.list.
+lists_only_store() { # repo dest
+    local repo="$1" dest="$2" sha name
+    python3 "$MAKE_STORE" "$repo" "$dest" > "$ROOT/make_store.log" 2>&1 \
+        || return 1
+    rm -rf "$dest/refs" "$dest/packed-refs"
+    git -C "$repo" show-ref > "$dest/.show-ref.tmp" || return 1
+    : > "$dest/refs.list"
+    while IFS=' ' read -r sha name; do
+        [ -n "$sha" ] || continue
+        printf '%s\t%s\n' "$sha" "$name" >> "$dest/refs.list"
+    done < "$dest/.show-ref.tmp"
+    rm -f "$dest/.show-ref.tmp"
+    cp "$repo/.git/HEAD" "$dest/HEAD"
+    return 0
+}
+
+P23L_REPO=$ROOT/p23l_repo
+git init -q "$P23L_REPO" || exit 1
+git -C "$P23L_REPO" config user.email stand@example.invalid
+git -C "$P23L_REPO" config user.name 'стенд 23'
+git -C "$P23L_REPO" config advice.nestedTag false
+for i in 1 2 3; do
+    printf 'сервер %s\n' "$i" > "$P23L_REPO/s$i.txt"
+    git -C "$P23L_REPO" add "s$i.txt"
+    git -C "$P23L_REPO" commit -q -m "серверный коммит $i"
+done
+PL_C1=$(git -C "$P23L_REPO" rev-parse HEAD~2)
+PL_C2=$(git -C "$P23L_REPO" rev-parse HEAD~1)
+git -C "$P23L_REPO" branch side "$PL_C1"
+git -C "$P23L_REPO" tag -a -m 'серверный тег' at "$PL_C1"
+git -C "$P23L_REPO" update-ref refs/signals/snap/p-l1 "$PL_C2"
+P23L_STORE=$ROOT/p23lstore
+lists_only_store "$P23L_REPO" "$P23L_STORE"
+check_condition 'стенд 23: хранилище только с refs.list собрано' $?
+same_str 'стенд 23: каталога refs/ в таком хранилище нет' 'нет' \
+    "$(test -e "$P23L_STORE/refs" && echo да || echo нет)"
+same_str 'стенд 23: строк в refs.list до упаковки' \
+    "$(git -C "$P23L_REPO" show-ref | wc -l | tr -d ' ')" \
+    "$(wc -l < "$P23L_STORE/refs.list")"
+same_refs 'стенд 23: исходное состояние хранилища с refs.list' \
+    "$P23L_STORE" "$P23L_REPO"
+same_cmd 'стенд 23: pack-refs --all на хранилище с одними refs.list' \
+    "$P23L_STORE" "$P23L_REPO" pack-refs --all
+same_packed 'стенд 23: только refs.list' "$P23L_STORE" "$P23L_REPO"
+same_refs 'стенд 23: состояние ссылок хранилища с refs.list' \
+    "$P23L_STORE" "$P23L_REPO"
+same_str 'стенд 23: refs.list после упаковки пуст (0 байт)' '0' \
+    "$(stat -c %s "$P23L_STORE/refs.list")"
+same_str 'стенд 23: каталог refs/ не появился' 'нет' \
+    "$(test -e "$P23L_STORE/refs" && echo да || echo нет)"
+same_cmd 'стенд 23: rev-parse HEAD в хранилище с refs.list' \
+    "$P23L_STORE" "$P23L_REPO" rev-parse HEAD
+same_cmd 'стенд 23: rev-parse --verify тега at (peeled-строка)' \
+    "$P23L_STORE" "$P23L_REPO" rev-parse --verify at
+same_cmd 'стенд 23: for-each-ref в хранилище с refs.list' \
+    "$P23L_STORE" "$P23L_REPO" for-each-ref --format='%(refname) %(objectname)'
+
+# --- повтор на хранилище с refs.list: идемпотентность ---
+cp "$P23L_STORE/packed-refs" "$ROOT/p23l.packed.first"
+same_cmd 'стенд 23: повторный pack-refs --all на хранилище с refs.list' \
+    "$P23L_STORE" "$P23L_REPO" pack-refs --all
+same_file 'стенд 23: повтор не изменил packed-refs (refs.list)' \
+    "$ROOT/p23l.packed.first" "$P23L_STORE/packed-refs"
+same_str 'стенд 23: после повтора refs.list по-прежнему пуст' '0' \
+    "$(stat -c %s "$P23L_STORE/refs.list")"
+
+# --- update-ref после упаковки: свободный файл И строка refs.list ---
+ref_cmd 'стенд 23: update-ref после упаковки (свободный файл + refs.list)' \
+    "$P23L_STORE" "$P23L_REPO" update-ref refs/heads/p-after "$PL_C2"
+same_str 'стенд 23: update-ref записал строку refs.list' \
+    "$(printf '%s\trefs/heads/p-after' "$PL_C2")" \
+    "$(cat "$P23L_STORE/refs.list")"
+same_cmd 'стенд 23: pack-refs подхватывает и файл, и строку refs.list' \
+    "$P23L_STORE" "$P23L_REPO" pack-refs --all
+same_packed 'стенд 23: после update-ref и упаковки' \
+    "$P23L_STORE" "$P23L_REPO"
+same_str 'стенд 23: refs.list снова пуст после упаковки' '0' \
+    "$(stat -c %s "$P23L_STORE/refs.list")"
+same_str 'стенд 23: свободных файлов после update-ref и упаковки' \
+    "$(find "$P23L_REPO/.git/refs" -type f | wc -l | tr -d ' ')" \
+    "$(find "$P23L_STORE/refs" -type f 2>/dev/null | wc -l | tr -d ' ')"
+same_str 'стенд 23: ветка p-after уехала в packed-refs' \
+    "$PL_C2" "$(awk '$2 == "refs/heads/p-after" {print $1}' "$P23L_STORE/packed-refs")"
+
+# --- -d упакованной ссылки по-прежнему убирает запись ---
+same_cmd 'стенд 23: update-ref -d упакованного тега (хранилище с refs.list)' \
+    "$P23L_STORE" "$P23L_REPO" update-ref -d refs/tags/at
+same_packed 'стенд 23: после -d в хранилище с refs.list' \
+    "$P23L_STORE" "$P23L_REPO"
+same_refs 'стенд 23: состояние ссылок после -d (refs.list)' \
+    "$P23L_STORE" "$P23L_REPO"
+
+# --- без флагов на хранилище с refs.list: пакуются только строки тегов ---
+P23LT_REPO=$ROOT/p23lt_repo
+git init -q "$P23LT_REPO" || exit 1
+git -C "$P23LT_REPO" config user.email stand@example.invalid
+git -C "$P23LT_REPO" config user.name 'стенд 23'
+printf 'тег и ветка\n' > "$P23LT_REPO/t.txt"
+git -C "$P23LT_REPO" add t.txt
+git -C "$P23LT_REPO" commit -q -m 'коммит под тег'
+PT_C1=$(git -C "$P23LT_REPO" rev-parse HEAD)
+git -C "$P23LT_REPO" branch p-branch "$PT_C1"
+git -C "$P23LT_REPO" tag -a -m 'тег для плана' p-tag "$PT_C1"
+P23LT_STORE=$ROOT/p23ltstore
+lists_only_store "$P23LT_REPO" "$P23LT_STORE"
+check_condition 'стенд 23: хранилище с refs.list для упаковки без флагов' $?
+same_cmd 'стенд 23: pack-refs без флагов на хранилище с refs.list' \
+    "$P23LT_STORE" "$P23LT_REPO" pack-refs
+same_packed 'стенд 23: без флагов, хранилище с refs.list' \
+    "$P23LT_STORE" "$P23LT_REPO"
+same_str 'стенд 23: в refs.list остались только строки ветвей' \
+    "$(printf '%s\trefs/heads/main\n%s\trefs/heads/p-branch' "$PT_C1" "$PT_C1")" \
+    "$(cat "$P23LT_STORE/refs.list")"
+same_refs 'стенд 23: состояние ссылок после упаковки без флагов' \
+    "$P23LT_STORE" "$P23LT_REPO"
+same_cmd 'стенд 23: повтор pack-refs без флагов (refs.list)' \
+    "$P23LT_STORE" "$P23LT_REPO" pack-refs
+same_packed 'стенд 23: повтор без флагов, хранилище с refs.list' \
+    "$P23LT_STORE" "$P23LT_REPO"
+
+# --- смешанное хранилище: часть в packed-refs, часть в refs.list, часть ---
+# --- свободными файлами; приоритет: файл > refs.list > packed-refs ---
+P23M_REPO=$ROOT/p23m_repo
+git init -q "$P23M_REPO" || exit 1
+git -C "$P23M_REPO" config user.email stand@example.invalid
+git -C "$P23M_REPO" config user.name 'стенд 23'
+for i in 1 2 3; do
+    printf 'смесь %s\n' "$i" > "$P23M_REPO/m$i.txt"
+    git -C "$P23M_REPO" add "m$i.txt"
+    git -C "$P23M_REPO" commit -q -m "смешанный коммит $i"
+done
+PM_C1=$(git -C "$P23M_REPO" rev-parse HEAD~2)
+PM_C2=$(git -C "$P23M_REPO" rev-parse HEAD~1)
+PM_C3=$(git -C "$P23M_REPO" rev-parse HEAD)
+git -C "$P23M_REPO" branch side "$PM_C1"
+git -C "$P23M_REPO" tag -a -m 'смешанный тег' mat "$PM_C1"
+P23M_STORE=$ROOT/p23mstore
+python3 "$MAKE_STORE" "$P23M_REPO" "$P23M_STORE" > "$ROOT/make_store.log" 2>&1
+check_condition 'стенд 23: смешанное хранилище: объекты собраны' $?
+cp "$P23M_REPO/.git/HEAD" "$P23M_STORE/HEAD"
+# шаг 1: всё упаковано на обеих сторонах
+git -C "$P23M_REPO" pack-refs --all
+cp "$P23M_REPO/.git/packed-refs" "$P23M_STORE/packed-refs"
+git -C "$P23M_REPO" show-ref | awk '{printf "%s\t%s\n", $1, $2}' \
+    > "$P23M_STORE/refs.list"
+# шаг 2: main — свободный файл новее записи packed-refs (строка refs.list старая)
+git -C "$P23M_REPO" update-ref refs/heads/main "$PM_C3"
+mkdir -p "$P23M_STORE/refs/heads"
+printf '%s\n' "$PM_C3" > "$P23M_STORE/refs/heads/main"
+# шаг 3: side — только строка refs.list с новым значением, файла нет
+git -C "$P23M_REPO" update-ref refs/heads/side "$PM_C2"
+awk -v sha="$PM_C2" '$2 == "refs/heads/side" {print sha "\t" $2; next} {print}' \
+    "$P23M_STORE/refs.list" > "$ROOT/p23m.refs.list"
+cp "$ROOT/p23m.refs.list" "$P23M_STORE/refs.list"
+# шаг 4: p-listonly — у git свободный файл, у хранилища ТОЛЬКО строка refs.list
+git -C "$P23M_REPO" branch p-listonly "$PM_C2"
+printf '%s\trefs/heads/p-listonly\n' "$PM_C2" >> "$P23M_STORE/refs.list"
+# шаг 5: p-both — свободный файл И строка refs.list с тем же значением
+git -C "$P23M_REPO" branch p-both "$PM_C1"
+printf '%s\n' "$PM_C1" > "$P23M_STORE/refs/heads/p-both"
+printf '%s\trefs/heads/p-both\n' "$PM_C1" >> "$P23M_STORE/refs.list"
+same_refs 'стенд 23: смешанное хранилище: состояние до упаковки' \
+    "$P23M_STORE" "$P23M_REPO"
+same_str 'стенд 23: в смешанном хранилище два свободных файла' '2' \
+    "$(find "$P23M_STORE/refs" -type f | wc -l | tr -d ' ')"
+same_str 'стенд 23: в смешанном хранилище пять строк refs.list' '5' \
+    "$(wc -l < "$P23M_STORE/refs.list")"
+same_cmd 'стенд 23: pack-refs --all на смешанном хранилище' \
+    "$P23M_STORE" "$P23M_REPO" pack-refs --all
+same_packed 'стенд 23: смешанное хранилище' "$P23M_STORE" "$P23M_REPO"
+same_str 'стенд 23: свободных файлов после смешанной упаковки' \
+    "$(find "$P23M_REPO/.git/refs" -type f | wc -l | tr -d ' ')" \
+    "$(find "$P23M_STORE/refs" -type f | wc -l | tr -d ' ')"
+same_refs 'стенд 23: состояние смешанного хранилища после упаковки' \
+    "$P23M_STORE" "$P23M_REPO"
+same_str 'стенд 23: refs.list смешанного хранилища после упаковки пуст' '0' \
+    "$(stat -c %s "$P23M_STORE/refs.list")"
+same_str 'стенд 23: в packed-refs main взят из свободного файла (новее) \' \
+    "$PM_C3" \
+    "$(awk '$2 == "refs/heads/main" {print $1}' "$P23M_STORE/packed-refs")"
+same_str 'стенд 23: в packed-refs side взят из refs.list (не из packed) \' \
+    "$PM_C2" \
+    "$(awk '$2 == "refs/heads/side" {print $1}' "$P23M_STORE/packed-refs")"
+same_str 'стенд 23: в packed-refs p-listonly (была только в refs.list) \' \
+    "$PM_C2" \
+    "$(awk '$2 == "refs/heads/p-listonly" {print $1}' "$P23M_STORE/packed-refs")"
+printf 'INFO: расхождения стенда 23 названы и осознаны: -h/--help у мини-гита —\n'
+printf '      свой usage на stderr с кодом 129 (у git usage на stdout либо\n'
+printf '      справка с кодом 0); --auto, --include, --exclude — честный отказ 129\n'
+printf '      (gitsignals их не зовёт); peeled-строка записи packed-refs, чей\n'
+printf '      объект отсутствует, не сохраняется, а пересчитывается по хранилищу\n'
+printf '      (у ядра нет выдачи сохранённой ^-строки); packed-refs, который сам\n'
+printf '      заявил sorted, но не отсортирован, мини-гит переписывает\n'
+printf '      отсортированным; лок-файла, reflog и fsync нет — как в срезе 18.\n'
+printf 'INFO: строка "warning: ignoring broken ref" в журнале — это git в\n'
+printf '      for-each-ref на фикстуре с мусорным свободным файлом, не мини-гит.\n'
+
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

@@ -90,6 +90,8 @@ extern odb_find_prefix
 extern odb_shortest_prefix
 extern tag_target_s
 extern odb_resolve_deref_s
+extern inflate_lim_s
+extern obj_parse_header_s
 extern ident_calendar
 extern odb_prefix_candidates
 extern refs_find_packed
@@ -341,6 +343,19 @@ capi_grd_tag:    resq 1          ; тело тега у guard-страницы
 capi_grd_hex:    resq 1          ; 40 hex у guard-страницы
 capi_grd_buf:    resq 1          ; 20 байт результата у guard-страницы
 capi_pfx_upper:  resb 16         ; тот же префикс заглавными hex
+
+; --- CAPI (срез 21): обёртки inflate_lim_s и obj_parse_header_s ---
+; Запрос обёртки — 5 полей по 8 байт, структура результата — 3 поля (у
+; obj_parse_header_s используются первые два). Мусор в структуре перед вызовом
+; показывает, что обёртка пишет все поля, а при битом запросе — ни одного.
+%define CAPI21_SENTINEL 0x5A5A5A5A
+capi21_req:      resq 5          ; запрос обёртки среза 21
+capi21_res:      resq 3          ; структура результата обёртки
+capi21_ref:      resq 2          ; эталон регистровой функции {тип, смещение}
+capi21_stream:   resq 1          ; начало копии входа у guard-страницы
+capi21_grd_in:   resq 1          ; guard-страница входа (поток и хвост)
+capi21_fill:     resb 8          ; 8 байт мусора для битых запросов
+capi21_outbuf:   resb CAPI21_OUT_MAX + 8 ; буфер вывода обёртки
 
 section .text
 _start:
@@ -6780,6 +6795,236 @@ _start:
     test    eax, eax
     jz      .o_capi_guard_tag_fail
     OCHECK capi_guard_tag
+
+    ; --- CAPI среза 21: обёртки inflate_lim_s и obj_parse_header_s ---
+    ; inflate_lim_s сверяется с ядром и с ожиданиями таблицы: stored,
+    ; фиксированный и динамический блоки (в том числе с ХВОСТОМ чужих байт
+    ; после потока — длина входа включает хвост, а адрес «за потоком» обязан
+    ; указать на первый хвостовой байт), -2 с inf_err = 9 и битые потоки с
+    ; кодом из inf_err. Вход копируется вплотную к guard-странице: чтение за
+    ; переданной длиной падает. obj_parse_header_s — на заголовках obj_table
+    ; (тип и смещение тела) и битых obj_bad_table (тип 0, смещение 0).
+    mov     edi, CAPI21_IN_MAX
+    call    guard_map
+    mov     [capi21_grd_in], rax
+
+.capi21_inf_start:
+    lea     r15, [capi21_inf_table]
+    xor     r12d, r12d
+.capi21_inf_case:
+    cmp     r12d, CAPI21_INF_COUNT
+    jae     .capi21_obj_start
+
+    ; вход: zlib-поток и хвост чужих байт — копия к guard-странице
+    mov     rdi, [r15]
+    mov     esi, [r15 + 16]         ; длина входа целиком
+    mov     rdx, [capi21_grd_in]
+    call    pi_copy_in
+    mov     [capi21_stream], rax
+
+    ; запрос обёртки: поля 0..24 — как у inflate_lim, 32 — адрес результата
+    mov     [capi21_req], rax
+    mov     eax, [r15 + 16]
+    mov     [capi21_req + 8], rax
+    lea     rax, [capi21_outbuf]
+    mov     [capi21_req + 16], rax
+    mov     eax, [r15 + 24]         ; вместимость
+    mov     [capi21_req + 24], rax
+    lea     rax, [capi21_res]
+    mov     [capi21_req + 32], rax
+
+    ; структура — мусор: обёртка обязана заполнить все три поля
+    mov     rax, CAPI21_SENTINEL
+    mov     [capi21_res], rax
+    mov     [capi21_res + 8], rax
+    mov     [capi21_res + 16], rax
+
+    lea     rdi, [capi21_req]
+    call    inflate_lim_s
+    test    rax, rax                ; RAX = 0 — передано
+    jne     .o_capi21_inf_fail
+
+    movsxd  r11, dword [r15 + 32]   ; ожидаемый код inflate_lim
+    cmp     [capi21_res], r11
+    jne     .o_capi21_inf_fail
+    movsxd  r11, dword [r15 + 36]   ; ожидаемый inf_err (со знаком)
+    cmp     [capi21_res + 16], r11
+    jne     .o_capi21_inf_fail
+
+    mov     r11, [capi21_res]
+    test    r11, r11
+    js      .capi21_inf_pass        ; у -1 и -2 конец потока не определён
+
+    ; адрес «за потоком»: первый байт хвоста, хвост не читается
+    mov     rax, [capi21_stream]
+    mov     ecx, [r15 + 20]         ; длина zlib-потока
+    add     rax, rcx
+    cmp     [capi21_res + 8], rax
+    jne     .o_capi21_inf_fail
+
+    ; разжатые байты против эталона
+    lea     rdi, [capi21_outbuf]
+    mov     rsi, [r15 + 8]
+    mov     edx, [r15 + 28]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi21_inf_fail
+.capi21_inf_pass:
+    OCHECK capi21_inf
+    add     r15, 48
+    inc     r12d
+    jmp     .capi21_inf_case
+
+    ; --- obj_parse_header_s на настоящих заголовках объектов ---
+.capi21_obj_start:
+    lea     r15, [obj_table]
+    xor     r12d, r12d
+.capi21_obj_case:
+    cmp     r12d, OBJ_COUNT
+    jae     .capi21_obj_bad_start
+
+    ; эталон: регистровая функция на том же заголовке
+    mov     rdi, [r15 + 16]
+    mov     esi, [r15 + 24]
+    call    obj_parse_header
+    mov     [capi21_ref], rax       ; тип
+    mov     [capi21_ref + 8], rdx   ; смещение тела
+
+    mov     rax, [r15 + 16]
+    mov     [capi21_req], rax
+    mov     eax, [r15 + 24]
+    mov     [capi21_req + 8], rax
+    lea     rax, [capi21_res]
+    mov     [capi21_req + 16], rax
+    mov     rax, CAPI21_SENTINEL
+    mov     [capi21_res], rax
+    mov     [capi21_res + 8], rax
+    lea     rdi, [capi21_req]
+    call    obj_parse_header_s
+    test    rax, rax
+    jne     .o_capi21_obj_fail
+    mov     r11, [capi21_ref]
+    cmp     [capi21_res], r11
+    jne     .o_capi21_obj_fail
+    mov     r11, [capi21_ref + 8]
+    cmp     [capi21_res + 8], r11
+    jne     .o_capi21_obj_fail
+    ; тип из таблицы и смещение тела сразу после заголовка
+    mov     eax, [r15 + 12]
+    cmp     [capi21_res], rax
+    jne     .o_capi21_obj_fail
+    mov     eax, [r15 + 24]
+    cmp     [capi21_res + 8], rax
+    jne     .o_capi21_obj_fail
+    OCHECK capi21_obj
+    add     r15, 64
+    inc     r12d
+    jmp     .capi21_obj_case
+
+    ; --- obj_parse_header_s на битых заголовках: тип 0 и смещение 0 ---
+.capi21_obj_bad_start:
+    lea     r15, [obj_bad_table]
+    xor     r12d, r12d
+.capi21_obj_bad_case:
+    cmp     r12d, OBJ_BAD_COUNT
+    jae     .capi21_badreq_start
+    mov     rax, [r15]
+    mov     [capi21_req], rax
+    mov     eax, [r15 + 8]
+    mov     [capi21_req + 8], rax
+    lea     rax, [capi21_res]
+    mov     [capi21_req + 16], rax
+    mov     rax, CAPI21_SENTINEL
+    mov     [capi21_res], rax
+    mov     [capi21_res + 8], rax
+    lea     rdi, [capi21_req]
+    call    obj_parse_header_s
+    test    rax, rax
+    jne     .o_capi21_objbad_fail
+    cmp     qword [capi21_res], 0   ; битый заголовок: тип 0
+    jne     .o_capi21_objbad_fail
+    cmp     qword [capi21_res + 8], 0 ; и смещение тела 0
+    jne     .o_capi21_objbad_fail
+    OCHECK capi21_objbad
+    add     r15, 16
+    inc     r12d
+    jmp     .capi21_obj_bad_case
+
+    ; --- битые запросы: нулевые адреса дают -1, структура не пишется ---
+.capi21_badreq_start:
+    ; obj_parse_header_s: нулевые данные
+    mov     qword [capi21_req], 0
+    mov     qword [capi21_req + 8], 4
+    lea     rax, [capi21_res]
+    mov     [capi21_req + 16], rax
+    mov     rax, CAPI21_SENTINEL
+    mov     [capi21_res], rax
+    lea     rdi, [capi21_req]
+    call    obj_parse_header_s
+    cmp     rax, -1
+    jne     .o_capi21_badreq1_fail
+    cmp     qword [capi21_res], CAPI21_SENTINEL
+    jne     .o_capi21_badreq1_fail
+    OCHECK capi21_badreq1
+
+    ; obj_parse_header_s: нулевой адрес результата
+    lea     rax, [capi21_fill]
+    mov     [capi21_req], rax
+    mov     qword [capi21_req + 8], 4
+    mov     qword [capi21_req + 16], 0
+    lea     rdi, [capi21_req]
+    call    obj_parse_header_s
+    cmp     rax, -1
+    jne     .o_capi21_badreq2_fail
+    OCHECK capi21_badreq2
+
+    ; inflate_lim_s: нулевой поток
+    mov     qword [capi21_req], 0
+    mov     qword [capi21_req + 8], 4
+    lea     rax, [capi21_outbuf]
+    mov     [capi21_req + 16], rax
+    mov     qword [capi21_req + 24], 8
+    lea     rax, [capi21_res]
+    mov     [capi21_req + 32], rax
+    mov     rax, CAPI21_SENTINEL
+    mov     [capi21_res], rax
+    mov     [capi21_res + 8], rax
+    mov     [capi21_res + 16], rax
+    lea     rdi, [capi21_req]
+    call    inflate_lim_s
+    cmp     rax, -1
+    jne     .o_capi21_badreq3_fail
+    cmp     qword [capi21_res], CAPI21_SENTINEL
+    jne     .o_capi21_badreq3_fail
+    OCHECK capi21_badreq3
+
+    ; inflate_lim_s: нулевой буфер вывода
+    lea     rax, [capi21_fill]
+    mov     [capi21_req], rax
+    mov     qword [capi21_req + 8], 4
+    mov     qword [capi21_req + 16], 0
+    mov     qword [capi21_req + 24], 8
+    lea     rax, [capi21_res]
+    mov     [capi21_req + 32], rax
+    lea     rdi, [capi21_req]
+    call    inflate_lim_s
+    cmp     rax, -1
+    jne     .o_capi21_badreq4_fail
+    OCHECK capi21_badreq4
+
+    ; inflate_lim_s: нулевой адрес результата
+    lea     rax, [capi21_fill]
+    mov     [capi21_req], rax
+    mov     qword [capi21_req + 8], 4
+    lea     rax, [capi21_outbuf]
+    mov     [capi21_req + 16], rax
+    mov     qword [capi21_req + 24], 8
+    mov     qword [capi21_req + 32], 0
+    lea     rdi, [capi21_req]
+    call    inflate_lim_s
+    cmp     rax, -1
+    jne     .o_capi21_badreq5_fail
+    OCHECK capi21_badreq5
     jmp     finish
 
 ; .capi_deref_fill: заполняет запрос odb_resolve_deref по записи

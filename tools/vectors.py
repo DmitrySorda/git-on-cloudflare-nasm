@@ -741,6 +741,158 @@ def emit_inflate(path):
         handle.write("\n".join(lines))
 
 
+# --- Срез 21: обёртки inflate_lim_s и obj_parse_header_s ---
+# inflate_lim отдаёт конец потока в R9, obj_parse_header — смещение тела в RDX;
+# из C эти регистры не видны, поэтому у обеих функций появились обёртки со
+# структурным выходом (src/capi.asm). Векторы inflate_lim_s берутся из уже
+# проверенных inflate_cases: позитивные потоки самопроверены zlib, негативные
+# им отвергнуты, коды inf_err — по контракту (9 — не влезло, 4 — вход
+# исчерпан, 7 — Adler-32). У части векторов за zlib-потоком лежит ХВОСТ чужих
+# байт, а длина входа включает хвост — так выглядит следующая запись пака.
+# Адрес «за потоком» обязан указать на первый хвостовой байт, а не за хвост.
+CAPI21_TAIL = bytes([0xDE, 0xAD, 0xBE, 0xEF])
+
+
+def capi21_inflate_vectors():
+    """(имя, поток, хвост, разжатое, вместимость, код, inf_err) для inflate_lim_s."""
+    cases = {name: (stream, expected, err)
+             for name, stream, expected, err in inflate_cases()}
+    hand_stream, hand_expected, _ = cases["hand_fixed"]
+    stored_stream, stored_expected, _ = cases["zlib_stored_text"]
+    dyn_stream, dyn_expected, _ = cases["zlib_dyn_text"]
+    vectors = [
+        # stored-блок без хвоста: обычный вход пака
+        ("stored", stored_stream, b"", stored_expected,
+         len(stored_expected), len(stored_expected), 0),
+        # stored, фиксированный и динамический блоки с хвостом чужих байт
+        ("stored_tail", stored_stream, CAPI21_TAIL, stored_expected,
+         len(stored_expected), len(stored_expected), 0),
+        ("fixed_tail", hand_stream, CAPI21_TAIL, hand_expected,
+         len(hand_expected), len(hand_expected), 0),
+        ("dynamic_tail", dyn_stream, CAPI21_TAIL, dyn_expected,
+         len(dyn_expected), len(dyn_expected), 0),
+        # вывод не влезает: -2 и inf_err = 9 (контракт inflate_lim)
+        ("stored_short", stored_stream, b"", stored_expected,
+         len(stored_expected) - 1, -2, 9),
+        ("fixed_short_tail", hand_stream, CAPI21_TAIL, hand_expected,
+         len(hand_expected) - 1, -2, 9),
+        # Битые потоки: -1, код из inf_err. Хвоста у обрезанного потока нет:
+        # декодер обязан упереться в конец входа (inf_err = 4), а не читать
+        # чужие байты — проверка «хвост не читается» есть у целых потоков.
+        # Испорченный Adler-32 — хвост не влияет, ошибка 7.
+        ("truncated", cases["trunc_adler"][0], b"", b"", 64, -1, 4),
+        ("adler_bad", cases["adler_bad"][0], b"", b"", 64, -1, 7),
+    ]
+    for name, stream, _tail, expected, capacity, code, err in vectors:
+        if capacity <= 0:
+            raise SystemExit(
+                "inflate_lim_s-вектор %s: вместимость %d" % (name, capacity))
+        if code >= 0:
+            if err != 0:
+                raise SystemExit(
+                    "inflate_lim_s-вектор %s: код %d с ошибкой %d"
+                    % (name, code, err))
+            if zlib.decompress(stream) != expected:
+                raise SystemExit(
+                    "inflate_lim_s-вектор %s: zlib.decompress дал другое тело"
+                    % name)
+            if len(expected) != code:
+                raise SystemExit(
+                    "inflate_lim_s-вектор %s: код %d не равен длине тела %d"
+                    % (name, code, len(expected)))
+            continue
+        if code == -2:
+            # Поток цел, но вывод не влезает во вместимость: zlib его разжимает.
+            if err != 9:
+                raise SystemExit(
+                    "inflate_lim_s-вектор %s: -2 с inf_err %d, а не 9"
+                    % (name, err))
+            if zlib.decompress(stream) != expected:
+                raise SystemExit(
+                    "inflate_lim_s-вектор %s: zlib.decompress дал другое тело"
+                    % name)
+            if len(expected) <= capacity:
+                raise SystemExit(
+                    "inflate_lim_s-вектор %s: тело %d влезает во вместимость %d"
+                    % (name, len(expected), capacity))
+            continue
+        try:
+            zlib.decompress(stream)
+        except zlib.error:
+            continue
+        raise SystemExit(
+            "inflate_lim_s-вектор %s: zlib принял поток, помеченный битым" % name)
+    return vectors
+
+
+def capi21_vectors():
+    """Векторы обёрток среза 21 и размеры буферов харнесса."""
+    inflate = capi21_inflate_vectors()
+    return {
+        "inflate": inflate,
+        "in_max": max(len(stream) + len(tail)
+                      for _name, stream, tail, _exp, _cap, _code, _err
+                      in inflate),
+        "out_max": max(max(len(expected), capacity)
+                       for _name, _stream, _tail, expected, capacity, _code, _err
+                       in inflate),
+    }
+
+
+def print_capi21(capi21):
+    inflate = capi21["inflate"]
+    print("")
+    print("CAPI срез 21 (inflate_lim_s, obj_parse_header_s):")
+    print("  inflate_lim_s: векторов %d (с хвостом чужих байт %d, "
+          "-2: %d, -1: %d), вход до %d байт, вывод до %d байт" % (
+              len(inflate),
+              sum(1 for case in inflate if case[2]),
+              sum(1 for case in inflate if case[5] == -2),
+              sum(1 for case in inflate if case[5] == -1),
+              capi21["in_max"], capi21["out_max"]))
+    print("  obj_parse_header_s: заголовки obj_table (OBJ_COUNT) и "
+          "obj_bad_table (OBJ_BAD_COUNT), новых данных не требует")
+
+
+def emit_capi21(capi21, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- CAPI (срез 21): inflate_lim_s и obj_parse_header_s ---")
+    lines.append("%%define CAPI21_INF_COUNT %d" % len(capi21["inflate"]))
+    lines.append("%%define CAPI21_IN_MAX %d" % capi21["in_max"])
+    lines.append("%%define CAPI21_OUT_MAX %d" % capi21["out_max"])
+    lines.append("section .rodata align=16")
+    for index, case in enumerate(capi21["inflate"]):
+        _name, stream, tail, expected, _capacity, _code, _err = case
+        lines.append("capi21_stream_%d:" % index)
+        blob_in = stream + tail
+        for offset in range(0, len(blob_in), 16):
+            chunk = blob_in[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+        lines.append("capi21_body_%d:" % index)
+        blob_out = expected if expected else b"\x00"
+        for offset in range(0, len(blob_out), 16):
+            chunk = blob_out[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi21_inf_table:")
+    for index, case in enumerate(capi21["inflate"]):
+        _name, stream, tail, expected, capacity, code, err = case
+        lines.append("    dq capi21_stream_%d" % index)
+        lines.append("    dq capi21_body_%d" % index)
+        lines.append("    dd %d" % (len(stream) + len(tail)))
+        lines.append("    dd %d" % len(stream))
+        lines.append("    dd %d" % capacity)
+        lines.append("    dd %d" % len(expected))
+        lines.append("    dd %d" % code)
+        lines.append("    dd %d" % err)
+        lines.append("    dq 0")
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
 # --- быстрая таблица Хаффмана (срез 19): дифференциальный корпус ---
 
 FH_STEPS = 32
@@ -1348,6 +1500,8 @@ def main():
     print_inflate(inflate_cases())
     fh_vectors = fast_huff_cases()
     print_fast_huff(fh_vectors)
+    capi21 = capi21_vectors()
+    print_capi21(capi21)
     if args.out:
         emit_inc(rows, args.out)
         emit_ofs(ofs_rows, args.out)
@@ -1369,6 +1523,7 @@ def main():
         emit_huff(args.out)
         emit_inflate(args.out)
         emit_fast_huff(args.out)
+        emit_capi21(capi21, args.out)
         print("")
         print("ПАК С ДЕЛЬТОЙ: база %d байт, цель %d байт, дельта %d байт" % (
             len(base), len(target), len(delta)))

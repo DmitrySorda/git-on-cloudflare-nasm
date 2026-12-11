@@ -50,6 +50,22 @@
 ;               Результат — 2 поля: {0: указатель на последний компонент,
 ;               8: его длина}. RAX = 1 — имя верно; 0 — нет (поля нулевые).
 ;
+; Контракты среза 21 (две функции, чей результат C тоже не видит):
+;   inflate_lim_s: RDI = запрос {0: сжатый поток, 8: длина потока,
+;               16: буфер вывода, 24: вместимость, 32: адрес результата}.
+;               Результат — 3 поля по 8 байт: {0: RAX от inflate_lim (число
+;               байт, -1, -2), 8: адрес первого байта за zlib-потоком (R9),
+;               16: inf_err (dword со знаковым расширением в 8 байт)}.
+;               RAX = 0 — передано; -1 — битый запрос (нулевой адрес потока,
+;               буфера вывода или результата). Нужна чтению свободных
+;               объектов .git: тело объекта сжато zlib, а за ним в том же
+;               буфере могут идти чужие байты.
+;   obj_parse_header_s: RDI = запрос {0: данные объекта, 8: длина,
+;               16: адрес результата}. Результат — 2 поля по 8 байт:
+;               {0: тип (1..4, 0 — битый заголовок), 8: смещение тела после
+;               "\0"}. RAX = 0 — передано; -1 — битый запрос (нулевой адрес
+;               данных или результата).
+;
 ; Обёртки по-прежнему ничего не считают: один call ядра и перекладывание
 ; регистров в структуру. Курсор (поле 16 запросов refs_next_packed_s и
 ; commit_next_parent_s) записывается обратно по адресу из запроса — так же,
@@ -81,6 +97,10 @@ global tag_target_s
 global tag_target_s_end
 global odb_resolve_deref_s
 global odb_resolve_deref_s_end
+global inflate_lim_s
+global inflate_lim_s_end
+global obj_parse_header_s
+global obj_parse_header_s_end
 
 extern odb_idx_find
 extern tree_next_entry
@@ -92,6 +112,9 @@ extern refs_next_packed
 extern commit_next_parent
 extern tag_field
 extern ref_short_name
+extern inflate_lim
+extern inf_err
+extern obj_parse_header
 
 section .text align=16
 
@@ -304,3 +327,69 @@ odb_resolve_deref_s:
     pop     rbx
     ret
 odb_resolve_deref_s_end:
+
+; inflate_lim в структуру (срез 21): RAX, конец потока (R9) и inf_err.
+; Поля 0..24 запроса — как у inflate_lim, поле 32 — адрес результата.
+; Битый запрос (нулевой адрес потока, вывода или результата) — RAX = -1,
+; структура не пишется. Значение inf_err читается dword и расширяется со
+; знаком в 8 байт; коды 0..9 положительны, но расширение в контракте.
+inflate_lim_s:
+    push    rbx
+    push    r12
+    sub     rsp, 8                 ; выравнивание: перед call RSP кратен 16
+    mov     rbx, rdi               ; запрос
+    mov     r12, [rbx + 32]        ; адрес результата
+    mov     rdi, [rbx]             ; сжатый поток
+    test    rdi, rdi
+    jz      .oils_bad
+    mov     rdx, [rbx + 16]        ; буфер вывода
+    test    rdx, rdx
+    jz      .oils_bad
+    test    r12, r12
+    jz      .oils_bad
+    mov     rsi, [rbx + 8]         ; длина потока
+    mov     rcx, [rbx + 24]        ; вместимость буфера вывода
+    call    inflate_lim
+    mov     [r12], rax             ; число байт, -1, -2
+    mov     [r12 + 8], r9          ; первый байт за zlib-потоком
+    movsxd  rcx, dword [inf_err]
+    mov     [r12 + 16], rcx        ; код ошибки со знаком
+    xor     eax, eax               ; передано
+    jmp     .oils_ret
+.oils_bad:
+    mov     rax, -1                ; битый запрос
+.oils_ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+inflate_lim_s_end:
+
+; obj_parse_header в структуру (срез 21): тип (RAX) и смещение тела (RDX)
+; кладутся по адресу из поля 16 запроса. Битый заголовок — тип 0 и
+; смещение 0: RAX обёртки 0 значит «передано», а не «верный заголовок».
+obj_parse_header_s:
+    push    rbx
+    push    r12
+    sub     rsp, 8                 ; выравнивание: перед call RSP кратен 16
+    mov     rbx, rdi               ; запрос
+    mov     r12, [rbx + 16]        ; адрес результата
+    mov     rdi, [rbx]             ; данные объекта
+    test    rdi, rdi
+    jz      .oophs_bad
+    test    r12, r12
+    jz      .oophs_bad
+    mov     rsi, [rbx + 8]         ; длина
+    call    obj_parse_header
+    mov     [r12], rax             ; тип 1..4 (0 — битый заголовок)
+    mov     [r12 + 8], rdx         ; смещение тела после "\0"
+    xor     eax, eax               ; передано
+    jmp     .oophs_ret
+.oophs_bad:
+    mov     rax, -1                ; битый запрос
+.oophs_ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+obj_parse_header_s_end:

@@ -94,6 +94,8 @@ extern inflate_lim_s
 extern obj_parse_header_s
 extern odb_gitidx_find
 extern odb_gitidx_find_s
+extern odb_gitidx_prefix_range
+extern odb_gitidx_prefix_range_s
 extern pack_read_header_s
 extern pack_next_header_s
 extern pack_read_ofs_s
@@ -7212,6 +7214,161 @@ _start:
     jne     .o_gisbad3_fail
     OCHECK gisbad3
 
+    ; --- GITIDX PREFIX (срез 24a): диапазон имён .idx по префиксу SHA ---
+    ; .idx собран настоящим git index-pack; объекты подобраны так, чтобы у
+    ; префиксов было одно, два и три совпадения: модели генератора (линейный
+    ; проход по именам) и git rev-parse --disambiguate. Длины 4..40, включая
+    ; нечётные, полное имя и верхний регистр; границы fanout 0x00/0x7f/0x80/
+    ; 0xff; пустая корзина fanout; префиксы не из пака; отказы по префиксу
+    ; (короче 4, длиннее 40, не hex). Точки: gpf — регистровая функция на
+    ; настоящем индексе; gpw — те же префиксы на копии индекса вплотную к
+    ; guard-странице; gpb — битые индексы отвергнуты кодом -1; gpws — обёртка
+    ; против регистровой функции на всех префиксах.
+    lea     rbp, [gitidx_prefix_data]
+    lea     r15, [gitidx_prefix_table]
+    xor     r12d, r12d
+.gp_case:
+    cmp     r12d, GITIDX_PREFIX_COUNT
+    jae     .gp_guard_start
+    mov     edi, GITIDX_PREFIX_IDX_LEN
+    call    gp_range_at
+    test    eax, eax
+    jnz     .o_gpf_fail
+    OCHECK gpf
+    add     r15, 40
+    inc     r12d
+    jmp     .gp_case
+
+    ; копия индекса кончается ровно на guard-странице
+.gp_guard_start:
+    mov     edi, GITIDX_PREFIX_IDX_LEN
+    call    guard_map
+    mov     [gi_grd], rax
+    lea     rdi, [gitidx_prefix_data]
+    mov     esi, GITIDX_PREFIX_IDX_LEN
+    mov     rdx, [gi_grd]
+    call    pi_copy_in
+    mov     rbp, rax
+    lea     r15, [gitidx_prefix_table]
+    xor     r12d, r12d
+.gp_guard_case:
+    cmp     r12d, GITIDX_PREFIX_COUNT
+    jae     .gp_bad_start
+    mov     edi, GITIDX_PREFIX_IDX_LEN
+    call    gp_range_at
+    test    eax, eax
+    jnz     .o_gpw_fail
+    OCHECK gpw
+    add     r15, 40
+    inc     r12d
+    jmp     .gp_guard_case
+
+    ; битые индексы: магия, версия, обрезка, длина, fanout
+.gp_bad_start:
+    lea     r15, [gitidx_prefix_bad_table]
+    xor     r12d, r12d
+.gp_bad_case:
+    cmp     r12d, GITIDX_PREFIX_BAD_COUNT
+    jae     .gp_wrap_start
+    mov     rdi, [r15]
+    mov     rsi, [r15 + 8]
+    lea     rdx, [gitidx_prefix_bad_text]
+    mov     ecx, GITIDX_PREFIX_BAD_TEXT_LEN
+    call    odb_gitidx_prefix_range
+    cmp     rax, -1
+    jne     .o_gpb_fail
+    OCHECK gpb
+    add     r15, 24
+    inc     r12d
+    jmp     .gp_bad_case
+
+    ; обёртка odb_gitidx_prefix_range_s против самой функции на всех префиксах
+.gp_wrap_start:
+    lea     rbp, [gitidx_prefix_data]
+    lea     r15, [gitidx_prefix_table]
+    xor     r12d, r12d
+.gp_wrap_case:
+    cmp     r12d, GITIDX_PREFIX_COUNT
+    jae     .gp_wrap_bad_start
+    mov     esi, GITIDX_PREFIX_IDX_LEN
+    mov     rdx, [r15]
+    mov     rcx, [r15 + 8]
+    mov     rdi, rbp
+    call    odb_gitidx_prefix_range
+    mov     [gi_ref], rax
+    mov     [gi_ref + 8], r8
+    mov     [gi_ref + 16], r9
+    mov     [gi_ref + 24], rdx
+    mov     [gi_req], rbp
+    mov     qword [gi_req + 8], GITIDX_PREFIX_IDX_LEN
+    mov     rax, [r15]
+    mov     [gi_req + 16], rax
+    mov     rax, [r15 + 8]
+    mov     [gi_req + 24], rax
+    lea     rax, [gi_res]
+    mov     [gi_req + 32], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    odb_gitidx_prefix_range_s
+    test    rax, rax
+    jnz     .o_gpws_fail
+    call    gi_cmp4
+    test    eax, eax
+    jz      .o_gpws_fail
+    OCHECK gpws
+    add     r15, 40
+    inc     r12d
+    jmp     .gp_wrap_case
+
+    ; битые запросы обёртки: нулевые idx, префикс и адрес результата
+.gp_wrap_bad_start:
+    call    gi_sentinel
+    mov     qword [gi_req], 0
+    mov     qword [gi_req + 8], GITIDX_PREFIX_IDX_LEN
+    lea     rax, [gitidx_prefix_bad_text]
+    mov     [gi_req + 16], rax
+    mov     rax, GITIDX_PREFIX_BAD_TEXT_LEN
+    mov     [gi_req + 24], rax
+    lea     rax, [gi_res]
+    mov     [gi_req + 32], rax
+    lea     rdi, [gi_req]
+    call    odb_gitidx_prefix_range_s
+    cmp     rax, -1
+    jne     .o_gpwsbad1_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_gpwsbad1_fail
+    OCHECK gpwsbad1
+
+    lea     rax, [gitidx_prefix_data]
+    mov     [gi_req], rax
+    mov     qword [gi_req + 8], GITIDX_PREFIX_IDX_LEN
+    mov     qword [gi_req + 16], 0
+    lea     rax, [gi_res]
+    mov     [gi_req + 32], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    odb_gitidx_prefix_range_s
+    cmp     rax, -1
+    jne     .o_gpwsbad2_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_gpwsbad2_fail
+    OCHECK gpwsbad2
+
+    lea     rax, [gitidx_prefix_data]
+    mov     [gi_req], rax
+    mov     qword [gi_req + 8], GITIDX_PREFIX_IDX_LEN
+    lea     rax, [gitidx_prefix_bad_text]
+    mov     [gi_req + 16], rax
+    mov     qword [gi_req + 32], 0
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    odb_gitidx_prefix_range_s
+    cmp     rax, -1
+    jne     .o_gpwsbad3_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_gpwsbad3_fail
+    OCHECK gpwsbad3
+
     ; --- pack_read_header_s на векторах заголовков пака ---
     lea     r15, [packread_hdr_table]
     xor     r12d, r12d
@@ -8361,6 +8518,33 @@ gi_find_at:
     xor     eax, eax
     ret
 .gfa_bad:
+    mov     eax, 1
+    ret
+
+; gp_range_at: RBP = байты .idx пака, EDI = длина idx, R15 = запись таблицы
+; gitidx_prefix_table (40 байт: текст префикса, его длина, код, номер первого
+; имени, номер за последним). EAX = 0 — ответ odb_gitidx_prefix_range совпал с
+; ожиданием (код, первое имя, за последним и число совпадений = R9 - R8),
+; 1 — нет. Меняет rax, rcx, rdx, rsi, rdi, r8-r11; callee-saved не трогает.
+gp_range_at:
+    mov     rsi, rdi                ; длина idx
+    mov     rdi, rbp                ; байты idx
+    mov     rdx, [r15]              ; текст префикса
+    mov     rcx, [r15 + 8]          ; длина префикса
+    call    odb_gitidx_prefix_range
+    cmp     rax, [r15 + 16]         ; код: 1 / 0 / -1
+    jne     .gpr_bad
+    cmp     r8, [r15 + 24]          ; номер первого совпадающего имени
+    jne     .gpr_bad
+    cmp     r9, [r15 + 32]          ; номер за последним
+    jne     .gpr_bad
+    mov     r10, r9
+    sub     r10, r8
+    cmp     rdx, r10                ; RDX = число совпадений
+    jne     .gpr_bad
+    xor     eax, eax
+    ret
+.gpr_bad:
     mov     eax, 1
     ret
 

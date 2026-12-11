@@ -1281,6 +1281,404 @@ def emit_gitidx(gitidx, path):
         handle.write("\n".join(lines))
 
 
+# --- Срез 24a: диапазон имён .idx v2 по префиксу SHA -----------------------
+# Индекс — тот же настоящий .idx v2 от «git index-pack», но объекты подобраны
+# так, чтобы у префиксов были разные числа совпадений: SHA-1 тел считается
+# здесь же (hashlib), поэтому кластеры (три и два объекта с общим началом,
+# общие 5 и 7 hex-символов) ищутся перебором по пулу тел, а не угадываются.
+# Ожидания считает модель — ЛИНЕЙНЫЙ проход по именам индекса, не двоичный
+# поиск ядра, — и генератор сверяет её с git: «git rev-parse
+# --disambiguate=<префикс>> печатает ровно те объекты, чьё имя начинается с
+# префикса (сверено на длинах 4..40, включая нечётные и полное 40-hex имя).
+GITIDX_PREFIX_POOL = 400000        # тел в переборе — с запасом на все кластеры
+GITIDX_PREFIX_FIRST_BYTES = (0x00, 0x7F, 0x80, 0xFF)  # границы корзин fanout
+GITIDX_PREFIX_MIN = 4              # минимум сокращения SHA у git
+GITIDX_PREFIX_MAX = 40             # полное имя
+GITIDX_PREFIX_HEX = "0123456789abcdef"
+
+
+def gitidx_prefix_sha(body):
+    """SHA-1 блоба с телом body — как у git (заголовок «blob N 0»)."""
+    return hashlib.sha1(b"blob %d\0" % len(body) + body).digest()
+
+
+def _gitidx_prefix_bucket(pool, hexlen):
+    """{первые hexlen символов SHA: [номера тел пула]}."""
+    table = {}
+    for index, (_body, sha) in enumerate(pool):
+        table.setdefault(sha.hex()[:hexlen], []).append(index)
+    return table
+
+
+def gitidx_prefix_bodies():
+    """Тела фикстуры и ключи кластеров; детерминированно и без git."""
+    pool = []
+    for index in range(GITIDX_PREFIX_POOL):
+        body = ("prefixrange %d" % index).encode("ascii")
+        pool.append((body, gitidx_prefix_sha(body)))
+    by4 = _gitidx_prefix_bucket(pool, 4)
+    by5 = _gitidx_prefix_bucket(pool, 5)
+    by7 = _gitidx_prefix_bucket(pool, 7)
+    bodies = []
+    keys = {}
+    forbid = []                    # начала SHA, занятые другими кластерами
+
+    def take(table, size, label, note):
+        for key in sorted(table):
+            if len(table[key]) != size:
+                continue
+            if any(key.startswith(item) for item in forbid):
+                continue
+            keys[label] = key
+            forbid.append(key[:2])
+            bodies.extend(pool[index] for index in table[key])
+            return key
+        raise SystemExit("gitidx prefix: нет кластера %s (%d имён)"
+                         % (note, size))
+
+    take(by4, 3, "three", "из трёх имён с общими 4 hex")
+    take(by4, 2, "two", "из двух имён с общими 4 hex")
+    take(by5, 2, "odd5", "из двух имён с общими 5 hex")
+    take(by7, 2, "odd7", "из двух имён с общими 7 hex")
+    for key in sorted(by4):
+        if len(by4[key]) == 1 and not any(key.startswith(item) for item in forbid):
+            keys["one"] = key
+            forbid.append(key[:2])
+            bodies.extend(pool[index] for index in by4[key])
+            break
+    else:
+        raise SystemExit("gitidx prefix: нет кластера из одного имени")
+    # по блобу на каждую границу корзины fanout: первый байт SHA 0x00/0x7f/…;
+    # тело подбирается перебором по своему SHA
+    for first_byte in GITIDX_PREFIX_FIRST_BYTES:
+        for index in range(1 << 19):
+            body = ("fanout %02x %d" % (first_byte, index)).encode("ascii")
+            sha = gitidx_prefix_sha(body)
+            if sha[0] == first_byte:
+                bodies.append((body, sha))
+                break
+        else:
+            raise SystemExit("gitidx prefix: нет тела с первым байтом SHA 0x%02x"
+                             % first_byte)
+    # несколько обычных блобов: имена вокруг кластеров, середина таблицы
+    for index in range(8):
+        body = ("plain prefixrange %d" % index).encode("ascii")
+        bodies.append((body, gitidx_prefix_sha(body)))
+    return bodies, keys
+
+
+def gitidx_prefix_model(idx, prefix):
+    """Модель odb_gitidx_prefix_range: (код, первое, за последним, сколько, метки).
+
+    Линейный проход по именам индекса и сравнение строк префиксов —
+    независимо от двоичного поиска ядра. Метки — пройденные проверки: по ним
+    генератор проверяет, что у каждой проверки есть вектор.
+    """
+    seen = set()
+
+    def bad(label):
+        seen.add(label)
+        return (-1, 0, 0, 0, seen)
+
+    if len(prefix) < GITIDX_PREFIX_MIN or len(prefix) > GITIDX_PREFIX_MAX:
+        return bad("prefix_len")
+    text = prefix.lower()
+    if any(char not in GITIDX_PREFIX_HEX for char in text):
+        return bad("prefix_hex")
+    if len(idx) < GITIDX_HEAD + GITIDX_TRAIL:
+        return bad("length")
+    if idx[:4] != GITIDX_MAGIC:
+        return bad("magic")
+    if int.from_bytes(idx[4:8], "big") != 2:
+        return bad("version")
+    count = int.from_bytes(idx[GITIDX_HEAD - 4:GITIDX_HEAD], "big")
+    if len(idx) < GITIDX_HEAD + 28 * count + GITIDX_TRAIL:
+        return bad("size")
+    fanout = [int.from_bytes(idx[8 + 4 * i:12 + 4 * i], "big")
+              for i in range(256)]
+    previous = fanout[0]
+    for value in fanout[1:]:
+        if value < previous:
+            return bad("fanout")
+        previous = value
+    names = [idx[GITIDX_HEAD + 20 * i:GITIDX_HEAD + 20 * i + 20].hex()
+             for i in range(count)]
+    hits = [index for index, name in enumerate(names) if name.startswith(text)]
+    if not hits:
+        seen.add("none")
+        return (0, 0, 0, 0, seen)
+    seen.add("hit")
+    return (1, hits[0], hits[-1] + 1, len(hits), seen)
+
+
+def _gitidx_prefix_git(workdir, env, prefix):
+    """Какие объекты git находит по префиксу (40 hex в строках вывода)."""
+    done = subprocess.run(
+        ["git", "-C", workdir, "rev-parse", "--disambiguate=" + prefix],
+        capture_output=True, env=env)
+    text = done.stdout.decode("ascii", "replace").split()
+    return [word for word in text if len(word) == 40]
+
+
+def gitidx_prefix_vectors():
+    """Настоящий .idx v2, префиксы к нему и битые индексы (срез 24a)."""
+    bodies, keys = gitidx_prefix_bodies()
+    with tempfile.TemporaryDirectory(prefix="gitidx-prefix-") as workdir:
+        env = os.environ.copy()
+        env.update(OBJMODEL_IDENTITY)
+        env["HOME"] = workdir
+
+        def git(*args, input=None):
+            return _packread_git(workdir, env, args, input)
+
+        git("init", "-q")
+        for index, (body, _sha) in enumerate(bodies):
+            with open(os.path.join(workdir, "b%02d.txt" % index), "wb") as handle:
+                handle.write(body)
+        git("add", "-A")
+        git("commit", "-qm", "gitidx prefix fixture")
+        pack = git("pack-objects", "--stdout",
+                   input=git("rev-list", "--objects", "--all"))
+        pack_path = os.path.join(workdir, "prefix.pack")
+        with open(pack_path, "wb") as handle:
+            handle.write(pack)
+        git("index-pack", pack_path)
+        idx_path = pack_path[:-5] + ".idx"
+        with open(idx_path, "rb") as handle:
+            idx = handle.read()
+
+        rows = _gitidx_verify_rows(workdir, env, idx_path)
+        if idx[:4] != GITIDX_MAGIC:
+            raise SystemExit("gitidx prefix: магия .idx не \377tOc")
+        if int.from_bytes(idx[4:8], "big") != 2:
+            raise SystemExit("gitidx prefix: git написал .idx не версии 2")
+        count = int.from_bytes(idx[GITIDX_HEAD - 4:GITIDX_HEAD], "big")
+        if count != len(rows):
+            raise SystemExit("gitidx prefix: в fanout %d объектов, "
+                             "verify-pack дал %d" % (count, len(rows)))
+        names = sorted(sha for sha, _offset in rows)
+        if len(names) != count:
+            raise SystemExit("gitidx prefix: verify-pack дал повтор SHA")
+
+        cases = []
+        seen_prefixes = set()
+
+        def add(prefix, note):
+            if prefix in seen_prefixes:
+                return None
+            seen_prefixes.add(prefix)
+            code, first, last, hits, marks = gitidx_prefix_model(idx, prefix)
+            cases.append({"text": prefix, "note": note, "code": code,
+                          "first": first, "last": last, "count": hits,
+                          "marks": marks})
+            return cases[-1]
+
+        # 4, 5, 7, 8, 38, 39 и 40 hex каждого имени: чётные и нечётные длины
+        for name in names:
+            add(name, "полное имя %s" % name[:12])
+            add(name[:4], "4 hex имени %s" % name[:12])
+            add(name[:5], "5 hex (нечётная) %s" % name[:12])
+            add(name[:7], "7 hex (нечётная) %s" % name[:12])
+            add(name[:8], "8 hex имени %s" % name[:12])
+            add(name[:38], "38 hex имени %s" % name[:12])
+            add(name[:39], "39 hex (нечётная) %s" % name[:12])
+        # 5-й hex-символ меньше и больше имени: обе ветки непарного nibble
+        for name in names:
+            nibble = int(name[4], 16)
+            if nibble > 0:
+                add(name[:4] + "%x" % (nibble - 1),
+                    "nibble меньше имени %s" % name[:8])
+            if nibble < 15:
+                add(name[:4] + "%x" % (nibble + 1),
+                    "nibble больше имени %s" % name[:8])
+        # 4 hex мимо имени: последний символ соседний
+        for name in names[:6]:
+            nibble = int(name[3], 16)
+            add(name[:3] + "%x" % ((nibble + 1) % 16),
+                "4 hex мимо имени %s" % name[:8])
+        # кластеры: 3, 2, 1 совпадение, плюс верхний регистр
+        add(keys["three"], "кластер из трёх имён (4 hex)")
+        add(keys["two"], "кластер из двух имён (4 hex)")
+        add(keys["one"], "одно имя (4 hex)")
+        add(keys["odd5"], "кластер из двух имён (5 hex, нечётная)")
+        add(keys["odd7"], "кластер из двух имён (7 hex, нечётная)")
+        add(keys["three"].upper(), "4 hex в верхнем регистре")
+        add(keys["odd5"].upper(), "5 hex в верхнем регистре (нечётная)")
+        # границы fanout и пустая корзина
+        for first_byte in GITIDX_PREFIX_FIRST_BYTES:
+            match = [name for name in names if int(name[:2], 16) == first_byte]
+            if match:
+                add(match[0][:4], "граница fanout 0x%02x" % first_byte)
+        fanout = [int.from_bytes(idx[8 + 4 * i:12 + 4 * i], "big")
+                  for i in range(256)]
+        empty_byte = None
+        for byte in range(256):
+            before = fanout[byte - 1] if byte else 0
+            if fanout[byte] == before:
+                empty_byte = byte
+                break
+        if empty_byte is None:
+            raise SystemExit("gitidx prefix: нет пустой корзины fanout")
+        add("%02x" % empty_byte + names[0][2:4],
+            "корзина fanout 0x%02x пуста" % empty_byte)
+        # префиксов нет в паке: все нули, все единицы, дальше конца таблицы
+        add("0" * 40, "нет такого имени (40 нулей)")
+        add("f" * 40, "нет такого имени (40 единиц)")
+        add("0" * 4, "нет такого имени (4 нуля)")
+        # отказы по префиксу: короче 4, длиннее 40, не hex
+        add("abc", "короче 4 hex")
+        add("012", "короче 4 hex (цифры)")
+        add("0" * 41, "длиннее 40 hex")
+        add("zzzz", "не hex")
+        add("00g0", "не hex в середине")
+        add(" abc", "пробел вместо hex")
+        add("ab.d", "точка вместо hex")
+
+        marks = set()
+        for case in cases:
+            marks |= case["marks"]
+        if not {"prefix_len", "prefix_hex", "hit", "none"} <= marks:
+            raise SystemExit("gitidx prefix: не покрыты проверки префикса: %s"
+                             % sorted(marks))
+
+        # модель против git: rev-parse --disambiguate на длинах 4..40
+        checked = 0
+        for case in cases:
+            text = case["text"]
+            if not GITIDX_PREFIX_MIN <= len(text) <= GITIDX_PREFIX_MAX:
+                continue
+            if any(char not in GITIDX_PREFIX_HEX for char in text.lower()):
+                continue
+            found = _gitidx_prefix_git(workdir, env, text)
+            if len(found) != case["count"]:
+                raise SystemExit(
+                    "gitidx prefix: «%s» (%s) — модель %d, git %d"
+                    % (text, case["note"], case["count"], len(found)))
+            if case["code"] == 1:
+                exact = names[case["first"]:case["last"]]
+                if sorted(found) != sorted(exact):
+                    raise SystemExit(
+                        "gitidx prefix: «%s» (%s) — набор имён разошёлся"
+                        % (text, case["note"]))
+            elif found:
+                raise SystemExit("gitidx prefix: «%s» (%s) — git нашёл имена"
+                                 % (text, case["note"]))
+            checked += 1
+        # числа совпадений: 0, 1, 2 и больше — все нужны харнессу
+        hits = [case["count"] for case in cases if case["code"] == 1]
+        if max(hits) < 3 or 2 not in hits or 1 not in hits:
+            raise SystemExit("gitidx prefix: нет векторов с 1, 2 и 3+ "
+                             "совпадениями (%s)" % sorted(set(hits)))
+        if not any(case["code"] == 0 for case in cases):
+            raise SystemExit("gitidx prefix: нет вектора «ни одного совпадения»")
+
+        # битые индексы: те же проверки файла, что у odb_gitidx_find, кроме
+        # проверки таблицы больших смещений (префиксный поиск смещения не
+        # читает). Ключ — допустимый префикс из настоящего индекса.
+        bad_text = keys["two"]
+        variants = []
+
+        def variant(data, note, label):
+            code, _first, _last, _hits, marks = gitidx_prefix_model(data,
+                                                                    bad_text)
+            if code != -1 or label not in marks:
+                raise SystemExit("gitidx prefix: вариант «%s» не отвергнут "
+                                 "(%d, %s)" % (note, code, sorted(marks)))
+            variants.append({"data": data, "note": note, "code": code})
+
+        broken = bytearray(idx)
+        broken[3] ^= 0xA5
+        variant(bytes(broken), "магия не \377tOc", "magic")
+        broken = bytearray(idx)
+        broken[4:8] = (1).to_bytes(4, "big")
+        variant(bytes(broken), "версия 1", "version")
+        variant(idx[:GITIDX_HEAD], "длина 1032 байта", "length")
+        variant(idx[:GITIDX_HEAD + 28 * count + GITIDX_TRAIL - 1],
+                "длина на байт меньше fanout + N*28 + 40", "size")
+        broken = bytearray(idx)
+        broken[8:12] = count.to_bytes(4, "big")
+        variant(bytes(broken), "fanout[0] больше fanout[1]", "fanout")
+
+        return {
+            "idx": idx,
+            "count": count,
+            "cases": cases,
+            "bad": variants,
+            "bad_text": bad_text,
+            "checked": checked,
+            "names": names,
+        }
+
+
+def print_gitidx_prefix(vectors):
+    hits = {}
+    for case in vectors["cases"]:
+        hits[case["count"]] = hits.get(case["count"], 0) + 1
+    print("")
+    print("GITIDX PREFIX (срез 24a):")
+    print("  .idx v2 от git: объектов %d, длина %d байт" % (
+        vectors["count"], len(vectors["idx"])))
+    print("  префиксов: %d (сверено с git rev-parse --disambiguate: %d)"
+          % (len(vectors["cases"]), vectors["checked"]))
+    print("  совпадений по префиксам: %s" % ", ".join(
+        "%d — %d раз" % (count, hits[count]) for count in sorted(hits)))
+    print("  битых индексов: %d: %s" % (
+        len(vectors["bad"]),
+        "; ".join(variant["note"] for variant in vectors["bad"])))
+
+
+def emit_gitidx_prefix(vectors, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- GITIDX PREFIX (срез 24a): диапазон имён по префиксу SHA ---")
+    lines.append("%%define GITIDX_PREFIX_COUNT %d" % len(vectors["cases"]))
+    lines.append("%%define GITIDX_PREFIX_BAD_COUNT %d" % len(vectors["bad"]))
+    lines.append("%%define GITIDX_PREFIX_IDX_LEN %d" % len(vectors["idx"]))
+    lines.append("%%define GITIDX_PREFIX_BAD_TEXT_LEN %d"
+                 % len(vectors["bad_text"]))
+    lines.append("section .rodata align=16")
+    lines.append("")
+
+    def add_bytes(label, data):
+        lines.append(label + ":")
+        blob = data if data else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join(
+                "0x%02X" % byte for byte in chunk))
+
+    lines.append("; .idx v2 от git index-pack: кластеры имён и границы fanout")
+    add_bytes("gitidx_prefix_data", vectors["idx"])
+    for index, variant in enumerate(vectors["bad"]):
+        lines.append("; битый индекс для префиксного поиска: %s"
+                     % variant["note"])
+        add_bytes("gitidx_prefix_bad_%d" % index, variant["data"])
+    for index, case in enumerate(vectors["cases"]):
+        lines.append("; префикс: %s (%s)" % (case["text"], case["note"]))
+        add_bytes("gitidx_prefix_text_%d" % index,
+                  case["text"].encode("ascii"))
+    lines.append("; допустимый префикс для битых индексов")
+    add_bytes("gitidx_prefix_bad_text", vectors["bad_text"].encode("ascii"))
+    lines.append("")
+    lines.append("align 8")
+    lines.append("gitidx_prefix_table:")
+    for index, case in enumerate(vectors["cases"]):
+        lines.append("    dq gitidx_prefix_text_%d" % index)
+        lines.append("    dq %d" % len(case["text"]))
+        lines.append("    dq %d" % case["code"])
+        lines.append("    dq %d" % case["first"])
+        lines.append("    dq %d" % case["last"])
+    lines.append("")
+    lines.append("gitidx_prefix_bad_table:")
+    for index, variant in enumerate(vectors["bad"]):
+        lines.append("    dq gitidx_prefix_bad_%d" % index)
+        lines.append("    dq %d" % len(variant["data"]))
+        lines.append("    dq %d" % variant["code"])
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
 # --- быстрая таблица Хаффмана (срез 19): дифференциальный корпус ---
 
 FH_STEPS = 32
@@ -1877,11 +2275,14 @@ def main():
     print_odbio(odbio)
     idxhash = idxhash_vectors(odbio)
     gitidx = gitidx_vectors()
+    gitidx_prefix = gitidx_prefix_vectors()
     odbio["fallback_region"] = max(odbio["fallback_region"],
                                    idxhash["fallback_region"],
-                                   gitidx["fallback_region"])
+                                   gitidx["fallback_region"],
+                                   len(gitidx_prefix["idx"]))
     print_idxhash(idxhash)
     print_gitidx(gitidx)
+    print_gitidx_prefix(gitidx_prefix)
     hist = history_vectors()
     print_history(hist)
     capi = capi_vectors(odbio, idxhash)
@@ -1916,6 +2317,7 @@ def main():
         emit_fast_huff(args.out)
         emit_capi21(capi21, args.out)
         emit_gitidx(gitidx, args.out)
+        emit_gitidx_prefix(gitidx_prefix, args.out)
         print("")
         print("ПАК С ДЕЛЬТОЙ: база %d байт, цель %d байт, дельта %d байт" % (
             len(base), len(target), len(delta)))

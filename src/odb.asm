@@ -45,6 +45,23 @@
 ;                       деление пополам по 20-байтным именам, как у git;
 ;                       линейного прохода нет. Байты за пределами [0, длина)
 ;                       не читаются.
+;   odb_gitidx_prefix_range (срез 24a): RDI = содержимое .idx пака (версия 2),
+;                       RSI = длина, RDX = префикс SHA в hex (ASCII), RCX =
+;                       длина префикса 4..40. RAX = 1 — диапазон имён найден:
+;                       R8 = номер первого совпадающего имени в таблице имён,
+;                       R9 = номер за последним, RDX = число совпадений
+;                       (R9 - R8); RAX = 0 — ни одного (R8, R9, RDX = 0);
+;                       -1 — данные не годятся (R8, R9, RDX = 0). Проверки —
+;                       те же, что у odb_gitidx_find, плюс длина префикса вне
+;                       4..40 и не hex-символ. Два двоичных поиска по
+;                       20-байтным именам: нижняя граница (первое имя не
+;                       меньше префикса) и верхняя (первое имя больше);
+;                       диапазон по первому байту префикса берётся из fanout.
+;                       Сравнение побайтное по hex-символам префикса:
+;                       нечётная длина — половина байта (старший nibble
+;                       последнего байта), как у неполного сокращения git.
+;                       Стек не используется, .bss нет, callee-saved не
+;                       меняются; байты за [0, длина) не читаются.
 ;   odb_idx_find:       RDI = содержимое objects.idx, RSI = длина, RDX = 40 hex.
 ;                       RAX = 1 — найдено: RDX = тип (1..4), RCX = смещение,
 ;                       R8 = размер; 0 — объекта нет; -1 — встретилась
@@ -154,6 +171,8 @@ global odb_idx_find
 global odb_idx_find_end
 global odb_gitidx_find
 global odb_gitidx_find_end
+global odb_gitidx_prefix_range
+global odb_gitidx_prefix_range_end
 global odb_shortest_unique
 global odb_shortest_unique_end
 global odb_find_prefix
@@ -511,6 +530,218 @@ odb_gitidx_find:
     mov     rax, -1
     ret
 odb_gitidx_find_end:
+
+; Диапазон имён .idx v2 по префиксу SHA (срез 24a): RAX = 1 / 0 / -1,
+; R8 = номер первого имени, R9 = номер за последним, RDX = число совпадений.
+; Два двоичных поиска (нижняя и верхняя граница) по 20-байтным именам;
+; сравнение — побайтное по hex-символам префикса, нечётная длина — половина
+; байта. Ни стека, ни .bss: состояние — в регистрах (RDI — база .idx,
+; R8/R10 — окно поиска, R9 — конец области полных пар префикса, RDX — конец
+; окна и первое имя на время поисков, RSI — имя, R11 — курсор hex,
+; RAX (AX) — значение hex-символов), callee-saved не трогаются.
+;
+; GITIDX_HEXVAL: значение hex-символа (0..15) на месте. Символ заведомо hex:
+; OR 0x20 переводит 'A'..'F' в 'a'..'f' и не портит '0'..'9' (у цифр бит 0x20
+; уже стоит), дальше '0'..'9' отличимы от 'a'..'f' по результату вычитания.
+; Регистр — параметр макроса (al или ah).
+%macro GITIDX_HEXVAL 1
+    or      %1, 0x20
+    sub     %1, '0'
+    cmp     %1, 9
+    jbe     %%digit
+    sub     %1, 0x27               ; 'a' - '0' - 10
+%%digit:
+%endmacro
+
+; GITIDX_CMPNAME: сравнение имени .idx с префиксом. Вход: RSI = имя (20 байт),
+; RCX = длина префикса в hex, R9 = начало + 2*floor(длина/2) — конец области
+; полных пар префикса. Выход — переход на %1 (имя меньше префикса), %2 (имя
+; больше), %3 (первые символы совпали). Меняет RAX и R11; RSI продвигается на
+; число сверенных байт.
+%macro GITIDX_CMPNAME 3
+    mov     eax, ecx
+    and     eax, -2
+    neg     rax
+    lea     r11, [r9 + rax]        ; курсор hex: начало полных пар
+%%pair:
+    cmp     r11, r9
+    jae     %%tail
+    mov     ax, word [r11]         ; al = старший hex-символ, ah = младший
+    GITIDX_HEXVAL al
+    GITIDX_HEXVAL ah
+    shl     al, 4
+    or      ah, al                 ; ожидаемый байт имени
+    cmp     ah, byte [rsi]
+    ja      %1                     ; байт префикса больше — имя меньше
+    jb      %2                     ; байт префикса меньше — имя больше
+    inc     rsi
+    add     r11, 2
+    jmp     %%pair
+%%tail:
+    test    cl, 1
+    jz      %3                     ; чётная длина: все байты совпали
+    movzx   eax, byte [r11]        ; непарный последний hex-символ
+    GITIDX_HEXVAL al
+    shl     al, 4
+    movzx   eax, al                ; ожидаемый старший nibble: 0x00..0xF0
+    movzx   r11d, byte [rsi]       ; байт имени; курсор hex больше не нужен
+    cmp     r11d, eax
+    jb      %1                     ; nibble имени меньше
+    add     eax, 0x10              ; 0x10..0x100 — за любым байтом при 0xF0
+    cmp     r11d, eax
+    jae     %2                     ; nibble имени больше
+    jmp     %3
+%endmacro
+
+odb_gitidx_prefix_range:
+    ; префикс: длина 4..40 hex и только hex-символы
+    cmp     rcx, 4
+    jb      .ogipr_bad             ; короче минимального сокращения git
+    cmp     rcx, 40
+    ja      .ogipr_bad             ; длиннее полного имени
+    xor     eax, eax
+.ogipr_hex:
+    cmp     rax, rcx
+    jae     .ogipr_head
+    movzx   r10d, byte [rdx + rax]
+    lea     r11d, [r10 - '0']
+    cmp     r11d, 9
+    jbe     .ogipr_hex_next        ; '0'..'9'
+    or      r10b, 0x20             ; 'A'..'F' → 'a'..'f'
+    sub     r10b, 'a'
+    cmp     r10b, 5
+    ja      .ogipr_bad             ; не hex-символ
+.ogipr_hex_next:
+    inc     rax
+    jmp     .ogipr_hex
+.ogipr_head:
+    ; проверки файла — те же, что у odb_gitidx_find
+    cmp     rsi, GITIDX_HEAD + GITIDX_TRAIL
+    jb      .ogipr_bad             ; короче шапки с трейлером
+    cmp     dword [rdi], 0x634F74FF ; магия "\377tOc"
+    jne     .ogipr_bad
+    mov     eax, [rdi + 4]
+    bswap   eax                    ; версия big-endian
+    cmp     eax, 2
+    jne     .ogipr_bad             ; версия не 2
+    mov     eax, [rdi + GITIDX_HEAD - 4] ; fanout[255] = число объектов N
+    bswap   eax
+    mov     r8d, eax
+    imul    rax, rax, GITIDX_REC
+    add     rax, GITIDX_HEAD + GITIDX_TRAIL
+    cmp     rax, rsi
+    ja      .ogipr_bad             ; длины меньше fanout + N*28 + трейлер
+    mov     r11d, [rdi + 8]
+    bswap   r11d                   ; fanout[0]
+    mov     eax, 1
+.ogipr_fan:
+    cmp     eax, 256
+    jae     .ogipr_first
+    mov     r10d, [rdi + 8 + rax * 4]
+    bswap   r10d
+    cmp     r10, r11
+    jb      .ogipr_bad             ; fanout убывает
+    mov     r11, r10
+    inc     eax
+    jmp     .ogipr_fan
+.ogipr_first:
+    ; конец области полных пар префикса: начало + 2*floor(длина/2)
+    mov     rax, rcx
+    and     rax, -2
+    lea     r9, [rdx + rax]
+    ; первый байт префикса: (nib(hex[0]) << 4) | nib(hex[1])
+    movzx   eax, byte [rdx]
+    GITIDX_HEXVAL al
+    shl     al, 4
+    mov     ah, al
+    mov     al, [rdx + 1]
+    GITIDX_HEXVAL al
+    or      ah, al
+    movzx   eax, ah
+    ; диапазон имён по первому байту: fanout[байт-1]..fanout[байт]
+    test    eax, eax
+    jz      .ogipr_lo0
+    lea     r11, [rax - 1]
+    mov     r8d, [rdi + 8 + r11 * 4]
+    bswap   r8d                    ; lo
+    jmp     .ogipr_hi0
+.ogipr_lo0:
+    xor     r8d, r8d               ; байт 0x00: lo = 0
+.ogipr_hi0:
+    mov     r10d, [rdi + 8 + rax * 4]
+    bswap   r10d                   ; hi
+    mov     rdx, r10               ; hi0 переживёт первый поиск
+    ; нижняя граница: первое имя не меньше префикса
+.ogipr_lower:
+    cmp     r8, r10
+    jae     .ogipr_lower_done
+    mov     r11, r8
+    add     r11, r10
+    shr     r11, 1                 ; середина окна
+    imul    r11, r11, 20
+    lea     rsi, [rdi + r11 + GITIDX_NAMES] ; имя по середине
+    GITIDX_CMPNAME .ogipr_l_less, .ogipr_l_high, .ogipr_l_high
+.ogipr_l_less:                     ; имя меньше префикса: искать правее
+    mov     rax, r8
+    add     rax, r10
+    shr     rax, 1
+    lea     r8, [rax + 1]
+    jmp     .ogipr_lower
+.ogipr_l_high:                     ; имя не меньше: граница не правее середины
+    mov     rax, r8
+    add     rax, r10
+    shr     rax, 1
+    mov     r10, rax
+    jmp     .ogipr_lower
+.ogipr_lower_done:
+    shl     rdx, 32
+    or      rdx, r8                ; RDX = нижняя граница | hi0 << 32
+    mov     r10, rdx
+    shr     r10, 32                ; окно верхнего поиска: [граница, hi0)
+    ; верхняя граница: первое имя больше префикса
+.ogipr_upper:
+    cmp     r8, r10
+    jae     .ogipr_upper_done
+    mov     r11, r8
+    add     r11, r10
+    shr     r11, 1
+    imul    r11, r11, 20
+    lea     rsi, [rdi + r11 + GITIDX_NAMES]
+    GITIDX_CMPNAME .ogipr_u_low, .ogipr_u_high, .ogipr_u_low
+.ogipr_u_low:                      ; имя не больше префикса: искать правее
+    mov     rax, r8
+    add     rax, r10
+    shr     rax, 1
+    lea     r8, [rax + 1]
+    jmp     .ogipr_upper
+.ogipr_u_high:                     ; имя больше префикса
+    mov     rax, r8
+    add     rax, r10
+    shr     rax, 1
+    mov     r10, rax
+    jmp     .ogipr_upper
+.ogipr_upper_done:
+    mov     r8d, edx               ; первое совпадающее имя
+    mov     r9, r10                ; номер за последним
+    mov     rdx, r9
+    sub     rdx, r8                ; число совпадений
+    test    rdx, rdx
+    jz      .ogipr_none
+    mov     eax, 1
+    ret
+.ogipr_none:
+    xor     r8d, r8d
+    xor     r9d, r9d
+    xor     edx, edx
+    xor     eax, eax
+    ret
+.ogipr_bad:
+    xor     r8d, r8d
+    xor     r9d, r9d
+    xor     edx, edx
+    mov     rax, -1
+    ret
+odb_gitidx_prefix_range_end:
 
 ; Цель annotated tag: RAX = 1 / 0, RDX = тип цели 1..4.
 tag_target:

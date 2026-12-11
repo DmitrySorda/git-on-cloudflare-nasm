@@ -148,6 +148,8 @@ global pack_read_ref_delta_s
 global pack_read_ref_delta_s_end
 global pack_inflate_entry_s
 global pack_inflate_entry_s_end
+global odb_gitidx_prefix_range_s
+global odb_gitidx_prefix_range_s_end
 
 extern odb_idx_find
 extern tree_next_entry
@@ -163,6 +165,7 @@ extern inflate_lim
 extern inf_err
 extern obj_parse_header
 extern odb_gitidx_find
+extern odb_gitidx_prefix_range
 extern pack_read_header
 extern pack_next_header
 extern pack_read_ofs
@@ -636,3 +639,39 @@ pack_inflate_entry_s:
     pop     rbx
     ret
 pack_inflate_entry_s_end:
+
+; odb_gitidx_prefix_range в структуру (срез 24a): RAX = 0 — передано, -1 —
+; битый запрос (нулевые idx, префикс или адрес результата). Четыре поля
+; результата заполняются всегда, когда запрос цел, даже при RAX ядра 0 и -1
+; (это ответ поиска) — как у odb_gitidx_find_s.
+odb_gitidx_prefix_range_s:
+    push    rbx
+    push    r12
+    sub     rsp, 8                 ; выравнивание: перед call RSP кратен 16
+    mov     rbx, rdi               ; запрос
+    mov     rdi, [rbx]             ; .idx пака
+    test    rdi, rdi
+    jz      .ogiprs_bad
+    mov     r12, [rbx + 32]        ; адрес результата
+    test    r12, r12
+    jz      .ogiprs_bad
+    mov     rdx, [rbx + 16]        ; префикс в hex
+    test    rdx, rdx
+    jz      .ogiprs_bad
+    mov     rsi, [rbx + 8]         ; длина idx
+    mov     rcx, [rbx + 24]        ; длина префикса
+    call    odb_gitidx_prefix_range
+    mov     [r12], rax             ; найдено: 1 / 0 / -1
+    mov     [r12 + 8], r8          ; номер первого имени
+    mov     [r12 + 16], r9         ; номер за последним
+    mov     [r12 + 24], rdx        ; число совпадений
+    xor     eax, eax               ; передано
+    jmp     .ogiprs_ret
+.ogiprs_bad:
+    mov     rax, -1                ; битый запрос
+.ogiprs_ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+odb_gitidx_prefix_range_s_end:

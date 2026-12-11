@@ -208,6 +208,16 @@ extern long ref_name_valid(const void *name, uint64_t len);
  * RAX = секунды Unix из строки committer; -1 — строки нет. */
 extern long commit_committer_time(const void *body, uint64_t len);
 
+/* delta_apply (срез 23b): src/deltaapply.asm, метка delta_apply.
+ * RDI = база, RSI = длина базы, RDX = дельта, RCX = длина дельты,
+ * R8 = буфер результата, R9 = вместимость. RAX = число записанных байт;
+ * -1 — дельта неверна; -2 — результат не влез в вместимость (тогда
+ * вызывающий растит буфер). Весь результат — в RAX, поэтому обёртка не
+ * нужна: это то же правило, что у commit_committer_time. Нужен драйверу
+ * паков для цепочек OFS_DELTA и REF_DELTA. */
+extern long delta_apply(const void *base, uint64_t base_len, const void *delta,
+                        uint64_t delta_len, void *buf, uint64_t cap);
+
 /* commit_tree_sha: src/objmodel.asm. RDI = тело, RSI = длина, RDX = буфер на
  * 20 байт. RAX = 1 — SHA дерева в буфере; 0 — строки tree нет. */
 extern long commit_tree_sha(const void *body, uint64_t len, void *sha20);
@@ -577,5 +587,134 @@ typedef struct {
 } odb_prefix_candidates_request;
 
 extern long odb_prefix_candidates(const odb_prefix_candidates_request *request);
+
+/* ---- срез 23b: обёртки паков, которых C ещё не видел -------------------
+ *
+ * Их добавил срез 23a в src/capi.asm вместе с odb_gitidx_find_s, но
+ * объявлений в этом заголовке не было: драйвер паков — срез 23b, он их и
+ * зовёт. Контракты — src/capi.asm (шапка, «Контракты среза 23a») и
+ * src/packread.asm.
+ *
+ * ГРАБЛИ: «конец данных» и «курсор» у pack_* — АДРЕСА в буфере пака, а не
+ * смещения; проверять, что смещение из .idx лежит внутри пака, обязана
+ * обвязка (у ядра пака нет). */
+
+/* Результат odb_gitidx_find_s: найдено, смещение в .pack, признак большой
+ * таблицы. */
+struct kernel_gitidx_find {
+    uint64_t found;     /* 0: 1 — найдено, 0 — ключа нет, -1 — данные не годятся */
+    uint64_t offset;    /* 8: смещение объекта в .pack (R8) */
+    uint64_t large;     /* 16: 1 — смещение из таблицы больших смещений (R9) */
+};
+
+/* odb_gitidx_find_s: src/capi.asm, метка odb_gitidx_find_s.
+ * {0: .idx пака, 8: длина, 16: 20 байт ключа, 24: адрес результата}.
+ * RAX = 0 — передано; -1 — битый запрос (нулевые адреса), структура не
+ * пишется. */
+typedef struct {
+    uint64_t idx;       /* 0: содержимое .idx пака */
+    uint64_t idx_len;   /* 8: его длина */
+    uint64_t key;       /* 16: 20 байт двоичного SHA */
+    uint64_t out;       /* 24: struct kernel_gitidx_find * */
+} odb_gitidx_find_s_request;
+
+extern long odb_gitidx_find_s(const odb_gitidx_find_s_request *request);
+
+/* Результат pack_read_header_s: заголовок верен, версия, число объектов. */
+struct kernel_pack_header {
+    uint64_t ok;        /* 0: 1 — сигнатура PACK и версия 2/3, 0 — нет */
+    uint64_t version;   /* 8: 2 или 3 */
+    uint64_t objects;   /* 16: число объектов из заголовка */
+};
+
+/* pack_read_header_s: src/capi.asm, метка pack_read_header_s.
+ * {0: пак, 8: длина, 16: адрес результата}. RAX обёртки 0 / -1. */
+typedef struct {
+    uint64_t pack;      /* 0: содержимое .pack */
+    uint64_t len;       /* 8: его длина */
+    uint64_t out;       /* 16: struct kernel_pack_header * */
+} pack_read_header_s_request;
+
+extern long pack_read_header_s(const pack_read_header_s_request *request);
+
+/* Результат pack_next_header_s: заголовок записи, тип, размер, курсор. */
+struct kernel_pack_entry {
+    uint64_t ok;        /* 0: 1 — заголовок разобран, 0 — нет */
+    uint64_t type;      /* 8: 1..4, 6 (OFS_DELTA), 7 (REF_DELTA) */
+    uint64_t size;      /* 16: размер из заголовка (у дельты — длина тела) */
+    uint64_t cursor;    /* 24: АДРЕС за заголовком */
+};
+
+/* pack_next_header_s: src/capi.asm, метка pack_next_header_s.
+ * {0: пак, 8: конец данных (АДРЕС), 16: курсор (АДРЕС), 24: адрес
+ * результата}. RAX обёртки 0 / -1. */
+typedef struct {
+    uint64_t pack;      /* 0: пак */
+    uint64_t end;       /* 8: конец данных — адрес в буфере пака */
+    uint64_t cursor;    /* 16: курсор — адрес в буфере пака */
+    uint64_t out;       /* 24: struct kernel_pack_entry * */
+} pack_next_header_s_request;
+
+extern long pack_next_header_s(const pack_next_header_s_request *request);
+
+/* Результат pack_read_ofs_s: расстояние до базы и курсор за числом. */
+struct kernel_pack_ofs {
+    uint64_t ok;        /* 0: 1 — число разобрано, 0 — нет */
+    uint64_t distance;  /* 8: расстояние до базового объекта */
+    uint64_t cursor;    /* 16: АДРЕС за числом */
+};
+
+/* pack_read_ofs_s: src/capi.asm, метка pack_read_ofs_s.
+ * {0: пак, 8: конец данных (АДРЕС), 16: курсор (АДРЕС), 24: адрес
+ * результата}. RAX обёртки 0 / -1. */
+typedef struct {
+    uint64_t pack;      /* 0: пак */
+    uint64_t end;       /* 8: конец данных — адрес */
+    uint64_t cursor;    /* 16: курсор — адрес */
+    uint64_t out;       /* 24: struct kernel_pack_ofs * */
+} pack_read_ofs_s_request;
+
+extern long pack_read_ofs_s(const pack_read_ofs_s_request *request);
+
+/* Результат pack_read_ref_delta_s: 20 байт SHA базы и курсор за ними. */
+struct kernel_pack_ref {
+    uint64_t ok;        /* 0: 1 — SHA есть, 0 — обрезано */
+    uint64_t sha;       /* 8: указатель на 20 байт SHA базы */
+    uint64_t cursor;    /* 16: АДРЕС за ними */
+};
+
+/* pack_read_ref_delta_s: src/capi.asm, метка pack_read_ref_delta_s.
+ * {0: пак, 8: конец данных (АДРЕС), 16: курсор (АДРЕС), 24: адрес
+ * результата}. RAX обёртки 0 / -1. */
+typedef struct {
+    uint64_t pack;      /* 0: пак */
+    uint64_t end;       /* 8: конец данных — адрес */
+    uint64_t cursor;    /* 16: курсор — адрес */
+    uint64_t out;       /* 24: struct kernel_pack_ref * */
+} pack_read_ref_delta_s_request;
+
+extern long pack_read_ref_delta_s(const pack_read_ref_delta_s_request *request);
+
+/* Результат pack_inflate_entry_s: код, адрес за потоком, inf_err. */
+struct kernel_pack_inflate {
+    long code;          /* 0: байт тела, -1 ошибка формата, -2 не влезло, -3 за границей */
+    uint64_t end;       /* 8: АДРЕС первого байта за zlib-потоком */
+    int64_t inf_err;    /* 16: inf_err со знаком */
+};
+
+/* pack_inflate_entry_s: src/capi.asm, метка pack_inflate_entry_s.
+ * {0: пак, 8: граница записи (АДРЕС), 16: курсор потока (АДРЕС),
+ *  24: буфер вывода, 32: вместимость, 40: адрес результата}.
+ * RAX обёртки 0 / -1 (нулевой адрес пака, буфера или результата). */
+typedef struct {
+    uint64_t pack;      /* 0: пак */
+    uint64_t bound;     /* 8: граница записи — адрес */
+    uint64_t cursor;    /* 16: первый байт сжатого потока — адрес */
+    uint64_t buf;       /* 24: буфер вывода */
+    uint64_t cap;       /* 32: вместимость */
+    uint64_t out;       /* 40: struct kernel_pack_inflate * */
+} pack_inflate_entry_s_request;
+
+extern long pack_inflate_entry_s(const pack_inflate_entry_s_request *request);
 
 #endif /* MINIGIT_KERNEL_H */

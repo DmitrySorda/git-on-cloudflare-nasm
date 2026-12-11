@@ -3355,7 +3355,7 @@ git_c 'стенд 25: hash-object -t blob файла' "$O25" \
 git_c 'стенд 25: hash-object пустого файла' "$O25" hash-object "$O25/empty.bin"
 git_c 'стенд 25: hash-object большого файла' "$O25" hash-object "$O25/big.bin"
 
-# --- отказы: объект только в паке и запись в .git ---
+# --- объект в паке читается (срез 23b); запись в .git по-прежнему 129 ---
 O25P=$ROOT/s25packed
 cp -a "$O25" "$O25P" || exit 1
 git -C "$O25P" update-ref -d refs/heads/p-broken
@@ -3365,22 +3365,12 @@ check_condition 'стенд 25: в пакованном репозитории �
     "$([ -n "$(find "$O25P/.git/objects/pack" -name '*.idx' | head -1)" ] && echo 0 || echo 1)"
 check_condition 'стенд 25: свободного файла коммита в пакованном нет' \
     "$([ ! -f "$O25P/.git/objects/${O25PC:0:2}/${O25PC:2}" ] && echo 0 || echo 1)"
-$BIN -C "$O25P" cat-file -t "$O25PC" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 25: cat-file -t упакованного объекта — код 129' "$?" 129
-contains 'стенд 25: cat-file -t упакованного — текст про паки' \
-    "$ROOT/mg.err" 'reading packed objects is not supported by minigit on .git'
-contains 'стенд 25: cat-file -t упакованного — срез 23' \
-    "$ROOT/mg.err" 'slice 23'
-same_str 'стенд 25: cat-file -t упакованного — stdout пуст' '' \
-    "$(cat "$ROOT/mg.out")"
-$BIN -C "$O25P" cat-file -e "$O25PC" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 25: cat-file -e упакованного объекта — код 129' "$?" 129
-contains 'стенд 25: cat-file -e упакованного — текст про паки' \
-    "$ROOT/mg.err" 'reading packed objects is not supported by minigit on .git'
-$BIN -C "$O25P" rev-list HEAD > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 25: rev-list в пакованном репозитории — код 129' "$?" 129
-contains 'стенд 25: rev-list в пакованном — текст про паки' \
-    "$ROOT/mg.err" 'reading packed objects'
+# Срез 23b: объект, лежащий ТОЛЬКО в паке, теперь ЧИТАЕТСЯ — сверяем с git.
+git_c 'стенд 25: cat-file -t упакованного объекта' "$O25P" \
+    cat-file -t "$O25PC"
+git_c 'стенд 25: cat-file -e упакованного объекта' "$O25P" \
+    cat-file -e "$O25PC"
+git_c 'стенд 25: rev-list в пакованном репозитории' "$O25P" rev-list HEAD
 # Сокращение SHA требует однозначности по ВСЕМ объектам: пока в objects/pack
 # есть .idx, множество свободных объектов неполно, и мини-гит отказывает 129.
 $BIN -C "$O25P" rev-parse --short HEAD > "$ROOT/mg.out" 2> "$ROOT/mg.err"
@@ -3490,10 +3480,399 @@ same_str 'стенд 25: в .git не появился refs.list мини-гит
     "$([ -e "$O25/.git/refs.list" ] && echo да || echo нет)"
 same_str 'стенд 25: временных файлов minigit в .git нет' '0' \
     "$(find "$O25/.git" -name '.mgtmp.*' | wc -l | tr -d ' ')"
-printf 'INFO: стенд 25: паки и порча объекта дают ЯВНЫЙ отказ мини-гита со\n'
-printf '      своим текстом (129 — объект в паке, 128 — порча); тексты git на\n'
-printf '      каждую порчу — build/minigit9_probe_c.log.\n'
+printf 'INFO: стенд 25: порча свободного объекта даёт ЯВНЫЙ отказ мини-гита со\n'
+printf '      своим текстом (128); тексты git на каждую порчу — в отчёте среза.\n'
+printf '      Упакованные объекты (объект только в паке) читаются с среза 23b и\n'
+printf '      сверяются здесь дословно; сами паки — стенд 26.\n'
 
+
+# ------------------------- стенд 26: упакованные объекты (срез 23b)
+section 'стенд 26: .git — упакованные объекты: паки, цепочки дельт (срез 23b)'
+
+# Фикстуры: (а) упакованный репозиторий с ЦЕПОЧКАМИ ДЕЛЬТ (40 версий одного
+# файла — после repack -ad в паке цепочки OFS_DELTA глубиной десятки),
+# (б) два пака, (в) смешанный (пак + свободные объекты), (г) пак с
+# REF_DELTA (git pack-objects --no-delta-base-offset), (д) репозиторий на
+# 1200 объектов для замера cat-file --batch. Все сверки — дословные с git.
+A26=$ROOT/s26packed
+git init -q "$A26" || exit 1
+git -C "$A26" config user.email stand@example.invalid
+git -C "$A26" config user.name 'стенд 26'
+git -C "$A26" config advice.nestedTag false
+python3 - "$A26" <<'PY26'
+import sys
+root = sys.argv[1]
+lines = ['строка %03d: %s' % (i, 'x' * 40) for i in range(160)]
+open(root + '/big.txt', 'w').write('\n'.join(lines) + '\n')
+PY26
+mkdir -p "$A26/sub/deep"
+printf 'глубокий\n' > "$A26/sub/deep/d.txt"
+git -C "$A26" add -A || exit 1
+git -C "$A26" commit -q -m 'версия 0' || exit 1
+for i in $(seq 1 40); do
+    python3 - "$A26" "$i" <<'PY26B'
+import sys, random
+root, i = sys.argv[1], int(sys.argv[2])
+random.seed(i)
+lines = open(root + '/big.txt').read().split('\n')
+lines[random.randrange(0, len(lines) - 1)] = 'правка %03d: %s' % (i, 'y' * 40)
+open(root + '/big.txt', 'w').write('\n'.join(lines))
+open(root + '/small.txt', 'w').write('мелкий %03d\n' % i)
+PY26B
+    git -C "$A26" add -A
+    git -C "$A26" commit -q -m "версия $i"
+done
+git -C "$A26" tag -a -m 'сообщение annotated тега' v1 HEAD~7
+git -C "$A26" tag light HEAD
+git -C "$A26" branch side HEAD~12
+git -C "$A26" repack -a -d -q || exit 1
+A26C=$(git -C "$A26" rev-parse HEAD)
+A26T=$(git -C "$A26" rev-parse 'HEAD^{tree}')
+A26B=$(git -C "$A26" rev-parse 'HEAD:big.txt')
+A26OLD=$(git -C "$A26" rev-parse HEAD~40)
+A26D=$(git -C "$A26" rev-parse "$A26OLD:big.txt")
+A26A=$(git -C "$A26" rev-parse v1)
+A26MISS=0123456789abcdef0123456789abcdef01234567
+A26IDX=$(find "$A26/.git/objects/pack" -name '*.idx' | head -1)
+A26LOOSE=$(find "$A26/.git/objects" -mindepth 2 -maxdepth 2 -type f \
+    -not -path '*/pack/*' -not -path '*/info/*' | wc -l | tr -d ' ')
+A26CHAINS=$(git -C "$A26" verify-pack -v "$A26IDX" | grep -c 'chain length' || true)
+A26OBJ=$(git -C "$A26" verify-pack -v "$A26IDX" | grep -cE '^[0-9a-f]{40}' || true)
+check_condition 'стенд 26: собрана фикстура с цепочками дельт (есть .idx)' \
+    "$([ -n "$A26IDX" ] && echo 0 || echo 1)"
+check_condition 'стенд 26: все объекты фикстуры упакованы (свободных нет)' \
+    "$([ "$A26LOOSE" = 0 ] && echo 0 || echo 1)"
+check_condition 'стенд 26: в паке есть ЦЕПОЧКИ дельт (chain length)' \
+    "$([ "$A26CHAINS" -ge 5 ] && echo 0 || echo 1)"
+check_condition 'стенд 26: в паке не меньше 100 объектов' \
+    "$([ "$A26OBJ" -ge 100 ] && echo 0 || echo 1)"
+git_snapshot "$A26/.git" "$ROOT/s26.snap.before"
+printf 'INFO: стенд 26 читает УПАКОВАННЫЕ объекты настоящего .git (пак на %s\n' "$A26OBJ"
+printf '      объектов, цепочек дельт %s), сверяя каждую форму с git дословно.\n' "$A26CHAINS"
+
+# --- (а) cat-file: все формы по упакованным объектам ---
+git_c 'стенд 26: cat-file -t коммита из пака' "$A26" cat-file -t "$A26C"
+git_c 'стенд 26: cat-file -t блоба на глубине цепочки дельт' "$A26" \
+    cat-file -t "$A26D"
+git_c 'стенд 26: cat-file -t дерева' "$A26" cat-file -t "$A26T"
+git_c 'стенд 26: cat-file -t annotated тега' "$A26" cat-file -t "$A26A"
+git_c 'стенд 26: cat-file -t отсутствующего объекта' "$A26" \
+    cat-file -t "$A26MISS"
+git_c 'стенд 26: cat-file -s коммита' "$A26" cat-file -s "$A26C"
+git_c 'стенд 26: cat-file -s блоба' "$A26" cat-file -s "$A26B"
+git_c 'стенд 26: cat-file -s блоба на глубине цепочки' "$A26" \
+    cat-file -s "$A26D"
+git_c 'стенд 26: cat-file -s тега' "$A26" cat-file -s "$A26A"
+git_c 'стенд 26: cat-file -p коммита' "$A26" cat-file -p "$A26C"
+git_c 'стенд 26: cat-file -p блоба' "$A26" cat-file -p "$A26B"
+git_c 'стенд 26: cat-file -p блоба на глубине цепочки дельт' "$A26" \
+    cat-file -p "$A26D"
+git_c 'стенд 26: cat-file -p дерева' "$A26" cat-file -p "$A26T"
+git_c 'стенд 26: cat-file -p annotated тега' "$A26" cat-file -p "$A26A"
+git_c 'стенд 26: cat-file -p <rev>:<path> упакованного' "$A26" \
+    cat-file -p 'HEAD:sub/deep/d.txt'
+git_c 'стенд 26: cat-file -e упакованного' "$A26" cat-file -e "$A26C"
+git_c 'стенд 26: cat-file -e отсутствующего (код 1, тишина)' "$A26" \
+    cat-file -e "$A26MISS"
+git_c 'стенд 26: cat-file commit' "$A26" cat-file commit "$A26C"
+git_c 'стенд 26: cat-file blob' "$A26" cat-file blob "$A26B"
+git_c 'стенд 26: cat-file blob дерева (bad file)' "$A26" \
+    cat-file blob "$A26T"
+git_c 'стенд 26: cat-file commit отсутствующего (bad file)' "$A26" \
+    cat-file commit "$A26MISS"
+printf '%s\n%s\n%s\n%s\n' "$A26C" "$A26D" "$A26A" "$A26MISS" \
+    > "$ROOT/s26.batch.in"
+printf 'HEAD:big.txt\n' >> "$ROOT/s26.batch.in"
+git_c_input 'стенд 26: cat-file --batch по упакованным' "$ROOT/s26.batch.in" \
+    "$A26" cat-file --batch
+git_c_input 'стенд 26: cat-file --batch-check по упакованным' \
+    "$ROOT/s26.batch.in" "$A26" cat-file --batch-check
+
+# --- (а) rev-list и rev-parse по упакованным ---
+git_c 'стенд 26: rev-list HEAD' "$A26" rev-list HEAD
+git_c 'стенд 26: rev-list --count HEAD' "$A26" rev-list --count HEAD
+git_c 'стенд 26: rev-list --parents HEAD' "$A26" rev-list --parents HEAD
+git_c 'стенд 26: rev-list --count упакованного тега' "$A26" \
+    rev-list --count v1
+git_c 'стенд 26: rev-list отсутствующего (bad object)' "$A26" \
+    rev-list "$A26MISS"
+git_c 'стенд 26: rev-parse HEAD^{tree}' "$A26" rev-parse 'HEAD^{tree}'
+git_c 'стенд 26: rev-parse v1^{commit} (упакованный annotated тег)' \
+    "$A26" rev-parse 'v1^{commit}'
+git_c 'стенд 26: rev-parse v1^{}' "$A26" rev-parse 'v1^{}'
+git_c 'стенд 26: rev-parse HEAD:big.txt' "$A26" rev-parse 'HEAD:big.txt'
+git_c 'стенд 26: rev-parse HEAD:sub/deep/d.txt' "$A26" \
+    rev-parse 'HEAD:sub/deep/d.txt'
+git_c 'стенд 26: rev-parse --verify HEAD:sub' "$A26" \
+    rev-parse --verify 'HEAD:sub'
+
+# --- (а) for-each-ref: поля объектов из пака ---
+git_c 'стенд 26: for-each-ref без формата' "$A26" for-each-ref
+git_c 'стенд 26: for-each-ref %(objecttype)' "$A26" for-each-ref \
+    --format='%(refname) %(objecttype)'
+git_c 'стенд 26: for-each-ref %(*objectname) и %(*objecttype)' "$A26" \
+    for-each-ref --format='%(refname) %(*objectname) %(*objecttype)' \
+    refs/tags/
+git_c 'стенд 26: for-each-ref %(contents:subject)' "$A26" for-each-ref \
+    --format='%(refname)|%(contents:subject)|' refs/heads/ refs/tags/
+git_c 'стенд 26: for-each-ref %(committerdate:unix)' "$A26" for-each-ref \
+    --format='%(refname) %(committerdate:unix)' refs/heads/ refs/tags/
+git_c 'стенд 26: for-each-ref --points-at HEAD' "$A26" for-each-ref \
+    --points-at HEAD --format='%(refname)'
+git_c 'стенд 26: for-each-ref --sort=committerdate' "$A26" for-each-ref \
+    --sort=committerdate --format='%(refname)' refs/heads/ refs/tags/
+
+# Сокращения SHA при паках остаются отказом 129 (нужна функция ядра: поиск
+# диапазона префикса по именам .idx — следующий срез).
+$BIN -C "$A26" rev-parse --short HEAD > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 26: rev-parse --short при паках — отказ 129' "$?" 129
+contains 'стенд 26: rev-parse --short при паках — текст' "$ROOT/mg.err" \
+    'uniqueness over packed objects needs packs'
+$BIN -C "$A26" for-each-ref --format='%(objectname:short)' \
+    > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 26: %(objectname:short) при паках — отказ 129' "$?" 129
+contains 'стенд 26: %(objectname:short) при паках — текст' "$ROOT/mg.err" \
+    'uniqueness over packed objects needs packs'
+
+# --- (б) ДВА пака: поиск по всем .idx ---
+A26P=$ROOT/s26two
+git init -q "$A26P" || exit 1
+git -C "$A26P" config user.email stand@example.invalid
+git -C "$A26P" config user.name 'стенд 26'
+for i in 1 2 3; do
+    printf 'часть %s\n' "$i" > "$A26P/f$i.txt"
+    git -C "$A26P" add -A
+    git -C "$A26P" commit -q -m "коммит $i"
+done
+git -C "$A26P" repack -q -d || exit 1
+for i in 4 5 6; do
+    printf 'часть %s\n' "$i" > "$A26P/f$i.txt"
+    git -C "$A26P" add -A
+    git -C "$A26P" commit -q -m "коммит $i"
+done
+git -C "$A26P" repack -q -d || exit 1
+A26P1=$(git -C "$A26P" rev-parse HEAD~5)
+A26P2=$(git -C "$A26P" rev-parse HEAD)
+A26P1B=$(git -C "$A26P" rev-parse "$A26P1:f1.txt")
+A26PIDX=$(find "$A26P/.git/objects/pack" -name '*.idx' | wc -l | tr -d ' ')
+A26PLOOSE=$(find "$A26P/.git/objects" -mindepth 2 -maxdepth 2 -type f \
+    -not -path '*/pack/*' -not -path '*/info/*' | wc -l | tr -d ' ')
+check_condition 'стенд 26: в фикстуре два пака' \
+    "$([ "$A26PIDX" = 2 ] && echo 0 || echo 1)"
+check_condition 'стенд 26: в двух паках все объекты упакованы' \
+    "$([ "$A26PLOOSE" = 0 ] && echo 0 || echo 1)"
+git_c 'стенд 26: два пака: cat-file -t коммита из первого' "$A26P" \
+    cat-file -t "$A26P1"
+git_c 'стенд 26: два пака: cat-file -p коммита из первого' "$A26P" \
+    cat-file -p "$A26P1"
+git_c 'стенд 26: два пака: cat-file -s коммита из второго' "$A26P" \
+    cat-file -s "$A26P2"
+git_c 'стенд 26: два пака: rev-list --count HEAD' "$A26P" rev-list --count HEAD
+git_c 'стенд 26: два пака: rev-parse HEAD:f6.txt' "$A26P" \
+    rev-parse 'HEAD:f6.txt'
+git_c 'стенд 26: два пака: rev-parse <sha>:f1.txt из первого пака' \
+    "$A26P" rev-parse "$A26P1B"
+git_c 'стенд 26: два пака: for-each-ref' "$A26P" for-each-ref
+printf '%s\n%s\n' "$A26P1" "$A26P2" > "$ROOT/s26two.in"
+git_c_input 'стенд 26: два пака: cat-file --batch-check' \
+    "$ROOT/s26two.in" "$A26P" cat-file --batch-check
+
+# --- (в) смешанный: часть объектов свободная, часть в паке ---
+A26M=$ROOT/s26mixed
+git init -q "$A26M" || exit 1
+git -C "$A26M" config user.email stand@example.invalid
+git -C "$A26M" config user.name 'стенд 26'
+for i in 1 2; do
+    printf 'смесь %s\n' "$i" > "$A26M/m$i.txt"
+    git -C "$A26M" add -A
+    git -C "$A26M" commit -q -m "коммит $i"
+done
+git -C "$A26M" repack -a -d -q || exit 1
+for i in 3 4; do
+    printf 'смесь %s\n' "$i" > "$A26M/m$i.txt"
+    git -C "$A26M" add -A
+    git -C "$A26M" commit -q -m "коммит $i"
+done
+A26MP=$(git -C "$A26M" rev-list --all | tail -1)
+A26MH=$(git -C "$A26M" rev-parse HEAD)
+A26MPC=$(git -C "$A26M" rev-parse HEAD~3)
+A26MPB=$(git -C "$A26M" rev-parse "$A26MPC:m1.txt")
+A26MHB=$(git -C "$A26M" rev-parse 'HEAD:m4.txt')
+A26MLOOSE=$(find "$A26M/.git/objects" -mindepth 2 -maxdepth 2 -type f \
+    -not -path '*/pack/*' -not -path '*/info/*' | wc -l | tr -d ' ')
+A26MPACKS=$(find "$A26M/.git/objects/pack" -name '*.idx' | wc -l | tr -d ' ')
+check_condition 'стенд 26: смешанная фикстура: есть и пак, и свободные объекты' \
+    "$([ "$A26MLOOSE" -gt 0 ] && [ "$A26MPACKS" -ge 1 ] && echo 0 || echo 1)"
+git_c 'стенд 26: смешанный: cat-file -p упакованного коммита' "$A26M" \
+    cat-file -p "$A26MP"
+git_c 'стенд 26: смешанный: cat-file -p свободного коммита' "$A26M" \
+    cat-file -p "$A26MH"
+git_c 'стенд 26: смешанный: cat-file -t упакованного блоба' "$A26M" \
+    cat-file -t "$A26MPB"
+git_c 'стенд 26: смешанный: cat-file -s свободного блоба' "$A26M" \
+    cat-file -s "$A26MHB"
+git_c 'стенд 26: смешанный: rev-list --count HEAD' "$A26M" \
+    rev-list --count HEAD
+git_c 'стенд 26: смешанный: rev-parse HEAD^{tree}' "$A26M" \
+    rev-parse 'HEAD^{tree}'
+git_c 'стенд 26: смешанный: rev-parse <sha>:m1.txt упакованного коммита' \
+    "$A26M" rev-parse "$A26MPB"
+git_c 'стенд 26: смешанный: for-each-ref %(objecttype)' "$A26M" \
+    for-each-ref --format='%(refname) %(objecttype)'
+printf '%s\n%s\n%s\n' "$A26MP" "$A26MH" "$A26MPB" > "$ROOT/s26mix.in"
+git_c_input 'стенд 26: смешанный: cat-file --batch' "$ROOT/s26mix.in" \
+    "$A26M" cat-file --batch
+
+# --- (г) REF_DELTA: пак от pack-objects --no-delta-base-offset ---
+A26R=$ROOT/s26ref
+git init -q "$A26R" || exit 1
+git -C "$A26R" config user.email stand@example.invalid
+git -C "$A26R" config user.name 'стенд 26'
+python3 - "$A26R" <<'PY26R'
+import sys
+root = sys.argv[1]
+lines = ['строка %03d: %s' % (i, 'x' * 40) for i in range(80)]
+open(root + '/r.txt', 'w').write('\n'.join(lines) + '\n')
+PY26R
+git -C "$A26R" add -A || exit 1
+git -C "$A26R" commit -q -m 'версия 0' || exit 1
+for i in $(seq 1 20); do
+    python3 - "$A26R" "$i" <<'PY26S'
+import sys, random
+root, i = sys.argv[1], int(sys.argv[2])
+random.seed(i)
+lines = open(root + '/r.txt').read().split('\n')
+lines[random.randrange(0, len(lines) - 1)] = 'правка %03d: %s' % (i, 'y' * 40)
+open(root + '/r.txt', 'w').write('\n'.join(lines))
+PY26S
+    git -C "$A26R" add -A
+    git -C "$A26R" commit -q -m "версия $i"
+done
+git -C "$A26R" tag -a -m 'тег' vr HEAD~3
+git -C "$A26R" repack -a -d -q || exit 1
+git -C "$A26R" rev-list --objects --all | cut -d' ' -f1 > "$ROOT/s26ref.list"
+mkdir -p "$ROOT/s26refnew"
+git -C "$A26R" pack-objects --no-delta-base-offset "$ROOT/s26refnew/pack" \
+    < "$ROOT/s26ref.list" > /dev/null || exit 1
+rm -f "$A26R/.git/objects/pack"/*
+cp "$ROOT/s26refnew"/* "$A26R/.git/objects/pack/"
+A26RIDX=$(find "$A26R/.git/objects/pack" -name '*.idx' | head -1)
+A26RREF=$(python3 - "$A26RIDX" <<'PY26T'
+import collections, subprocess, sys
+idx = sys.argv[1]
+data = open(idx[:-4] + '.pack', 'rb').read()
+out = subprocess.run(['git', 'verify-pack', '-v', idx], capture_output=True,
+                     text=True).stdout
+types = collections.Counter()
+for line in out.splitlines():
+    f = line.split()
+    if len(f) >= 5 and len(f[0]) == 40 and all(c in '0123456789abcdef' for c in f[0]):
+        types[(data[int(f[4])] >> 4) & 7] += 1
+print(types.get(7, 0))
+PY26T
+)
+A26RB=$(git -C "$A26R" rev-parse 'HEAD:r.txt')
+A26Roldc=$(git -C "$A26R" rev-parse HEAD~19)
+A26Rold=$(git -C "$A26R" rev-parse "$A26Roldc:r.txt")
+check_condition 'стенд 26: в паке записи REF_DELTA есть (тип 7)' \
+    "$([ "$A26RREF" -ge 5 ] && echo 0 || echo 1)"
+check_condition 'стенд 26: git fsck принимает пак с REF_DELTA' \
+    "$(git -C "$A26R" fsck --no-dangling > /dev/null 2>&1 && echo 0 || echo 1)"
+git_c 'стенд 26: REF_DELTA: cat-file -t блоба' "$A26R" cat-file -t "$A26RB"
+git_c 'стенд 26: REF_DELTA: cat-file -s блоба' "$A26R" cat-file -s "$A26RB"
+git_c 'стенд 26: REF_DELTA: cat-file -p блоба' "$A26R" cat-file -p "$A26RB"
+git_c 'стенд 26: REF_DELTA: cat-file -p блоба на глубине цепочки' \
+    "$A26R" cat-file -p "$A26Rold"
+git_c 'стенд 26: REF_DELTA: rev-list --count HEAD' "$A26R" \
+    rev-list --count HEAD
+git_c 'стенд 26: REF_DELTA: rev-list --parents HEAD' "$A26R" \
+    rev-list --parents HEAD
+git_c 'стенд 26: REF_DELTA: rev-parse HEAD^{tree}' "$A26R" \
+    rev-parse 'HEAD^{tree}'
+git_c 'стенд 26: REF_DELTA: for-each-ref %(objecttype)' "$A26R" \
+    for-each-ref --format='%(refname) %(objecttype)'
+
+# --- (д) замер: cat-file --batch на 1000 объектах против git ---
+A26BIG=$ROOT/s26many
+git init -q "$A26BIG" || exit 1
+git -C "$A26BIG" config user.email stand@example.invalid
+git -C "$A26BIG" config user.name 'стенд 26'
+python3 - "$A26BIG" <<'PY26M'
+import os, sys
+root = sys.argv[1]
+os.makedirs(root + '/d', exist_ok=True)
+for i in range(1200):
+    open('%s/d/f%04d.txt' % (root, i), 'w').write('файл %04d' % i)
+PY26M
+git -C "$A26BIG" add -A || exit 1
+git -C "$A26BIG" commit -q -m 'тысяча объектов' || exit 1
+git -C "$A26BIG" repack -a -d -q || exit 1
+git -C "$A26BIG" rev-list --objects --all | cut -d' ' -f1 | head -1000 \
+    > "$ROOT/s26many.in"
+A26MANYN=$(wc -l < "$ROOT/s26many.in" | tr -d ' ')
+check_condition 'стенд 26: для замера собрано 1000 объектов' \
+    "$([ "$A26MANYN" = 1000 ] && echo 0 || echo 1)"
+T0=$(date +%s%N)
+git -C "$A26BIG" cat-file --batch < "$ROOT/s26many.in" > "$ROOT/s26many.git.out" 2>&1
+T1=$(date +%s%N)
+"$BIN" -C "$A26BIG" cat-file --batch < "$ROOT/s26many.in" \
+    > "$ROOT/s26many.mg.out" 2>&1
+T2=$(date +%s%N)
+same_file 'стенд 26: --batch на 1000 упакованных объектах' \
+    "$ROOT/s26many.git.out" "$ROOT/s26many.mg.out"
+check_condition 'стенд 26: --batch на 1000 объектах: вывод не пуст' \
+    "$([ -s "$ROOT/s26many.mg.out" ] && echo 0 || echo 1)"
+printf 'INFO: cat-file --batch на 1000 упакованных объектах: мини-гит %s мс,\n' \
+    "$(( (T2 - T1) / 1000000 ))"
+printf '      git %s мс (без порогов, только числа).\n' \
+    "$(( (T1 - T0) / 1000000 ))"
+
+# --- (е) испорченное смещение в .idx: свой отказ 128, а не чтение мусора ---
+A26X=$ROOT/s26badidx
+cp -a "$A26" "$A26X" || exit 1
+A26XIDX=$(find "$A26X/.git/objects/pack" -name '*.idx' | head -1)
+chmod u+w "$A26XIDX"
+python3 - "$A26XIDX" "$A26B" <<'PY26U'
+import struct, sys
+idx_path, hexsha = sys.argv[1], sys.argv[2]
+data = bytearray(open(idx_path, 'rb').read())
+n = struct.unpack('>I', data[8 + 255 * 4:8 + 256 * 4])[0]
+names = 1032
+offsets = names + n * 24
+key = bytes.fromhex(hexsha)
+pos = None
+for i in range(n):
+    if bytes(data[names + i * 20:names + i * 20 + 20]) == key:
+        pos = i
+        break
+assert pos is not None, 'нет такого ключа в индексе'
+data[offsets + pos * 4:offsets + pos * 4 + 4] = (0x7FFFF000).to_bytes(4, 'big')
+open(idx_path, 'wb').write(bytes(data))
+print('смещение ключа %s -> 0x7FFFF000' % hexsha)
+PY26U
+$BIN -C "$A26X" cat-file -t "$A26B" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 26: смещение за концом пака — код 128' "$?" 128
+contains 'стенд 26: смещение за концом пака — свой текст' "$ROOT/mg.err" \
+    'pack offset is outside of the pack'
+same_str 'стенд 26: смещение за концом пака — stdout пуст' '' \
+    "$(cat "$ROOT/mg.out")"
+git -C "$A26X" cat-file -t "$A26B" > /dev/null 2>&1
+check_condition 'стенд 26: git на том же индексе тоже отказывает' \
+    "$([ $? -ne 0 ] && echo 0 || echo 1)"
+
+# --- .git фикстуры не изменился: слепок путей, размеров и mtime ---
+git_snapshot "$A26/.git" "$ROOT/s26.snap.after"
+same_file 'стенд 26: .git упакованной фикстуры не изменился' \
+    "$ROOT/s26.snap.before" "$ROOT/s26.snap.after"
+same_str 'стенд 26: в .git не появился objects.idx мини-гита' 'нет' \
+    "$([ -e "$A26/.git/objects.idx" ] && echo да || echo нет)"
+same_str 'стенд 26: в .git не появился refs.list мини-гита' 'нет' \
+    "$([ -e "$A26/.git/refs.list" ] && echo да || echo нет)"
+same_str 'стенд 26: временных файлов minigit в .git нет' '0' \
+    "$(find "$A26/.git" -name '.mgtmp.*' | wc -l | tr -d ' ')"
+printf 'INFO: стенд 26: сокращения SHA при наличии паков и %%(objectname:short)\n'
+printf '      остаются отказом 129 — нужен prefix-поиск по именам .idx (следующий\n'
+printf '      срез ядра); SHA-1 упакованного объекта, как и git, не проверяется.\n'
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

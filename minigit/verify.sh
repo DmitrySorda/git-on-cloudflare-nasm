@@ -14,6 +14,16 @@
 #   * cat-file --batch на списке SHA — побайтно против git;
 #   * отказы (коды выхода) и независимость от git (strings и исходник).
 #
+# Срез 20 (настоящий .git, только чтение ссылок):
+#   * глобальная опция -C против git на настоящем репозитории: код, stdout и
+#     stderr дословно, включая форму отказа на несуществующий путь и файл
+#     вместо каталога, два -C подряд и относительный -C;
+#   * определение хранилища: рабочее дерево, отсоединённый HEAD, после
+#     pack-refs, голый репозиторий, worktree с файлом .git, unborn, подкаталог;
+#   * ссылки читаются существующим кодом (refs/, packed-refs, HEAD), объектов
+#     нет: команды, которым они нужны, отвечают отказом 129, запись запрещена;
+#   * .git не тронут: слепок путей, размеров и mtime до и после прогона.
+#
 # Срез 10 (команды чтения ссылок и истории):
 #   * check-ref-format, rev-parse, for-each-ref, rev-list против git на
 #     хранилищах из фикстур mkfixture.py (история как в срезе history-1,
@@ -2816,6 +2826,302 @@ printf '      заявил sorted, но не отсортирован, мини-
 printf '      отсортированным; лок-файла, reflog и fsync нет — как в срезе 18.\n'
 printf 'INFO: строка "warning: ignoring broken ref" в журнале — это git в\n'
 printf '      for-each-ref на фикстуре с мусорным свободным файлом, не мини-гит.\n'
+
+# ---------------------------------- стенд 24: настоящее .git (срез 20)
+section 'стенд 24: настоящее .git — -C, поиск хранилища, ссылки (срез 20)'
+
+# Сверка «мини-гит -C <путь>» против «git -C <путь>»: код выхода, stdout
+# и stderr дословно. Форма отказа самого -C у git тоже сверяется здесь:
+# несуществующий путь и файл вместо каталога дают у обоих ОДИН текст.
+git_c() { # label dir args...
+    local label="$1" dir="$2"
+    shift 2
+    "$BIN" -C "$dir" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    local mrc=$?
+    git -C "$dir" "$@" > "$ROOT/git.out" 2> "$ROOT/git.err"
+    local grc=$?
+    check_rc "$label: код выхода" "$mrc" "$grc"
+    same_file "$label: stdout" "$ROOT/git.out" "$ROOT/mg.out"
+    same_file "$label: stderr" "$ROOT/git.err" "$ROOT/mg.err"
+}
+
+# Отказ мини-гита на git-бэкенде: код 129, свой текст, stdout пуст.
+git_no() { # label dir args...
+    local label="$1" dir="$2"
+    shift 2
+    "$BIN" -C "$dir" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    check_rc "$label: код 129" "$?" 129
+    contains "$label: сообщение" "$ROOT/mg.err" \
+        'is not supported by minigit on .git'
+    same_str "$label: stdout пуст" '' "$(cat "$ROOT/mg.out")"
+}
+
+# Слепок каталога метаданных: путь, размер и mtime каждого файла.
+# Сравнение слепков до и после прогона — доказательство, что .git мини-гит
+# не тронул: mtime ловит перезапись тем же содержимым, размер — обрезание,
+# список путей — новые файлы (lock, reflog, objects.idx, .mgtmp.*).
+git_snapshot() { # каталог файл
+    ( cd "$1" && find . -printf '%p %s %T@\n' | sort ) > "$2"
+}
+
+# --- фикстуры: рабочее дерево, отсоединённый HEAD, после pack-refs,
+# --- голый репозиторий, worktree с файлом .git, unborn ---
+S24W=$ROOT/s24work
+git init -q "$S24W" || exit 1
+git -C "$S24W" config user.email stand@example.invalid
+git -C "$S24W" config user.name 'стенд 24'
+git -C "$S24W" config advice.nestedTag false
+for i in 1 2 3; do
+    printf 'payload %s\n' "$i" > "$S24W/g$i.txt"
+    git -C "$S24W" add "g$i.txt"
+    git -C "$S24W" commit -q -m "коммит $i"
+done
+S24C1=$(git -C "$S24W" rev-parse HEAD~2)
+S24C2=$(git -C "$S24W" rev-parse HEAD~1)
+S24C3=$(git -C "$S24W" rev-parse HEAD)
+git -C "$S24W" branch side "$S24C1"
+git -C "$S24W" branch topic/x "$S24C2"
+git -C "$S24W" tag -a -m 'сообщение тега' v1 "$S24C1"
+git -C "$S24W" tag light "$S24C2"
+git -C "$S24W" update-ref refs/remotes/origin/main "$S24C1"
+git -C "$S24W" update-ref refs/signals/snap/s24-1 "$S24C2"
+git -C "$S24W" update-ref refs/signals/node/s24-2 "$S24C3"
+# Ссылка на отсутствующий объект: git печатает её как есть (пробы C1) —
+# объектов для этого не нужно, мини-гит обязан совпасть.
+printf '0123456789abcdef0123456789abcdef01234567\n' \
+    > "$S24W/.git/refs/heads/p-broken"
+mkdir -p "$S24W/sub/deep"
+S24DET=$ROOT/s24detached
+cp -a "$S24W" "$S24DET" || exit 1
+git -C "$S24DET" checkout -q --detach "$S24C2" || exit 1
+S24PK=$ROOT/s24packed
+cp -a "$S24W" "$S24PK" || exit 1
+git -C "$S24PK" pack-refs --all > /dev/null 2>&1 || exit 1
+S24BARE=$ROOT/s24bare.git
+git clone -q --bare "$S24W" "$S24BARE" > /dev/null 2>&1 || exit 1
+git -C "$S24BARE" update-ref refs/signals/snap/bare-1 "$S24C2"
+git -C "$S24BARE" tag -a -m 'тег в голом' barev1 "$S24C1"
+S24WT=$ROOT/s24wt
+git -C "$S24W" worktree add -q "$S24WT" -b wtb || exit 1
+S24UNB=$ROOT/s24unborn
+git init -q "$S24UNB" || exit 1
+git -C "$S24UNB" config user.email stand@example.invalid
+git -C "$S24UNB" config user.name 'стенд 24'
+S24OUT=$ROOT/s24outside
+mkdir -p "$S24OUT"
+printf 'x\n' > "$ROOT/s24_plainfile"
+
+check_condition 'стенд 24: рабочее дерево собрано' \
+    "$([ -d "$S24W/.git" ] && echo 0 || echo 1)"
+check_condition 'стенд 24: .git у worktree — ФАЙЛ' \
+    "$([ -f "$S24WT/.git" ] && echo 0 || echo 1)"
+check_condition 'стенд 24: файл .git worktree начинается с gitdir:' \
+    "$(grep -q '^gitdir: ' "$S24WT/.git" && echo 0 || echo 1)"
+check_condition 'стенд 24: packed-refs после pack-refs --all есть' \
+    "$([ -s "$S24PK/.git/packed-refs" ] && echo 0 || echo 1)"
+check_condition 'стенд 24: голый репозиторий: HEAD и refs без .git' \
+    "$([ -f "$S24BARE/HEAD" ] && [ -d "$S24BARE/refs" ] \
+       && [ ! -e "$S24BARE/.git" ] && echo 0 || echo 1)"
+check_condition 'стенд 24: в unborn HEAD не разрешается' \
+    "$(git -C "$S24UNB" rev-parse --verify -q HEAD > /dev/null && echo 1 || echo 0)"
+
+# Слепки .git до прогона: дальше стенд только читает.
+# git status сам обновляет индекс, поэтому он снимается ДО слепка и ПОСЛЕ
+# последнего слепка: иначе окно «не тронут» ловило бы git, а не мини-гит.
+git -C "$S24W" status --porcelain > "$ROOT/s24.status.before"
+git_snapshot "$S24W/.git" "$ROOT/s24.snap.w"
+git_snapshot "$S24PK/.git" "$ROOT/s24.snap.pk"
+git_snapshot "$S24DET/.git" "$ROOT/s24.snap.det"
+git_snapshot "$S24BARE" "$ROOT/s24.snap.bare"
+git_snapshot "$S24UNB/.git" "$ROOT/s24.snap.unb"
+printf 'INFO: стенд 24 сверяет мини-гит с git НА НАСТОЯЩЕМ .git: рабочее\n'
+printf '      дерево, отсоединённый HEAD, после pack-refs, голый репозиторий,\n'
+printf '      worktree с файлом .git, unborn; .git мини-гит только читает.\n'
+
+# --- for-each-ref: имена и значения ссылок во всех раскладках ---
+for pair in "рабочее дерево:$S24W" "отсоединённый HEAD:$S24DET" \
+            "после pack-refs:$S24PK" "голый репозиторий:$S24BARE" \
+            "worktree (файл .git):$S24WT" "unborn:$S24UNB"; do
+    label=${pair%%:*}
+    dir=${pair#*:}
+    git_c "стенд 24: for-each-ref [$label]" "$dir" for-each-ref \
+        --format='%(refname) %(objectname)'
+    git_c "стенд 24: for-each-ref %(refname) [$label]" "$dir" for-each-ref \
+        --format='%(refname)'
+done
+git_c 'стенд 24: for-each-ref %(refname:short)' "$S24W" for-each-ref \
+    --format='%(refname:short)'
+git_c 'стенд 24: for-each-ref --sort=refname' "$S24PK" for-each-ref \
+    --sort=refname --format='%(refname)'
+git_c 'стенд 24: for-each-ref с шаблоном refs/tags/' "$S24W" for-each-ref \
+    --format='%(refname) %(objectname)' refs/tags/
+git_c 'стенд 24: for-each-ref с шаблоном refs/signals/' "$S24PK" for-each-ref \
+    --format='%(refname) %(objectname)' refs/signals/
+git_c 'стенд 24: for-each-ref --count=2' "$S24W" for-each-ref --count=2 \
+    --format='%(refname)'
+git_c 'стенд 24: for-each-ref из подкаталога (поиск вверх)' "$S24W/sub/deep" \
+    for-each-ref --format='%(refname) %(objectname)'
+same_str 'стенд 24: битая ссылка видна по имени и значению' \
+    'refs/heads/p-broken 0123456789abcdef0123456789abcdef01234567' \
+    "$("$BIN" -C "$S24W" for-each-ref --format='%(refname) %(objectname)' refs/heads/p-broken)"
+
+# --- rev-parse: HEAD, --verify, -q, отсутствующие имена ---
+for pair in "рабочее дерево:$S24W" "отсоединённый HEAD:$S24DET" \
+            "после pack-refs:$S24PK" "голый репозиторий:$S24BARE" \
+            "worktree (файл .git):$S24WT" "unborn:$S24UNB"; do
+    label=${pair%%:*}
+    dir=${pair#*:}
+    git_c "стенд 24: rev-parse HEAD [$label]" "$dir" rev-parse HEAD
+    git_c "стенд 24: rev-parse --verify HEAD [$label]" "$dir" \
+        rev-parse --verify HEAD
+    git_c "стенд 24: rev-parse -q --verify HEAD [$label]" "$dir" \
+        rev-parse -q --verify HEAD
+    git_c "стенд 24: rev-parse --verify nosuch [$label]" "$dir" \
+        rev-parse --verify nosuch
+    git_c "стенд 24: rev-parse -q --verify nosuch [$label]" "$dir" \
+        rev-parse -q --verify nosuch
+done
+git_c 'стенд 24: rev-parse --verify side' "$S24W" rev-parse --verify side
+git_c 'стенд 24: rev-parse --verify topic/x' "$S24W" rev-parse --verify topic/x
+git_c 'стенд 24: rev-parse --verify v1 (annotated тег)' "$S24W" \
+    rev-parse --verify v1
+git_c 'стенд 24: rev-parse --verify light' "$S24W" rev-parse --verify light
+git_c 'стенд 24: rev-parse --verify refs/signals/snap/s24-1' "$S24W" \
+    rev-parse --verify refs/signals/snap/s24-1
+git_c 'стенд 24: rev-parse refs/remotes/origin/main' "$S24W" \
+    rev-parse refs/remotes/origin/main
+git_c 'стенд 24: rev-parse refs/heads/main' "$S24W" rev-parse refs/heads/main
+git_c 'стенд 24: rev-parse несозданной ветки' "$S24W" rev-parse новая-ветка
+git_c 'стенд 24: rev-parse --verify на битой ссылке' "$S24W" \
+    rev-parse --verify p-broken
+git_c 'стенд 24: rev-parse side после pack-refs' "$S24PK" rev-parse side
+git_c 'стенд 24: rev-parse barev1 в голом' "$S24BARE" rev-parse --verify barev1
+git_c 'стенд 24: rev-parse wtb в worktree' "$S24WT" rev-parse --verify wtb
+git_c 'стенд 24: rev-parse HEAD~0 как имя ссылки' "$S24W" rev-parse --verify light
+
+# --- check-ref-format на git-бэкенде (чистая проверка имени) ---
+for name in refs/heads/main refs/signals/snap/s24-1 main HEAD refs/heads/a.lock \
+            'refs/heads/a b' refs/heads/a/./b refs/heads/x~1 refs/heads/x?y; do
+    git_c "стенд 24: check-ref-format [$name]" "$S24W" check-ref-format "$name"
+done
+
+# --- опция -C: форма отказа дословно как у git ---
+git_c 'стенд 24: -C несуществующий путь' "$ROOT/s24_no_such" rev-parse HEAD
+git_c 'стенд 24: -C файл вместо каталога' "$ROOT/s24_plainfile" rev-parse HEAD
+"$BIN" -C > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 24: -C без аргумента — код 129' "$?" 129
+contains 'стенд 24: -C без аргумента — текст git' "$ROOT/mg.err" \
+    "no directory given for '-C' option"
+same_str 'стенд 24: -C без аргумента — stdout пуст' '' "$(cat "$ROOT/mg.out")"
+
+# Каталог вне git: у git «not a git repository», у мини-гита своё прежнее
+# сообщение — совпадает только код (названо в INFO ниже).
+"$BIN" -C "$S24OUT" rev-parse HEAD > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 24: -C каталог вне git — код 128' "$?" 128
+contains 'стенд 24: -C каталог вне git — своё сообщение' "$ROOT/mg.err" \
+    'not a minigit repository'
+
+# Два -C подряд: второй относительный, считается от первого (chdir).
+"$BIN" -C "$S24W" -C sub/deep rev-parse HEAD > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+mrc=$?
+git -C "$S24W" -C sub/deep rev-parse HEAD > "$ROOT/git.out" 2> "$ROOT/git.err"
+grc=$?
+check_rc 'стенд 24: два -C — код выхода' "$mrc" "$grc"
+same_file 'стенд 24: два -C — stdout' "$ROOT/git.out" "$ROOT/mg.out"
+same_file 'стенд 24: два -C — stderr' "$ROOT/git.err" "$ROOT/mg.err"
+same_str 'стенд 24: два -C — прочитан HEAD подкаталога' "$S24C3" \
+    "$(cat "$ROOT/mg.out")"
+
+# Относительный -C от текущего каталога.
+( cd "$ROOT" && "$BIN" -C s24work rev-parse HEAD ) > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+mrc=$?
+( cd "$ROOT" && git -C s24work rev-parse HEAD ) > "$ROOT/git.out" 2> "$ROOT/git.err"
+grc=$?
+check_rc 'стенд 24: относительный -C — код выхода' "$mrc" "$grc"
+same_file 'стенд 24: относительный -C — stdout' "$ROOT/git.out" "$ROOT/mg.out"
+same_str 'стенд 24: относительный -C — прочитан HEAD' "$S24C3" "$(cat "$ROOT/mg.out")"
+
+# --- отказы: запись в .git и команды, которым нужны объекты (129) ---
+git_no 'стенд 24: cat-file -t' "$S24W" cat-file -t HEAD
+git_no 'стенд 24: cat-file -s' "$S24W" cat-file -s HEAD
+git_no 'стенд 24: cat-file -p' "$S24W" cat-file -p HEAD
+git_no 'стенд 24: cat-file -e' "$S24W" cat-file -e HEAD
+git_no 'стенд 24: cat-file --batch' "$S24W" cat-file --batch
+git_no 'стенд 24: cat-file --batch-check' "$S24W" cat-file --batch-check
+git_no 'стенд 24: cat-file <тип> <объект>' "$S24W" cat-file commit HEAD
+git_no 'стенд 24: rev-parse <rev>:<path>' "$S24W" rev-parse 'HEAD:g1.txt'
+git_no 'стенд 24: rev-parse ^{commit}' "$S24W" rev-parse 'v1^{commit}'
+git_no 'стенд 24: rev-parse ^{tree}' "$S24W" rev-parse 'HEAD^{tree}'
+git_no 'стенд 24: rev-parse --short' "$S24W" rev-parse --short HEAD
+git_no 'стенд 24: rev-parse сокращённый SHA' "$S24W" \
+    rev-parse "$(printf '%s' "$S24C3" | cut -c1-8)"
+git_no 'стенд 24: for-each-ref %(objecttype)' "$S24W" for-each-ref \
+    --format='%(refname) %(objecttype)'
+git_no 'стенд 24: for-each-ref %(objectname:short)' "$S24W" for-each-ref \
+    --format='%(refname) %(objectname:short)'
+git_no 'стенд 24: for-each-ref %(contents:subject)' "$S24W" for-each-ref \
+    --format='%(refname) %(contents:subject)'
+git_no 'стенд 24: for-each-ref %(committerdate:unix)' "$S24W" for-each-ref \
+    --format='%(refname) %(committerdate:unix)'
+git_no 'стенд 24: for-each-ref %(*objectname)' "$S24W" for-each-ref \
+    --format='%(refname) %(*objectname)'
+git_no 'стенд 24: for-each-ref без формата' "$S24W" for-each-ref
+git_no 'стенд 24: for-each-ref --points-at' "$S24W" for-each-ref \
+    --points-at HEAD --format='%(refname)'
+git_no 'стенд 24: for-each-ref --sort=committerdate' "$S24W" for-each-ref \
+    --sort=committerdate --format='%(refname)'
+git_no 'стенд 24: rev-list' "$S24W" rev-list HEAD
+git_no 'стенд 24: rev-list --count' "$S24W" rev-list --count HEAD
+git_no 'стенд 24: update-ref' "$S24W" update-ref refs/heads/p-never "$S24C3"
+git_no 'стенд 24: update-ref -d' "$S24W" update-ref -d refs/heads/side
+git_no 'стенд 24: update-ref --stdin' "$S24W" update-ref --stdin
+git_no 'стенд 24: pack-refs --all' "$S24W" pack-refs --all
+git_no 'стенд 24: hash-object -w' "$S24W" hash-object -w "$S24W/g1.txt"
+git_no 'стенд 24: init поверх рабочего дерева' "$S24W" init
+git_no 'стенд 24: init поверх голого' "$S24BARE" init --bare
+
+# Отказы не оставили следов: ссылок и файлов не появилось.
+same_str 'стенд 24: отказ update-ref не создал ссылку' 'нет' \
+    "$([ -e "$S24W/.git/refs/heads/p-never" ] && echo да || echo нет)"
+same_str 'стенд 24: отказ update-ref -d не удалил side' "$S24C1" \
+    "$(git -C "$S24W" rev-parse refs/heads/side)"
+same_str 'стенд 24: отказ pack-refs не тронул свободные ссылки' "$S24C3" \
+    "$(cat "$S24W/.git/refs/heads/main")"
+
+# --- «.git не тронут»: слепки mtime/размеров/путей совпадают ---
+git_snapshot "$S24W/.git" "$ROOT/s24.snap.w.after"
+git_snapshot "$S24PK/.git" "$ROOT/s24.snap.pk.after"
+git_snapshot "$S24DET/.git" "$ROOT/s24.snap.det.after"
+git_snapshot "$S24BARE" "$ROOT/s24.snap.bare.after"
+git_snapshot "$S24UNB/.git" "$ROOT/s24.snap.unb.after"
+same_file 'стенд 24: .git рабочего дерева не изменился (пути, размеры, mtime)' \
+    "$ROOT/s24.snap.w" "$ROOT/s24.snap.w.after"
+same_file 'стенд 24: .git после pack-refs не изменился' \
+    "$ROOT/s24.snap.pk" "$ROOT/s24.snap.pk.after"
+same_file 'стенд 24: .git отсоединённого HEAD не изменился' \
+    "$ROOT/s24.snap.det" "$ROOT/s24.snap.det.after"
+same_file 'стенд 24: голый репозиторий не изменился' \
+    "$ROOT/s24.snap.bare" "$ROOT/s24.snap.bare.after"
+same_file 'стенд 24: .git unborn не изменился' \
+    "$ROOT/s24.snap.unb" "$ROOT/s24.snap.unb.after"
+git -C "$S24W" status --porcelain > "$ROOT/s24.status.after"
+same_file 'стенд 24: git status --porcelain до и после совпадает' \
+    "$ROOT/s24.status.before" "$ROOT/s24.status.after"
+same_str 'стенд 24: git status --porcelain пуст' '' \
+    "$(cat "$ROOT/s24.status.after")"
+same_str 'стенд 24: в .git не появился objects.idx мини-гита' 'нет' \
+    "$([ -e "$S24W/.git/objects.idx" ] && echo да || echo нет)"
+same_str 'стенд 24: в .git не появился refs.list мини-гита' 'нет' \
+    "$([ -e "$S24W/.git/refs.list" ] && echo да || echo нет)"
+same_str 'стенд 24: временных файлов minigit нет' '0' \
+    "$(find "$S24W/.git" "$S24PK/.git" "$S24BARE" -name '.mgtmp.*' \
+        | wc -l | tr -d ' ')"
+printf 'INFO: расхождения стенда 24 названы и осознаны: на git-бэкенде отказ\n'
+printf '      129 печатает СВОЙ текст (у git та же команда либо работает,\n'
+printf '      либо падает другим кодом); for-each-ref с полями объектов и без\n'
+printf '      формата отказывает 129, хотя git их печатает; -C в каталог вне git\n'
+printf '      даёт своё прежнее сообщение (код тот же 128); граница файловой\n'
+printf '      системы при поиске вверх не проверяется — подъём идёт до "/".\n'
 
 # ---------------------------------------------------------------- итог
 printf '\n'

@@ -25,6 +25,14 @@
  *            — упаковка ссылок: свободные файлы refs/… уезжают в packed-refs
  *            (байт в байт как у git) и сносятся; HEAD и символические
  *            ссылки остаются (срез 19).
+ *   minigit -C <путь> <команда>                      — как у git: команда
+ *            выполняется в другом каталоге (chdir, несколько -C подряд).
+ *   minigit -C <путь> for-each-ref / rev-parse на НАСТОЯЩЕМ .git
+ *            — чтение ссылок из git-каталога: .git каталогом или файлом
+ *            «gitdir: …», голый репозиторий, сам .git, связанный worktree
+ *            (HEAD из своего каталога метаданных, refs/ и packed-refs — из
+ *            commondir). Объекты — срез 21: команды, которым они нужны,
+ *            отвечают отказом 129, запись в .git запрещена (срез 20).
  *
  * Ссылки читаются из раскладки сервера: свободные файлы refs/…, сводный
  * refs.list и packed-refs (приоритет источников — в этом же порядке:
@@ -103,6 +111,36 @@ struct store {
 };
 
 static void store_sorted_keys(struct store *store);
+
+/* --------------------------------------------------- .git (срез 20) ----
+ *
+ * Два бэкенда хранилища: своё (objects.idx + objects.bin) и настоящий
+ * git-каталог — .git каталогом, .git файлом «gitdir: <путь>», голый
+ * репозиторий или сам .git. На git-бэкенде срез 20 ЧИТАЕТ только ССЫЛКИ:
+ * объектов нет, поэтому команды, которым они нужны, отвечают отказом 129
+ * (срез 21), а запись запрещена вовсе.
+ *
+ * Каталог ссылок и каталог HEAD разведены: у связанного worktree HEAD лежит
+ * в своём каталоге метаданных (.git/worktrees/<имя>), а refs/ и packed-refs —
+ * в общем каталоге репозитория, названном в файле «commondir» (пробы
+ * build/minigit8_probe_c.log, C9).
+ */
+enum backend_kind { BACKEND_STORE = 0, BACKEND_GIT = 1 };
+
+static int backend = BACKEND_STORE;
+static int option_dir_given;    /* был -C: он отменяет MINIGIT_DIR */
+static char *git_dir;           /* каталог метаданных: HEAD, objects/, refs/ */
+static char *git_common;        /* общий каталог ссылок (commondir или git_dir) */
+
+/* Причины отказа на git-бэкенде: код 129 и единый вид сообщения. */
+#define GIT_NEEDS_OBJECTS "objects are needed (slice 21)"
+#define GIT_READ_ONLY "writing into .git is disabled (slice 21)"
+
+static void repo_detect(const char *base);
+static char *git_dir_at(const char *level);
+static const char *refs_root(void);
+static const char *head_root(const char *dir);
+static void git_refuse(const char *what, const char *why) MG_NORETURN;
 
 /* Формы cat-file, которые открывают ссылки (объявлены до своего описания:
  * cmd_cat_file разбирает аргументы раньше, чем описаны resolve_rev и ленивое
@@ -183,7 +221,7 @@ static void usage_init(void)
 
 static void usage_main(void)
 {
-    fputs("usage: " PROGRAM " <command> [<args>]\n"
+    fputs("usage: " PROGRAM " [-C <path>] <command> [<args>]\n"
           "\n"
           "commands:\n"
           "   init              Create an empty object store\n"
@@ -194,7 +232,10 @@ static void usage_main(void)
           "   for-each-ref      Output information on each ref\n"
           "   rev-list          List commit objects in reverse chronological order\n"
           "   update-ref        Update the object name stored in a ref safely\n"
-          "   pack-refs         Pack heads and tags for efficient repository access\n",
+          "   pack-refs         Pack heads and tags for efficient repository access\n"
+          "\n"
+          "with -C <path> the repository is searched from that directory, as git\n"
+          "does; a real .git is read as well (references only, slice 20).\n",
           stderr);
 }
 
@@ -443,11 +484,16 @@ static long idx_callback(void *ctx, const char *line, uint64_t len)
     return 0;
 }
 
-/* Каталог хранилища: MINIGIT_DIR или текущий. */
+/* Каталог хранилища: MINIGIT_DIR или текущий. С глобальной опцией -C
+ * (как у git) каталог уже тот, из которого работаем, — MINIGIT_DIR молчит
+ * (спека среза 20: -C, иначе MINIGIT_DIR, иначе текущий каталог). */
 static const char *store_dir(void)
 {
-    const char *dir = getenv("MINIGIT_DIR");
+    const char *dir;
 
+    if (option_dir_given)
+        return ".";
+    dir = getenv("MINIGIT_DIR");
     if (dir == NULL || dir[0] == '\0')
         return ".";
     return dir;
@@ -709,8 +755,21 @@ static int cmd_init(int argc, char **argv)
     }
     (void)bare;                 /* хранилище мини-гита от флага не зависит */
     if (dir == NULL || dir[0] == '\0') {
+        /* Срез 20: «minigit -C <репозиторий> init» — это запись в .git. */
+        if (backend == BACKEND_GIT)
+            git_refuse("init", GIT_READ_ONLY);
         usage_init();
         return 129;
+    }
+    /* Срез 20: в существующий git-репозиторий мини-гит не пишет — отказ 129
+     * (своё хранилище в этот каталог не подкладывается). */
+    {
+        char *found = git_dir_at(dir);
+
+        if (found != NULL) {
+            free(found);
+            git_refuse("init", GIT_READ_ONLY);
+        }
     }
     idx_path = join_path(dir, "objects.idx");
     bin_path = join_path(dir, "objects.bin");
@@ -805,6 +864,9 @@ static int cmd_hash_object(int argc, char **argv)
         return 129;
     }
     if (write) {
+        /* Срез 20: -w пишет объект в хранилище, а git-бэкенд только читается. */
+        if (backend == BACKEND_GIT)
+            git_refuse("hash-object -w", GIT_READ_ONLY);
         store_open(&store, store_dir(), 1);
         store_ready = 1;
     }
@@ -1048,6 +1110,21 @@ static int cmd_cat_file(int argc, char **argv)
         return 129;
     }
 
+    /* Срез 20: cat-file в любой форме читает объекты, а у git-бэкенда их нет
+     * (срез 21) — честный отказ вместо пустого или неверного ответа. */
+    if (backend == BACKEND_GIT) {
+        char what[32];
+
+        if (action == 'b')
+            snprintf(what, sizeof(what), "cat-file --batch");
+        else if (action == 'c')
+            snprintf(what, sizeof(what), "cat-file --batch-check");
+        else if (action == 'T')
+            snprintf(what, sizeof(what), "cat-file <type> <object>");
+        else
+            snprintf(what, sizeof(what), "cat-file -%c", action);
+        git_refuse(what, GIT_NEEDS_OBJECTS);
+    }
     store_open(&store, dir, 0);
     if (action == 'b') {
         cat_batch(&store, dir, &buf, &cap);
@@ -1316,6 +1393,289 @@ static long parse_loose_ref(const unsigned char *content, uint64_t len,
         *target_len = (size_t)ref.target_len;
     }
     return (long)ref.kind;
+}
+
+/* ---------------------------------------------------------- поиск .git --
+ *
+ * Правила git (setup.c) сняты пробами build/minigit8_probe_{a,b,c}.log:
+ * каталог хранилища ищется от начального каталога ВВЕРХ; на каждом уровне
+ * сначала смотрится «.git» (каталогом или файлом «gitdir: <путь>»), затем
+ * сам уровень как git-каталог (голый репозиторий или сам .git); подъём
+ * кончается на «/» (git останавливается на границе файловой системы).
+ * Своё хранилище (objects.idx) ищется ТОЛЬКО в начальном каталоге: это
+ * прежнее поведение, срез 20 его не меняет.
+ */
+
+/* Каталог части пути: «a/b/c» → «a/b», «c» → «.», «/c» → «/». */
+static char *dir_part(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    size_t len;
+    char *out;
+
+    if (slash == NULL)
+        return xstrdup(".");
+    len = (size_t)(slash - path);
+    if (len == 0)
+        len = 1;                /* «/c» → «/», а не пустое имя */
+    out = xmalloc(len + 1);
+    memcpy(out, path, len);
+    out[len] = '\0';
+    return out;
+}
+
+/* Путь из файла «gitdir: …»/«commondir»: абсолютный — как есть,
+ * относительный — от каталога, в котором лежит файл (пробы C4/C4c). */
+static char *join_relative(const char *base, const char *value)
+{
+    size_t base_len;
+    size_t value_len;
+    char *out;
+
+    if (value[0] == '/')
+        return xstrdup(value);
+    base_len = strlen(base);
+    value_len = strlen(value);
+    out = xmalloc(base_len + value_len + 2);
+    memcpy(out, base, base_len);
+    out[base_len] = '/';
+    memcpy(out + base_len + 1, value, value_len + 1);
+    return out;
+}
+
+/* Хвостовые пробельные символы — не часть пути (git их отбрасывает). */
+static void trim_tail(unsigned char *content, uint64_t *len)
+{
+    while (*len > 0) {
+        unsigned char last = content[*len - 1];
+
+        if (last != '\n' && last != '\r' && last != ' ' && last != '\t')
+            break;
+        (*len)--;
+    }
+    content[*len] = '\0';
+}
+
+/* Файл «.git» вида «gitdir: <путь>» → каталог метаданных (NULL — не тот
+ * формат; у git это «invalid gitfile format» и «no path in gitfile»). */
+static char *read_gitfile(const char *path)
+{
+    static const char prefix[] = "gitdir: ";
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    char *base;
+    char *result;
+
+    if (content == NULL)
+        return NULL;
+    trim_tail(content, &len);
+    if (len <= sizeof(prefix) - 1
+        || memcmp(content, prefix, sizeof(prefix) - 1) != 0) {
+        free(content);
+        return NULL;
+    }
+    base = dir_part(path);
+    result = join_relative(base, (const char *)content + sizeof(prefix) - 1);
+    free(base);
+    free(content);
+    return result;
+}
+
+/* HEAD каталога разбирается ядром: «ref: <имя>» или 40 hex. Пустой и
+ * мусорный HEAD git репозиторием не считает (пробы D: «HEAD=мусор» — 128).
+ * Своего разбора «ref: …» в драйвере нет — ref_parse_loose_s. */
+static int head_ref_ok(const char *path)
+{
+    char *head = join_path(path, "HEAD");
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(head, &len);
+    unsigned char bin[20];
+    const char *target = NULL;
+    size_t target_len = 0;
+    long kind;
+    int ok = 0;
+
+    if (content != NULL) {
+        kind = parse_loose_ref(content, len, bin, &target, &target_len);
+        ok = kind == 1 || (kind == 2 && target != NULL);
+    }
+    free(content);
+    free(head);
+    return ok;
+}
+
+/* Содержимое файла «commondir» (NULL — файла нет или он пуст). */
+static char *commondir_value(const char *path)
+{
+    char *file = join_path(path, "commondir");
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(file, &len);
+    char *result = NULL;
+
+    free(file);
+    if (content == NULL)
+        return NULL;
+    trim_tail(content, &len);
+    if (len > 0)
+        result = xstrdup((const char *)content);
+    free(content);
+    return result;
+}
+
+static int is_git_dir_depth(const char *path, int depth);
+
+/* git-каталог: HEAD, каталоги objects и refs. У связанного worktree каталог
+ * метаданных objects/ не имеет, зато называет общий каталог репозитория в
+ * файле «commondir» — тогда проверяется он (пробы D/F: git принимает такой
+ * каталог, если общий каталог — настоящий; без commondir — 128). */
+static int is_git_dir_depth(const char *path, int depth)
+{
+    char *common;
+    char *objects;
+    char *refs;
+    struct stat st;
+    int ok;
+
+    if (!head_ref_ok(path))
+        return 0;
+    common = commondir_value(path);
+    if (common != NULL) {
+        char *target = join_relative(path, common);
+
+        free(common);
+        ok = depth < 4 && is_git_dir_depth(target, depth + 1);
+        free(target);
+        return ok;
+    }
+    objects = join_path(path, "objects");
+    refs = join_path(path, "refs");
+    ok = stat(objects, &st) == 0 && S_ISDIR(st.st_mode)
+         && stat(refs, &st) == 0 && S_ISDIR(st.st_mode);
+    free(objects);
+    free(refs);
+    return ok;
+}
+
+static int is_git_dir(const char *path)
+{
+    return is_git_dir_depth(path, 0);
+}
+
+/* git-каталог для ПУТИ рабочего каталога: его «.git» (каталогом или файлом
+ * «gitdir: …») либо он сам. Возвращает выделенный путь или NULL. */
+static char *git_dir_at(const char *level)
+{
+    char *dotgit = join_path(level, ".git");
+    struct stat st;
+    char *found = NULL;
+
+    if (lstat(dotgit, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            if (is_git_dir(dotgit))
+                found = xstrdup(dotgit);
+        } else if (S_ISREG(st.st_mode)) {
+            char *target = read_gitfile(dotgit);
+
+            if (target != NULL && is_git_dir(target))
+                found = target;
+            else
+                free(target);
+        }
+    }
+    free(dotgit);
+    if (found == NULL && is_git_dir(level)) {
+        char *self = xstrdup(level);
+
+        found = self;
+    }
+    return found;
+}
+
+/* Общий каталог ссылок: у связанного worktree refs/ и packed-refs лежат в
+ * общем каталоге репозитория, названном в файле «commondir» («../..» от
+ * каталога метаданных, пробы C9). */
+static char *common_dir_for(const char *dir)
+{
+    char *path = join_path(dir, "commondir");
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    char *result;
+
+    free(path);
+    if (content == NULL)
+        return xstrdup(dir);
+    trim_tail(content, &len);
+    result = len > 0 ? join_relative(dir, (const char *)content)
+                     : xstrdup(dir);
+    free(content);
+    return result;
+}
+
+/* Определить бэкенд от начального каталога. Своё хранилище ищется только в
+ * самом каталоге (прежнее поведение), git-каталог — вверх по дереву. */
+static void repo_detect(const char *base)
+{
+    char *idx = join_path(base, "objects.idx");
+    struct stat st;
+    char *level;
+
+    if (stat(idx, &st) == 0) {
+        free(idx);              /* своё хранилище: бэкенд прежний */
+        return;
+    }
+    free(idx);
+    /* Абсолютный путь — от текущего каталога: подъём вверх идёт по нему. */
+    if (base[0] == '/')
+        level = xstrdup(base);
+    else {
+        char cwd[PATH_MAX];
+
+        if (getcwd(cwd, sizeof(cwd)) != NULL)
+            level = join_relative(cwd, base);
+        else
+            level = xstrdup(base);
+    }
+    for (;;) {
+        char *found = git_dir_at(level);
+
+        if (found != NULL) {
+            backend = BACKEND_GIT;
+            git_dir = found;
+            git_common = common_dir_for(found);
+            free(level);
+            return;
+        }
+        if (strcmp(level, "/") == 0)
+            break;
+        {
+            char *parent = dir_part(level);
+
+            free(level);
+            level = parent;
+        }
+    }
+    free(level);
+}
+
+/* Каталог, из которого читаются refs/ и packed-refs. */
+static const char *refs_root(void)
+{
+    return backend == BACKEND_GIT ? git_common : store_dir();
+}
+
+/* Каталог, из которого читается HEAD: у worktree он свой. */
+static const char *head_root(const char *dir)
+{
+    return backend == BACKEND_GIT ? git_dir : dir;
+}
+
+/* Отказ на git-бэкенде: возможность у git есть, у мини-гита — срез 21.
+ * Код 129 — как у прочих «не поддержано» этого драйвера. */
+static void git_refuse(const char *what, const char *why)
+{
+    fprintf(stderr, "fatal: %s is not supported by " PROGRAM " on .git: %s\n",
+            what, why);
+    exit(129);
 }
 
 static void refs_load_file(struct refset *set, const char *path,
@@ -1759,7 +2119,7 @@ static int lazy_find(struct lazy_refs *lazy, const char *name, size_t name_len,
 static int head_target(struct refset *set, struct lazy_refs *lazy,
                        const char *dir, char out[41])
 {
-    char *path = join_path(dir, "HEAD");
+    char *path = join_path(head_root(dir), "HEAD");
     uint64_t len = 0;
     unsigned char *content = read_file_if_exists(path, &len);
     unsigned char bin[20];
@@ -2478,6 +2838,93 @@ static void MG_NORETURN ambiguous_argument(const char *arg)
     exit(128);
 }
 
+/* Все символы строки — hex (сокращённый SHA у git требует объектов). */
+static int hex_prefix_only(const char *text, size_t len)
+{
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        char c = text[i];
+
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+              || (c >= 'A' && c <= 'F')))
+            return 0;
+    }
+    return 1;
+}
+
+/* Разрешение ревизии на git-бэкенде: объектов нет, поэтому доступны только
+ * имена ссылок (правила rev-parse), HEAD и полный 40 hex — их git разрешает
+ * без обращения к базе объектов (пробы C1/C2: ссылка на отсутствующий объект
+ * печатается как есть). Всё, что требует объектов, — «<rev>:<path>», «^{…}» и
+ * сокращённый SHA — честный отказ 129. */
+static int resolve_rev_refs(struct lazy_refs *lazy, const char *dir,
+                            const char *arg, char out[41])
+{
+    static const char *const prefixes[] = {
+        "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/",
+    };
+    char buffer[4096];
+    char what[4096];
+    unsigned char bin[20];
+    size_t name_len = strlen(arg);
+    size_t i;
+
+    if (strchr(arg, ':') != NULL) {
+        snprintf(what, sizeof(what), "'%s' (<rev>:<path>)", arg);
+        git_refuse(what, GIT_NEEDS_OBJECTS);
+    }
+    if (strstr(arg, "^{") != NULL) {
+        snprintf(what, sizeof(what), "'%s' (^{...})", arg);
+        git_refuse(what, GIT_NEEDS_OBJECTS);
+    }
+    if (strchr(arg, '~') != NULL || strchr(arg, '^') != NULL) {
+        snprintf(what, sizeof(what), "revision suffix in '%s'", arg);
+        unsupported(what, "parent navigation ('~N', '^N') is not implemented; "
+                          "pass a full SHA or a ref name");
+    }
+    if (name_len >= sizeof(buffer))
+        return 0;
+    for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        size_t prefix_len = strlen(prefixes[i]);
+        size_t full_len = prefix_len + name_len;
+
+        if (full_len >= sizeof(buffer))
+            return 0;
+        memcpy(buffer, prefixes[i], prefix_len);
+        memcpy(buffer + prefix_len, arg, name_len + 1);
+        if (lookup_ref(NULL, lazy, dir, buffer, full_len, out))
+            return 1;
+        if (i + 1 == sizeof(prefixes) / sizeof(prefixes[0])
+            && full_len + 5 < sizeof(buffer)) {
+            memcpy(buffer + full_len, "/HEAD", 6);
+            if (lookup_ref(NULL, lazy, dir, buffer, full_len + 5, out))
+                return 1;
+        }
+    }
+    if (name_len == 40 && sha_hex_to_bin(arg, bin) == 1) {
+        out[40] = '\0';
+        if (sha_bin_to_hex(bin, out) == 1)
+            return 1;
+    }
+    if (name_len >= 4 && name_len < 40 && hex_prefix_only(arg, name_len)) {
+        snprintf(what, sizeof(what), "abbreviated object name '%s'", arg);
+        git_refuse(what, GIT_NEEDS_OBJECTS);
+    }
+    return 0;
+}
+
+/* Разрешение ревизии на любом бэкенде: у своего хранилища — с объектами,
+ * у git-бэкенда — только по ссылкам (resolve_rev_refs). */
+static int resolve_any(struct store *store, int have_store, struct refset *set,
+                       struct lazy_refs *lazy, const char *dir,
+                       const char *arg, char out[41])
+{
+    if (have_store)
+        return resolve_rev(store, set, lazy, dir, arg, out);
+    return resolve_rev_refs(lazy, dir, arg, out);
+}
+
 /* ---------------------------------- cat-file: -e, --batch-check, <тип> <объект>
  *
  * Три формы cat-file, которые зовёт gitsignals. Все три сначала разрешают
@@ -2776,7 +3223,8 @@ static int cmd_rev_parse(int argc, char **argv)
     char *path_flags;
     struct lazy_refs lazy;
     struct store store;
-    const char *dir = store_dir();
+    const char *dir = refs_root();
+    int have_store = backend == BACKEND_STORE;
 
     args = xmalloc(sizeof(char *) * (size_t)(argc > 0 ? argc : 1));
     path_flags = xmalloc((size_t)(argc > 0 ? argc : 1));
@@ -2804,11 +3252,17 @@ static int cmd_rev_parse(int argc, char **argv)
             continue;
         }
         if (!end_opts && strcmp(arg, "--short") == 0) {
+            /* Срез 20: сокращение SHA требует индекса объектов. */
+            if (backend == BACKEND_GIT)
+                git_refuse("rev-parse --short", GIT_NEEDS_OBJECTS);
             short_abbrev = -1;      /* auto: до однозначности */
             continue;
         }
         if (!end_opts && strncmp(arg, "--short=", 8) == 0) {
             long want = strtol(arg + 8, NULL, 10);
+
+            if (backend == BACKEND_GIT)
+                git_refuse("rev-parse --short", GIT_NEEDS_OBJECTS);
 
             if (want < 4)
                 want = 4;           /* git не сокращает короче 4 hex */
@@ -2844,7 +3298,8 @@ static int cmd_rev_parse(int argc, char **argv)
     }
     if (!verify && nargs == 0)
         return 0;   /* git rev-parse без аргументов ничего не печатает */
-    store_open(&store, dir, 0);
+    if (have_store)
+        store_open(&store, dir, 0);
     lazy_reset(&lazy, dir);
     if (verify) {
         /* Ревизии считаются до "--": "rev-parse --verify HEAD --" у git
@@ -2868,8 +3323,9 @@ static int cmd_rev_parse(int argc, char **argv)
         {
             char hex[41];
 
-            if (!resolve_rev(&store, NULL, &lazy, dir, args[i], hex)) {
-                if (prefix_ambiguous && !quiet)
+            if (!resolve_any(&store, have_store, NULL, &lazy, dir, args[i],
+                             hex)) {
+                if (have_store && prefix_ambiguous && !quiet)
                     prefix_ambiguous_message(&store, args[i]);
                 if (quiet)
                     return 1;
@@ -2890,13 +3346,14 @@ static int cmd_rev_parse(int argc, char **argv)
                 printf("%s\n", args[i]);
                 continue;
             }
-            if (!resolve_rev(&store, NULL, &lazy, dir, args[i], hex)) {
+            if (!resolve_any(&store, have_store, NULL, &lazy, dir, args[i],
+                             hex)) {
                 /* git 2.53.0: строка «error: short object ID … is ambiguous»
                  * печатается только без -q; «fatal: ambiguous argument …» —
                  * всегда. Строку «error: … expected … type» git без --verify
                  * печатает ДВАЖДЫ (аргумент разрешается и как ревизия, и как
                  * путь) — peel_error_again повторяет её. */
-                if (prefix_ambiguous && !quiet)
+                if (have_store && prefix_ambiguous && !quiet)
                     prefix_ambiguous_message(&store, args[i]);
                 peel_error_again();
                 printf("%s\n", args[i]);
@@ -2919,8 +3376,10 @@ static int cmd_rev_parse(int argc, char **argv)
     free(args);
     free(path_flags);
     lazy_release(&lazy);
-    close(store.idx_fd);
-    close(store.bin_fd);
+    if (have_store) {
+        close(store.idx_fd);
+        close(store.bin_fd);
+    }
     return 0;
 }
 
@@ -3873,6 +4332,26 @@ static void usage_for_each_ref(void)
           "[<pattern>...]\n", stderr);
 }
 
+/* Поля формата, которые читают объекты: тип, сокращённый SHA, содержимое и
+ * даты. На git-бэкенде объектов нет — такой формат отказывает 129. */
+static int format_needs_objects(const struct format *format)
+{
+    size_t i;
+
+    for (i = 0; i < format->count; i++) {
+        switch (format->segs[i].kind) {
+        case FMT_TEXT:
+        case FMT_REFNAME:
+        case FMT_REFNAME_SHORT:
+        case FMT_OBJECTNAME:
+            break;
+        default:
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* minigit for-each-ref [--format=…] [--count=n] [--points-at=…] [--sort=…]
  *                        [<шаблон>...] */
 static int cmd_for_each_ref(int argc, char **argv)
@@ -3892,7 +4371,8 @@ static int cmd_for_each_ref(int argc, char **argv)
     size_t cap = 0;
     char points_hex[41];
     uint64_t printed = 0;
-    const char *dir = store_dir();
+    const char *dir = refs_root();
+    int have_store = backend == BACKEND_STORE;
 
     patterns = xmalloc(sizeof(char *) * (size_t)(argc > 0 ? argc : 1));
     sort_keys = xmalloc(sizeof(*sort_keys) * 16);
@@ -3972,7 +4452,24 @@ static int cmd_for_each_ref(int argc, char **argv)
     }
     format_parse(&format, format_spec);
 
-    store_open(&store, dir, 0);
+    /* Срез 20: на git-бэкенде ссылки читаются без объектов, поэтому поля,
+     * которым нужен объект, и отбор по датам отвечают отказом 129. */
+    if (!have_store) {
+        if (format_needs_objects(&format))
+            git_refuse("for-each-ref with this --format", GIT_NEEDS_OBJECTS);
+        if (points_at != NULL)
+            git_refuse("for-each-ref --points-at", GIT_NEEDS_OBJECTS);
+        for (i = 0; i < (int)sort_key_count; i++) {
+            if (sort_keys[i].field != SORT_REFNAME)
+                git_refuse("for-each-ref --sort with this key",
+                           GIT_NEEDS_OBJECTS);
+        }
+    }
+    memset(&store, 0, sizeof(store));
+    store.idx_fd = -1;
+    store.bin_fd = -1;
+    if (have_store)
+        store_open(&store, dir, 0);
     refs_load(&set, dir);
     /* Имена всех ссылок — до фильтрации: %(refname:short) сверяет кандидата
      * со всем набором, как git (пробы build/probe_shortref3.log). */
@@ -4009,8 +4506,10 @@ static int cmd_for_each_ref(int argc, char **argv)
         set.count = out;
         refset_reindex(&set);   /* отбор сжал набор: номера в индексе устарели */
     }
-    for (i = 0; i < (int)set.count; i++)
-        ref_fill(&store, &set.items[i], &buf, &cap, &format);
+    if (have_store) {
+        for (i = 0; i < (int)set.count; i++)
+            ref_fill(&store, &set.items[i], &buf, &cap, &format);
+    }
     if (points_hex[0] != '\0') {
         size_t out = 0;
         size_t r;
@@ -4046,8 +4545,10 @@ static int cmd_for_each_ref(int argc, char **argv)
     free(all_ref_names);
     all_ref_names = NULL;
     all_ref_names_count = 0;
-    close(store.idx_fd);
-    close(store.bin_fd);
+    if (have_store) {
+        close(store.idx_fd);
+        close(store.bin_fd);
+    }
     return 0;
 }
 
@@ -4396,6 +4897,10 @@ static int cmd_rev_list(int argc, char **argv)
         usage_rev_list();
         return 129;
     }
+    /* Срез 20: обход истории читает тела коммитов — у git-бэкенда объектов
+     * нет (срез 21), поэтому отказ, а не пустой или неверный ответ. */
+    if (backend == BACKEND_GIT)
+        git_refuse("rev-list", GIT_NEEDS_OBJECTS);
 
     store_open(&store, dir, 0);
     lazy_reset(&lazy, dir);
@@ -5432,6 +5937,9 @@ static int cmd_update_ref(int argc, char **argv)
         }
         args[nargs++] = arg;
     }
+    /* Срез 20: на git-бэкенде запись ссылок запрещена — чтение только. */
+    if (backend == BACKEND_GIT)
+        git_refuse("update-ref", GIT_READ_ONLY);
     if (stdin_mode) {
         if (nargs != 0 || delete_mode) {
             usage_update_ref();
@@ -5896,6 +6404,10 @@ static int cmd_pack_refs(int argc, char **argv)
         usage_pack_refs();      /* лишний аргумент: у git usage и 129 */
         return 129;
     }
+    /* Срез 20: упаковка переписывает packed-refs — на git-бэкенде запись
+     * запрещена (чтение только). */
+    if (backend == BACKEND_GIT)
+        git_refuse("pack-refs", GIT_READ_ONLY);
     memset(&list, 0, sizeof(list));
     store_open(&store, dir, 0);
     pack_load_old(&list, dir);
@@ -6020,30 +6532,61 @@ static int cmd_pack_refs(int argc, char **argv)
 int main(int argc, char **argv)
 {
     const char *command;
+    int i = 1;
 
-    if (argc < 2) {
+    /* Глобальные опции идут ДО команды. Единственная — «-C <путь>», как у
+     * git: это chdir, поэтому несколько -C применяются последовательно, а
+     * относительный путь считается от результата предыдущего (пробы
+     * build/minigit8_probe_a.log, A4b-A4g). Форма отказа — дословно git:
+     * несуществующий путь и файл вместо каталога — 128 «cannot change to»,
+     * -C без аргумента — 129 (A2, A3, A5g). */
+    while (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
+        if (strcmp(argv[i], "-C") == 0) {
+            if (i + 1 >= argc) {
+                fputs("no directory given for '-C' option\n", stderr);
+                usage_main();
+                return 129;
+            }
+            option_dir_given = 1;
+            /* Пустая строка у git — no-op: каталог не меняется (проба C3). */
+            if (argv[i + 1][0] != '\0' && chdir(argv[i + 1]) != 0)
+                fatal("cannot change to '%s': %s", argv[i + 1],
+                      strerror(errno));
+            i += 2;
+            continue;
+        }
+        fprintf(stderr, "unknown option: %s\n", argv[i]);
         usage_main();
         return 129;
     }
-    command = argv[1];
+    if (i >= argc) {
+        usage_main();
+        return 129;
+    }
+    command = argv[i];
+    argc = argc - i - 1;
+    argv = argv + i + 1;
+    /* Бэкенд определяется один раз до команды: от него зависит, откуда
+     * читаются ссылки и что команде доступно (срез 20). */
+    repo_detect(store_dir());
     if (strcmp(command, "init") == 0)
-        return cmd_init(argc - 2, argv + 2);
+        return cmd_init(argc, argv);
     if (strcmp(command, "hash-object") == 0)
-        return cmd_hash_object(argc - 2, argv + 2);
+        return cmd_hash_object(argc, argv);
     if (strcmp(command, "cat-file") == 0)
-        return cmd_cat_file(argc - 2, argv + 2);
+        return cmd_cat_file(argc, argv);
     if (strcmp(command, "check-ref-format") == 0)
-        return cmd_check_ref_format(argc - 2, argv + 2);
+        return cmd_check_ref_format(argc, argv);
     if (strcmp(command, "rev-parse") == 0)
-        return cmd_rev_parse(argc - 2, argv + 2);
+        return cmd_rev_parse(argc, argv);
     if (strcmp(command, "for-each-ref") == 0)
-        return cmd_for_each_ref(argc - 2, argv + 2);
+        return cmd_for_each_ref(argc, argv);
     if (strcmp(command, "rev-list") == 0)
-        return cmd_rev_list(argc - 2, argv + 2);
+        return cmd_rev_list(argc, argv);
     if (strcmp(command, "update-ref") == 0)
-        return cmd_update_ref(argc - 2, argv + 2);
+        return cmd_update_ref(argc, argv);
     if (strcmp(command, "pack-refs") == 0)
-        return cmd_pack_refs(argc - 2, argv + 2);
+        return cmd_pack_refs(argc, argv);
     fprintf(stderr, PROGRAM ": unknown command '%s'\n", command);
     usage_main();
     return 129;

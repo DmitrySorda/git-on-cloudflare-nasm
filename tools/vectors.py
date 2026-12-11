@@ -893,6 +893,394 @@ def emit_capi21(capi21, path):
         handle.write("\n".join(lines))
 
 
+# --- Срез 23a: поиск в .idx v2 пака и обёртки чтения записи пака ----------
+# Индекс строит настоящий git: `git hash-object -w` пишет блобы, SHA-1 которых
+# начинается с нужного байта (0x00, 0x7f, 0x80, 0xff), `git rev-list --objects --all |
+# git pack-objects --stdout` укладывает объекты в пак, `git index-pack` пишет
+# .idx версии 2, `git verify-pack -v` даёт эталон «SHA -> смещение в .pack».
+# gitidx_model — независимый разбор того же файла по pack-format («Pack Index
+# File v2»): магия "\377tOc", версия 2, fanout 256*4, имена по 20, CRC по 4,
+# смещения по 4 (старший бит — номер в таблице больших смещений), таблица
+# больших смещений по 8, трейлер 40 байт (SHA пака и SHA индекса).
+# Модель возвращает ещё и метки пройденных проверок и веток: генератор падает,
+# если какая-то проверка ядра осталась без вектора.
+GITIDX_MAGIC = b"\377tOc"
+GITIDX_HEAD = 8 + 256 * 4          # магия, версия, fanout
+GITIDX_TRAIL = 40                  # SHA пака и SHA самого индекса
+GITIDX_FIRST_BYTES = (0x00, 0x7F, 0x80, 0xFF)
+
+
+def gitidx_model(idx, key):
+    """Модель odb_gitidx_find: (код, смещение, флаг, метки проверок)."""
+    seen = set()
+
+    def bad(label):
+        seen.add(label)
+        return (-1, 0, 0, seen)
+
+    if len(idx) < GITIDX_HEAD + GITIDX_TRAIL:
+        return bad("length")
+    if idx[:4] != GITIDX_MAGIC:
+        return bad("magic")
+    if int.from_bytes(idx[4:8], "big") != 2:
+        return bad("version")
+    count = int.from_bytes(idx[GITIDX_HEAD - 4:GITIDX_HEAD], "big")
+    if len(idx) < GITIDX_HEAD + 28 * count + GITIDX_TRAIL:
+        return bad("size")
+    fanout = [int.from_bytes(idx[8 + 4 * i:12 + 4 * i], "big")
+              for i in range(256)]
+    previous = fanout[0]
+    for value in fanout[1:]:
+        if value < previous:
+            return bad("fanout")
+        previous = value
+    lo = 0 if key[0] == 0 else fanout[key[0] - 1]
+    hi = fanout[key[0]]
+    while lo < hi:
+        middle = (lo + hi) // 2
+        start = GITIDX_HEAD + 20 * middle
+        name = idx[start:start + 20]
+        if name < key:
+            seen.add("less")
+            lo = middle + 1
+            continue
+        if name > key:
+            seen.add("greater")
+            hi = middle
+            continue
+        seen.add("hit")
+        offsets = GITIDX_HEAD + 24 * count
+        value = int.from_bytes(idx[offsets + 4 * middle:offsets + 4 * middle + 4],
+                               "big")
+        if not value & 0x80000000:
+            return (1, value, 0, seen)
+        index = value & 0x7FFFFFFF
+        large = offsets + 4 * count
+        if large + 8 * index + 8 + GITIDX_TRAIL > len(idx):
+            return bad("large")
+        seen.add("large")
+        return (1, int.from_bytes(idx[large + 8 * index:large + 8 * index + 8],
+                                  "big"), 1, seen)
+    seen.add("none")
+    return (0, 0, 0, seen)
+
+
+def _gitidx_body(first_byte, tag):
+    """Содержимое блоба, SHA-1 которого начинается с байта first_byte."""
+    for index in range(1 << 18):
+        body = ("gitidx %s %d" % (tag, index)).encode("ascii")
+        sha = hashlib.sha1(b"blob %d\0" % len(body) + body).digest()
+        if sha[0] == first_byte:
+            return body
+    raise SystemExit("gitidx: нет содержимого с первым байтом SHA 0x%02x"
+                     % first_byte)
+
+
+def _gitidx_verify(workdir, env, idx_path):
+    """(код возврата, строки) от `git verify-pack -v`; строки — [(SHA, смещение)]."""
+    done = subprocess.run(
+        ["git", "-C", workdir, "verify-pack", "-v", idx_path],
+        capture_output=True, env=env)
+    rows = []
+    for line in done.stdout.decode("utf-8", "replace").splitlines():
+        fields = line.split()
+        if len(fields) < 5 or len(fields[0]) != 40:
+            continue
+        try:
+            int(fields[0], 16)
+            offset = int(fields[4])
+        except ValueError:
+            continue
+        rows.append((fields[0], offset))
+    return done.returncode, rows, done.stderr.decode("utf-8", "replace")[:400]
+
+
+def _gitidx_verify_rows(workdir, env, idx_path):
+    """Строки объектов `git verify-pack -v`; отказ git — ошибка генерации."""
+    code, rows, error = _gitidx_verify(workdir, env, idx_path)
+    if code != 0 or not rows:
+        raise SystemExit("gitidx: verify-pack не разобрал индекс %s (код %d): %s"
+                         % (idx_path, code, error))
+    return rows
+
+
+def gitidx_vectors():
+    """Настоящий .idx v2 (и его битые варианты) и ключи поиска для ядра."""
+    with tempfile.TemporaryDirectory(prefix="gitidx-") as workdir:
+        env = os.environ.copy()
+        env.update(OBJMODEL_IDENTITY)
+        env["HOME"] = workdir
+
+        def git(*args, input=None):
+            return _packread_git(workdir, env, args, input)
+
+        git("init", "-q")
+        # Блобы на границах fanout: первый байт SHA 0x00, 0x7f, 0x80, 0xff.
+        for first_byte in GITIDX_FIRST_BYTES:
+            body = _gitidx_body(first_byte, "%02x" % first_byte)
+            name = "b%02x.txt" % first_byte
+            with open(os.path.join(workdir, name), "wb") as handle:
+                handle.write(body)
+        # Обычные блобы: их первые байты какие попало — на них двоичный поиск
+        # уходит и влево, и вправо от средины диапазона.
+        for index in range(8):
+            with open(os.path.join(workdir, "p%d.txt" % index), "wb") as handle:
+                handle.write(("plain gitidx blob %d\n" % index).encode("ascii"))
+        git("add", "-A")
+        git("commit", "-qm", "gitidx fixture")
+        pack = git("pack-objects", "--stdout",
+                   input=git("rev-list", "--objects", "--all"))
+        pack_path = os.path.join(workdir, "gitidx.pack")
+        with open(pack_path, "wb") as handle:
+            handle.write(pack)
+        git("index-pack", pack_path)
+        idx_path = pack_path[:-5] + ".idx"
+        with open(idx_path, "rb") as handle:
+            idx = handle.read()
+
+        rows = _gitidx_verify_rows(workdir, env, idx_path)
+        if idx[:4] != GITIDX_MAGIC:
+            raise SystemExit("gitidx: магия .idx не \377tOc")
+        if int.from_bytes(idx[4:8], "big") != 2:
+            raise SystemExit("gitidx: git написал .idx не версии 2")
+        count = int.from_bytes(idx[GITIDX_HEAD - 4:GITIDX_HEAD], "big")
+        if count != len(rows):
+            raise SystemExit("gitidx: в fanout %d объектов, verify-pack дал %d"
+                             % (count, len(rows)))
+        if len(idx) != GITIDX_HEAD + 28 * count + GITIDX_TRAIL:
+            raise SystemExit("gitidx: длина .idx %d не сходится с %d записями"
+                             % (len(idx), count))
+        order = sorted(row[0] for row in rows)
+        offsets = dict(rows)
+        if len(offsets) != len(order):
+            raise SystemExit("gitidx: verify-pack дал повтор SHA")
+        for sha_hex in order:
+            code, offset, flag, _seen = gitidx_model(idx, bytes.fromhex(sha_hex))
+            if (code, offset, flag) != (1, offsets[sha_hex], 0):
+                raise SystemExit("gitidx: модель не нашла %s на смещении %d"
+                                 % (sha_hex, offsets[sha_hex]))
+        for first_byte in GITIDX_FIRST_BYTES:
+            if not any(bytes.fromhex(sha)[0] == first_byte for sha in order):
+                raise SystemExit("gitidx: в паке нет объекта с первым байтом "
+                                 "SHA 0x%02x" % first_byte)
+
+        queries = []
+        visited = set()
+
+        def add(key, note):
+            code, offset, flag, seen = gitidx_model(idx, key)
+            visited.update(seen)
+            queries.append({"key": key, "code": code, "offset": offset,
+                            "flag": flag, "note": note})
+            return code, offset, flag
+
+        for sha_hex in order:
+            add(bytes.fromhex(sha_hex), "объект пака %s" % sha_hex[:12])
+        for first_byte in GITIDX_FIRST_BYTES:
+            match = [sha for sha in order if bytes.fromhex(sha)[0] == first_byte]
+            add(bytes.fromhex(match[0]),
+                "граница fanout 0x%02x" % first_byte)
+        fanout = [int.from_bytes(idx[8 + 4 * i:12 + 4 * i], "big")
+                  for i in range(256)]
+        empty_byte = None
+        for byte in range(256):
+            before = fanout[byte - 1] if byte else 0
+            if fanout[byte] == before:
+                empty_byte = byte
+                break
+        if empty_byte is None:
+            raise SystemExit("gitidx: нет пустой корзины fanout")
+        middle_sha = order[len(order) // 2]
+        flipped = bytearray(bytes.fromhex(middle_sha))
+        flipped[19] ^= 0xFF
+        absent = [
+            (bytes([empty_byte]) + bytes(range(1, 20)),
+             "корзина fanout 0x%02x пуста" % empty_byte),
+            (bytes([0xFF]) * 20, "ключ из одних 0xff"),
+            (bytes([0x00]) * 20, "ключ из одних 0x00"),
+            (bytes(flipped), "последний байт SHA %s изменён" % middle_sha[:12]),
+        ]
+        for key, note in absent:
+            code, _offset, _flag = add(key, note)
+            if code != 0:
+                raise SystemExit("gitidx: ключ «%s» нашёлся в паке" % note)
+
+        if not {"less", "greater", "hit", "none"} <= visited:
+            raise SystemExit("gitidx: двоичный поиск не покрыл ветки: %s"
+                             % sorted(visited))
+
+        # Битые индексы: каждый ловится своей проверкой ядра. Подтверждение
+        # от git — `verify-pack` на них падает (код возврата не 0).
+        variants = []
+
+        def variant(data, note, label, key):
+            code, _offset, _flag, seen = gitidx_model(data, key)
+            if code != -1 or label not in seen:
+                raise SystemExit("gitidx: вариант «%s» не отвергнут (%d, %s)"
+                                 % (note, code, sorted(seen)))
+            # рядом с индексом должен лежать пак: verify-pack открывает пару
+            check_path = os.path.join(workdir, "gitidx_bad.idx")
+            with open(check_path, "wb") as handle:
+                handle.write(data)
+            with open(os.path.join(workdir, "gitidx_bad.pack"), "wb") as handle:
+                handle.write(pack)
+            code_git, rows_git, _error = _gitidx_verify(workdir, env,
+                                                        check_path)
+            if code_git == 0 or rows_git:
+                raise SystemExit("gitidx: git разобрал битый индекс «%s»" % note)
+            variants.append({"data": data, "note": note, "code": code})
+
+        key = bytes.fromhex(order[0])
+        broken = bytearray(idx)
+        broken[3] ^= 0xA5
+        variant(bytes(broken), "магия не \377tOc", "magic", key)
+        broken = bytearray(idx)
+        broken[4:8] = (1).to_bytes(4, "big")
+        variant(bytes(broken), "версия 1", "version", key)
+        variant(idx[:GITIDX_HEAD], "длина 1032 байта", "length", key)
+        variant(idx[:GITIDX_HEAD + 28 * count + GITIDX_TRAIL - 1],
+                "длина на байт меньше fanout + N*28 + 40", "size", key)
+        broken = bytearray(idx)
+        broken[8:12] = count.to_bytes(4, "big")
+        variant(bytes(broken), "fanout[0] больше fanout[1]", "fanout", key)
+        offset_pos = GITIDX_HEAD + 24 * count
+        broken = bytearray(idx)
+        broken[offset_pos:offset_pos + 4] = (0x80000000 | 0x7FFFFFFF).to_bytes(
+            4, "big")
+        variant(bytes(broken),
+                "номер в таблице больших смещений за концом файла",
+                "large", key)
+
+        # Запись с большим смещением: git пишет такие только в паках больше
+        # 2 ГиБ — такой пак в векторах не собрать, поэтому индекс строится
+        # вручную из настоящего: смещение первого имени переводится в таблицу
+        # больших смещений (0x80000000 | 0), 8 байт дописываются перед
+        # трейлером, SHA индекса в трейлере пересчитывается — файл остаётся
+        # по формату pack-format. Читалка git его принимает: `verify-pack -v`
+        # печатает тот же список SHA -> смещение (сам пак он при этом
+        # помечает «bad»: таблицы больших смещений в маленьком паке git не
+        # пишет, и проверка пака рассчитана на его собственные файлы).
+        true_offset = int.from_bytes(idx[offset_pos:offset_pos + 4], "big")
+        if true_offset & 0x80000000:
+            raise SystemExit("gitidx: у первого имени уже большое смещение")
+        large_idx = bytearray(idx)
+        large_idx[offset_pos:offset_pos + 4] = (0x80000000).to_bytes(4, "big")
+        trailer_pos = GITIDX_HEAD + 28 * count
+        large_idx[trailer_pos:trailer_pos] = true_offset.to_bytes(8, "big")
+        large_idx = bytes(large_idx[:-20]) + hashlib.sha1(
+            bytes(large_idx[:-20])).digest()
+        code, offset, flag, _seen = gitidx_model(large_idx, key)
+        if (code, offset, flag) != (1, true_offset, 1):
+            raise SystemExit("gitidx: модель не прочла большую таблицу")
+        large_path = os.path.join(workdir, "gitidx_large.idx")
+        with open(large_path, "wb") as handle:
+            handle.write(large_idx)
+        with open(os.path.join(workdir, "gitidx_large.pack"), "wb") as handle:
+            handle.write(pack)
+        # код возврата verify-pack у искусственного индекса не 0 (пак он
+        # помечает «bad»), но список SHA -> смещение обязан совпасть
+        _code, large_rows, _error = _gitidx_verify(workdir, env, large_path)
+        if large_rows != rows:
+            raise SystemExit("gitidx: git прочитал большую таблицу иначе")
+        # Та же таблица ключей проверяется и на индексе с большой таблицей:
+        # у первого имени меняется только флаг, у остальных — ничего.
+        large_queries = []
+        for sha_hex in order[:2]:
+            code, offset, flag, seen = gitidx_model(large_idx,
+                                                    bytes.fromhex(sha_hex))
+            large_queries.append({"key": bytes.fromhex(sha_hex), "code": code,
+                                  "offset": offset, "flag": flag,
+                                  "note": "большая таблица: %s" % sha_hex[:12]})
+        if large_queries[0]["flag"] != 1 or large_queries[0]["offset"] != true_offset:
+            raise SystemExit("gitidx: первое имя не ушло в большую таблицу")
+        if large_queries[1]["flag"] != 0:
+            raise SystemExit("gitidx: второе имя попало в большую таблицу")
+
+        return {
+            "idx": idx,
+            "large": large_idx,
+            "count": count,
+            "queries": queries,
+            "large_queries": large_queries,
+            "variants": variants,
+            "fallback_region": max(len(idx), len(large_idx)),
+        }
+
+
+def print_gitidx(gitidx):
+    print("")
+    print("GITIDX (срез 23a):")
+    print("  .idx v2 от git: объектов %d, длина %d байт (fanout + N*28 + 40)" % (
+        gitidx["count"], len(gitidx["idx"])))
+    print("  ключей поиска: %d (найдено %d, нет %d), ключей по индексу с "
+          "большой таблицей: %d (флаг 1 у %d)" % (
+              len(gitidx["queries"]),
+              sum(1 for query in gitidx["queries"] if query["code"] == 1),
+              sum(1 for query in gitidx["queries"] if query["code"] == 0),
+              len(gitidx["large_queries"]),
+              sum(1 for query in gitidx["large_queries"] if query["flag"])))
+    print("  битых индексов: %d: %s" % (
+        len(gitidx["variants"]),
+        "; ".join(variant["note"] for variant in gitidx["variants"])))
+
+
+def emit_gitidx(gitidx, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- GITIDX (срез 23a): .idx v2 пака и ключи поиска ---")
+    lines.append("%%define GITIDX_QUERY_COUNT %d" % len(gitidx["queries"]))
+    lines.append("%%define GITIDX_LARGE_QUERY_COUNT %d"
+                 % len(gitidx["large_queries"]))
+    lines.append("%%define GITIDX_VARIANT_COUNT %d" % len(gitidx["variants"]))
+    lines.append("%%define GITIDX_IDX_LEN %d" % len(gitidx["idx"]))
+    lines.append("%%define GITIDX_LARGE_LEN %d" % len(gitidx["large"]))
+    lines.append("section .rodata align=16")
+    lines.append("")
+
+    def add_bytes(label, data):
+        lines.append(label + ":")
+        blob = data if data else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join(
+                "0x%02X" % byte for byte in chunk))
+
+    lines.append("; .idx v2 от git index-pack и тот же индекс с таблицей "
+                 "больших смещений")
+    add_bytes("gitidx_data", gitidx["idx"])
+    add_bytes("gitidx_data_large", gitidx["large"])
+    for index, variant in enumerate(gitidx["variants"]):
+        lines.append("; битый индекс: %s" % variant["note"])
+        add_bytes("gitidx_bad_%d" % index, variant["data"])
+    for index, query in enumerate(gitidx["queries"]):
+        add_bytes("gitidx_key_%d" % index, query["key"])
+    lines.append("")
+    lines.append("align 8")
+    lines.append("gitidx_query_table:")
+    for index, query in enumerate(gitidx["queries"]):
+        lines.append("    dq gitidx_key_%d" % index)
+        lines.append("    dd %d" % query["code"])
+        lines.append("    dd %d" % query["flag"])
+        lines.append("    dq %d" % query["offset"])
+    lines.append("")
+    lines.append("gitidx_large_query_table:")
+    for index, query in enumerate(gitidx["large_queries"]):
+        lines.append("    dq gitidx_key_%d" % index)
+        lines.append("    dd %d" % query["code"])
+        lines.append("    dd %d" % query["flag"])
+        lines.append("    dq %d" % query["offset"])
+    lines.append("")
+    lines.append("gitidx_variant_table:")
+    for index, variant in enumerate(gitidx["variants"]):
+        lines.append("    dq gitidx_bad_%d" % index)
+        lines.append("    dq %d" % len(variant["data"]))
+        lines.append("    dd %d" % variant["code"])
+        lines.append("    dd 0")
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
 # --- быстрая таблица Хаффмана (срез 19): дифференциальный корпус ---
 
 FH_STEPS = 32
@@ -1488,9 +1876,12 @@ def main():
     odbio = odbio_vectors()
     print_odbio(odbio)
     idxhash = idxhash_vectors(odbio)
+    gitidx = gitidx_vectors()
     odbio["fallback_region"] = max(odbio["fallback_region"],
-                                   idxhash["fallback_region"])
+                                   idxhash["fallback_region"],
+                                   gitidx["fallback_region"])
     print_idxhash(idxhash)
+    print_gitidx(gitidx)
     hist = history_vectors()
     print_history(hist)
     capi = capi_vectors(odbio, idxhash)
@@ -1524,6 +1915,7 @@ def main():
         emit_inflate(args.out)
         emit_fast_huff(args.out)
         emit_capi21(capi21, args.out)
+        emit_gitidx(gitidx, args.out)
         print("")
         print("ПАК С ДЕЛЬТОЙ: база %d байт, цель %d байт, дельта %d байт" % (
             len(base), len(target), len(delta)))

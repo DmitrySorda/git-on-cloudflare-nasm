@@ -66,6 +66,41 @@
 ;               "\0"}. RAX = 0 — передано; -1 — битый запрос (нулевой адрес
 ;               данных или результата).
 ;
+; Контракты среза 23a (шесть функций чтения записи пака и поиск в его
+; индексе). Черновик задачи называл поля запросов короче, чем требует
+; src/packread.asm: у pack_read_ofs и pack_read_ref_delta нет «конца данных»
+; (RSI у самих функций), поэтому в запросах он есть — поле 8, а поля
+; сместились на одно: {0: пак, 8: конец данных, 16: курсор, 24: адрес
+; результата}. Ещё одно расхождение: у pack_inflate_entry_s в структуре
+; результата три поля, а не два — третье (16) несёт код inf_err со знаком,
+; ровно как у inflate_lim_s (п. 22 контракта: при -1 код ошибки нужен C).
+;   odb_gitidx_find_s: RDI = запрос {0: idx, 8: длина idx, 16: 20 байт ключа,
+;               24: адрес результата}. Результат — 3 поля по 8 байт:
+;               {0: найдено (1 / 0 / -1, как RAX у odb_gitidx_find), 8: смещение
+;               объекта в .pack, 16: 1 — смещение из таблицы больших смещений}.
+;               RAX = 0 — передано; -1 — битый запрос (нулевой адрес idx, ключа
+;               или результата), структура не пишется.
+;   pack_read_header_s: RDI = запрос {0: пак, 8: длина, 16: адрес результата}.
+;               Результат — 3 поля: {0: RAX (1/0), 8: версия, 16: число
+;               объектов}. RAX обёртки 0 / -1.
+;   pack_next_header_s: RDI = запрос {0: пак, 8: конец данных, 16: курсор,
+;               24: адрес результата}. Результат — 4 поля: {0: RAX (1/0),
+;               8: тип записи, 16: размер из заголовка, 24: курсор за
+;               заголовком}. RAX обёртки 0 / -1.
+;   pack_read_ofs_s: RDI = запрос {0: пак, 8: конец данных, 16: курсор,
+;               24: адрес результата}. Результат — 3 поля: {0: RAX (1/0),
+;               8: расстояние до базового объекта, 16: курсор за числом}.
+;               RAX обёртки 0 / -1.
+;   pack_read_ref_delta_s: RDI = запрос {0: пак, 8: конец данных, 16: курсор,
+;               24: адрес результата}. Результат — 3 поля: {0: RAX (1/0),
+;               8: указатель на 20 байт SHA базы, 16: курсор за ними}.
+;               RAX обёртки 0 / -1.
+;   pack_inflate_entry_s: RDI = запрос {0: пак, 8: граница записи, 16: курсор
+;               потока, 24: буфер, 32: вместимость, 40: адрес результата}.
+;               Результат — 3 поля: {0: RAX (число байт, -1, -2, -3), 8: адрес
+;               первого байта за zlib-потоком, 16: inf_err со знаком}.
+;               RAX обёртки 0 / -1 (нулевой адрес пака, буфера или результата).
+;
 ; Обёртки по-прежнему ничего не считают: один call ядра и перекладывание
 ; регистров в структуру. Курсор (поле 16 запросов refs_next_packed_s и
 ; commit_next_parent_s) записывается обратно по адресу из запроса — так же,
@@ -101,6 +136,18 @@ global inflate_lim_s
 global inflate_lim_s_end
 global obj_parse_header_s
 global obj_parse_header_s_end
+global odb_gitidx_find_s
+global odb_gitidx_find_s_end
+global pack_read_header_s
+global pack_read_header_s_end
+global pack_next_header_s
+global pack_next_header_s_end
+global pack_read_ofs_s
+global pack_read_ofs_s_end
+global pack_read_ref_delta_s
+global pack_read_ref_delta_s_end
+global pack_inflate_entry_s
+global pack_inflate_entry_s_end
 
 extern odb_idx_find
 extern tree_next_entry
@@ -115,6 +162,12 @@ extern ref_short_name
 extern inflate_lim
 extern inf_err
 extern obj_parse_header
+extern odb_gitidx_find
+extern pack_read_header
+extern pack_next_header
+extern pack_read_ofs
+extern pack_read_ref_delta
+extern pack_inflate_entry
 
 section .text align=16
 
@@ -393,3 +446,193 @@ obj_parse_header_s:
     pop     rbx
     ret
 obj_parse_header_s_end:
+
+; odb_gitidx_find в структуру (срез 23a): RAX = 0 — передано, -1 — битый
+; запрос. Строение — как у inflate_lim_s: три поля результата заполняются
+; всегда, когда запрос цел, даже при RAX ядра 0 и -1 (это ответ поиска).
+odb_gitidx_find_s:
+    push    rbx
+    push    r12
+    sub     rsp, 8                 ; выравнивание: перед call RSP кратен 16
+    mov     rbx, rdi               ; запрос
+    mov     rdi, [rbx]             ; .idx пака
+    test    rdi, rdi
+    jz      .ogifs_bad
+    mov     r12, [rbx + 24]        ; адрес результата
+    test    r12, r12
+    jz      .ogifs_bad
+    mov     rdx, [rbx + 16]        ; 20 байт ключа
+    test    rdx, rdx
+    jz      .ogifs_bad
+    mov     rsi, [rbx + 8]         ; длина idx
+    call    odb_gitidx_find
+    mov     [r12], rax             ; найдено: 1 / 0 / -1
+    mov     [r12 + 8], r8          ; смещение в .pack
+    mov     [r12 + 16], r9         ; 1 — из таблицы больших смещений
+    xor     eax, eax               ; передано
+    jmp     .ogifs_ret
+.ogifs_bad:
+    mov     rax, -1                ; битый запрос
+.ogifs_ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+odb_gitidx_find_s_end:
+
+; pack_read_header в структуру (срез 23a): RAX = 0 — передано, -1 — битый
+; запрос (нулевой адрес пака или результата).
+pack_read_header_s:
+    push    rbx
+    push    r12
+    sub     rsp, 8                 ; выравнивание: перед call RSP кратен 16
+    mov     rbx, rdi               ; запрос
+    mov     rdi, [rbx]             ; пак
+    test    rdi, rdi
+    jz      .orphs_bad
+    mov     r12, [rbx + 16]        ; адрес результата
+    test    r12, r12
+    jz      .orphs_bad
+    mov     rsi, [rbx + 8]         ; длина пака
+    call    pack_read_header
+    mov     [r12], rax             ; 1 — заголовок верен, 0 — нет
+    mov     [r12 + 8], rdx         ; версия (2 или 3)
+    mov     [r12 + 16], rcx        ; число объектов
+    xor     eax, eax               ; передано
+    jmp     .orphs_ret
+.orphs_bad:
+    mov     rax, -1                ; битый запрос
+.orphs_ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+pack_read_header_s_end:
+
+; pack_next_header в структуру (срез 23a): RAX = 0 — передано, -1 — битый
+; запрос. Курсор за заголовком — в поле 24 структуры.
+pack_next_header_s:
+    push    rbx
+    push    r12
+    sub     rsp, 8                 ; выравнивание: перед call RSP кратен 16
+    mov     rbx, rdi               ; запрос
+    mov     rdi, [rbx]             ; пак
+    test    rdi, rdi
+    jz      .opnhs_bad
+    mov     r12, [rbx + 24]        ; адрес результата
+    test    r12, r12
+    jz      .opnhs_bad
+    mov     rdx, [rbx + 16]        ; курсор заголовка записи
+    mov     rsi, [rbx + 8]         ; конец данных
+    call    pack_next_header
+    mov     [r12], rax             ; 1 — заголовок разобран, 0 — нет
+    mov     [r12 + 8], r8          ; тип записи (1..4, 6, 7)
+    mov     [r12 + 16], rcx        ; размер из заголовка
+    mov     [r12 + 24], rdx        ; курсор за заголовком
+    xor     eax, eax               ; передано
+    jmp     .opnhs_ret
+.opnhs_bad:
+    mov     rax, -1                ; битый запрос
+.opnhs_ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+pack_next_header_s_end:
+
+; pack_read_ofs в структуру (срез 23a): RAX = 0 — передано, -1 — битый
+; запрос. Расстояние до базы — в поле 8, курсор за числом — в поле 16.
+pack_read_ofs_s:
+    push    rbx
+    push    r12
+    sub     rsp, 8                 ; выравнивание: перед call RSP кратен 16
+    mov     rbx, rdi               ; запрос
+    mov     rdi, [rbx]             ; пак
+    test    rdi, rdi
+    jz      .opros_bad
+    mov     r12, [rbx + 24]        ; адрес результата
+    test    r12, r12
+    jz      .opros_bad
+    mov     rdx, [rbx + 16]        ; курсор первого байта расстояния
+    mov     rsi, [rbx + 8]         ; конец данных
+    call    pack_read_ofs
+    mov     [r12], rax             ; 1 — число разобрано, 0 — нет
+    mov     [r12 + 8], rcx         ; расстояние до базового объекта
+    mov     [r12 + 16], rdx        ; курсор за числом
+    xor     eax, eax               ; передано
+    jmp     .opros_ret
+.opros_bad:
+    mov     rax, -1                ; битый запрос
+.opros_ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+pack_read_ofs_s_end:
+
+; pack_read_ref_delta в структуру (срез 23a): RAX = 0 — передано, -1 — битый
+; запрос. Указатель на 20 байт SHA базы — в поле 8, курсор — в поле 16.
+pack_read_ref_delta_s:
+    push    rbx
+    push    r12
+    sub     rsp, 8                 ; выравнивание: перед call RSP кратен 16
+    mov     rbx, rdi               ; запрос
+    mov     rdi, [rbx]             ; пак
+    test    rdi, rdi
+    jz      .oprds_bad
+    mov     r12, [rbx + 24]        ; адрес результата
+    test    r12, r12
+    jz      .oprds_bad
+    mov     rdx, [rbx + 16]        ; курсор первого байта SHA базы
+    mov     rsi, [rbx + 8]         ; конец данных
+    call    pack_read_ref_delta
+    mov     [r12], rax             ; 1 — SHA есть, 0 — обрезано
+    mov     [r12 + 8], r9          ; 20 байт SHA базового объекта
+    mov     [r12 + 16], rdx        ; курсор за ними
+    xor     eax, eax               ; передано
+    jmp     .oprds_ret
+.oprds_bad:
+    mov     rax, -1                ; битый запрос
+.oprds_ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+pack_read_ref_delta_s_end:
+
+; pack_inflate_entry в структуру (срез 23a): RAX = 0 — передано, -1 — битый
+; запрос (нулевой адрес пака, буфера вывода или результата). Код ошибки
+; inf_err читается dword и расширяется со знаком — как у inflate_lim_s.
+pack_inflate_entry_s:
+    push    rbx
+    push    r12
+    sub     rsp, 8                 ; выравнивание: перед call RSP кратен 16
+    mov     rbx, rdi               ; запрос
+    mov     rdi, [rbx]             ; пак
+    test    rdi, rdi
+    jz      .opies_bad
+    mov     r9, [rbx + 24]         ; буфер вывода
+    test    r9, r9
+    jz      .opies_bad
+    mov     r12, [rbx + 40]        ; адрес результата
+    test    r12, r12
+    jz      .opies_bad
+    mov     rsi, [rbx + 8]         ; граница записи
+    mov     rdx, [rbx + 16]        ; курсор сжатого потока
+    mov     rcx, r9                ; буфер вывода
+    mov     r8, [rbx + 32]         ; вместимость буфера
+    call    pack_inflate_entry
+    mov     [r12], rax             ; число байт, -1, -2, -3
+    mov     [r12 + 8], r9          ; первый байт за zlib-потоком
+    movsxd  rcx, dword [inf_err]
+    mov     [r12 + 16], rcx        ; код ошибки со знаком
+    xor     eax, eax               ; передано
+    jmp     .opies_ret
+.opies_bad:
+    mov     rax, -1                ; битый запрос
+.opies_ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+pack_inflate_entry_s_end:

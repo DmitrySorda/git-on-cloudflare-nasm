@@ -92,6 +92,13 @@ extern tag_target_s
 extern odb_resolve_deref_s
 extern inflate_lim_s
 extern obj_parse_header_s
+extern odb_gitidx_find
+extern odb_gitidx_find_s
+extern pack_read_header_s
+extern pack_next_header_s
+extern pack_read_ofs_s
+extern pack_read_ref_delta_s
+extern pack_inflate_entry_s
 extern ident_calendar
 extern odb_prefix_candidates
 extern refs_find_packed
@@ -356,6 +363,20 @@ capi21_stream:   resq 1          ; начало копии входа у guard-�
 capi21_grd_in:   resq 1          ; guard-страница входа (поток и хвост)
 capi21_fill:     resb 8          ; 8 байт мусора для битых запросов
 capi21_outbuf:   resb CAPI21_OUT_MAX + 8 ; буфер вывода обёртки
+
+; --- GITIDX (срез 23a): .idx v2 пака, запросы обёрток и их результаты ---
+; Запрос обёртки — 6 полей (самое длинное — у pack_inflate_entry_s), структура
+; результата — 4 поля. Мусор в структуре перед вызовом показывает, что обёртка
+; пишет все поля, а при битом запросе — ни одного. Копия .idx прижата к
+; guard-странице: чтение за переданной длиной — падение, а не чужие байты.
+%define GI_SENT 0x5A5A5A5A
+gi_req:      resq 6              ; запрос обёртки среза 23a
+gi_res:      resq 4              ; структура результата обёртки
+gi_ref:      resq 4              ; эталон регистровой функции
+gi_grd:      resq 1              ; guard-страница копии индекса
+gi_end:      resq 1              ; конец данных пака (без трейлера)
+gi_cur:      resq 1              ; запись таблицы пака или адрес курсора
+gi_ent:      resd 1              ; номер записи пака
 
 section .text
 _start:
@@ -7025,6 +7046,609 @@ _start:
     cmp     rax, -1
     jne     .o_capi21_badreq5_fail
     OCHECK capi21_badreq5
+
+    ; --- GITIDX (срез 23a): поиск в .idx v2 пака и обёртки чтения пака ---
+    ; .idx собран настоящим git index-pack; ключи — из его же индекса: каждый
+    ; объект пака, ключи на границах fanout (первый байт SHA 0x00, 0x7f, 0x80,
+    ; 0xff), отсутствующие ключи, ключ с пустой корзиной fanout. Ожидания
+    ; (код, флаг большой таблицы, смещение в .pack) пришли из git verify-pack.
+    ; Точки: gif — поиск по настоящему индексу; gil — то же на индексе с
+    ; таблицей больших смещений; gig — те же ключи, но индекс скопирован
+    ; вплотную к guard-странице (чтение за переданной длиной — падение);
+    ; gib — битые индексы отвергнуты кодом -1.
+    lea     rbp, [gitidx_data]
+    lea     r15, [gitidx_query_table]
+    xor     r12d, r12d
+.gitidx_case:
+    cmp     r12d, GITIDX_QUERY_COUNT
+    jae     .gitidx_large_start
+    mov     edi, GITIDX_IDX_LEN
+    call    gi_find_at
+    test    eax, eax
+    jnz     .o_gif_fail
+    OCHECK gif
+    add     r15, 24
+    inc     r12d
+    jmp     .gitidx_case
+
+    ; тот же поиск на индексе, где смещение одного имени лежит в таблице
+    ; больших смещений: код 1, флаг 1, смещение то же
+.gitidx_large_start:
+    lea     rbp, [gitidx_data_large]
+    lea     r15, [gitidx_large_query_table]
+    xor     r12d, r12d
+.gitidx_large_case:
+    cmp     r12d, GITIDX_LARGE_QUERY_COUNT
+    jae     .gitidx_guard_start
+    mov     edi, GITIDX_LARGE_LEN
+    call    gi_find_at
+    test    eax, eax
+    jnz     .o_gil_fail
+    OCHECK gil
+    add     r15, 24
+    inc     r12d
+    jmp     .gitidx_large_case
+
+    ; копия индекса кончается ровно на guard-странице
+.gitidx_guard_start:
+    mov     edi, GITIDX_IDX_LEN
+    call    guard_map
+    mov     [gi_grd], rax
+    lea     rdi, [gitidx_data]
+    mov     esi, GITIDX_IDX_LEN
+    mov     rdx, [gi_grd]
+    call    pi_copy_in
+    mov     rbp, rax
+    lea     r15, [gitidx_query_table]
+    xor     r12d, r12d
+.gitidx_guard_case:
+    cmp     r12d, GITIDX_QUERY_COUNT
+    jae     .gitidx_bad_start
+    mov     edi, GITIDX_IDX_LEN
+    call    gi_find_at
+    test    eax, eax
+    jnz     .o_gig_fail
+    OCHECK gig
+    add     r15, 24
+    inc     r12d
+    jmp     .gitidx_guard_case
+
+    ; битые индексы: магия, версия, обрезка, длина, fanout, большая таблица
+.gitidx_bad_start:
+    lea     r15, [gitidx_variant_table]
+    xor     r12d, r12d
+.gitidx_bad_case:
+    cmp     r12d, GITIDX_VARIANT_COUNT
+    jae     .gitidx_wrap_start
+    mov     rdi, [r15]
+    mov     rsi, [r15 + 8]
+    lea     rdx, [gitidx_key_0]
+    call    odb_gitidx_find
+    cmp     rax, -1
+    jne     .o_gib_fail
+    OCHECK gib
+    add     r15, 24
+    inc     r12d
+    jmp     .gitidx_bad_case
+
+    ; обёртка odb_gitidx_find_s против самой функции на всех ключах
+.gitidx_wrap_start:
+    lea     rbp, [gitidx_data]
+    lea     r15, [gitidx_query_table]
+    xor     r12d, r12d
+.gitidx_wrap_case:
+    cmp     r12d, GITIDX_QUERY_COUNT
+    jae     .gitidx_wrap_bad_start
+    mov     esi, GITIDX_IDX_LEN
+    mov     rdx, [r15]
+    mov     rdi, rbp
+    call    odb_gitidx_find
+    mov     [gi_ref], rax
+    mov     [gi_ref + 8], r8
+    mov     [gi_ref + 16], r9
+    mov     [gi_req], rbp
+    mov     qword [gi_req + 8], GITIDX_IDX_LEN
+    mov     rax, [r15]
+    mov     [gi_req + 16], rax
+    lea     rax, [gi_res]
+    mov     [gi_req + 24], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    odb_gitidx_find_s
+    test    rax, rax
+    jnz     .o_gis_fail
+    call    gi_cmp3
+    test    eax, eax
+    jz      .o_gis_fail
+    OCHECK gis
+    add     r15, 24
+    inc     r12d
+    jmp     .gitidx_wrap_case
+
+    ; битые запросы обёртки: нулевые idx, ключ и адрес результата
+.gitidx_wrap_bad_start:
+    call    gi_sentinel
+    mov     qword [gi_req], 0
+    mov     qword [gi_req + 8], GITIDX_IDX_LEN
+    lea     rax, [gitidx_key_0]
+    mov     [gi_req + 16], rax
+    lea     rax, [gi_res]
+    mov     [gi_req + 24], rax
+    lea     rdi, [gi_req]
+    call    odb_gitidx_find_s
+    cmp     rax, -1
+    jne     .o_gisbad1_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_gisbad1_fail
+    OCHECK gisbad1
+
+    lea     rax, [gitidx_data]
+    mov     [gi_req], rax
+    mov     qword [gi_req + 8], GITIDX_IDX_LEN
+    lea     rax, [gitidx_key_0]
+    mov     [gi_req + 16], rax
+    mov     qword [gi_req + 24], 0
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    odb_gitidx_find_s
+    cmp     rax, -1
+    jne     .o_gisbad2_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_gisbad2_fail
+    OCHECK gisbad2
+
+    lea     rax, [gitidx_data]
+    mov     [gi_req], rax
+    mov     qword [gi_req + 8], GITIDX_IDX_LEN
+    mov     qword [gi_req + 16], 0
+    lea     rax, [gi_res]
+    mov     [gi_req + 24], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    odb_gitidx_find_s
+    cmp     rax, -1
+    jne     .o_gisbad3_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_gisbad3_fail
+    OCHECK gisbad3
+
+    ; --- pack_read_header_s на векторах заголовков пака ---
+    lea     r15, [packread_hdr_table]
+    xor     r12d, r12d
+.packhdr_wrap_case:
+    cmp     r12d, PACKREAD_HDR_COUNT
+    jae     .packhdr_wrap_bad_start
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    call    pack_read_header
+    mov     [gi_ref], rax
+    mov     [gi_ref + 8], rdx
+    mov     [gi_ref + 16], rcx
+    mov     rax, [r15]
+    mov     [gi_req], rax
+    mov     eax, [r15 + 8]
+    mov     [gi_req + 8], rax
+    lea     rax, [gi_res]
+    mov     [gi_req + 16], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_read_header_s
+    test    rax, rax
+    jnz     .o_phw_fail
+    call    gi_cmp0
+    test    eax, eax
+    jz      .o_phw_fail
+    cmp     dword [r15 + 12], 1
+    jne     .packhdr_wrap_pass
+    call    gi_cmp_rest2
+    test    eax, eax
+    jz      .o_phw_fail
+.packhdr_wrap_pass:
+    OCHECK phw
+    add     r15, 32
+    inc     r12d
+    jmp     .packhdr_wrap_case
+
+    ; битые запросы pack_read_header_s: нулевой пак и нулевой результат
+.packhdr_wrap_bad_start:
+    mov     qword [gi_req], 0
+    mov     qword [gi_req + 8], 32
+    lea     rax, [gi_res]
+    mov     [gi_req + 16], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_read_header_s
+    cmp     rax, -1
+    jne     .o_phwbad1_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_phwbad1_fail
+    OCHECK phwbad1
+
+    lea     rax, [packread_hdr_data_0]
+    mov     [gi_req], rax
+    mov     qword [gi_req + 8], 32
+    mov     qword [gi_req + 16], 0
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_read_header_s
+    cmp     rax, -1
+    jne     .o_phwbad2_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_phwbad2_fail
+    OCHECK phwbad2
+
+    ; --- pack_next_header_s на векторах заголовков записей ---
+    lea     r15, [packread_rec_table]
+    xor     r12d, r12d
+.packnext_wrap_case:
+    cmp     r12d, PACKREAD_REC_COUNT
+    jae     .packnext_real_start
+    mov     r10, [r15]                  ; байты заголовка
+    mov     [gi_req], r10
+    mov     eax, [r15 + 8]
+    lea     rax, [r10 + rax]
+    mov     [gi_req + 8], rax           ; конец данных
+    mov     [gi_req + 16], r10          ; курсор — первый байт
+    lea     rax, [gi_res]
+    mov     [gi_req + 24], rax
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    add     rsi, rdi
+    mov     rdx, rdi
+    call    pack_next_header
+    mov     [gi_ref], rax
+    mov     [gi_ref + 8], r8
+    mov     [gi_ref + 16], rcx
+    mov     [gi_ref + 24], rdx
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_next_header_s
+    test    rax, rax
+    jnz     .o_pnhw_fail
+    call    gi_cmp0
+    test    eax, eax
+    jz      .o_pnhw_fail
+    cmp     dword [r15 + 12], 1
+    jne     .packnext_wrap_pass
+    call    gi_cmp_rest3
+    test    eax, eax
+    jz      .o_pnhw_fail
+.packnext_wrap_pass:
+    OCHECK pnhw
+    add     r15, 32
+    inc     r12d
+    jmp     .packnext_wrap_case
+
+    ; то же на настоящем паке: все записи первого пака, конец данных —
+    ; длина пака без трейлера
+.packnext_real_start:
+    lea     r15, [packread_pack_table]
+    mov     rbp, [r15]                  ; данные пака
+    mov     eax, [r15 + 8]
+    lea     rax, [rbp + rax - 20]
+    mov     [gi_end], rax
+    xor     r12d, r12d
+.packnext_real_case:
+    cmp     r12d, [r15 + 20]
+    jae     .packnext_real_bad_start
+    mov     ecx, r12d
+    imul    rcx, rcx, 40
+    add     rcx, [r15 + 32]             ; запись таблицы пака
+    mov     eax, [rcx]
+    lea     rax, [rbp + rax]
+    mov     [gi_cur], rax               ; курсор записи
+    mov     rdi, rbp
+    mov     rsi, [gi_end]
+    mov     rdx, rax
+    call    pack_next_header
+    mov     [gi_ref], rax
+    mov     [gi_ref + 8], r8
+    mov     [gi_ref + 16], rcx
+    mov     [gi_ref + 24], rdx
+    mov     [gi_req], rbp
+    mov     rax, [gi_end]
+    mov     [gi_req + 8], rax
+    mov     rax, [gi_cur]
+    mov     [gi_req + 16], rax
+    lea     rax, [gi_res]
+    mov     [gi_req + 24], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_next_header_s
+    test    rax, rax
+    jnz     .o_pnhr_fail
+    call    gi_cmp4
+    test    eax, eax
+    jz      .o_pnhr_fail
+    OCHECK pnhr
+    inc     r12d
+    jmp     .packnext_real_case
+
+.packnext_real_bad_start:
+    mov     qword [gi_req], 0
+    mov     qword [gi_req + 8], 0
+    mov     qword [gi_req + 16], 0
+    lea     rax, [gi_res]
+    mov     [gi_req + 24], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_next_header_s
+    cmp     rax, -1
+    jne     .o_pnhwbad1_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_pnhwbad1_fail
+    OCHECK pnhwbad1
+
+    mov     [gi_req], rbp
+    mov     qword [gi_req + 8], 0
+    mov     qword [gi_req + 16], 0
+    mov     qword [gi_req + 24], 0
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_next_header_s
+    cmp     rax, -1
+    jne     .o_pnhwbad2_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_pnhwbad2_fail
+    OCHECK pnhwbad2
+
+    ; --- pack_read_ofs_s на векторах расстояний OFS_DELTA ---
+    lea     r15, [packread_ofs_table]
+    xor     r12d, r12d
+.packofs_wrap_case:
+    cmp     r12d, PACKREAD_OFS_COUNT
+    jae     .packofs_wrap_bad_start
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    add     rsi, rdi
+    mov     rdx, rdi
+    call    pack_read_ofs
+    mov     [gi_ref], rax
+    mov     [gi_ref + 8], rcx
+    mov     [gi_ref + 16], rdx
+    mov     r10, [r15]
+    mov     [gi_req], r10
+    mov     eax, [r15 + 8]
+    lea     rax, [r10 + rax]
+    mov     [gi_req + 8], rax
+    mov     [gi_req + 16], r10
+    lea     rax, [gi_res]
+    mov     [gi_req + 24], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_read_ofs_s
+    test    rax, rax
+    jnz     .o_pow_fail
+    call    gi_cmp0
+    test    eax, eax
+    jz      .o_pow_fail
+    cmp     dword [r15 + 12], 1
+    jne     .packofs_wrap_pass
+    call    gi_cmp_rest2
+    test    eax, eax
+    jz      .o_pow_fail
+.packofs_wrap_pass:
+    OCHECK pow
+    add     r15, 32
+    inc     r12d
+    jmp     .packofs_wrap_case
+
+.packofs_wrap_bad_start:
+    mov     qword [gi_req], 0
+    mov     qword [gi_req + 8], 0
+    mov     qword [gi_req + 16], 0
+    lea     rax, [gi_res]
+    mov     [gi_req + 24], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_read_ofs_s
+    cmp     rax, -1
+    jne     .o_powbad1_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_powbad1_fail
+    OCHECK powbad1
+
+    lea     rax, [packread_ofs_data_0]
+    mov     [gi_req], rax
+    mov     qword [gi_req + 8], 0
+    mov     qword [gi_req + 16], 0
+    mov     qword [gi_req + 24], 0
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_read_ofs_s
+    cmp     rax, -1
+    jne     .o_powbad2_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_powbad2_fail
+    OCHECK powbad2
+
+    ; --- pack_read_ref_delta_s на векторах SHA базы REF_DELTA ---
+    lea     r15, [packread_ref_table]
+    xor     r12d, r12d
+.packref_wrap_case:
+    cmp     r12d, PACKREAD_REF_COUNT
+    jae     .packref_wrap_bad_start
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    add     rsi, rdi
+    mov     eax, [r15 + 24]
+    lea     rdx, [rdi + rax]
+    call    pack_read_ref_delta
+    mov     [gi_ref], rax
+    mov     [gi_ref + 8], r9
+    mov     [gi_ref + 16], rdx
+    mov     r10, [r15]
+    mov     [gi_req], r10
+    mov     eax, [r15 + 8]
+    lea     rax, [r10 + rax]
+    mov     [gi_req + 8], rax
+    mov     eax, [r15 + 24]
+    lea     rax, [r10 + rax]
+    mov     [gi_req + 16], rax
+    lea     rax, [gi_res]
+    mov     [gi_req + 24], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_read_ref_delta_s
+    test    rax, rax
+    jnz     .o_prdw_fail
+    call    gi_cmp0
+    test    eax, eax
+    jz      .o_prdw_fail
+    cmp     dword [r15 + 12], 1
+    jne     .packref_wrap_pass
+    call    gi_cmp_rest2
+    test    eax, eax
+    jz      .o_prdw_fail
+.packref_wrap_pass:
+    OCHECK prdw
+    add     r15, 32
+    inc     r12d
+    jmp     .packref_wrap_case
+
+.packref_wrap_bad_start:
+    mov     qword [gi_req], 0
+    mov     qword [gi_req + 8], 0
+    mov     qword [gi_req + 16], 0
+    lea     rax, [gi_res]
+    mov     [gi_req + 24], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_read_ref_delta_s
+    cmp     rax, -1
+    jne     .o_prdwbad1_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_prdwbad1_fail
+    OCHECK prdwbad1
+
+    lea     rax, [packread_ref_data_0]
+    mov     [gi_req], rax
+    mov     qword [gi_req + 8], 0
+    mov     qword [gi_req + 16], 0
+    mov     qword [gi_req + 24], 0
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_read_ref_delta_s
+    cmp     rax, -1
+    jne     .o_prdwbad2_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_prdwbad2_fail
+    OCHECK prdwbad2
+
+    ; --- pack_inflate_entry_s на всех записях обоих паков ---
+    ; Поток и граница — из таблицы записей, буфер — inf_outbuf с запасом:
+    ; тело влезает, поэтому RAX, конец потока (R9) и inf_err обязаны
+    ; совпасть с регистровой функцией.
+    lea     r15, [packinflate_pack_table]
+    xor     r12d, r12d
+.packinf_wrap_pack:
+    cmp     r12d, PACKINFLATE_PACK_COUNT
+    jae     .packinf_wrap_bad_start
+    mov     rbp, [r15]                  ; данные пака
+    mov     dword [gi_ent], 0
+.packinf_wrap_case:
+    mov     ecx, [gi_ent]
+    cmp     ecx, [r15 + 12]
+    jae     .packinf_wrap_next
+    imul    rcx, rcx, 40
+    add     rcx, [r15 + 16]
+    mov     [gi_cur], rcx
+    mov     r11d, [rcx + 12]            ; размер тела из заголовка
+    mov     eax, [rcx + 4]              ; граница записи
+    lea     rsi, [rbp + rax]
+    mov     eax, [rcx]                  ; курсор сжатого потока
+    lea     rdx, [rbp + rax]
+    lea     rcx, [inf_outbuf]
+    mov     r8, r11
+    add     r8, 8                       ; запас: тело влезает целиком
+    mov     rdi, rbp
+    call    pack_inflate_entry
+    mov     [gi_ref], rax
+    mov     [gi_ref + 8], r9
+    movsxd  rax, dword [inf_err]
+    mov     [gi_ref + 16], rax
+    mov     r10, [gi_cur]
+    mov     [gi_req], rbp
+    mov     eax, [r10 + 4]
+    lea     rax, [rbp + rax]
+    mov     [gi_req + 8], rax
+    mov     eax, [r10]
+    lea     rax, [rbp + rax]
+    mov     [gi_req + 16], rax
+    lea     rax, [inf_outbuf]
+    mov     [gi_req + 24], rax
+    mov     eax, [r10 + 12]
+    add     rax, 8
+    mov     [gi_req + 32], rax
+    lea     rax, [gi_res]
+    mov     [gi_req + 40], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_inflate_entry_s
+    test    rax, rax
+    jnz     .o_piew_fail
+    call    gi_cmp3
+    test    eax, eax
+    jz      .o_piew_fail
+    OCHECK piew
+    inc     dword [gi_ent]
+    jmp     .packinf_wrap_case
+.packinf_wrap_next:
+    add     r15, 32
+    inc     r12d
+    jmp     .packinf_wrap_pack
+
+.packinf_wrap_bad_start:
+    lea     r15, [packinflate_pack_table]
+    mov     rbp, [r15]
+    mov     qword [gi_req], 0
+    mov     qword [gi_req + 8], 0
+    mov     qword [gi_req + 16], 0
+    lea     rax, [inf_outbuf]
+    mov     [gi_req + 24], rax
+    mov     qword [gi_req + 32], 16
+    lea     rax, [gi_res]
+    mov     [gi_req + 40], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_inflate_entry_s
+    cmp     rax, -1
+    jne     .o_piewbad1_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_piewbad1_fail
+    OCHECK piewbad1
+
+    mov     [gi_req], rbp
+    mov     qword [gi_req + 8], 0
+    mov     qword [gi_req + 16], 0
+    mov     qword [gi_req + 24], 0
+    mov     qword [gi_req + 32], 16
+    lea     rax, [gi_res]
+    mov     [gi_req + 40], rax
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_inflate_entry_s
+    cmp     rax, -1
+    jne     .o_piewbad2_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_piewbad2_fail
+    OCHECK piewbad2
+
+    mov     [gi_req], rbp
+    mov     qword [gi_req + 8], 0
+    mov     qword [gi_req + 16], 0
+    lea     rax, [inf_outbuf]
+    mov     [gi_req + 24], rax
+    mov     qword [gi_req + 32], 16
+    mov     qword [gi_req + 40], 0
+    call    gi_sentinel
+    lea     rdi, [gi_req]
+    call    pack_inflate_entry_s
+    cmp     rax, -1
+    jne     .o_piewbad3_fail
+    cmp     qword [gi_res], GI_SENT
+    jne     .o_piewbad3_fail
+    OCHECK piewbad3
     jmp     finish
 
 ; .capi_deref_fill: заполняет запрос odb_resolve_deref по записи
@@ -7700,6 +8324,111 @@ pi_cmp:
 .pc_ok:
     mov     eax, 1
 .pc_done:
+    ret
+
+
+; gi_find_at: RBP = байты .idx пака, EDI = длина idx, R15 = запись таблицы
+; gitidx_query_table. EAX = 0 — ответ odb_gitidx_find совпал с ожиданием
+; (код, флаг большой таблицы, смещение), 1 — нет.
+; Меняет rax, rcx, rdx, rsi, rdi, r8-r11; callee-saved не трогает.
+gi_find_at:
+    mov     rsi, rdi                ; длина idx
+    mov     rdx, [r15]              ; 20 байт ключа
+    mov     rdi, rbp                ; байты idx
+    call    odb_gitidx_find
+    cmp     dword [r15 + 8], 1
+    je      .gfa_want
+    cmp     dword [r15 + 8], 0
+    je      .gfa_absent
+    cmp     rax, -1                 ; ожидался отказ
+    jne     .gfa_bad
+    xor     eax, eax
+    ret
+.gfa_absent:
+    test    rax, rax                ; ожидалось «ключа нет»
+    jnz     .gfa_bad
+    xor     eax, eax
+    ret
+.gfa_want:
+    cmp     rax, 1
+    jne     .gfa_bad
+    mov     r10d, [r15 + 12]        ; ожидаемый флаг большой таблицы
+    cmp     r9d, r10d
+    jne     .gfa_bad
+    mov     r10, [r15 + 16]         ; ожидаемое смещение в .pack
+    cmp     r8, r10
+    jne     .gfa_bad
+    xor     eax, eax
+    ret
+.gfa_bad:
+    mov     eax, 1
+    ret
+
+; gi_sentinel: заполняет структуру результата обёртки мусором (4 поля).
+gi_sentinel:
+    mov     rax, GI_SENT
+    mov     [gi_res], rax
+    mov     [gi_res + 8], rax
+    mov     [gi_res + 16], rax
+    mov     [gi_res + 24], rax
+    ret
+
+; gi_cmp0: EAX = 1, если поле 0 структуры равно эталону.
+gi_cmp0:
+    xor     eax, eax
+    mov     r10, [gi_res]
+    cmp     r10, [gi_ref]
+    jne     .gc0_done
+    mov     eax, 1
+.gc0_done:
+    ret
+
+; gi_cmp3: EAX = 1, если поля 0, 8 и 16 структуры равны эталону.
+gi_cmp3:
+    call    gi_cmp0
+    test    eax, eax
+    jz      .gc3_done
+    call    gi_cmp_rest2
+.gc3_done:
+    ret
+
+; gi_cmp_rest2: EAX = 1, если поля 8 и 16 структуры равны эталону.
+gi_cmp_rest2:
+    xor     eax, eax
+    mov     r10, [gi_res + 8]
+    cmp     r10, [gi_ref + 8]
+    jne     .gcr2_done
+    mov     r10, [gi_res + 16]
+    cmp     r10, [gi_ref + 16]
+    jne     .gcr2_done
+    mov     eax, 1
+.gcr2_done:
+    ret
+
+; gi_cmp_rest3: EAX = 1, если поля 8, 16 и 24 структуры равны эталону.
+gi_cmp_rest3:
+    call    gi_cmp_rest2
+    test    eax, eax
+    jz      .gcr3_done
+    xor     eax, eax
+    mov     r10, [gi_res + 24]
+    cmp     r10, [gi_ref + 24]
+    jne     .gcr3_done
+    mov     eax, 1
+.gcr3_done:
+    ret
+
+; gi_cmp4: EAX = 1, если все четыре поля структуры равны эталону.
+gi_cmp4:
+    call    gi_cmp3
+    test    eax, eax
+    jz      .gc4_done
+    xor     eax, eax
+    mov     r10, [gi_res + 24]
+    cmp     r10, [gi_ref + 24]
+    jne     .gc4_done
+    mov     eax, 1
+.gc4_done:
     ret
 
 ; pi_save: RDI = тело, ESI = длина. Копирует в арену и запоминает тело под

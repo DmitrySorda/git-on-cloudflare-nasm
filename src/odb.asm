@@ -28,6 +28,23 @@
 ;                       сообщения), ключевое слово учитывается только в начале
 ;                       строки и только если за ним один пробел-разделитель:
 ;                       значение — остаток строки после него.
+;   odb_gitidx_find (срез 23a): RDI = содержимое .idx пака (pack-format, версия
+;                       2), RSI = длина, RDX = указатель на 20 байт ключа —
+;                       двоичного SHA. RAX = 1 — найдено: R8 = смещение
+;                       объекта в .pack (64 бита), R9 = 1, если смещение
+;                       взято из таблицы больших смещений, иначе 0; RAX = 0 —
+;                       ключа нет; RAX = -1 — данные не годятся. Проверки
+;                       «не годятся», по порядку: длина меньше 8 + 256*4 + 40
+;                       (магия, версия, fanout и трейлер индекса); магия не
+;                       "\377tOc"; версия не 2; длина меньше
+;                       8 + 1024 + 28*N + 40 при N = fanout[255]; fanout
+;                       убывает (двоичный поиск без неубывающего fanout не
+;                       определён); номер в таблице больших смещений выводит
+;                       запись за конец файла. Поиск — двоичный: сначала
+;                       диапазон по первому байту ключа из fanout, затем
+;                       деление пополам по 20-байтным именам, как у git;
+;                       линейного прохода нет. Байты за пределами [0, длина)
+;                       не читаются.
 ;   odb_idx_find:       RDI = содержимое objects.idx, RSI = длина, RDX = 40 hex.
 ;                       RAX = 1 — найдено: RDX = тип (1..4), RCX = смещение,
 ;                       R8 = размер; 0 — объекта нет; -1 — встретилась
@@ -135,6 +152,8 @@ global tag_target
 global tag_target_end
 global odb_idx_find
 global odb_idx_find_end
+global odb_gitidx_find
+global odb_gitidx_find_end
 global odb_shortest_unique
 global odb_shortest_unique_end
 global odb_find_prefix
@@ -377,6 +396,121 @@ odb_idx_find:
     add     rsp, 32
     ret
 odb_idx_find_end:
+
+; Поиск в .idx v2 пака: RAX = 1 / 0 / -1 по контракту, смещение — в R8,
+; признак большой таблицы — в R9. Без стека: состояние — в регистрах,
+; callee-saved не трогаются. Раскладка v2 (pack-format, «Pack Index File v2»):
+; 8 байт магии и версии, fanout 256*4, N имён по 20, N CRC по 4, N смещений
+; по 4 (старший бит — «смотри таблицу больших смещений») и, если есть, записи
+; по 8; за ними 40 байт трейлера — SHA пака и SHA самого индекса.
+%define GITIDX_HEAD 1032               ; 8 (магия, версия) + 256*4 (fanout)
+%define GITIDX_TRAIL 40                ; SHA пака и SHA индекса
+%define GITIDX_NAMES 1032              ; таблица имён начинается сразу за fanout
+%define GITIDX_REC 28                  ; 20 (имя) + 4 (CRC) + 4 (смещение) на запись
+odb_gitidx_find:
+    cmp     rsi, GITIDX_HEAD + GITIDX_TRAIL
+    jb      .ogif_bad              ; короче шапки с трейлером
+    cmp     dword [rdi], 0x634F74FF ; магия "\377tOc"
+    jne     .ogif_bad
+    mov     eax, [rdi + 4]
+    bswap   eax                    ; версия big-endian
+    cmp     eax, 2
+    jne     .ogif_bad              ; версия не 2
+    mov     ecx, [rdi + GITIDX_HEAD - 4] ; fanout[255] = число объектов N
+    bswap   ecx
+    mov     rax, rcx
+    imul    rax, GITIDX_REC        ; N*20 + N*4 + N*4
+    add     rax, GITIDX_HEAD + GITIDX_TRAIL
+    cmp     rax, rsi
+    ja      .ogif_bad              ; длины меньше fanout + N*28 + трейлер
+    ; fanout не убывает: иначе двоичный поиск по нему не определён
+    mov     r11d, [rdi + 8]
+    bswap   r11d                   ; fanout[0]
+    mov     eax, 1
+.ogif_fan:
+    cmp     eax, 256
+    jae     .ogif_range
+    mov     r10d, [rdi + 8 + rax * 4]
+    bswap   r10d
+    cmp     r10, r11
+    jb      .ogif_bad              ; fanout убывает
+    mov     r11, r10
+    inc     eax
+    jmp     .ogif_fan
+.ogif_range:
+    ; диапазон имён по первому байту ключа: fanout[байт-1]..fanout[байт]
+    movzx   eax, byte [rdx]
+    test    eax, eax
+    jz      .ogif_lo0
+    lea     r10, [rax - 1]
+    mov     r8d, [rdi + 8 + r10 * 4]
+    bswap   r8d                    ; lo = fanout[байт-1]
+    jmp     .ogif_hi
+.ogif_lo0:
+    xor     r8d, r8d               ; байт 0x00: lo = 0
+.ogif_hi:
+    mov     r9d, [rdi + 8 + rax * 4]
+    bswap   r9d                    ; hi = fanout[байт]
+.ogif_loop:
+    cmp     r8, r9
+    jae     .ogif_none             ; диапазон пуст: ключа нет
+    mov     r10, r9
+    sub     r10, r8
+    shr     r10, 1
+    add     r10, r8                ; середина диапазона
+    imul    r11, r10, 20
+    lea     r11, [rdi + r11 + GITIDX_NAMES] ; имя по середине
+    xor     ecx, ecx
+.ogif_cmp:
+    cmp     ecx, 20
+    jae     .ogif_hit              ; 20 байт совпали
+    mov     al, [r11 + rcx]
+    cmp     al, [rdx + rcx]
+    jb      .ogif_less             ; имя меньше ключа
+    ja      .ogif_greater          ; имя больше ключа
+    inc     ecx
+    jmp     .ogif_cmp
+.ogif_less:
+    lea     r8, [r10 + 1]          ; искать правее
+    jmp     .ogif_loop
+.ogif_greater:
+    mov     r9, r10                ; искать левее
+    jmp     .ogif_loop
+.ogif_hit:
+    mov     ecx, [rdi + GITIDX_HEAD - 4] ; N — для адресов таблиц за именами
+    bswap   ecx
+    mov     r11, rcx
+    imul    r11, 24                ; 20 (имена) + 4 (CRC) на запись
+    lea     r11, [rdi + r11 + GITIDX_NAMES] ; таблица 32-битных смещений
+    mov     eax, [r11 + r10 * 4]
+    bswap   eax
+    test    eax, eax
+    js      .ogif_large            ; старший бит: смещение в большой таблице
+    mov     r8d, eax               ; смещение в .pack
+    xor     r9d, r9d               ; не из большой таблицы
+    mov     eax, 1
+    ret
+.ogif_large:
+    and     eax, 0x7FFFFFFF        ; номер записи большой таблицы
+    mov     r9, rcx
+    imul    r9, GITIDX_REC
+    add     r9, GITIDX_HEAD + 8 + GITIDX_TRAIL ; шапка, запись и трейлер
+    lea     r9, [r9 + rax * 8]
+    cmp     r9, rsi
+    ja      .ogif_bad              ; большая таблица за границей файла
+    lea     r11, [r11 + rcx * 4]   ; начало таблицы больших смещений
+    mov     r8, [r11 + rax * 8]    ; 8 байт big-endian
+    bswap   r8
+    mov     r9d, 1                 ; смещение из большой таблицы
+    mov     eax, 1
+    ret
+.ogif_none:
+    xor     eax, eax
+    ret
+.ogif_bad:
+    mov     rax, -1
+    ret
+odb_gitidx_find_end:
 
 ; Цель annotated tag: RAX = 1 / 0, RDX = тип цели 1..4.
 tag_target:

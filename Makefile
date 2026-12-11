@@ -8,7 +8,7 @@ OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1
 BIN     := $(BUILD)/harness
 MINIGIT := $(BUILD)/minigit
 
-.PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate check-c-call minigit verify-minigit clean
+.PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate check-c-call minigit verify-minigit bench-minigit clean
 
 all: build
 
@@ -179,6 +179,11 @@ minigit: $(MINIGIT)
 # Стенд «мы против git»: git нужен только здесь, программа его не зовёт.
 verify-minigit: $(MINIGIT)
 	./minigit/verify.sh $(MINIGIT)
+
+# Показатель «быстрее git»: таблица наш/git на трёх фикстурах и бюджеты
+# (точечные команды 2.0x, --batch-check 2.5x, --batch 3.5x); провал — код 1.
+bench-minigit: $(MINIGIT)
+	$(PYTHON) tools/bench_read.py --binary $(MINIGIT) --json $(BUILD)/bench_minigit.json
 
 coverage: build
 	$(PYTHON) tools/coverage.py $(BIN)

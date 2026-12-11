@@ -1370,43 +1370,6 @@ static void git_meta_put(size_t pack, uint64_t offset, unsigned type,
     git_metas[slot].size = size;
 }
 
-/* Varint заголовка дельты: 7 бит на байт, младшая семёрка первая, старший
- * бит — продолжение (ровно то, что разбирает da_varint в ядре для
- * delta_apply). 1 — число разобрано, 0 — обрыв или переполнение 64 бит.
- *
- * ЗАМЕНА ЭТОГО КОДА НУЖНА В ЯДРЕ: обёртка delta_varint_s (контракт — в
- * отчёте среза 23c: запрос {0: данные, 8: длина, 16: курсор, 24: адрес
- * результата} → {0: 1/0, 8: значение, 16: курсор за числом}, RAX обёртки
- * 0/-1). В kernel.h её нет, а в ядро срез 23c не лезет: пока разбор один и
- * тот же в одном месте драйвера — здесь. */
-static int mg_delta_varint(const unsigned char *delta, uint64_t len,
-                           uint64_t *cursor, uint64_t *out)
-{
-    uint64_t value = 0;
-    unsigned shift = 0;
-
-    for (;;) {
-        uint64_t bits;
-        unsigned char byte;
-
-        if (*cursor >= len)
-            return 0;
-        byte = delta[*cursor];
-        (*cursor)++;
-        bits = (uint64_t)(byte & 0x7Fu);
-        if (shift == 63 && (bits & 0x7Eu) != 0)
-            return 0;               /* старше 64 бит: размер не помещается */
-        value |= bits << shift;
-        if ((byte & 0x80u) == 0)
-            break;
-        shift += 7;
-        if (shift >= 64)
-            return 0;
-    }
-    *out = value;
-    return 1;
-}
-
 /* Тип КОРНЯ цепочки дельт: идём по базовым ссылкам заголовками, тела не
  * разжимаются. Циклы и глубина — тот же стек, что у чтения тела. */
 static unsigned git_pack_chain_type(const char *hex, size_t pack_index,
@@ -1488,11 +1451,18 @@ static unsigned git_pack_chain_type(const char *hex, size_t pack_index,
  * двум varint (по 10 байт максимум). Так же считает размер и git
  * (get_size_from_delta с буфером в 20 байт).
  *
- * Приём безопасен: буфер заполняется байтом 0x80 (бит продолжения), поэтому
- * НЕдописанный байт не может выглядеть законченным числом — разбор varint
- * набредёт на 0x80 и не сойдётся. Тогда (редкий случай: тело дельты больше
- * 32 байт и его заголовок кончается за пределами префикса) тело дельты
- * разжимается целиком, как в срезе 23b, и разбор повторяется. */
+ * Срез 25b: начало тела разжимает обёртка ядра inflate_head_s — она отдаёт
+ * ФАКТИЧЕСКИ дописанное («дописано» = inf_out минус начало буфера), поэтому
+ * предзаполнение буфера байтом 0x80 (приём среза 23c) больше не нужно:
+ * недописанный хвост отсекается числом, а не хитростью формата, и разбор
+ * идёт ровно по `written` байтам. Varint разбирает delta_varint_s — одна
+ * копия логики в ядре (delta_varint_at), своя копия mg_delta_varint удалена.
+ *
+ * Если поток короче нужного (тело дельты больше 32 байт и её заголовок
+ * кончается за пределами префикса — редкий случай), тело дельты разжимается
+ * целиком, как в срезе 23b, и разбор повторяется. Отказы и их тексты —
+ * прежние: граница записи, ошибка формата zlib (код 128) и «дельта не
+ * ложится на базу». */
 #define PACK_DELTA_HDR_CAP 32u
 
 static void git_pack_delta_sizes(const struct git_pack *pack,
@@ -1501,45 +1471,75 @@ static void git_pack_delta_sizes(const struct git_pack *pack,
                                  uint64_t *base_size, uint64_t *result_size)
 {
     unsigned char head[PACK_DELTA_HDR_CAP];
-    pack_inflate_entry_s_request request;
-    struct kernel_pack_inflate result;
-    uint64_t got;
-    uint64_t at = 0;
+    inflate_head_s_request request;
+    struct kernel_inflate_head result;
+    delta_varint_s_request step;
+    struct kernel_delta_varint number;
 
-    memset(head, 0x80, sizeof(head));
-    memset(&result, 0, sizeof(result));
-    request.pack = (uint64_t)(uintptr_t)pack->pack;
-    request.bound = data_end;
-    request.cursor = cursor;
-    request.buf = (uint64_t)(uintptr_t)head;
-    request.cap = (uint64_t)sizeof(head);
-    request.out = (uint64_t)(uintptr_t)&result;
-    if (pack_inflate_entry_s(&request) != 0)
-        fatal("pack_inflate_entry_s: bad request");
-    if (result.code == -3)
+    /* ГРАБЛИ 23a: у ядра пака нет, границу записи проверяет драйвер — тот
+     * же отказ, что pack_inflate_entry_s давал кодом -3. */
+    if (cursor > data_end)
         git_object_corrupt(hex, "pack entry starts after the end of data",
                            pack->pack_path);
+    memset(&result, 0, sizeof(result));
+    request.stream = cursor;             /* первый байт сжатого потока */
+    request.len = data_end - cursor;     /* до границы записи */
+    request.out = (uint64_t)(uintptr_t)head;
+    request.need = (uint64_t)PACK_DELTA_HDR_CAP;
+    request.result = (uint64_t)(uintptr_t)&result;
+    if (inflate_head_s(&request) != 0)
+        fatal("inflate_head_s: bad request");
     if (result.code == -1) {
         fprintf(stderr, "fatal: object %s: inflate: data stream error "
                 "(inf_err = %ld): %s\n", hex, (long)result.inf_err,
                 pack->pack_path);
         exit(128);
     }
-    /* -2 — тело дельты не влезло в 32 байта: разбираем то, что дописано,
-     * а недописанный хвост остался 0x80 и разбор не обманет. */
-    got = result.code >= 0 ? (uint64_t)result.code : (uint64_t)sizeof(head);
-    if (mg_delta_varint(head, got, &at, base_size)
-        && mg_delta_varint(head, got, &at, result_size))
-        return;
+    /* code >= 0 — тело кончилось внутри префикса; -2 — в 32 байта не влезло.
+     * В обоих случаях разбираем ровно `written` байт: остальное в буфере не
+     * дописано и в разбор не попадает. */
+    memset(&step, 0, sizeof(step));
+    step.data = (uint64_t)(uintptr_t)head;
+    step.len = result.written;
+    step.cursor = 0;
+    step.out = (uint64_t)(uintptr_t)&number;
+    memset(&number, 0, sizeof(number));
+    if (delta_varint_s(&step) != 0)
+        fatal("delta_varint_s: bad request");
+    if (number.ok == 1) {
+        *base_size = number.value;
+        step.cursor = number.cursor;
+        memset(&number, 0, sizeof(number));
+        if (delta_varint_s(&step) != 0)
+            fatal("delta_varint_s: bad request");
+        if (number.ok == 1) {
+            *result_size = number.value;
+            return;
+        }
+    }
     {
         unsigned char *raw = xmalloc((size_t)delta_len + 1);
+        int have_base;
 
         git_pack_inflate(pack, data_end, cursor, raw, delta_len, hex);
-        at = 0;
-        if (!mg_delta_varint(raw, delta_len, &at, base_size)
-            || !mg_delta_varint(raw, delta_len, &at, result_size))
+        step.data = (uint64_t)(uintptr_t)raw;
+        step.len = delta_len;
+        step.cursor = 0;
+        memset(&number, 0, sizeof(number));
+        if (delta_varint_s(&step) != 0)
+            fatal("delta_varint_s: bad request");
+        have_base = number.ok == 1;
+        if (have_base) {
+            *base_size = number.value;
+            step.cursor = number.cursor;
+            memset(&number, 0, sizeof(number));
+            if (delta_varint_s(&step) != 0)
+                fatal("delta_varint_s: bad request");
+        }
+        if (!have_base || number.ok != 1)
             git_object_corrupt(hex, "delta does not apply to its base",
                                pack->pack_path);
+        *result_size = number.value;
         free(raw);
     }
 }

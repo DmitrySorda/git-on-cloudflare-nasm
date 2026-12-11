@@ -752,4 +752,60 @@ typedef struct {
 
 extern long pack_inflate_entry_s(const pack_inflate_entry_s_request *request);
 
+/* ---- срез 25b: обёртки ядра среза 25a (docs/CONTRACT.md, п. 25) --------
+ *
+ * Две обёртки, которые снимают с драйвера то, что он делал сам: чтение
+ * НАЧАЛА сжатого потока с честным числом дописанного (раньше драйвер
+ * предзаполнял окно байтом 0x80 и верил, что недописанный байт не сойдётся)
+ * и разбор varint формата дельты (раньше у драйвера была своя копия
+ * логики — mg_delta_varint, удалена в срезе 25b). */
+
+/* Результат inflate_head_s: код, адрес за потоком, дописано, inf_err. */
+struct kernel_inflate_head {
+    long code;          /* 0: RAX inflate_lim — байт вывода, -1, -2 */
+    uint64_t end;       /* 8: АДРЕС первого байта за zlib-потоком (R9) */
+    uint64_t written;   /* 16: сколько байт вывода ДОПИСАНО (inf_out - начало) */
+    int64_t inf_err;    /* 24: inf_err (dword) со знаком */
+};
+
+/* inflate_head_s: src/capi.asm, метка inflate_head_s.
+ * {0: сжатый поток, 8: длина потока, 16: буфер вывода, 24: сколько байт
+ *  вывода нужно, 32: адрес struct kernel_inflate_head}.
+ * RAX = 0 — передано; -1 — битый запрос (нулевые поток, буфер вывода или
+ * адрес результата), структура не пишется. Отдельной вместимости нет:
+ * «сколько нужно» и есть предел вывода, а code = -2 значит «не влезло».
+ * Поле written — факт, а не вместимость: предел проверяется до записи,
+ * поэтому при -2 драйверу нужно именно это число. */
+typedef struct {
+    uint64_t stream;    /* 0: сжатый поток */
+    uint64_t len;       /* 8: его длина */
+    uint64_t out;       /* 16: буфер вывода */
+    uint64_t need;      /* 24: сколько байт вывода нужно */
+    uint64_t result;    /* 32: struct kernel_inflate_head * */
+} inflate_head_s_request;
+
+extern long inflate_head_s(const inflate_head_s_request *request);
+
+/* Результат delta_varint_s: разобрано, значение, курсор за числом. */
+struct kernel_delta_varint {
+    uint64_t ok;        /* 0: 1 — число разобрано, 0 — обрыв или переполнение */
+    uint64_t value;     /* 8: значение (при 0 — 0) */
+    uint64_t cursor;    /* 16: курсор (смещение) за числом; при 0 — переданный */
+};
+
+/* delta_varint_s: src/capi.asm, метка delta_varint_s (ядро — delta_varint_at).
+ * {0: данные, 8: длина, 16: курсор (смещение от начала, 0 — сначала),
+ *  24: адрес struct kernel_delta_varint}.
+ * RAX = 0 — передано; -1 — битый запрос (нулевые данные или адрес
+ * результата), структура не пишется. Курсор за длиной — не «битый запрос»,
+ * а обрыв: ok = 0. Разбор тот же, что у da_varint внутри delta_apply. */
+typedef struct {
+    uint64_t data;      /* 0: данные */
+    uint64_t len;       /* 8: длина */
+    uint64_t cursor;    /* 16: курсор (смещение от начала) */
+    uint64_t out;       /* 24: struct kernel_delta_varint * */
+} delta_varint_s_request;
+
+extern long delta_varint_s(const delta_varint_s_request *request);
+
 #endif /* MINIGIT_KERNEL_H */

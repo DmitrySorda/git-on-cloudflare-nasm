@@ -14,7 +14,7 @@
   big     — синтетический ~1300 объектов с дельтами (глубина до 40).
 
 Бюджеты (наш/git), нарушение — провал с кодом 1:
-  точечные команды — 2.0x; --batch-check — 2.5x; --batch — 3.5x.
+  точечные команды — 2.0x; --batch-check — 2.5x; --batch — 2.5x.
 
 Использование:
   tools/bench_read.py [--binary PATH] [--repo PATH] [--runs N] [--json FILE]
@@ -37,7 +37,7 @@ ENV = dict(os.environ, LC_ALL="C",
            GIT_AUTHOR_DATE="2023-11-15T01:15:00+0300",
            GIT_COMMITTER_DATE="2023-11-15T01:15:00+0300")
 
-BUDGET = {"point": 2.0, "batch_check": 2.5, "batch": 3.5}
+BUDGET = {"point": 2.0, "batch_check": 2.5, "batch": 2.5}
 
 
 def run(cmd, **kw):

@@ -4125,6 +4125,79 @@ check_condition "стенд 27: смешанный: -t свободного об
     "$([ "$A27MT_MG" -le 5000 ] && echo 0 || echo 1)"
 check_condition "стенд 27: смешанный: -s свободного объекта быстрее 5 мс ($(ms "$A27MS_MG") мс)" \
     "$([ "$A27MS_MG" -le 5000 ] && echo 0 || echo 1)"
+# --- (в) МАССОВАЯ ВЫДАЧА: сверки-пороги среза 25b ---
+# Драйвер читает заголовок дельты обёртками ядра (inflate_head_s и
+# delta_varint_s, docs/CONTRACT.md п. 25): предзаполнение окна 0x80 и своя
+# копия varint удалены. Пороги ниже держат именно МАССОВУЮ выдачу тел, чтобы
+# регресс ловил стенд, а не человек: --batch по всем объектам упакованной
+# фикстуры не дороже 2.5x git, -p упакованного блоба 4 МиБ не дольше 20 мс,
+# -p свободного блоба 4 МиБ не дольше 60 мс (у нас ещё сверка SHA-1 тела).
+# Числа — INFO-строкой, порог — сверкой PASS/FAIL, как у порогов выше.
+git -C "$A27" cat-file --batch < "$ROOT/s27.list" > "$ROOT/s27.git.b" 2>&1
+"$BIN" -C "$A27" cat-file --batch < "$ROOT/s27.list" > "$ROOT/s27.mg.b" 2>&1
+same_file "стенд 27: --batch тел всего пака ($A27N объектов) побайтово как git" \
+    "$ROOT/s27.git.b" "$ROOT/s27.mg.b"
+A27B_MG=$(median5_in "$ROOT/s27.list" "$BIN" -C "$A27" cat-file --batch)
+A27B_GIT=$(median5_in "$ROOT/s27.list" git -C "$A27" cat-file --batch)
+A27B_RATIO=$(awk -v a="$A27B_MG" -v b="$A27B_GIT" 'BEGIN{printf "%.2f", (b > 0 ? a / b : 0)}')
+printf 'INFO: стенд 27: --batch телами всего пака: мини-гит %s мс, git %s мс, наш/git %sx.\n' \
+    "$(ms "$A27B_MG")" "$(ms "$A27B_GIT")" "$A27B_RATIO"
+check_condition "стенд 27: --batch $A27N объектов не дороже 2.5x git (${A27B_RATIO}x)" \
+    "$(awk -v a="$A27B_MG" -v b="$A27B_GIT" \
+        'BEGIN{print (b > 0 && a <= 2.5 * b) ? 0 : 1}')"
+
+# Блобы 4 МиБ НЕСЖИМАЕМЫЕ: в паке zlib кладёт их блоками «stored», то есть
+# на выходе ровно 4 МиБ без сжатия — так меряется потолок разжатия и копии.
+A27BIG=$ROOT/s27big
+git init -q "$A27BIG" || exit 1
+git -C "$A27BIG" config user.email stand@example.invalid
+git -C "$A27BIG" config user.name 'стенд 27'
+python3 - "$A27BIG" <<'PY27BIG'
+import random, sys
+root = sys.argv[1]
+with open("%s/packed.bin" % root, "wb") as fh:
+    fh.write(random.Random(25).randbytes(4 * 1024 * 1024))
+PY27BIG
+git -C "$A27BIG" add -A || exit 1
+git -C "$A27BIG" commit -q -m "4 МиБ несжимаемого (уедет в пак)" || exit 1
+A27BIGP=$(git -C "$A27BIG" rev-parse HEAD:packed.bin)
+git -C "$A27BIG" repack -a -d -q || exit 1
+git -C "$A27BIG" prune-packed || exit 1
+python3 - "$A27BIG" <<'PY27BIGL'
+import random, sys
+root = sys.argv[1]
+with open("%s/loose.bin" % root, "wb") as fh:
+    fh.write(random.Random(26).randbytes(4 * 1024 * 1024))
+PY27BIGL
+git -C "$A27BIG" add -A || exit 1
+git -C "$A27BIG" commit -q -m "4 МиБ несжимаемого (останется свободным)" || exit 1
+A27BIGL=$(git -C "$A27BIG" rev-parse HEAD:loose.bin)
+check_condition 'стенд 27: 4 МиБ: упакованный блоб в паке, свободный — файлом' \
+    "$([ ! -f "$A27BIG/.git/objects/${A27BIGP:0:2}/${A27BIGP:2}" ] \
+        && [ -f "$A27BIG/.git/objects/${A27BIGL:0:2}/${A27BIGL:2}" ] && echo 0 || echo 1)"
+git -C "$A27BIG" cat-file -p "$A27BIGP" > "$ROOT/s27big.git.p" 2>&1
+"$BIN" -C "$A27BIG" cat-file -p "$A27BIGP" > "$ROOT/s27big.mg.p" 2>&1
+same_file 'стенд 27: -p упакованного блоба 4 МиБ побайтово как git' \
+    "$ROOT/s27big.git.p" "$ROOT/s27big.mg.p"
+A27BIGP_MG=$(median5 "$BIN" -C "$A27BIG" cat-file -p "$A27BIGP")
+A27BIGP_GIT=$(median5 git -C "$A27BIG" cat-file -p "$A27BIGP")
+git -C "$A27BIG" cat-file -p "$A27BIGL" > "$ROOT/s27bigl.git.p" 2>&1
+"$BIN" -C "$A27BIG" cat-file -p "$A27BIGL" > "$ROOT/s27bigl.mg.p" 2>&1
+same_file 'стенд 27: -p свободного блоба 4 МиБ побайтово как git' \
+    "$ROOT/s27bigl.git.p" "$ROOT/s27bigl.mg.p"
+A27BIGL_MG=$(median5 "$BIN" -C "$A27BIG" cat-file -p "$A27BIGL")
+A27BIGL_GIT=$(median5 git -C "$A27BIG" cat-file -p "$A27BIGL")
+printf 'INFO: стенд 27: -p блоба 4 МиБ (несжимаемый): упакованный мини-гит %s мс, git %s мс;\n' \
+    "$(ms "$A27BIGP_MG")" "$(ms "$A27BIGP_GIT")"
+printf '      свободный мини-гит %s мс, git %s мс (у нас ещё сверка SHA-1 тела).\n' \
+    "$(ms "$A27BIGL_MG")" "$(ms "$A27BIGL_GIT")"
+check_condition "стенд 27: -p упакованного 4 МиБ быстрее 20 мс ($(ms "$A27BIGP_MG") мс)" \
+    "$([ "$A27BIGP_MG" -le 20000 ] && echo 0 || echo 1)"
+check_condition "стенд 27: -p свободного 4 МиБ быстрее 60 мс ($(ms "$A27BIGL_MG") мс)" \
+    "$([ "$A27BIGL_MG" -le 60000 ] && echo 0 || echo 1)"
+printf 'INFO: стенд 27: пороги среза 25b — --batch ≤ 2.5x git, -p упакованного\n'
+printf '      4 МиБ ≤ 20 мс, -p свободного ≤ 60 мс; числа выше, вердикт — сверки.\n'
+
 printf 'INFO: стенд 27: порог спеки — --batch-check 1000 объектов ≤ 300 мс; тип берётся\n'
 printf '      у корня цепочки, размер — из заголовка дельты, тела и дельты не\n'
 printf '      материализуются (срез 23c).\n'

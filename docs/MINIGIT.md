@@ -73,16 +73,19 @@ build/scan_git_forms.py с учётом продолжений строк по �
   режиме read-only — ссылки (рабочее дерево, голый репозиторий, worktree с
   файлом .git, commondir, packed-refs, отсоединённый HEAD, unborn); на .git
   работают for-each-ref (%(refname), %(refname:short), %(objectname)),
-  rev-parse по именам/HEAD/40 hex и check-ref-format. Объекты .git ещё не
-  читаются — всё, что их требует (cat-file, rev-list, поля объектов,
-  запись), отвечает 129. Хранилище мини-гита (objects.idx + objects.bin +
-  refs.list) продолжает работать как раньше.
+  rev-parse по именам/HEAD/40 hex и check-ref-format; срез 22 добавил ЧТЕНИЕ
+  СВОБОДНЫХ ОБЪЕКТОВ .git (objects/<xx>/<38 hex> через zlib, SHA-1 сверяется) —
+  на .git заработали cat-file (все формы), rev-list, rev-parse (^{…},
+  <rev>:<path>, --short, сокращённый SHA), поля объектов в for-each-ref и
+  hash-object без -w. Объект, лежащий только в паке, даёт явный отказ 129
+  (паки — срез 23); запись в .git запрещена. Хранилище мини-гита (objects.idx +
+  objects.bin + refs.list) продолжает работать как раньше.
 - Платформа: ядро — NASM, -f elf64, System V AMD64 (5595 инструкций);
   драйвер — portable C без __asm__, ввод-вывод через pread/pwrite; сборка
-  make + nasm -f elf64; бинарник build/minigit — 189 600 байт, ELF x86-64,
+  make + nasm -f elf64; бинарник build/minigit — 194 872 байта, ELF x86-64,
   glibc. Целей под aarch64, Android, iOS, Windows, macOS нет ни одной.
-- Стенд и проверки: make verify-minigit — PASS 2551 сверка (стенды срезов
-  16–20: 191 + 225 + 338 + 244 + 335); make test — 2335 точек, 0 F;
+- Стенд и проверки: make verify-minigit — PASS 2797 сверок (стенды срезов
+  16–22: 191 + 225 + 338 + 244 + 335 + 246); make test — 2335 точек, 0 F;
   make check-c-call — 21/0; make gate по reports/coverage.md — 5793 из 5793
   инструкций, 111 функций, PASS (срез 21 добавил обёртки inflate_lim_s,
   obj_parse_header_s и дозаполнил инвентарь гейта).
@@ -90,8 +93,9 @@ build/scan_git_forms.py с учётом продолжений строк по �
   0,0292 у git; for-each-ref на 60 000 ссылок 0,176 с против 1,134;
   rev-parse HEAD после среза 15 — 0,0029 с против 0,0017 (медленнее).
 - Дерево git: коммиты 92d3e84 (срезы 15–17), 63cb966 (срез 18), 59fb2c2
-  (срез 19) и 46fac19 (срез 20); сверху в рабочем дереве незакоммичен срез 21
-  (обёртки ядра); документация — разделы 44–51 PROTOCOL.
+  (срез 19), 46fac19 (срез 20) и b55379b (срез 21); сверху в рабочем дереве
+  незакоммичен срез 22 (свободные объекты .git); документация — разделы 44–52
+  PROTOCOL.
 
 ## 4. Порядок закрытия разрыва
 
@@ -103,8 +107,9 @@ build/scan_git_forms.py с учётом продолжений строк по �
 3. Чтение настоящего .git: ссылки и опция -C — ВЫПОЛНЕНО срезом 20 (раздел
    50); обёртки ядра для объектов (inflate_lim_s, obj_parse_header_s) — срезом 21
    (раздел 51). Осталось: свободные объекты .git в драйвере (objects/xx/yyyy) —
-   срез 22; паки (.idx v2, цепочки дельт, новая функция ядра odb_gitidx_find) —
-   срез 23.
+   срез 22 — ВЫПОЛНЕН (раздел 52: свободные объекты .git читаются, паки дают
+   явный отказ 129); паки (.idx v2, цепочки дельт, новая функция ядра
+   odb_gitidx_find) — срез 23.
 4. История и вывод: log (7), merge-base --is-ancestor (6), show (1),
    ls-tree (1).
 5. Сборка объектов: mktree (4), commit-tree (2), fast-import (1).

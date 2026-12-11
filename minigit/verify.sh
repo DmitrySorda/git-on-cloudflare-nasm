@@ -2845,6 +2845,34 @@ git_c() { # label dir args...
     same_file "$label: stderr" "$ROOT/git.err" "$ROOT/mg.err"
 }
 
+# Как git_c, но stdin обеих команд пуст: --batch и --batch-check читают
+# поток объектов со стандартного ввода.
+git_c_empty() { # label dir args...
+    local label="$1" dir="$2"
+    shift 2
+    "$BIN" -C "$dir" "$@" < /dev/null > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    local mrc=$?
+    git -C "$dir" "$@" < /dev/null > "$ROOT/git.out" 2> "$ROOT/git.err"
+    local grc=$?
+    check_rc "$label: код выхода" "$mrc" "$grc"
+    same_file "$label: stdout" "$ROOT/git.out" "$ROOT/mg.out"
+    same_file "$label: stderr" "$ROOT/git.err" "$ROOT/mg.err"
+}
+
+# Как git_c, но обе команды читают stdin из файла: --batch берёт поток
+# объектов именно оттуда.
+git_c_input() { # label input dir args...
+    local label="$1" input="$2" dir="$3"
+    shift 3
+    "$BIN" -C "$dir" "$@" < "$input" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    local mrc=$?
+    git -C "$dir" "$@" < "$input" > "$ROOT/git.out" 2> "$ROOT/git.err"
+    local grc=$?
+    check_rc "$label: код выхода" "$mrc" "$grc"
+    same_file "$label: stdout" "$ROOT/git.out" "$ROOT/mg.out"
+    same_file "$label: stderr" "$ROOT/git.err" "$ROOT/mg.err"
+}
+
 # Отказ мини-гита на git-бэкенде: код 129, свой текст, stdout пуст.
 git_no() { # label dir args...
     local label="$1" dir="$2"
@@ -3041,37 +3069,48 @@ check_rc 'стенд 24: относительный -C — код выхода' 
 same_file 'стенд 24: относительный -C — stdout' "$ROOT/git.out" "$ROOT/mg.out"
 same_str 'стенд 24: относительный -C — прочитан HEAD' "$S24C3" "$(cat "$ROOT/mg.out")"
 
-# --- отказы: запись в .git и команды, которым нужны объекты (129) ---
-git_no 'стенд 24: cat-file -t' "$S24W" cat-file -t HEAD
-git_no 'стенд 24: cat-file -s' "$S24W" cat-file -s HEAD
-git_no 'стенд 24: cat-file -p' "$S24W" cat-file -p HEAD
-git_no 'стенд 24: cat-file -e' "$S24W" cat-file -e HEAD
-git_no 'стенд 24: cat-file --batch' "$S24W" cat-file --batch
-git_no 'стенд 24: cat-file --batch-check' "$S24W" cat-file --batch-check
-git_no 'стенд 24: cat-file <тип> <объект>' "$S24W" cat-file commit HEAD
-git_no 'стенд 24: rev-parse <rev>:<path>' "$S24W" rev-parse 'HEAD:g1.txt'
-git_no 'стенд 24: rev-parse ^{commit}' "$S24W" rev-parse 'v1^{commit}'
-git_no 'стенд 24: rev-parse ^{tree}' "$S24W" rev-parse 'HEAD^{tree}'
-git_no 'стенд 24: rev-parse --short' "$S24W" rev-parse --short HEAD
-git_no 'стенд 24: rev-parse сокращённый SHA' "$S24W" \
+# --- срез 22: свободные объекты .git читаются — те же формы сверяются ---
+# Срез 20 отвечал на них отказом 129 «нужны объекты». Теперь они читают
+# objects/<xx>/<38 hex>, и проверки стали сверками с git ТОГО ЖЕ числа и
+# вида (код, stdout, stderr в дословном сравнении — как было у отказа):
+# число сверок стенда не меняется.
+#
+# Три места на фикстуре с битой ссылкой p-broken (объекта нет) git 2.53.0
+# валит в «free(): double free detected» (код 134) — это дефект самого git,
+# воспроизводить его мини-гитом бессмысленно, поэтому такие формы
+# сверяются на ссылках с настоящими объектами (шаблоны в аргументах).
+git_c 'стенд 24: cat-file -t' "$S24W" cat-file -t HEAD
+git_c 'стенд 24: cat-file -s' "$S24W" cat-file -s HEAD
+git_c 'стенд 24: cat-file -p' "$S24W" cat-file -p HEAD
+git_c 'стенд 24: cat-file -e' "$S24W" cat-file -e HEAD
+git_c_empty 'стенд 24: cat-file --batch' "$S24W" cat-file --batch
+git_c_empty 'стенд 24: cat-file --batch-check' "$S24W" cat-file --batch-check
+git_c 'стенд 24: cat-file <тип> <объект>' "$S24W" cat-file commit HEAD
+git_c 'стенд 24: rev-parse <rev>:<path>' "$S24W" rev-parse 'HEAD:g1.txt'
+git_c 'стенд 24: rev-parse ^{commit}' "$S24W" rev-parse 'v1^{commit}'
+git_c 'стенд 24: rev-parse ^{tree}' "$S24W" rev-parse 'HEAD^{tree}'
+git_c 'стенд 24: rev-parse --short' "$S24W" rev-parse --short HEAD
+git_c 'стенд 24: rev-parse сокращённый SHA' "$S24W" \
     rev-parse "$(printf '%s' "$S24C3" | cut -c1-8)"
-git_no 'стенд 24: for-each-ref %(objecttype)' "$S24W" for-each-ref \
+git_c 'стенд 24: for-each-ref %(objecttype)' "$S24W" for-each-ref \
     --format='%(refname) %(objecttype)'
-git_no 'стенд 24: for-each-ref %(objectname:short)' "$S24W" for-each-ref \
+git_c 'стенд 24: for-each-ref %(objectname:short)' "$S24W" for-each-ref \
     --format='%(refname) %(objectname:short)'
-git_no 'стенд 24: for-each-ref %(contents:subject)' "$S24W" for-each-ref \
-    --format='%(refname) %(contents:subject)'
-git_no 'стенд 24: for-each-ref %(committerdate:unix)' "$S24W" for-each-ref \
-    --format='%(refname) %(committerdate:unix)'
-git_no 'стенд 24: for-each-ref %(*objectname)' "$S24W" for-each-ref \
-    --format='%(refname) %(*objectname)'
-git_no 'стенд 24: for-each-ref без формата' "$S24W" for-each-ref
-git_no 'стенд 24: for-each-ref --points-at' "$S24W" for-each-ref \
-    --points-at HEAD --format='%(refname)'
-git_no 'стенд 24: for-each-ref --sort=committerdate' "$S24W" for-each-ref \
-    --sort=committerdate --format='%(refname)'
-git_no 'стенд 24: rev-list' "$S24W" rev-list HEAD
-git_no 'стенд 24: rev-list --count' "$S24W" rev-list --count HEAD
+git_c 'стенд 24: for-each-ref %(contents:subject)' "$S24W" for-each-ref \
+    --format='%(refname) %(contents:subject)' refs/heads/main refs/tags/
+git_c 'стенд 24: for-each-ref %(committerdate:unix)' "$S24W" for-each-ref \
+    --format='%(refname) %(committerdate:unix)' refs/heads/main refs/tags/
+git_c 'стенд 24: for-each-ref %(*objectname)' "$S24W" for-each-ref \
+    --format='%(refname) %(*objectname)' refs/heads/main refs/tags/
+git_c 'стенд 24: for-each-ref без формата' "$S24W" for-each-ref
+git_c 'стенд 24: for-each-ref --points-at' "$S24W" for-each-ref \
+    --points-at HEAD --format='%(refname)' refs/heads/main refs/tags/
+git_c 'стенд 24: for-each-ref --sort=committerdate' "$S24W" for-each-ref \
+    --sort=committerdate --format='%(refname)' refs/heads/main refs/tags/
+git_c 'стенд 24: rev-list' "$S24W" rev-list HEAD
+git_c 'стенд 24: rev-list --count' "$S24W" rev-list --count HEAD
+
+# --- отказы, которые остались: запись в .git запрещена (129) ---
 git_no 'стенд 24: update-ref' "$S24W" update-ref refs/heads/p-never "$S24C3"
 git_no 'стенд 24: update-ref -d' "$S24W" update-ref -d refs/heads/side
 git_no 'стенд 24: update-ref --stdin' "$S24W" update-ref --stdin
@@ -3116,12 +3155,344 @@ same_str 'стенд 24: в .git не появился refs.list мини-гит
 same_str 'стенд 24: временных файлов minigit нет' '0' \
     "$(find "$S24W/.git" "$S24PK/.git" "$S24BARE" -name '.mgtmp.*' \
         | wc -l | tr -d ' ')"
-printf 'INFO: расхождения стенда 24 названы и осознаны: на git-бэкенде отказ\n'
-printf '      129 печатает СВОЙ текст (у git та же команда либо работает,\n'
-printf '      либо падает другим кодом); for-each-ref с полями объектов и без\n'
-printf '      формата отказывает 129, хотя git их печатает; -C в каталог вне git\n'
-printf '      даёт своё прежнее сообщение (код тот же 128); граница файловой\n'
-printf '      системы при поиске вверх не проверяется — подъём идёт до "/".\n'
+printf 'INFO: расхождения стенда 24 названы и осознаны: срез 22 включил чтение\n'
+printf '      СВОБОДНЫХ объектов .git, поэтому 21 прежний отказ 129 стал сверкой\n'
+printf '      с git (то же число сверок: код, stdout и stderr); остались отказы\n'
+printf '      на запись (update-ref, pack-refs, hash-object -w, init) — они\n'
+printf '      печатают СВОЙ текст, у git те же команды работают; -C в каталог\n'
+printf '      вне git даёт своё прежнее сообщение (код тот же 128); граница\n'
+printf '      файловой системы при поиске вверх не проверяется — подъём до "/".\n'
+
+# --------------------------- стенд 25: свободные объекты .git (срез 22)
+section 'стенд 25: .git — свободные объекты: cat-file, rev-list, rev-parse, for-each-ref (срез 22)'
+
+# Фикстура БЕЗ gc: все объекты свободные (objects/<xx>/<38 hex>), паков нет.
+# В ней все четыре типа объекта, пустой блоб, блоб в 1,5 МиБ несжимаемых
+# данных и блоб в 2 МиБ нулей: сжатый файл второго в сотни раз меньше тела,
+# и именно он проверяет рост вместимости разжатия (размер файла ×4, затем
+# удвоение) — без роста cat-file -p дал бы отказ вместо байт.
+#
+# Ссылка p-broken (объекта нет) есть с самого начала: на ней проверяется
+# текст git «fatal: missing object <sha> for <ref>» и 7 hex в
+# %(objectname:short). Три формы (%(contents:subject),
+# %(committerdate:unix), --sort, --points-at) на битой ссылке валят САМ git
+# («free(): double free detected», код 134) — это дефект git 2.53.0,
+# повторять его мини-гитом бессмысленно, поэтому такие формы сверяются на
+# ссылках с настоящими объектами (шаблоны в аргументах).
+O25=$ROOT/s25objs
+git init -q "$O25" || exit 1
+git -C "$O25" config user.email stand@example.invalid
+git -C "$O25" config user.name 'стенд 25'
+git -C "$O25" config advice.nestedTag false
+printf 'первый\n' > "$O25/a.txt"
+mkdir -p "$O25/sub/deep"
+printf 'глубокий\n' > "$O25/sub/deep/d.txt"
+: > "$O25/empty.bin"
+head -c 1572864 /dev/urandom > "$O25/big.bin" || exit 1
+head -c 2097152 /dev/zero > "$O25/zero.bin" || exit 1
+git -C "$O25" add -A || exit 1
+git -C "$O25" commit -q -m 'первый коммит' || exit 1
+printf 'второй\n' >> "$O25/a.txt"
+git -C "$O25" add -A
+git -C "$O25" commit -q -m 'второй коммит' -m 'второй абзац сообщения'
+git -C "$O25" tag -a -m 'сообщение annotated тега' v1 HEAD~1
+git -C "$O25" tag light HEAD
+git -C "$O25" branch side HEAD~1
+printf '0123456789abcdef0123456789abcdef01234567\n' \
+    > "$O25/.git/refs/heads/p-broken"
+O25C=$(git -C "$O25" rev-parse HEAD)
+O25T=$(git -C "$O25" rev-parse 'HEAD^{tree}')
+O25B=$(git -C "$O25" rev-parse 'HEAD:a.txt')
+O25E=$(git -C "$O25" rev-parse 'HEAD:empty.bin')
+O25G=$(git -C "$O25" rev-parse 'HEAD:big.bin')
+O25Z=$(git -C "$O25" rev-parse 'HEAD:zero.bin')
+O25A=$(git -C "$O25" rev-parse v1)
+O25L=$(git -C "$O25" rev-parse 'light^{commit}')
+O25MISS=0123456789abcdef0123456789abcdef01234567
+# Шаблон для форм, на которых git падает от битой ссылки: только ссылки с
+# настоящими объектами.
+O25REFS='refs/heads/main refs/heads/side refs/tags/'
+
+check_condition 'стенд 25: фикстура собрана (коммит, дерево, блоб, тег)' \
+    "$([ -n "$O25C" ] && [ -n "$O25T" ] && [ -n "$O25B" ] \
+       && [ -n "$O25A" ] && echo 0 || echo 1)"
+check_condition 'стенд 25: в objects/pack нет ни одного .idx (без gc)' \
+    "$([ "$(find "$O25/.git/objects/pack" -name '*.idx' 2>/dev/null | wc -l)" = 0 ] && echo 0 || echo 1)"
+check_condition 'стенд 25: все объекты фикстуры лежат свободными файлами' \
+    "$([ "$(find "$O25/.git/objects" -mindepth 2 -maxdepth 2 -type f | wc -l)" -ge 10 ] && echo 0 || echo 1)"
+check_condition 'стенд 25: блоб из нулей — свободный файл' \
+    "$([ -f "$O25/.git/objects/${O25Z:0:2}/${O25Z:2}" ] && echo 0 || echo 1)"
+
+# Слепок .git до чтения: доказательство, что чтение объектов .git не меняет.
+git_snapshot "$O25/.git" "$ROOT/s25.snap.before"
+printf 'INFO: стенд 25 читает СВОБОДНЫЕ объекты настоящего .git (фикстура без\n'
+printf '      gc), сверяя каждую форму с git дословно; паки, порча объекта и\n'
+printf '      неизменность .git проверяются отдельно.\n'
+
+# --- cat-file -t/-s/-p по всем четырём типам ---
+git_c 'стенд 25: cat-file -t коммита' "$O25" cat-file -t "$O25C"
+git_c 'стенд 25: cat-file -t дерева' "$O25" cat-file -t "$O25T"
+git_c 'стенд 25: cat-file -t блоба' "$O25" cat-file -t "$O25B"
+git_c 'стенд 25: cat-file -t annotated тега' "$O25" cat-file -t "$O25A"
+git_c 'стенд 25: cat-file -t HEAD (имя ссылки)' "$O25" cat-file -t HEAD
+git_c 'стенд 25: cat-file -t v1 (имя тега)' "$O25" cat-file -t v1
+git_c 'стенд 25: cat-file -s коммита' "$O25" cat-file -s "$O25C"
+git_c 'стенд 25: cat-file -s дерева' "$O25" cat-file -s "$O25T"
+git_c 'стенд 25: cat-file -s блоба' "$O25" cat-file -s "$O25B"
+git_c 'стенд 25: cat-file -s тега' "$O25" cat-file -s "$O25A"
+git_c 'стенд 25: cat-file -s пустого блоба (0 байт)' "$O25" cat-file -s "$O25E"
+git_c 'стенд 25: cat-file -p пустого блоба' "$O25" cat-file -p "$O25E"
+git_c 'стенд 25: cat-file -p коммита' "$O25" cat-file -p "$O25C"
+git_c 'стенд 25: cat-file -p дерева' "$O25" cat-file -p "$O25T"
+git_c 'стенд 25: cat-file -p блоба' "$O25" cat-file -p "$O25B"
+git_c 'стенд 25: cat-file -p annotated тега' "$O25" cat-file -p "$O25A"
+git_c 'стенд 25: cat-file -p блоба 1,5 МиБ' "$O25" cat-file -p "$O25G"
+git_c 'стенд 25: cat-file -p блоба из нулей 2 МиБ (рост вместимости)' \
+    "$O25" cat-file -p "$O25Z"
+git_c 'стенд 25: cat-file -p <rev>:<path> глубокого файла' "$O25" \
+    cat-file -p 'HEAD:sub/deep/d.txt'
+
+# Предел роста вместимости: сжатый файл блоба из нулей должен быть меньше
+# тела более чем вчетверо — иначе первая вместимость (размер файла ×4)
+# хватила бы и удвоение не проверялось бы вовсе.
+O25ZFILE=$(stat -c %s "$O25/.git/objects/${O25Z:0:2}/${O25Z:2}")
+O25ZBODY=$(git -C "$O25" cat-file -s "$O25Z")
+check_condition 'стенд 25: тело блоба больше 4× сжатого файла (нужен рост)' \
+    "$([ "$((O25ZFILE * 4))" -lt "$O25ZBODY" ] && echo 0 || echo 1)"
+check_condition 'стенд 25: тело блоба из нулей — 2 МиБ' \
+    "$([ "$O25ZBODY" = 2097152 ] && echo 0 || echo 1)"
+
+# --- cat-file -e ---
+git_c 'стенд 25: cat-file -e коммита' "$O25" cat-file -e "$O25C"
+git_c 'стенд 25: cat-file -e пустого блоба' "$O25" cat-file -e "$O25E"
+git_c 'стенд 25: cat-file -e отсутствующего 40 hex (код 1, тишина)' \
+    "$O25" cat-file -e "$O25MISS"
+git_c 'стенд 25: cat-file -e несуществующей ссылки' "$O25" \
+    cat-file -e refs/heads/nosuch
+
+# --- cat-file <тип> <объект>: тело в сыром виде ---
+git_c 'стенд 25: cat-file commit' "$O25" cat-file commit "$O25C"
+git_c 'стенд 25: cat-file tree' "$O25" cat-file tree "$O25T"
+git_c 'стенд 25: cat-file blob' "$O25" cat-file blob "$O25B"
+git_c 'стенд 25: cat-file tag' "$O25" cat-file tag "$O25A"
+git_c 'стенд 25: cat-file blob дерева (bad file)' "$O25" \
+    cat-file blob "$O25T"
+git_c 'стенд 25: cat-file commit отсутствующего (bad file)' "$O25" \
+    cat-file commit "$O25MISS"
+
+# --- --batch и --batch-check ---
+printf '%s\n%s\n%s\n%s\n' "$O25C" "$O25A" "$O25MISS" \
+    'HEAD:sub/deep/d.txt' > "$ROOT/s25.batch.in"
+git_c_input 'стенд 25: cat-file --batch' "$ROOT/s25.batch.in" "$O25" \
+    cat-file --batch
+git_c_input 'стенд 25: cat-file --batch-check' "$ROOT/s25.batch.in" "$O25" \
+    cat-file --batch-check
+git_c_empty 'стенд 25: cat-file --batch с пустым вводом' "$O25" \
+    cat-file --batch
+
+# --- rev-list и rev-parse ---
+git_c 'стенд 25: rev-list HEAD' "$O25" rev-list HEAD
+git_c 'стенд 25: rev-list --count HEAD' "$O25" rev-list --count HEAD
+git_c 'стенд 25: rev-list --parents HEAD' "$O25" rev-list --parents HEAD
+git_c 'стенд 25: rev-list --count v1 (annotated тег)' "$O25" \
+    rev-list --count v1
+git_c 'стенд 25: rev-list отсутствующего (bad object)' "$O25" \
+    rev-list "$O25MISS"
+git_c 'стенд 25: rev-parse HEAD^{tree}' "$O25" rev-parse 'HEAD^{tree}'
+git_c 'стенд 25: rev-parse v1^{commit}' "$O25" rev-parse 'v1^{commit}'
+git_c 'стенд 25: rev-parse v1^{}' "$O25" rev-parse 'v1^{}'
+git_c 'стенд 25: rev-parse HEAD:a.txt' "$O25" rev-parse 'HEAD:a.txt'
+git_c 'стенд 25: rev-parse HEAD:sub' "$O25" rev-parse 'HEAD:sub'
+git_c 'стенд 25: rev-parse HEAD:sub/deep/d.txt' "$O25" \
+    rev-parse 'HEAD:sub/deep/d.txt'
+git_c 'стенд 25: rev-parse HEAD:empty.bin' "$O25" rev-parse 'HEAD:empty.bin'
+git_c 'стенд 25: rev-parse --verify light:a.txt' "$O25" \
+    rev-parse --verify 'light:a.txt'
+git_c 'стенд 25: rev-parse --short HEAD' "$O25" rev-parse --short HEAD
+git_c 'стенд 25: rev-parse --short=4 HEAD' "$O25" rev-parse --short=4 HEAD
+git_c 'стенд 25: rev-parse сокращённого SHA (8 hex)' "$O25" \
+    rev-parse "$(printf '%s' "$O25C" | cut -c1-8)"
+git_c 'стенд 25: rev-parse сокращённого SHA (7 hex)' "$O25" \
+    rev-parse "$(printf '%s' "$O25T" | cut -c1-7)"
+git_c 'стенд 25: rev-parse 3 hex (короче предела — не имя)' "$O25" \
+    rev-parse "$(printf '%s' "$O25C" | cut -c1-3)"
+
+# --- for-each-ref: поля объектов ---
+git_c 'стенд 25: for-each-ref без формата' "$O25" for-each-ref
+git_c 'стенд 25: for-each-ref %(objecttype)' "$O25" for-each-ref \
+    --format='%(refname) %(objecttype)'
+git_c 'стенд 25: for-each-ref %(objectname:short)' "$O25" for-each-ref \
+    --format='%(refname) %(objectname:short) %(objecttype)'
+git_c 'стенд 25: for-each-ref %(contents:subject)' "$O25" for-each-ref \
+    --format='%(refname)|%(contents:subject)|' $O25REFS
+git_c 'стенд 25: for-each-ref %(contents) по тегам' "$O25" for-each-ref \
+    --format='%(refname)|%(contents)' refs/tags/
+git_c 'стенд 25: for-each-ref %(contents:body)' "$O25" for-each-ref \
+    --format='%(refname)|%(contents:body)|' refs/heads/main
+git_c 'стенд 25: for-each-ref %(committerdate:unix)' "$O25" for-each-ref \
+    --format='%(refname) %(committerdate:unix)' $O25REFS
+git_c 'стенд 25: for-each-ref %(*objectname) и %(*objecttype)' "$O25" \
+    for-each-ref --format='%(refname) %(*objectname) %(*objecttype)' \
+    refs/tags/
+git_c 'стенд 25: for-each-ref --sort=committerdate' "$O25" for-each-ref \
+    --sort=committerdate --format='%(refname)' $O25REFS
+git_c 'стенд 25: for-each-ref --sort=-committerdate' "$O25" for-each-ref \
+    --sort=-committerdate --format='%(refname)' $O25REFS
+git_c 'стенд 25: for-each-ref --points-at HEAD' "$O25" for-each-ref \
+    --points-at HEAD --format='%(refname)' $O25REFS
+git_c 'стенд 25: for-each-ref --points-at цели тега' "$O25" \
+    for-each-ref --points-at "$O25L" --format='%(refname)' $O25REFS
+git_c 'стенд 25: for-each-ref ссылки на отсутствующий объект' "$O25" \
+    for-each-ref --format='%(refname) %(objecttype)' refs/heads/p-broken
+git_c 'стенд 25: for-each-ref %(objectname:short) битой ссылки (7 hex)' \
+    "$O25" for-each-ref --format='%(refname) %(objectname:short)' \
+    refs/heads/p-broken
+
+# --- hash-object без -w: объект не пишется, SHA-1 как у git ---
+git_c 'стенд 25: hash-object файла' "$O25" hash-object "$O25/a.txt"
+git_c 'стенд 25: hash-object -t blob файла' "$O25" \
+    hash-object -t blob "$O25/a.txt"
+git_c 'стенд 25: hash-object пустого файла' "$O25" hash-object "$O25/empty.bin"
+git_c 'стенд 25: hash-object большого файла' "$O25" hash-object "$O25/big.bin"
+
+# --- отказы: объект только в паке и запись в .git ---
+O25P=$ROOT/s25packed
+cp -a "$O25" "$O25P" || exit 1
+git -C "$O25P" update-ref -d refs/heads/p-broken
+git -C "$O25P" repack -a -d -q || exit 1
+O25PC=$(git -C "$O25P" rev-parse HEAD)
+check_condition 'стенд 25: в пакованном репозитории есть .idx' \
+    "$([ -n "$(find "$O25P/.git/objects/pack" -name '*.idx' | head -1)" ] && echo 0 || echo 1)"
+check_condition 'стенд 25: свободного файла коммита в пакованном нет' \
+    "$([ ! -f "$O25P/.git/objects/${O25PC:0:2}/${O25PC:2}" ] && echo 0 || echo 1)"
+$BIN -C "$O25P" cat-file -t "$O25PC" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 25: cat-file -t упакованного объекта — код 129' "$?" 129
+contains 'стенд 25: cat-file -t упакованного — текст про паки' \
+    "$ROOT/mg.err" 'reading packed objects is not supported by minigit on .git'
+contains 'стенд 25: cat-file -t упакованного — срез 23' \
+    "$ROOT/mg.err" 'slice 23'
+same_str 'стенд 25: cat-file -t упакованного — stdout пуст' '' \
+    "$(cat "$ROOT/mg.out")"
+$BIN -C "$O25P" cat-file -e "$O25PC" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 25: cat-file -e упакованного объекта — код 129' "$?" 129
+contains 'стенд 25: cat-file -e упакованного — текст про паки' \
+    "$ROOT/mg.err" 'reading packed objects is not supported by minigit on .git'
+$BIN -C "$O25P" rev-list HEAD > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 25: rev-list в пакованном репозитории — код 129' "$?" 129
+contains 'стенд 25: rev-list в пакованном — текст про паки' \
+    "$ROOT/mg.err" 'reading packed objects'
+# Сокращение SHA требует однозначности по ВСЕМ объектам: пока в objects/pack
+# есть .idx, множество свободных объектов неполно, и мини-гит отказывает 129.
+$BIN -C "$O25P" rev-parse --short HEAD > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 25: rev-parse --short при паках — код 129' "$?" 129
+contains 'стенд 25: rev-parse --short при паках — текст' "$ROOT/mg.err" \
+    'uniqueness over packed objects needs packs'
+# Чтобы отказ был именно про сокращение (а не про сам объект в паке), коммит
+# ветки main кладётся обратно СВОБОДНЫМ файлом — .idx пака при этом остаётся.
+mkdir -p "$O25P/.git/objects/${O25PC:0:2}"
+cp "$O25/.git/objects/${O25PC:0:2}/${O25PC:2}" \
+    "$O25P/.git/objects/${O25PC:0:2}/${O25PC:2}"
+check_condition 'стенд 25: коммит main снова свободный файл, .idx на месте' \
+    "$([ -f "$O25P/.git/objects/${O25PC:0:2}/${O25PC:2}" ] \
+       && [ -n "$(find "$O25P/.git/objects/pack" -name '*.idx' | head -1)" ] \
+       && echo 0 || echo 1)"
+git_c 'стенд 25: cat-file -t коммита, ставшего свободным' "$O25P" \
+    cat-file -t "$O25PC"
+$BIN -C "$O25P" for-each-ref --format='%(objectname:short)' \
+    > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 25: for-each-ref %(objectname:short) при паках — код 129' \
+    "$?" 129
+contains 'стенд 25: %(objectname:short) при паках — текст' "$ROOT/mg.err" \
+    'uniqueness over packed objects needs packs'
+$BIN -C "$O25P" update-ref refs/heads/p-never "$O25PC" \
+    > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 25: update-ref в .git — код 129' "$?" 129
+contains 'стенд 25: update-ref в .git — текст записи' "$ROOT/mg.err" \
+    'writing into .git is disabled'
+same_str 'стенд 25: отказ update-ref не создал ссылку' 'нет' \
+    "$([ -e "$O25P/.git/refs/heads/p-never" ] && echo да || echo нет)"
+
+# --- испорченные свободные объекты: три вида порчи и свой отказ 128 ---
+O25X=$ROOT/s25corrupt
+cp -a "$O25" "$O25X" || exit 1
+git -C "$O25X" update-ref -d refs/heads/p-broken
+XC=$(git -C "$O25X" rev-parse 'HEAD:sub/deep/d.txt')
+XPATH=$O25X/.git/objects/${XC:0:2}/${XC:2}
+chmod u+w "$XPATH"
+python3 - "$XPATH" <<'PY25A'
+import sys
+path = sys.argv[1]
+data = bytearray(open(path, 'rb').read())
+data[len(data) // 2] ^= 0xFF
+open(path, 'wb').write(bytes(data))
+PY25A
+$BIN -C "$O25X" cat-file -t "$XC" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 25: битый zlib — код 128' "$?" 128
+contains 'стенд 25: битый zlib — текст про поток' "$ROOT/mg.err" \
+    'inflate: data stream error'
+same_str 'стенд 25: битый zlib — stdout пуст' '' "$(cat "$ROOT/mg.out")"
+git -C "$O25X" cat-file -t "$XC" > /dev/null 2>&1
+check_rc 'стенд 25: git на том же объекте — код 128 (для сравнения)' \
+    "$?" 128
+
+# Второй вид порчи: zlib правильный, содержимое не совпадает с именем файла.
+# Это ловит только проверка SHA-1: git cat-file её не делает (он печатает
+# испорченное тело и возвращает 0), а fsck — делает.
+O25Y=$ROOT/s25hash
+cp -a "$O25" "$O25Y" || exit 1
+git -C "$O25Y" update-ref -d refs/heads/p-broken
+YC=$(git -C "$O25Y" rev-parse 'HEAD:a.txt')
+YPATH=$O25Y/.git/objects/${YC:0:2}/${YC:2}
+chmod u+w "$YPATH"
+python3 - "$YPATH" <<'PY25B'
+import sys
+import zlib
+path = sys.argv[1]
+raw = zlib.decompress(open(path, 'rb').read())
+head, body = raw.split(b'\x00', 1)
+# длина тела та же: git fsck сверяет хеш только тогда, когда размер из
+# заголовка совпадает с настоящим (проба build/minigit9_probe_c.log, C2)
+body = bytes([(body[0] + 1) % 256]) + body[1:] if body else b'X'
+open(path, 'wb').write(zlib.compress(head + b'\x00' + body, 9))
+PY25B
+$BIN -C "$O25Y" cat-file -t "$YC" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 25: подмена содержимого — код 128' "$?" 128
+contains 'стенд 25: подмена содержимого — hash-path mismatch' \
+    "$ROOT/mg.err" 'hash-path mismatch, found at: '
+same_str 'стенд 25: подмена содержимого — stdout пуст' '' \
+    "$(cat "$ROOT/mg.out")"
+check_condition 'стенд 25: git fsck на подменённом объекте — hash-path mismatch' \
+    "$(git -C "$O25Y" fsck 2>&1 | grep -qF 'hash-path mismatch, found at: ' \
+       && echo 0 || echo 1)"
+git -C "$O25Y" cat-file -t "$YC" > /dev/null 2>&1
+check_rc 'стенд 25: git cat-file ту же подмену НЕ замечает (код 0)' "$?" 0
+
+# Третий вид порчи: пустой файл объекта.
+O25ZR=$ROOT/s25emptyobj
+cp -a "$O25" "$O25ZR" || exit 1
+git -C "$O25ZR" update-ref -d refs/heads/p-broken
+ZVC=$(git -C "$O25ZR" rev-parse 'HEAD:empty.bin')
+ZVPATH=$O25ZR/.git/objects/${ZVC:0:2}/${ZVC:2}
+chmod u+w "$ZVPATH"
+: > "$ZVPATH"
+$BIN -C "$O25ZR" cat-file -s "$ZVC" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 25: пустой файл объекта — код 128' "$?" 128
+contains 'стенд 25: пустой файл объекта — текст' "$ROOT/mg.err" \
+    'object file is empty'
+
+# --- .git не изменился: слепок путей, размеров и mtime ---
+git_snapshot "$O25/.git" "$ROOT/s25.snap.after"
+same_file 'стенд 25: .git фикстуры не изменился (пути, размеры, mtime)' \
+    "$ROOT/s25.snap.before" "$ROOT/s25.snap.after"
+same_str 'стенд 25: в .git не появился objects.idx мини-гита' 'нет' \
+    "$([ -e "$O25/.git/objects.idx" ] && echo да || echo нет)"
+same_str 'стенд 25: в .git не появился refs.list мини-гита' 'нет' \
+    "$([ -e "$O25/.git/refs.list" ] && echo да || echo нет)"
+same_str 'стенд 25: временных файлов minigit в .git нет' '0' \
+    "$(find "$O25/.git" -name '.mgtmp.*' | wc -l | tr -d ' ')"
+printf 'INFO: стенд 25: паки и порча объекта дают ЯВНЫЙ отказ мини-гита со\n'
+printf '      своим текстом (129 — объект в паке, 128 — порча); тексты git на\n'
+printf '      каждую порчу — build/minigit9_probe_c.log.\n'
 
 # ---------------------------------------------------------------- итог
 printf '\n'

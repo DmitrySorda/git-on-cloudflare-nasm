@@ -498,6 +498,54 @@ typedef struct {
 
 extern long odb_shortest_prefix(const odb_shortest_prefix_request *request);
 
+/* ---- срез 21 (docs/CONTRACT.md, обязательство 22) ---------------------
+ *
+ * Две обёртки для чтения СВОБОДНЫХ объектов .git: тело объекта сжато zlib,
+ * а часть результата ядро отдаёт в регистрах, которых C не видит (адрес за
+ * потоком — R9, смещение тела — RDX). */
+
+/* Результат inflate_lim_s: код разжатия, адрес за потоком и inf_err. */
+struct kernel_inflate_result {
+    long code;          /* 0: RAX inflate_lim — байт вывода, -1, -2 */
+    uint64_t end;       /* 8: адрес первого байта за zlib-потоком (R9) */
+    int64_t inf_err;    /* 16: inf_err (dword) со знаком */
+};
+
+/* inflate_lim_s: src/capi.asm, метка inflate_lim_s.
+ * {0: сжатый поток, 8: длина потока, 16: буфер вывода, 24: вместимость,
+ *  32: адрес struct kernel_inflate_result}.
+ * RAX = 0 — передано; -1 — битый запрос (структура не пишется). code = -2 —
+ * вывод не влез во вместимость (inf_err = 9): вызывающий растит буфер.
+ * Хвост за концом zlib-потока (в том же буфере) ошибкой не считается:
+ * адрес за потоком — поле end. */
+typedef struct {
+    uint64_t stream;    /* 0: сжатый поток */
+    uint64_t len;       /* 8: его длина */
+    uint64_t out;       /* 16: буфер вывода */
+    uint64_t cap;       /* 24: вместимость буфера вывода */
+    uint64_t result;    /* 32: struct kernel_inflate_result * */
+} inflate_lim_s_request;
+
+extern long inflate_lim_s(const inflate_lim_s_request *request);
+
+/* Результат obj_parse_header_s: тип объекта и смещение его тела. */
+struct kernel_obj_header {
+    uint64_t type;      /* 0: 1 commit, 2 tree, 3 blob, 4 tag; 0 — битый */
+    uint64_t offset;    /* 8: смещение тела после нуля заголовка */
+};
+
+/* obj_parse_header_s: src/capi.asm, метка obj_parse_header_s.
+ * {0: данные объекта (заголовок с телом), 8: длина, 16: адрес структуры}.
+ * RAX = 0 — передано; -1 — битый запрос. Битый заголовок — тип 0: это НЕ
+ * отказ обёртки, а факт о данных. */
+typedef struct {
+    uint64_t data;      /* 0: данные объекта */
+    uint64_t len;       /* 8: их длина */
+    uint64_t out;       /* 16: struct kernel_obj_header * */
+} obj_parse_header_s_request;
+
+extern long obj_parse_header_s(const obj_parse_header_s_request *request);
+
 /* odb_find_prefix: src/odb.asm, метка odb_find_prefix.
  * {0: idx, 8: длина idx, 16: префикс hex, 24: длина префикса,
  *  32: буфер на 20 байт}. RAX = число совпадений (0/1/2 и больше —

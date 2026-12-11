@@ -686,7 +686,20 @@ printf 'ref: refs/heads/main\n' > "$ROOT/head.expected"
 same_file 'HEAD хранилища — символическая ссылка' \
     "$ROOT/head.expected" "$ROOT/store_hist/HEAD"
 
-refused 'rev-parse HEAD~1 (переход к родителю)' "$STORE_H" rev-parse 'HEAD~1'
+# Срез 24b: переход к родителю (HEAD~1, HEAD^1, ^0) реализован на обоих
+# бэкендах — ожидание отказа 129 заменено сверкой с git.
+same_cmd 'rev-parse HEAD~1 (переход к родителю, срез 24b)' "$STORE_H" "$HIST" \
+    rev-parse 'HEAD~1'
+same_cmd 'rev-parse HEAD^1 (первый родитель, срез 24b)' "$STORE_H" "$HIST" \
+    rev-parse 'HEAD^1'
+same_cmd 'rev-parse HEAD^0 (разыменование до коммита, срез 24b)' "$STORE_H" \
+    "$HIST" rev-parse 'HEAD^0'
+same_cmd 'rev-parse v1~2 (annotated тег, срез 24b)' "$STORE_H" "$HIST" \
+    rev-parse 'v1~2'
+same_cmd 'rev-parse HEAD~200 (за корень, срез 24b)' "$STORE_H" "$HIST" \
+    rev-parse 'HEAD~200'
+same_cmd 'rev-parse HEAD^2 (второго родителя нет, срез 24b)' "$STORE_H" "$HIST" \
+    rev-parse 'HEAD^2'
 # Срез 17: <rev>:<path> реализован — отказ сменился сверкой с git. Пути
 # snap.map в дереве истории нет (деревья пустые), поэтому обе стороны дают
 # «fatal: path 'snap.map' does not exist in 'HEAD'» и код 128.
@@ -3371,14 +3384,15 @@ git_c 'стенд 25: cat-file -t упакованного объекта' "$O25
 git_c 'стенд 25: cat-file -e упакованного объекта' "$O25P" \
     cat-file -e "$O25PC"
 git_c 'стенд 25: rev-list в пакованном репозитории' "$O25P" rev-list HEAD
-# Сокращение SHA требует однозначности по ВСЕМ объектам: пока в objects/pack
-# есть .idx, множество свободных объектов неполно, и мини-гит отказывает 129.
-$BIN -C "$O25P" rev-parse --short HEAD > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 25: rev-parse --short при паках — код 129' "$?" 129
-contains 'стенд 25: rev-parse --short при паках — текст' "$ROOT/mg.err" \
-    'uniqueness over packed objects needs packs'
-# Чтобы отказ был именно про сокращение (а не про сам объект в паке), коммит
-# ветки main кладётся обратно СВОБОДНЫМ файлом — .idx пака при этом остаётся.
+# Срез 24b: сокращение SHA при наличии паков больше не отказ — однозначность
+# считается по свободным объектам И по объектам всех паков (диапазон имён .idx
+# находит ядро). Ожидание прежнего отказа 129 заменено сверкой с git.
+git_c 'стенд 25: rev-parse --short при паках (срез 24b)' "$O25P" \
+    rev-parse --short HEAD
+git_c 'стенд 25: rev-parse --short=6 при паках (срез 24b)' "$O25P" \
+    rev-parse --short=6 HEAD
+# Коммит ветки main кладётся ещё и СВОБОДНЫМ файлом: .idx пака при этом
+# остаётся, и сокращение обязано видеть оба источника.
 mkdir -p "$O25P/.git/objects/${O25PC:0:2}"
 cp "$O25/.git/objects/${O25PC:0:2}/${O25PC:2}" \
     "$O25P/.git/objects/${O25PC:0:2}/${O25PC:2}"
@@ -3388,12 +3402,8 @@ check_condition 'стенд 25: коммит main снова свободный 
        && echo 0 || echo 1)"
 git_c 'стенд 25: cat-file -t коммита, ставшего свободным' "$O25P" \
     cat-file -t "$O25PC"
-$BIN -C "$O25P" for-each-ref --format='%(objectname:short)' \
-    > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 25: for-each-ref %(objectname:short) при паках — код 129' \
-    "$?" 129
-contains 'стенд 25: %(objectname:short) при паках — текст' "$ROOT/mg.err" \
-    'uniqueness over packed objects needs packs'
+git_c 'стенд 25: for-each-ref %(objectname:short) при паках (срез 24b)' \
+    "$O25P" for-each-ref --format='%(refname) %(objectname:short)'
 $BIN -C "$O25P" update-ref refs/heads/p-never "$O25PC" \
     > "$ROOT/mg.out" 2> "$ROOT/mg.err"
 check_rc 'стенд 25: update-ref в .git — код 129' "$?" 129
@@ -3679,17 +3689,14 @@ git_c 'стенд 26: for-each-ref --points-at HEAD' "$A26" for-each-ref \
 git_c 'стенд 26: for-each-ref --sort=committerdate' "$A26" for-each-ref \
     --sort=committerdate --format='%(refname)' refs/heads/ refs/tags/
 
-# Сокращения SHA при паках остаются отказом 129 (нужна функция ядра: поиск
-# диапазона префикса по именам .idx — следующий срез).
-$BIN -C "$A26" rev-parse --short HEAD > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 26: rev-parse --short при паках — отказ 129' "$?" 129
-contains 'стенд 26: rev-parse --short при паках — текст' "$ROOT/mg.err" \
-    'uniqueness over packed objects needs packs'
-$BIN -C "$A26" for-each-ref --format='%(objectname:short)' \
-    > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 26: %(objectname:short) при паках — отказ 129' "$?" 129
-contains 'стенд 26: %(objectname:short) при паках — текст' "$ROOT/mg.err" \
-    'uniqueness over packed objects needs packs'
+# Срез 24b: сокращения при паках больше не отказ — ожидание 129 заменено
+# сверкой с git (диапазон имён .idx находит ядро, срез 24a).
+git_c 'стенд 26: rev-parse --short при паках (срез 24b)' "$A26" \
+    rev-parse --short HEAD
+git_c 'стенд 26: rev-parse --short=4 при паках (срез 24b)' "$A26" \
+    rev-parse --short=4 HEAD
+git_c 'стенд 26: %(objectname:short) при паках (срез 24b)' "$A26" \
+    for-each-ref --format='%(refname) %(objectname:short)'
 
 # --- (б) ДВА пака: поиск по всем .idx ---
 A26P=$ROOT/s26two
@@ -3928,8 +3935,8 @@ same_str 'стенд 26: в .git не появился refs.list мини-гит
 same_str 'стенд 26: временных файлов minigit в .git нет' '0' \
     "$(find "$A26/.git" -name '.mgtmp.*' | wc -l | tr -d ' ')"
 printf 'INFO: стенд 26: сокращения SHA при наличии паков и %%(objectname:short)\n'
-printf '      остаются отказом 129 — нужен prefix-поиск по именам .idx (следующий\n'
-printf '      срез ядра); SHA-1 упакованного объекта, как и git, не проверяется.\n'
+printf '      сверяются с git (стенд 28); SHA-1 упакованного объекта, как и git,\n'
+printf '      не проверяется.\n'
 # --------------------------------------------------------------- стенд 27
 # Скорость чтения упакованных объектов (срез 23c). Фикстура: 900 файлов и
 # 10 версий, repack -a -d -f — пак с цепочками дельт. Замер — медиана
@@ -4121,6 +4128,441 @@ check_condition "стенд 27: смешанный: -s свободного об
 printf 'INFO: стенд 27: порог спеки — --batch-check 1000 объектов ≤ 300 мс; тип берётся\n'
 printf '      у корня цепочки, размер — из заголовка дельты, тела и дельты не\n'
 printf '      материализуются (срез 23c).\n'
+
+# ---------------------------------------------------------------- стенд 28
+# Срез 24b: сокращённый SHA на УПАКОВАННОМ .git и навигация к родителям
+# (<rev>~N, <rev>^N). Кандидаты по префиксу — свободные объекты (перепись
+# objects/<xx>) плюс объекты ВСЕХ паков: диапазон имён в .idx находит ядро
+# (odb_gitidx_prefix_range_s, срез 24a). Правило длины — как у git 2.53.0:
+# старт max((msb(n)+1+3)/4, 7), удлинение до однозначности (LCP+1), потолок
+# 40; n — свободные плюс fanout[255] каждого .idx. Пробы эталона:
+# build/minigit-12_probe_b.log и build/minigit-12_probe_c.log.
+section 'стенд 28: сокращения на упакованном .git, <rev>~N и <rev>^N (срез 24b)'
+
+A28=$ROOT/s28packed
+git init -q "$A28" || exit 1
+git -C "$A28" config user.email stand@example.invalid
+git -C "$A28" config user.name 'стенд 28'
+python3 - "$A28" <<'PY28A'
+import sys
+root = sys.argv[1]
+lines = ['строка %03d: %s' % (i, 'x' * 40) for i in range(200)]
+open(root + '/big.txt', 'w').write('\n'.join(lines) + '\n')
+PY28A
+git -C "$A28" add -A || exit 1
+git -C "$A28" commit -q -m 'версия 0' || exit 1
+for i in $(seq 1 180); do
+    python3 - "$A28" "$i" <<'PY28B'
+import sys, random
+root, i = sys.argv[1], int(sys.argv[2])
+random.seed(i)
+lines = open(root + '/big.txt').read().split('\n')
+lines[random.randrange(0, len(lines) - 1)] = 'правка %03d: %s' % (i, 'y' * 40)
+open(root + '/big.txt', 'w').write('\n'.join(lines))
+open(root + '/small%03d.txt' % i, 'w').write('мелкий %03d\n' % i)
+PY28B
+    git -C "$A28" add -A
+    git -C "$A28" commit -q -m "версия $i"
+done
+A28MAIN=$(git -C "$A28" symbolic-ref --short HEAD)
+git -C "$A28" checkout -q -b side HEAD~5 || exit 1
+printf 'ветка side\n' > "$A28/side.txt"
+git -C "$A28" add -A && git -C "$A28" commit -q -m 'коммит side'
+git -C "$A28" checkout -q "$A28MAIN" || exit 1
+git -C "$A28" merge -q --no-ff -m 'слияние' side || exit 1
+git -C "$A28" tag -a -m 'annotated тег' v1 HEAD~5
+git -C "$A28" tag light HEAD
+# Коллизии префиксов нужны правилу длины: пара с общим префиксом в 7 hex
+# (сокращение удлиняется до 8) и пара с общим префиксом в 6 hex и разными
+# седьмыми (неоднозначный префикс в rev-parse/cat-file/--batch-check).
+python3 - "$ROOT/s28coll" > "$ROOT/s28coll.txt" <<'PY28C'
+import hashlib, os, sys
+out = sys.argv[1]
+os.makedirs(out, exist_ok=True)
+seen6 = {}
+seen7 = {}
+pair6 = None
+pair7 = None
+i = 0
+while (pair6 is None or pair7 is None) and i < 900000:
+    body = b'collision candidate %d\n' % i
+    sha = hashlib.sha1(b'blob %d\0' % len(body) + body).hexdigest()
+    if pair7 is None and sha[:7] in seen7 and seen7[sha[:7]][0][:8] != sha[:8]:
+        pair7 = (seen7[sha[:7]], (sha, i))
+    if pair6 is None and sha[:6] in seen6 and seen6[sha[:6]][0][:7] != sha[:7]:
+        pair6 = (seen6[sha[:6]], (sha, i))
+    seen7.setdefault(sha[:7], (sha, i))
+    seen6.setdefault(sha[:6], (sha, i))
+    i += 1
+assert pair6 is not None and pair7 is not None, 'коллизии не нашлись'
+for name, pair in (('p6a', pair6[0]), ('p6b', pair6[1]),
+                   ('p7a', pair7[0]), ('p7b', pair7[1])):
+    sha, idx = pair
+    path = os.path.join(out, name + '.txt')
+    open(path, 'wb').write(b'collision candidate %d\n' % idx)
+    print(name, sha, path)
+PY28C
+while read -r name sha path; do
+    h=$(git -C "$A28" hash-object -w "$path")
+    same_str "стенд 28: блоб коллизии $name собран с нужным SHA" "$sha" "$h"
+    git -C "$A28" update-ref "refs/blobs/$name" "$sha"
+done < "$ROOT/s28coll.txt"
+A28BLOB=$(git -C "$A28" rev-parse refs/blobs/p7a)
+git -C "$A28" tag -a -m 'тег на блоб' tblob "$A28BLOB"
+git -C "$A28" repack -a -d -q || exit 1
+A28C=$(git -C "$A28" rev-parse HEAD)
+A28T=$(git -C "$A28" rev-parse 'HEAD^{tree}')
+A28ROOT=$(git -C "$A28" rev-list --max-parents=0 HEAD)
+A28MISS=0123456789abcdef0123456789abcdef01234567
+A28C8=$(printf '%s' "$A28C" | cut -c1-8)
+A28C7=$(printf '%s' "$A28C" | cut -c1-7)
+A28C4=$(printf '%s' "$A28C" | cut -c1-4)
+A28C3=$(printf '%s' "$A28C" | cut -c1-3)
+A28P6=$(git -C "$A28" rev-parse refs/blobs/p6a)
+A28P6_6=$(printf '%s' "$A28P6" | cut -c1-6)
+A28P6_5=$(printf '%s' "$A28P6" | cut -c1-5)
+A28P6_4=$(printf '%s' "$A28P6" | cut -c1-4)
+A28IDX=$(find "$A28/.git/objects/pack" -name '*.idx' | head -1)
+A28IDX=$(realpath "$A28IDX")
+A28LOOSE=$(find "$A28/.git/objects" -mindepth 2 -maxdepth 2 -type f \
+    -not -path '*/pack/*' -not -path '*/info/*' | wc -l | tr -d ' ')
+A28OBJ=$(git -C "$A28" rev-list --objects --all | wc -l | tr -d ' ')
+A28CHAIN=$(git verify-pack -v "$A28IDX" 2>/dev/null | grep -c 'chain length' || true)
+check_condition 'стенд 28: все объекты фикстуры упакованы (свободных нет)' \
+    "$([ "$A28LOOSE" = 0 ] && echo 0 || echo 1)"
+check_condition "стенд 28: в фикстуре не меньше 700 объектов ($A28OBJ)" \
+    "$([ "$A28OBJ" -ge 700 ] && echo 0 || echo 1)"
+check_condition "стенд 28: в паке есть цепочки дельт ($A28CHAIN)" \
+    "$([ "$A28CHAIN" -ge 5 ] && echo 0 || echo 1)"
+git_snapshot "$A28/.git" "$ROOT/s28.snap.before"
+printf 'INFO: стенд 28: упакованная фикстура — %s объектов, цепочек дельт %s.\n' \
+    "$A28OBJ" "$A28CHAIN"
+
+# --- (а) сокращения: --short и --short=N ---
+git_c 'стенд 28: rev-parse --short HEAD' "$A28" rev-parse --short HEAD
+git_c 'стенд 28: rev-parse --short=4 HEAD' "$A28" rev-parse --short=4 HEAD
+git_c 'стенд 28: rev-parse --short=5 HEAD' "$A28" rev-parse --short=5 HEAD
+git_c 'стенд 28: rev-parse --short=6 HEAD' "$A28" rev-parse --short=6 HEAD
+git_c 'стенд 28: rev-parse --short=7 HEAD' "$A28" rev-parse --short=7 HEAD
+git_c 'стенд 28: rev-parse --short=12 HEAD' "$A28" rev-parse --short=12 HEAD
+git_c 'стенд 28: rev-parse --short=20 HEAD' "$A28" rev-parse --short=20 HEAD
+git_c 'стенд 28: rev-parse --short=39 HEAD' "$A28" rev-parse --short=39 HEAD
+git_c 'стенд 28: rev-parse --short=40 HEAD' "$A28" rev-parse --short=40 HEAD
+git_c 'стенд 28: rev-parse --short=0 HEAD (git не короче 4)' "$A28" \
+    rev-parse --short=0 HEAD
+git_c 'стенд 28: rev-parse --short=3 HEAD (git не короче 4)' "$A28" \
+    rev-parse --short=3 HEAD
+git_c 'стенд 28: rev-parse --short=abc HEAD' "$A28" rev-parse --short=abc HEAD
+git_c 'стенд 28: --short у объекта с общим префиксом в 7 hex (p7a)' "$A28" \
+    rev-parse --short refs/blobs/p7a
+git_c 'стенд 28: --short у объекта с общим префиксом в 7 hex (p7b)' "$A28" \
+    rev-parse --short refs/blobs/p7b
+git_c 'стенд 28: --short=7 при неоднозначности удлиняется (p7a)' "$A28" \
+    rev-parse --short=7 refs/blobs/p7a
+git_c 'стенд 28: --short=6 у пары с общим префиксом в 6 hex (p6a)' "$A28" \
+    rev-parse --short=6 refs/blobs/p6a
+git_c 'стенд 28: --short у пары с общим префиксом в 6 hex (p6a)' "$A28" \
+    rev-parse --short refs/blobs/p6a
+git_c 'стенд 28: --short у пары с общим префиксом в 6 hex (p6b)' "$A28" \
+    rev-parse --short refs/blobs/p6b
+git_c 'стенд 28: --short annotated тега (v1)' "$A28" rev-parse --short v1
+git_c 'стенд 28: --short тега на блоб (tblob)' "$A28" rev-parse --short tblob
+git_c 'стенд 28: --short HEAD^{tree}' "$A28" rev-parse --short 'HEAD^{tree}'
+git_c 'стенд 28: --short v1^{} (итог цепочки тегов)' "$A28" \
+    rev-parse --short 'v1^{}'
+git_c 'стенд 28: --short HEAD~1:big.txt' "$A28" rev-parse --short HEAD~1:big.txt
+git_c 'стенд 28: --short HEAD^2' "$A28" rev-parse --short HEAD^2
+git_c 'стенд 28: --short от сокращённого имени (4 hex)' "$A28" \
+    rev-parse --short "$A28C4"
+git_c 'стенд 28: --short --verify HEAD' "$A28" rev-parse --short --verify HEAD
+git_c 'стенд 28: --verify --short=10 HEAD' "$A28" \
+    rev-parse --verify --short=10 HEAD
+git_c 'стенд 28: --short без аргументов (нужна одна ревизия)' "$A28" \
+    rev-parse --short
+git_c 'стенд 28: --short двух ревизий (нужна одна)' "$A28" \
+    rev-parse --short HEAD HEAD~1
+git_c 'стенд 28: --short -- HEAD (ревизий нет)' "$A28" rev-parse --short -- HEAD
+git_c 'стенд 28: --short отсутствующего 40 hex (длина как у git)' "$A28" \
+    rev-parse --short "$A28MISS"
+git_c 'стенд 28: --short=6 отсутствующего 40 hex' "$A28" \
+    rev-parse --short=6 "$A28MISS"
+git_c 'стенд 28: --short=39 отсутствующего 40 hex' "$A28" \
+    rev-parse --short=39 "$A28MISS"
+git_c 'стенд 28: --short неразрешимого имени' "$A28" rev-parse --short 00000000
+git_c 'стенд 28: --short HEAD~200 (за корень)' "$A28" rev-parse --short HEAD~200
+git_c 'стенд 28: for-each-ref %(objectname:short) по всем ссылкам' "$A28" \
+    for-each-ref '--format=%(refname) %(objectname:short)'
+git_c 'стенд 28: for-each-ref %(objectname:short) блобов коллизий' \
+    "$A28" for-each-ref '--format=%(objectname:short)' refs/blobs/
+git_c 'стенд 28: for-each-ref %(objectname:short) с %(objecttype)' "$A28" \
+    for-each-ref '--format=%(refname) %(objectname:short) %(objecttype)'
+git_c 'стенд 28: for-each-ref %(refname:short) %(objectname:short)' "$A28" \
+    for-each-ref '--format=%(refname:short) %(objectname:short)' refs/heads/
+git_c 'стенд 28: for-each-ref --points-at HEAD с сокращением' "$A28" \
+    for-each-ref --points-at HEAD '--format=%(refname) %(objectname:short)'
+git_c 'стенд 28: for-each-ref --sort=committerdate с сокращением' "$A28" \
+    for-each-ref --sort=committerdate '--format=%(refname) %(objectname:short)' \
+    refs/heads/
+git_c 'стенд 28: for-each-ref %(*objectname) и сокращение' "$A28" \
+    for-each-ref '--format=%(refname) %(*objectname) %(objectname:short)' \
+    refs/tags/
+
+# --- (б) сокращённый SHA на входе: один кандидат, неоднозначный, отсутствующий ---
+git_c 'стенд 28: rev-parse --verify 8 hex' "$A28" rev-parse --verify "$A28C8"
+git_c 'стенд 28: rev-parse --verify 7 hex' "$A28" rev-parse --verify "$A28C7"
+git_c 'стенд 28: rev-parse --verify 4 hex' "$A28" rev-parse --verify "$A28C4"
+git_c 'стенд 28: rev-parse 8 hex без --verify' "$A28" rev-parse "$A28C8"
+git_c 'стенд 28: rev-parse --verify неоднозначного 6 hex' "$A28" \
+    rev-parse --verify "$A28P6_6"
+git_c 'стенд 28: rev-parse неоднозначного 6 hex (с кандидатами)' "$A28" \
+    rev-parse "$A28P6_6"
+git_c 'стенд 28: rev-parse -q --verify неоднозначного (код 1, тишина)' "$A28" \
+    rev-parse -q --verify "$A28P6_6"
+git_c 'стенд 28: rev-parse -q неоднозначного без --verify' "$A28" \
+    rev-parse -q "$A28P6_6"
+git_c 'стенд 28: rev-parse --verify неоднозначного 5 hex' "$A28" \
+    rev-parse --verify "$A28P6_5"
+git_c 'стенд 28: rev-parse --verify неоднозначного 4 hex' "$A28" \
+    rev-parse --verify "$A28P6_4"
+git_c 'стенд 28: rev-parse --verify 3 hex (короче предела)' "$A28" \
+    rev-parse --verify "$A28C3"
+git_c 'стенд 28: rev-parse 3 hex без --verify' "$A28" rev-parse "$A28C3"
+git_c 'стенд 28: rev-parse --verify отсутствующего 8 hex' "$A28" \
+    rev-parse --verify 00000000
+git_c 'стенд 28: rev-parse отсутствующего 8 hex' "$A28" rev-parse 00000000
+git_c 'стенд 28: rev-parse --verify отсутствующего 4 hex' "$A28" \
+    rev-parse --verify ffff
+git_c 'стенд 28: rev-parse --verify отсутствующего 40 hex' "$A28" \
+    rev-parse --verify "$A28MISS"
+git_c 'стенд 28: rev-parse --short неоднозначного 6 hex' "$A28" \
+    rev-parse --short "$A28P6_6"
+git_c 'стенд 28: rev-parse --short=9 от 8 hex' "$A28" \
+    rev-parse --short=9 "$A28C8"
+git_c 'стенд 28: cat-file -t по 8 hex' "$A28" cat-file -t "$A28C8"
+git_c 'стенд 28: cat-file -e по 8 hex' "$A28" cat-file -e "$A28C8"
+git_c 'стенд 28: cat-file -t неоднозначного 6 hex' "$A28" \
+    cat-file -t "$A28P6_6"
+git_c 'стенд 28: cat-file -p неоднозначного 6 hex' "$A28" \
+    cat-file -p "$A28P6_6"
+git_c 'стенд 28: cat-file -s неоднозначного 6 hex' "$A28" \
+    cat-file -s "$A28P6_6"
+git_c 'стенд 28: cat-file -e неоднозначного 6 hex' "$A28" \
+    cat-file -e "$A28P6_6"
+git_c 'стенд 28: cat-file -t отсутствующего 8 hex' "$A28" cat-file -t 00000000
+git_c 'стенд 28: cat-file -t 3 hex (короче предела)' "$A28" cat-file -t 0a5
+git_c 'стенд 28: rev-list --count по 8 hex' "$A28" rev-list --count "$A28C8"
+git_c 'стенд 28: rev-list --count неоднозначного 6 hex' "$A28" \
+    rev-list --count "$A28P6_6"
+
+# --- (в) batch-формы на неоднозначный и отсутствующий префикс ---
+printf '%s\n%s\n%s\n%s\n%s\n' "$A28P6_6" "$A28C8" 00000000 HEAD 'HEAD~1' \
+    > "$ROOT/s28.batch.in"
+git_c_input 'стенд 28: cat-file --batch-check с неоднозначным префиксом' \
+    "$ROOT/s28.batch.in" "$A28" cat-file --batch-check
+git_c_input 'стенд 28: cat-file --batch с неоднозначным префиксом' \
+    "$ROOT/s28.batch.in" "$A28" cat-file --batch
+
+# --- (г) навигация к родителям: ^, ^N, ^0, ~N ---
+git_c 'стенд 28: rev-parse HEAD' "$A28" rev-parse HEAD
+git_c 'стенд 28: rev-parse HEAD^ (первый родитель)' "$A28" rev-parse 'HEAD^'
+git_c 'стенд 28: rev-parse HEAD^0 (сам коммит)' "$A28" rev-parse 'HEAD^0'
+git_c 'стенд 28: rev-parse HEAD^1' "$A28" rev-parse 'HEAD^1'
+git_c 'стенд 28: rev-parse HEAD^2 (второй родитель слияния)' "$A28" \
+    rev-parse 'HEAD^2'
+git_c 'стенд 28: rev-parse HEAD^3 (третьего нет — отказ)' "$A28" \
+    rev-parse 'HEAD^3'
+git_c 'стенд 28: rev-parse HEAD~' "$A28" rev-parse 'HEAD~'
+git_c 'стенд 28: rev-parse HEAD~0' "$A28" rev-parse 'HEAD~0'
+git_c 'стенд 28: rev-parse HEAD~1' "$A28" rev-parse 'HEAD~1'
+git_c 'стенд 28: rev-parse HEAD~3' "$A28" rev-parse 'HEAD~3'
+git_c 'стенд 28: rev-parse HEAD~200 (за корень — отказ)' "$A28" \
+    rev-parse 'HEAD~200'
+git_c 'стенд 28: rev-parse HEAD^^' "$A28" rev-parse 'HEAD^^'
+git_c 'стенд 28: rev-parse HEAD~~' "$A28" rev-parse 'HEAD~~'
+git_c 'стенд 28: rev-parse HEAD^2^' "$A28" rev-parse 'HEAD^2^'
+git_c 'стенд 28: rev-parse HEAD^2~1' "$A28" rev-parse 'HEAD^2~1'
+git_c 'стенд 28: rev-parse HEAD~1^2 (второго родителя нет)' "$A28" \
+    rev-parse 'HEAD~1^2'
+git_c 'стенд 28: rev-parse HEAD^01 (ведущий нуль)' "$A28" rev-parse 'HEAD^01'
+git_c 'стенд 28: rev-parse HEAD~01 (ведущий нуль)' "$A28" rev-parse 'HEAD~01'
+git_c 'стенд 28: rev-parse HEAD^x (не число — отказ)' "$A28" rev-parse 'HEAD^x'
+git_c 'стенд 28: rev-parse HEAD~x (не число — отказ)' "$A28" rev-parse 'HEAD~x'
+git_c 'стенд 28: rev-parse <корень>^ (отказ)' "$A28" rev-parse "$A28ROOT^"
+git_c 'стенд 28: rev-parse <корень>~1 (отказ)' "$A28" rev-parse "$A28ROOT~1"
+git_c 'стенд 28: rev-parse <корень>^0 (сам коммит)' "$A28" \
+    rev-parse "$A28ROOT^0"
+git_c 'стенд 28: rev-parse v1~1 (annotated тег)' "$A28" rev-parse 'v1~1'
+git_c 'стенд 28: rev-parse v1^1' "$A28" rev-parse 'v1^1'
+git_c 'стенд 28: rev-parse v1^0 (разыменование до коммита)' "$A28" \
+    rev-parse 'v1^0'
+git_c 'стенд 28: rev-parse v1~3' "$A28" rev-parse 'v1~3'
+git_c 'стенд 28: rev-parse light~2 (lightweight тег)' "$A28" rev-parse 'light~2'
+git_c 'стенд 28: rev-parse light^' "$A28" rev-parse 'light^'
+git_c 'стенд 28: rev-parse <блоб>^1 (не коммит — отказ)' "$A28" \
+    rev-parse 'refs/blobs/p7a^1'
+git_c 'стенд 28: rev-parse <блоб>~1 (не коммит)' "$A28" \
+    rev-parse 'refs/blobs/p7a~1'
+git_c 'стенд 28: rev-parse <блоб>^0 (не коммит)' "$A28" \
+    rev-parse 'refs/blobs/p7a^0'
+git_c 'стенд 28: rev-parse tblob^0 (тег на блоб — цель в строке error)' \
+    "$A28" rev-parse 'tblob^0'
+git_c 'стенд 28: rev-parse tblob~1' "$A28" rev-parse 'tblob~1'
+git_c 'стенд 28: rev-parse HEAD^{tree}^1 (дерево — не коммит)' "$A28" \
+    rev-parse 'HEAD^{tree}^1'
+git_c 'стенд 28: rev-parse HEAD^{tree}~1' "$A28" rev-parse 'HEAD^{tree}~1'
+git_c 'стенд 28: rev-parse HEAD^{tree}^0' "$A28" rev-parse 'HEAD^{tree}^0'
+git_c 'стенд 28: rev-parse HEAD^{tree}~0' "$A28" rev-parse 'HEAD^{tree}~0'
+git_c 'стенд 28: rev-parse HEAD~1^{tree} (шаг, затем разыменование)' "$A28" \
+    rev-parse 'HEAD~1^{tree}'
+git_c 'стенд 28: rev-parse HEAD^0^{tree}' "$A28" rev-parse 'HEAD^0^{tree}'
+git_c 'стенд 28: rev-parse v1^0^{tree}' "$A28" rev-parse 'v1^0^{tree}'
+git_c 'стенд 28: rev-parse HEAD~1:big.txt' "$A28" rev-parse 'HEAD~1:big.txt'
+git_c 'стенд 28: rev-parse HEAD^2:side.txt' "$A28" rev-parse 'HEAD^2:side.txt'
+git_c 'стенд 28: rev-parse --verify HEAD~3' "$A28" rev-parse --verify HEAD~3
+git_c 'стенд 28: rev-parse --verify HEAD^3 (отказ)' "$A28" \
+    rev-parse --verify HEAD^3
+git_c 'стенд 28: rev-parse --verify HEAD^{tree}~1 (текст error один)' "$A28" \
+    rev-parse --verify 'HEAD^{tree}~1'
+git_c 'стенд 28: rev-parse --verify refs/blobs/p7a^0' "$A28" \
+    rev-parse --verify 'refs/blobs/p7a^0'
+git_c 'стенд 28: cat-file -t HEAD~1' "$A28" cat-file -t HEAD~1
+git_c 'стенд 28: cat-file -s HEAD~1' "$A28" cat-file -s HEAD~1
+git_c 'стенд 28: cat-file -p HEAD~1' "$A28" cat-file -p HEAD~1
+git_c 'стенд 28: cat-file -p HEAD^2:side.txt' "$A28" cat-file -p 'HEAD^2:side.txt'
+git_c 'стенд 28: cat-file -s HEAD^0' "$A28" cat-file -s 'HEAD^0'
+git_c 'стенд 28: cat-file commit HEAD~3' "$A28" cat-file commit HEAD~3
+git_c 'стенд 28: cat-file -t HEAD^{tree}^0' "$A28" cat-file -t 'HEAD^{tree}^0'
+git_c 'стенд 28: cat-file -t <блоб>^1 (отказ с текстом error)' "$A28" \
+    cat-file -t 'refs/blobs/p7a^1'
+git_c 'стенд 28: cat-file -t tblob^0 (тег на блоб)' "$A28" cat-file -t 'tblob^0'
+git_c 'стенд 28: rev-list --count HEAD~3' "$A28" rev-list --count HEAD~3
+git_c 'стенд 28: rev-list --count HEAD^1' "$A28" rev-list --count HEAD^1
+git_c 'стенд 28: rev-list --count HEAD^2' "$A28" rev-list --count HEAD^2
+git_c 'стенд 28: rev-list --count v1^1' "$A28" rev-list --count 'v1^1'
+git_c 'стенд 28: rev-list --count light^0' "$A28" rev-list --count 'light^0'
+git_c 'стенд 28: rev-list --parents -n 2 HEAD~2' "$A28" \
+    rev-list --parents -n 2 HEAD~2
+git_c 'стенд 28: rev-list --count <блоб>^1 (не коммит)' "$A28" \
+    rev-list --count 'refs/blobs/p7a^1'
+
+# --- (д) смешанный репозиторий: свободные объекты и пак вместе ---
+A28M=$ROOT/s28mixed
+git init -q "$A28M" || exit 1
+git -C "$A28M" config user.email stand@example.invalid
+git -C "$A28M" config user.name 'стенд 28'
+for i in 1 2; do
+    printf 'смесь %s\n' "$i" > "$A28M/m$i.txt"
+    git -C "$A28M" add -A
+    git -C "$A28M" commit -q -m "коммит $i"
+done
+git -C "$A28M" repack -a -d -q || exit 1
+for i in 3 4; do
+    printf 'смесь %s\n' "$i" > "$A28M/m$i.txt"
+    git -C "$A28M" add -A
+    git -C "$A28M" commit -q -m "коммит $i"
+done
+A28MLOOSE=$(find "$A28M/.git/objects" -mindepth 2 -maxdepth 2 -type f \
+    -not -path '*/pack/*' -not -path '*/info/*' | wc -l | tr -d ' ')
+A28MPACKS=$(find "$A28M/.git/objects/pack" -name '*.idx' | wc -l | tr -d ' ')
+A28MC=$(git -C "$A28M" rev-parse HEAD)
+A28MC8=$(printf '%s' "$A28MC" | cut -c1-8)
+A28MB=$(git -C "$A28M" rev-parse 'HEAD~3:m1.txt')
+A28MB8=$(printf '%s' "$A28MB" | cut -c1-8)
+check_condition 'стенд 28: смешанная фикстура: есть и пак, и свободные объекты' \
+    "$([ "$A28MLOOSE" -gt 0 ] && [ "$A28MPACKS" -ge 1 ] && echo 0 || echo 1)"
+git_c 'стенд 28: смешанный: rev-parse --short HEAD' "$A28M" \
+    rev-parse --short HEAD
+git_c 'стенд 28: смешанный: rev-parse --short упакованного блоба' "$A28M" \
+    rev-parse --short "$A28MB"
+git_c 'стенд 28: смешанный: for-each-ref %(objectname:short)' "$A28M" \
+    for-each-ref '--format=%(refname) %(objectname:short) %(objecttype)'
+git_c 'стенд 28: смешанный: rev-parse --verify 8 hex свободного' "$A28M" \
+    rev-parse --verify "$A28MC8"
+git_c 'стенд 28: смешанный: rev-parse --verify 8 hex упакованного' "$A28M" \
+    rev-parse --verify "$A28MB8"
+git_c 'стенд 28: смешанный: --short=4 упакованного блоба' "$A28M" \
+    rev-parse --short=4 "$A28MB"
+git_c 'стенд 28: смешанный: rev-parse HEAD~1' "$A28M" rev-parse HEAD~1
+git_c 'стенд 28: смешанный: rev-parse HEAD^0' "$A28M" rev-parse HEAD^0
+git_c 'стенд 28: смешанный: cat-file -t HEAD~2' "$A28M" cat-file -t HEAD~2
+git_c 'стенд 28: смешанный: rev-list --count HEAD~2' "$A28M" \
+    rev-list --count HEAD~2
+
+# --- (е) два пака: сокращения ищутся по всем .idx ---
+A28P=$ROOT/s28two
+git init -q "$A28P" || exit 1
+git -C "$A28P" config user.email stand@example.invalid
+git -C "$A28P" config user.name 'стенд 28'
+for i in 1 2 3; do
+    printf 'часть %s\n' "$i" > "$A28P/f$i.txt"
+    git -C "$A28P" add -A
+    git -C "$A28P" commit -q -m "коммит $i"
+done
+git -C "$A28P" repack -q -d || exit 1
+for i in 4 5 6; do
+    printf 'часть %s\n' "$i" > "$A28P/f$i.txt"
+    git -C "$A28P" add -A
+    git -C "$A28P" commit -q -m "коммит $i"
+done
+git -C "$A28P" repack -q -d || exit 1
+A28PIDX=$(find "$A28P/.git/objects/pack" -name '*.idx' | wc -l | tr -d ' ')
+A28P1=$(git -C "$A28P" rev-parse HEAD~5)
+A28P2=$(git -C "$A28P" rev-parse HEAD)
+A28P18=$(printf '%s' "$A28P1" | cut -c1-8)
+A28P28=$(printf '%s' "$A28P2" | cut -c1-8)
+check_condition "стенд 28: в фикстуре два пака ($A28PIDX)" \
+    "$([ "$A28PIDX" = 2 ] && echo 0 || echo 1)"
+git_c 'стенд 28: два пака: rev-parse --short HEAD' "$A28P" \
+    rev-parse --short HEAD
+git_c 'стенд 28: два пака: rev-parse --short=4 HEAD' "$A28P" \
+    rev-parse --short=4 HEAD
+git_c 'стенд 28: два пака: --verify 8 hex из первого пака' "$A28P" \
+    rev-parse --verify "$A28P18"
+git_c 'стенд 28: два пака: --verify 8 hex из второго пака' "$A28P" \
+    rev-parse --verify "$A28P28"
+git_c 'стенд 28: два пака: for-each-ref %(objectname:short)' "$A28P" \
+    for-each-ref '--format=%(refname) %(objectname:short)'
+git_c 'стенд 28: два пака: rev-parse HEAD~4' "$A28P" rev-parse HEAD~4
+git_c 'стенд 28: два пака: rev-parse HEAD^0' "$A28P" rev-parse HEAD^0
+git_c 'стенд 28: два пака: cat-file -s HEAD~2' "$A28P" cat-file -s HEAD~2
+
+# --- .git фикстуры не изменился: слепок путей, размеров и mtime ---
+git_snapshot "$A28/.git" "$ROOT/s28.snap.after"
+same_file 'стенд 28: .git упакованной фикстуры не изменился' \
+    "$ROOT/s28.snap.before" "$ROOT/s28.snap.after"
+same_str 'стенд 28: в .git не появился objects.idx мини-гита' 'нет' \
+    "$([ -e "$A28/.git/objects.idx" ] && echo да || echo нет)"
+same_str 'стенд 28: временных файлов minigit в .git нет' '0' \
+    "$(find "$A28/.git" -name '.mgtmp.*' | wc -l | tr -d ' ')"
+
+# --- замеры скорости: наш против git (медиана 5), порог — не хуже 3x git ---
+A28VER_MG=$(median5 "$BIN" -C "$A28" rev-parse --verify "$A28C8")
+A28VER_GIT=$(median5 git -C "$A28" rev-parse --verify "$A28C8")
+A28SH_MG=$(median5 "$BIN" -C "$A28" rev-parse --short HEAD)
+A28SH_GIT=$(median5 git -C "$A28" rev-parse --short HEAD)
+A28FMT_MG=$(median5 "$BIN" -C "$A28" for-each-ref \
+    '--format=%(refname) %(objectname:short)')
+A28FMT_GIT=$(median5 git -C "$A28" for-each-ref \
+    '--format=%(refname) %(objectname:short)')
+printf 'INFO: стенд 28: объектов в паке %s; замеры (медиана 5):\n' "$A28OBJ"
+printf '      rev-parse --verify <8 hex>: мини-гит %s мс, git %s мс\n' \
+    "$(ms "$A28VER_MG")" "$(ms "$A28VER_GIT")"
+printf '      rev-parse --short HEAD:     мини-гит %s мс, git %s мс\n' \
+    "$(ms "$A28SH_MG")" "$(ms "$A28SH_GIT")"
+printf '      for-each-ref %%(objectname:short): мини-гит %s мс, git %s мс\n' \
+    "$(ms "$A28FMT_MG")" "$(ms "$A28FMT_GIT")"
+check_condition "стенд 28: rev-parse --verify <8 hex> не хуже 3x git ($(ms "$A28VER_MG") против $(ms "$A28VER_GIT") мс)" \
+    "$([ "$A28VER_MG" -le $((A28VER_GIT * 3)) ] && echo 0 || echo 1)"
+check_condition "стенд 28: rev-parse --short HEAD не хуже 3x git ($(ms "$A28SH_MG") против $(ms "$A28SH_GIT") мс)" \
+    "$([ "$A28SH_MG" -le $((A28SH_GIT * 3)) ] && echo 0 || echo 1)"
+check_condition "стенд 28: %(objectname:short) не хуже 3x git ($(ms "$A28FMT_MG") против $(ms "$A28FMT_GIT") мс)" \
+    "$([ "$A28FMT_MG" -le $((A28FMT_GIT * 3)) ] && echo 0 || echo 1)"
+printf 'INFO: стенд 28: отказов на сокращениях и на ~N/^N больше нет; не поддержано\n'
+printf '      по-прежнему: .idx v1, ревизионные диапазоны (A..B, ^rev) в rev-parse;\n'
+printf '      у СВОЕГО хранилища --short=N печатает ровно N (у git префикс\n'
+printf '      удлиняется до однозначности — там сокращения проверены стендами\n'
+printf '      14 и 18, у .git правило теперь общее с git).\n'
+
 
 # ---------------------------------------------------------------- итог
 printf '\n'

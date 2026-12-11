@@ -31,13 +31,16 @@
  *            — чтение ссылок из git-каталога: .git каталогом или файлом
  *            «gitdir: …», голый репозиторий, сам .git, связанный worktree
  *            (HEAD из своего каталога метаданных, refs/ и packed-refs — из
- *            commondir), и чтение СВОБОДНЫХ объектов objects/<xx>/<38 hex>
+ *            commondir), чтение СВОБОДНЫХ объектов objects/<xx>/<38 hex>
  *            (zlib через inflate_lim_s, заголовок через obj_parse_header_s,
- *            SHA-1 сверяется с именем файла): cat-file во всех формах,
- *            rev-list, rev-parse с «^{…}», «<rev>:<path>» и сокращённым SHA,
- *            поля объектов в for-each-ref, hash-object без -w (срез 22).
- *            Объект только в паке — явный отказ 129 (паки — срез 23);
- *            запись в .git запрещена с среза 20.
+ *            SHA-1 сверяется с именем файла) и УПАКОВАННЫХ объектов
+ *            (файлы .idx и .pack из objects/pack, цепочки дельт OFS/REF,
+ *            LRU-кэш):
+ *            cat-file во всех формах, rev-list, rev-parse с «^{…}»,
+ *            «<rev>:<path>», сокращённым SHA и навигацией к родителям
+ *            («<rev>~N», «<rev>^N»), поля объектов в for-each-ref (включая
+ *            %(objectname:short) при паках), hash-object без -w.
+ *            Запись в .git запрещена с среза 20.
  *
  * Ссылки читаются из раскладки сервера: свободные файлы refs/…, сводный
  * refs.list и packed-refs (приоритет источников — в этом же порядке:
@@ -123,10 +126,11 @@ static void store_sorted_keys(struct store *store);
  * Два бэкенда хранилища: своё (objects.idx + objects.bin) и настоящий
  * git-каталог — .git каталогом, .git файлом «gitdir: <путь>», голый
  * репозиторий или сам .git. На git-бэкенде срез 20 читает ссылки, а срез 22
- * читает и СВОБОДНЫЕ ОБЪЕКТЫ (objects/<xx>/<38 hex>, zlib): cat-file во всех
- * формах, rev-list, rev-parse с ^{…}, <rev>:<path> и сокращённым SHA,
- * поля объектов в for-each-ref, hash-object без -w. Объект, лежащий только
- * в паке, — явный отказ 129 «читаем паки в срезе 23»; запись по-прежнему
+ * читает и ОБЪЕКТЫ (свободные objects/<xx>/<38 hex> через zlib, срез 22, и
+ * упакованные через .idx + .pack с цепочками дельт, срез 23b): cat-file во
+ * всех формах, rev-list, rev-parse с ^{…}, <rev>:<path>, сокращённым SHA и
+ * ~N/^N (срез 24b), поля объектов в for-each-ref (включая
+ * %(objectname:short) при паках), hash-object без -w. Запись по-прежнему
  * запрещена вовсе.
  *
  * Каталог ссылок и каталог HEAD разведены: у связанного worktree HEAD лежит
@@ -143,9 +147,6 @@ static char *git_common;        /* общий каталог ссылок (commo
 
 /* Причины отказа на git-бэкенде: код 129 и единый вид сообщения. */
 #define GIT_READ_ONLY "writing into .git is disabled (slice 21)"
-#define GIT_ABBREV_PACKED \
-    "objects/pack/*.idx exists: uniqueness over packed objects needs packs " \
-    "(a prefix search over .idx names — next kernel slice)"
 
 static void repo_detect(const char *base);
 static char *git_dir_at(const char *level);
@@ -163,7 +164,7 @@ static void cat_batch_check(struct store *store, const char *dir);
 
 static void cat_batch(struct store *store, const char *dir,
                       unsigned char **buf, size_t *cap);
-static void cat_bad_name(const char *name) MG_NORETURN;
+static void cat_bad_name(struct store *store, const char *name) MG_NORETURN;
 
 /* Срез 17: имя вида «<rev>:<path>» или «<rev>^{…}» в 40 hex. Объявлено
  * здесь, а описано рядом с object_hex: cat-file -t/-s/-p разбирает
@@ -571,7 +572,6 @@ static char *git_objects_path;   /* <общий каталог>/objects */
 static unsigned char *git_keys;  /* SHA свободных объектов по возрастанию */
 static size_t git_keys_count;
 static int git_keys_ready;       /* 1 — перепись сделана (даже пустая) */
-static int git_pack_idx = -1;    /* -1 не смотрели, 0 нет, 1 есть .idx пака */
 
 /* Один объект в кэше: соседние чтения в драйвере парные — сначала тип и
  * размер (store_lookup), затем тело (store_body). Кэш снимает второе
@@ -634,36 +634,6 @@ static const char *git_objects_root(void)
         git_objects_path = join_path(git_common != NULL ? git_common : ".",
                                      "objects");
     return git_objects_path;
-}
-
-/* Есть ли в objects/pack хоть один .idx — дешёвый признак «в .git есть
- * паки». Нужен только отказу сокращённого SHA (неполнота множества объектов);
- * сам поиск объекта по пакам — git_pack_find_index (срез 23b). */
-static int git_pack_present(void)
-{
-    char *base;
-    DIR *dir;
-    struct dirent *entry;
-    int found = 0;
-
-    if (git_pack_idx >= 0)
-        return git_pack_idx;
-    base = join_path(git_objects_root(), "pack");
-    dir = opendir(base);
-    if (dir != NULL) {
-        while ((entry = readdir(dir)) != NULL) {
-            size_t len = strlen(entry->d_name);
-
-            if (len > 4 && strcmp(entry->d_name + len - 4, ".idx") == 0) {
-                found = 1;
-                break;
-            }
-        }
-        closedir(dir);
-    }
-    free(base);
-    git_pack_idx = found;
-    return found;
 }
 
 /* Путь свободного объекта: <objects>/<xx>/<38 hex>. */
@@ -2276,6 +2246,266 @@ static void git_objects_scan(void)
     git_keys_ready = 1;
 }
 
+/* ---- срез 24b: сокращённый SHA на упакованном .git ---------------------
+ *
+ * Кандидаты по префиксу — свободные объекты (перепись objects/<xx>, уже
+ * отсортированная) ПЛЮС объекты ВСЕХ паков: диапазон имён в .idx находит ядро
+ * (odb_gitidx_prefix_range_s — срез 24a), а сами имена по 20 байт лежат в
+ * .idx по смещению 8 + 1024 + 20*номер. Ничего не материализуется: в буфер
+ * попадают только совпадения, поэтому на большом репозитории цена одного
+ * сокращения — два двоичных поиска в .idx, а не 20 байт на каждый объект.
+ *
+ * Правило длины — как у git 2.53.0 (пробы build/minigit-12_probe_b.log и
+ * build/minigit-12_probe_c.log на 733 упакованных объектах): старт
+ * max((msb(n)+1+3)/4, 7), удлинение до первого однозначного префикса
+ * (LCP+1), потолок 40; n — свободные плюс fanout[255] всех .idx. Явная
+ * длина --short=N у git тоже УДЛИНЯЕТСЯ при неоднозначности (--short=7 у пары
+ * с общим префиксом в 7 hex даёт 8), а у отсутствующего 40 hex остаётся
+ * ровно запрошенной (кандидатов ноль). */
+
+/* Число имён в .idx версии 2 (fanout[255]); 0 — .idx не той версии (v1 у
+ * мини-гита не поддержан — откажет сам поиск). */
+static uint64_t git_idx_names(const struct git_pack *pack)
+{
+    const unsigned char *idx = pack->idx;
+    const unsigned char *fan;
+
+    if (idx == NULL || pack->idx_len < 8 + 1024 + 40)
+        return 0;
+    if (idx[0] != 0xFF || idx[1] != 't' || idx[2] != 'O' || idx[3] != 'c')
+        return 0;
+    if (idx[4] != 0 || idx[5] != 0 || idx[6] != 0 || idx[7] != 2)
+        return 0;
+    fan = idx + 8 + 255 * 4;
+    return ((uint64_t)fan[0] << 24) | ((uint64_t)fan[1] << 16)
+           | ((uint64_t)fan[2] << 8) | (uint64_t)fan[3];
+}
+
+/* Число объектов .git для правила длины: свободные (если каталоги xx есть)
+ * плюс объекты всех паков. */
+static uint64_t git_abbrev_objects(void)
+{
+    uint64_t total = 0;
+    size_t i;
+
+    git_packs_scan();
+    if (git_loose_possible()) {
+        git_objects_scan();
+        total = (uint64_t)git_keys_count;
+    }
+    for (i = 0; i < git_packs_count; i++)
+        total += git_idx_names(&git_packs[i]);
+    return total;
+}
+
+/* Префикс из одних hex-символов (строчные и заглавные)? */
+static int git_hex_prefix_ok(const char *prefix, size_t len)
+{
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        char c = prefix[i];
+
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+              || (c >= 'A' && c <= 'F')))
+            return 0;
+    }
+    return 1;
+}
+
+/* Сравнение 20-байтного ключа с hex-префиксом: -1 — ключ меньше, 0 — ключ
+ * начинается с префикса, 1 — больше. Нечётная длина сравнивает старший
+ * ниббл последнего байта. Вызывается только для hex-префикса. */
+static int git_prefix_cmp(const unsigned char *key, const char *prefix,
+                          size_t len)
+{
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        char c = prefix[i];
+        unsigned char want;
+        unsigned char have;
+
+        if (c >= '0' && c <= '9')
+            want = (unsigned char)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            want = (unsigned char)(c - 'a' + 10);
+        else
+            want = (unsigned char)(c - 'A' + 10);
+        have = (i & 1) ? (unsigned char)(key[i >> 1] & 0x0F)
+                       : (unsigned char)((key[i >> 1] >> 4) & 0x0F);
+        if (want > have)
+            return -1;              /* ниббл префикса больше — ключ меньше */
+        if (want < have)
+            return 1;               /* ключ больше префикса */
+    }
+    return 0;
+}
+
+/* Все объекты .git, начинающиеся с префикса: по 20 байт, по возрастанию, без
+ * повторов (объект бывает и свободным, и упакованным — это один объект).
+ * Возврат: число совпадений; -1 — .idx не годятся (отказ 128 с путём, как у
+ * git_pack_find_index: у ядра пути файла нет). Буфер отдаётся вызывающему. */
+static long git_prefix_collect(const char *prefix, size_t prefix_len,
+                               unsigned char **keys_out)
+{
+    unsigned char *keys = NULL;
+    size_t count = 0;
+    size_t capacity = 0;
+    size_t i;
+
+    *keys_out = NULL;
+    if (prefix_len < 4 || prefix_len > 40
+        || !git_hex_prefix_ok(prefix, prefix_len))
+        return 0;
+    if (git_loose_possible()) {
+        size_t lo = 0;
+        size_t hi;
+
+        git_objects_scan();
+        hi = git_keys_count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+
+            if (git_prefix_cmp(git_keys + mid * 20, prefix, prefix_len) < 0)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        for (; lo < git_keys_count; lo++) {
+            if (git_prefix_cmp(git_keys + lo * 20, prefix, prefix_len) != 0)
+                break;
+            if (count == capacity) {
+                capacity = capacity > 0 ? capacity * 2 : 8;
+                keys = xrealloc(keys, capacity * 20);
+            }
+            memcpy(keys + count * 20, git_keys + lo * 20, 20);
+            count++;
+        }
+    }
+    git_packs_scan();
+    for (i = 0; i < git_packs_count; i++) {
+        odb_gitidx_prefix_range_s_request request;
+        struct kernel_gitidx_range range;
+        uint64_t j;
+
+        memset(&range, 0, sizeof(range));
+        request.idx = (uint64_t)(uintptr_t)git_packs[i].idx;
+        request.idx_len = git_packs[i].idx_len;
+        request.prefix = (uint64_t)(uintptr_t)prefix;
+        request.prefix_len = (uint64_t)prefix_len;
+        request.out = (uint64_t)(uintptr_t)&range;
+        if (odb_gitidx_prefix_range_s(&request) != 0)
+            fatal("odb_gitidx_prefix_range_s: bad request");
+        if (range.found == (uint64_t)-1)
+            git_object_corrupt("pack index", "bad index file",
+                               git_packs[i].idx_path);
+        if (range.found != 1)
+            continue;
+        for (j = range.first; j < range.last; j++) {
+            const unsigned char *key = git_packs[i].idx + 8 + 1024 + 20 * j;
+
+            if (count == capacity) {
+                capacity = capacity > 0 ? capacity * 2 : 8;
+                keys = xrealloc(keys, capacity * 20);
+            }
+            memcpy(keys + count * 20, key, 20);
+            count++;
+        }
+    }
+    if (count > 1) {
+        size_t unique = 0;
+
+        qsort(keys, count, 20, git_key_cmp);
+        for (i = 0; i < count; i++) {
+            if (unique == 0
+                || memcmp(keys + (unique - 1) * 20, keys + i * 20, 20) != 0) {
+                if (unique != i)
+                    memcpy(keys + unique * 20, keys + i * 20, 20);
+                unique++;
+            }
+        }
+        count = unique;
+    }
+    *keys_out = keys;
+    return (long)count;
+}
+
+/* Стартовая длина сокращения при auto: max((msb(n)+1+3)/4, 7). */
+static size_t git_abbrev_start(uint64_t objects)
+{
+    size_t bits = 0;
+    uint64_t value = objects;
+    size_t len;
+
+    while (value > 1) {
+        value >>= 1;
+        bits++;
+    }
+    len = (bits + 4) / 4;
+    return len < 7 ? 7 : len;
+}
+
+/* Длина сокращения SHA для объекта hex (40 hex): requested = 0 — как auto,
+ * больше 0 — запрошенная --short=N. Удлинение до однозначности — общее для
+ * обоих случаев, как у git. */
+static size_t git_abbrev_length(const char *hex, int requested)
+{
+    size_t start;
+    size_t len;
+
+    if (requested > 0) {
+        start = (size_t)requested;
+        if (start < 4)
+            start = 4;
+        if (start > 40)
+            start = 40;
+    } else {
+        start = git_abbrev_start(git_abbrev_objects());
+    }
+    for (len = start; len < 40; len++) {
+        unsigned char *keys = NULL;
+        long matches = git_prefix_collect(hex, len, &keys);
+
+        free(keys);
+        if (matches <= 1)
+            return len;
+    }
+    return 40;
+}
+
+/* Длина сокращения у обоих бэкендов: у .git — свободные объекты и паки
+ * (git_abbrev_length), у своего хранилища — прежний путь odb_shortest_prefix
+ * по отсортированному набору (срез 14). 0 — объекта в наборе нет (у своего
+ * хранилища это отдельный случай: полный SHA или 7 hex в for-each-ref). */
+static size_t store_abbrev_length(struct store *store, const char *hex,
+                                  int requested)
+{
+    odb_shortest_prefix_request request;
+    uint64_t length = 0;
+
+    if (backend == BACKEND_GIT) {
+        return git_abbrev_length(hex, requested);
+    }
+    if (requested > 0) {
+        size_t len = (size_t)requested;
+
+        if (len < 4)
+            len = 4;
+        if (len > 40)
+            len = 40;
+        return len;
+    }
+    store_sorted_keys(store);
+    request.keys = (uint64_t)(uintptr_t)store->sorted_keys;
+    request.count = (uint64_t)store->sorted_count;
+    request.hex = (uint64_t)(uintptr_t)hex;
+    request.out = (uint64_t)(uintptr_t)&length;
+    if (odb_shortest_prefix(&request) != 1 || length == 0 || length > 40)
+        return 0;
+    return (size_t)length;
+}
+
 /* Разыменование цепочки annotated tag на свободных объектах: шаг —
  * tag_target по телу тега (ядро), предел — PEEL_STEPS. Коды как у
  * регистровой odb_resolve_deref: 1 — итоговый объект в out, 0 — объекта нет,
@@ -2901,7 +3131,7 @@ static void cat_one(struct store *store, const char *dir, const char *name,
      * и «cat-file -t HEAD» на .git был невозможен; расхождение с git — только
      * в текстах отказов, и их печатает cat_bad_name. */
     if (!cat_name_hex(store, dir, name, hex))
-        cat_bad_name(name);
+        cat_bad_name(store, name);
     store_lookup(store, hex, &entry);
     if (entry.found != 1) {
         /* Тексты как у git 2.53.0: у -t/-s для 40 hex без объекта —
@@ -4388,6 +4618,158 @@ static int peel_apply(struct store *store, const char *arg, const char *base,
     return 1;
 }
 
+
+/* ---- срез 24b: навигация к родителям (<rev>~N, <rev>^N) ----------------
+ *
+ * Правила git 2.53.0, снятые пробами build/minigit-12_probe_b.log и
+ * build/minigit-12_probe_c.log (упакованный репозиторий с слиянием, тегами,
+ * блобом и деревом):
+ *   * «^» без числа и «~» без числа — шаг 1; ведущие нули десятичные
+ *     («^01» — первый родитель, «~01» — один шаг);
+ *   * «^0» — не шаг, а разыменование ДО КОММИТА: у коммита он сам, у
+ *     annotated тега — коммит из цепочки;
+ *   * «^N» и «~N» сначала разыменовывают цепочку annotated tag до коммита,
+ *     и только потом шагают («v1^1» — первый родитель коммита тега);
+ *   * не-коммит (блоб, дерево) — строка «error: object <sha> is a <тип>, not a
+ *     commit» (печатается ДВАЖДЫ у rev-parse/rev-list без --verify — общий
+ *     механизм peel_error_again) и отказ; у тега на блоб в строке стоит SHA
+ *     ЦЕЛИ, а не тега;
+ *   * мало родителей/шагов (третий родитель у двуродительского коммита,
+ *     «~200» за корень) и нечисловой суффикс («HEAD^x») — ТОЛЬКО отказ, без
+ *     строки «error:»;
+ *   * порядок суффиксов — слева направо: «HEAD~1^{tree}», «HEAD^0^{tree}»,
+ *     «HEAD^2:side.txt» работают, а «HEAD^{tree}~1» падает на «не коммит».
+ */
+
+/* Тело коммита и N-й родитель (1 — первый). 0 — родителей меньше. */
+static int commit_parent_n(struct store *store, const char *hex,
+                           unsigned long n, char out[41])
+{
+    struct kernel_idx_entry idx;
+    unsigned char *buf = NULL;
+    size_t cap = 0;
+    uint64_t len;
+    uint64_t cursor = 0;
+    unsigned long seen = 0;
+    int found = 0;
+
+    if (n == 0)
+        return 0;
+    store_lookup(store, hex, &idx);
+    if (idx.found != 1 || (int)idx.type != OBJ_COMMIT)
+        return 0;
+    len = store_body(store, hex, idx.size, &buf, &cap);
+    for (;;) {
+        commit_next_parent_s_request request;
+        struct kernel_parent parent;
+
+        memset(&parent, 0, sizeof(parent));
+        request.body = (uint64_t)(uintptr_t)buf;
+        request.len = len;
+        request.cursor = (uint64_t)(uintptr_t)&cursor;
+        request.out = (uint64_t)(uintptr_t)&parent;
+        if (commit_next_parent_s(&request) != 1)
+            break;
+        if (++seen == n) {
+            memcpy(out, (const void *)(uintptr_t)parent.hex, 40);
+            out[40] = '\0';
+            found = 1;
+            break;
+        }
+    }
+    free(buf);
+    return found;
+}
+
+/* Разыменовать цепочку annotated tag до конечного объекта. 1 — есть (hex и
+ * тип обновлены), 0 — объекта нет. */
+static int peel_to_target(struct store *store, char hex[41], unsigned *type)
+{
+    struct kernel_idx_entry idx;
+    unsigned char *buf = NULL;
+    size_t cap = 0;
+    unsigned steps = 0;
+
+    store_lookup(store, hex, &idx);
+    if (idx.found != 1)
+        return 0;
+    *type = (unsigned)idx.type;
+    while (*type == OBJ_TAG && steps++ < PEEL_STEPS) {
+        char next[41];
+
+        if (peel_step(store, hex, next, &buf, &cap) != 1) {
+            free(buf);
+            return 0;
+        }
+        memcpy(hex, next, sizeof(next));
+        store_lookup(store, hex, &idx);
+        if (idx.found != 1) {
+            free(buf);
+            return 0;
+        }
+        *type = (unsigned)idx.type;
+    }
+    free(buf);
+    return 1;
+}
+
+/* «Не коммит»: строка git и отказ суффикса (текст повторяет вызывающий —
+ * peel_error_again, как для ^{…}). */
+static int not_a_commit(const char *hex, unsigned type)
+{
+    snprintf(peel_error, sizeof(peel_error),
+             "error: object %s is a %s, not a commit\n", hex,
+             type_name((uint64_t)type));
+    fputs(peel_error, stderr);
+    peel_mismatch = 1;
+    return 0;
+}
+
+/* Шаг к родителю: 1 — в out результат, 0 — нет (текст «error:» уже
+ * напечатан, если он у git есть). n = 0 — только разыменование до коммита. */
+static int parent_move(struct store *store, char hex[41], unsigned long n)
+{
+    char next[41];
+    unsigned type = 0;
+
+    if (!peel_to_target(store, hex, &type))
+        return 0;
+    if (type != OBJ_COMMIT)
+        return not_a_commit(hex, type);
+    if (n == 0)
+        return 1;
+    if (!commit_parent_n(store, hex, n, next))
+        return 0;
+    memcpy(hex, next, sizeof(next));
+    return 1;
+}
+
+/* «~N» — N шагов по первым родителям (N = 0 — только проверка «коммит»). */
+static int ancestor_move(struct store *store, char hex[41], unsigned long n)
+{
+    unsigned type = 0;
+    unsigned long step;
+
+    if (!peel_to_target(store, hex, &type))
+        return 0;
+    if (type != OBJ_COMMIT)
+        return not_a_commit(hex, type);
+    for (step = 0; step < n; step++)
+        if (!parent_move(store, hex, 1))
+            return 0;
+    return 1;
+}
+
+/* Суффикс ревизии в порядке текста: ^{…}, ^N, ~N. */
+enum rev_op_kind { REV_OP_PEEL = 0, REV_OP_PARENT = 1, REV_OP_ANCESTOR = 2 };
+
+struct rev_op {
+    int kind;
+    const char *text;       /* REV_OP_PEEL: что внутри скобок */
+    size_t len;             /* REV_OP_PEEL: его длина */
+    unsigned long count;    /* REV_OP_PARENT / REV_OP_ANCESTOR: N */
+};
+
 /* Тип объекта по режиму записи дерева (tree_mode_type — то же для печати). */
 static unsigned mode_type(uint64_t mode)
 {
@@ -4609,8 +4991,35 @@ static void prefix_ambiguous_message(struct store *store, const char *prefix)
     size_t capacity = 8;
     long count;
     long i;
+    size_t prefix_len = strlen(prefix);
 
     fprintf(stderr, "error: short object ID %s is ambiguous\n", prefix);
+    /* Срез 24b: у .git кандидаты — свободные объекты плюс объекты всех паков
+     * (диапазон имён .idx ядром), по возрастанию ключей, без повторов. */
+    if (backend == BACKEND_GIT) {
+        candidates = NULL;
+        count = git_prefix_collect(prefix, prefix_len, &candidates);
+        if (count < 0) {
+            free(candidates);
+            return;
+        }
+        fputs("hint: The candidates are:\n", stderr);
+        for (i = 0; i < count; i++) {
+            char hex[41];
+            struct kernel_idx_entry entry;
+            size_t length;
+
+            hex[40] = '\0';
+            if (sha_bin_to_hex(candidates + 20 * i, hex) != 1)
+                continue;
+            length = git_abbrev_length(hex, 0);
+            store_lookup(store, hex, &entry);
+            fprintf(stderr, "hint:   %.*s %s\n", (int)length, hex,
+                    entry.found == 1 ? type_name(entry.type) : "unknown");
+        }
+        free(candidates);
+        return;
+    }
     store_sorted_keys(store);
     candidates = xmalloc(capacity * 20);
     for (;;) {
@@ -4658,8 +5067,11 @@ static void prefix_ambiguous_message(struct store *store, const char *prefix)
 
 /* Разрешение «<rev>» в 40 hex: 1 — разрешено, 0 — нет. Кроме имён ссылок
  * принимается полный 40 hex (git 2.53 в --verify его существование не
- * проверяет), сокращённый SHA (поиск по префиксу в ядре), «<rev>:<path>»
- * (path_resolve) и суффиксы «^{…}» (peel_apply — срез 17). */
+ * проверяет), сокращённый SHA (поиск по префиксу в ядре; у .git — свободные
+ * объекты плюс паки, срез 24b), «<rev>:<path>» (path_resolve) и суффиксы
+ * «^{…}» (peel_apply — срез 17), «^N»/«~N» (parent_move/ancestor_move —
+ * срез 24b). Суффиксы разбираются СЛЕВА НАПРАВО и применяются в порядке
+ * текста — как у git. */
 static int resolve_rev(struct store *store, struct refset *set,
                        struct lazy_refs *lazy, const char *dir, const char *arg,
                        char out[41])
@@ -4669,13 +5081,14 @@ static int resolve_rev(struct store *store, struct refset *set,
     };
     char buffer[4096];
     char name[4096];
-    size_t name_len = strlen(arg);
+    size_t arg_len = strlen(arg);
+    size_t name_len;
     size_t i;
-    int peel_count = 0;
-    struct {
-        const char *text;       /* что внутри скобок: "commit", "", ... */
-        size_t len;
-    } peels[8];
+    size_t pos;
+    size_t op_count = 0;
+    size_t peel_count = 0;
+    int bad_op = 0;
+    struct rev_op ops[16];
 
     prefix_ambiguous = 0;
     peel_mismatch = 0;
@@ -4687,43 +5100,70 @@ static int resolve_rev(struct store *store, struct refset *set,
     if (strchr(arg, ':') != NULL)
         return path_resolve(store, set, lazy, dir, arg, out);
 
-    /* Суффиксы «^{…}»: снимаются с конца, применяются слева направо. */
-    while (peel_count < (int)(sizeof(peels) / sizeof(peels[0]))
-           && name_len >= 3 && arg[name_len - 1] == '}') {
-        size_t open = 0;
-        size_t k;
-        int found = 0;
-
-        for (k = 0; k + 2 < name_len; k++) {
-            if (arg[k] == '^' && arg[k + 1] == '{') {
-                open = k;
-                found = 1;
-            }
-        }
-        if (!found)
-            break;
-        peels[peel_count].text = arg + open + 2;
-        peels[peel_count].len = name_len - 1 - (open + 2);
-        peel_count++;
-        name_len = open;
-    }
-    if (name_len >= sizeof(name))
+    /* Суффиксы ревизии разбираются СЛЕВА НАПРАВО и применяются в том же
+     * порядке — как у git 2.53.0 (срез 24b): «HEAD~1^{tree}» — шаг, затем
+     * разыменование; «HEAD^{tree}~1» — разыменование, затем шаг (падает на
+     * «не коммит»). База имени — всё до первого «^» или «~». */
+    pos = 0;
+    while (pos < arg_len && arg[pos] != '^' && arg[pos] != '~')
+        pos++;
+    if (pos >= sizeof(name))
         return 0;
-    memcpy(name, arg, name_len);
-    name[name_len] = '\0';
+    memcpy(name, arg, pos);
+    name[pos] = '\0';
+    name_len = pos;
+    while (pos < arg_len && !bad_op
+           && op_count < sizeof(ops) / sizeof(ops[0])) {
+        char kind = arg[pos++];
 
-    if (strstr(name, "^{") != NULL) {
+        if (kind == '^' && pos < arg_len && arg[pos] == '{') {
+            size_t close = pos + 1;
+
+            while (close < arg_len && arg[close] != '}')
+                close++;
+            if (close >= arg_len) {
+                bad_op = 1;     /* «^{tree» — незакрытый суффикс */
+                break;
+            }
+            ops[op_count].kind = REV_OP_PEEL;
+            ops[op_count].text = arg + pos + 1;
+            ops[op_count].len = close - (pos + 1);
+            ops[op_count].count = 0;
+            op_count++;
+            peel_count++;
+            pos = close + 1;
+            continue;
+        }
+        {
+            unsigned long value = 0;
+            size_t digits = 0;
+
+            while (pos < arg_len && arg[pos] >= '0' && arg[pos] <= '9') {
+                if (value < 1000000ul)
+                    value = value * 10 + (unsigned long)(arg[pos] - '0');
+                pos++;
+                digits++;
+            }
+            if (pos < arg_len && arg[pos] != '^' && arg[pos] != '~') {
+                bad_op = 1;     /* «HEAD^x», «HEAD~1x» — не суффикс */
+                break;
+            }
+            if (digits == 0)
+                value = 1;      /* «^» и «~» без числа — шаг 1 */
+            ops[op_count].kind = kind == '^' ? REV_OP_PARENT : REV_OP_ANCESTOR;
+            ops[op_count].text = NULL;
+            ops[op_count].len = 0;
+            ops[op_count].count = value;
+            op_count++;
+        }
+    }
+    if (bad_op || pos < arg_len)
+        return 0;               /* имя просто не разрешается (у git — отказ) */
+    if (peel_count > 8) {
         char what[4096];
 
         snprintf(what, sizeof(what), "%s", arg);
         unsupported(what, "no more than 8 '^{…}' suffixes are peeled at once");
-    }
-    if (strchr(name, '~') != NULL || strchr(name, '^') != NULL) {
-        char what[4096];
-
-        snprintf(what, sizeof(what), "revision suffix in '%s'", arg);
-        unsupported(what, "parent navigation ('~N', '^N') is not implemented; "
-                          "pass a full SHA or a ref name");
     }
 
     for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
@@ -4758,21 +5198,13 @@ static int resolve_rev(struct store *store, struct refset *set,
         unsigned char bin[20];
         long matches;
 
-        /* Срез 22: у .git индекса нет — кандидатов ищет общая функция ядра
-         * по переписи свободных объектов (store_sorted_keys; при наличии
-         * .idx пака она отказывает 129: множество неполно). */
+        /* Срез 24b: у .git кандидаты — свободные объекты плюс объекты ВСЕХ
+         * паков (диапазон имён в .idx находит ядро); срез 22 отказывал 129,
+         * пока паки не читались. */
         if (backend == BACKEND_GIT) {
-            odb_prefix_candidates_request candidates;
-            unsigned char *found = xmalloc(40);
+            unsigned char *found = NULL;
 
-            store_sorted_keys(store);
-            candidates.keys = (uint64_t)(uintptr_t)store->sorted_keys;
-            candidates.count = (uint64_t)store->sorted_count;
-            candidates.prefix = (uint64_t)(uintptr_t)name;
-            candidates.prefix_len = name_len;
-            candidates.out = (uint64_t)(uintptr_t)found;
-            candidates.out_cap = 2;
-            matches = odb_prefix_candidates(&candidates);
+            matches = git_prefix_collect(name, name_len, &found);
             if (matches == 1) {
                 out[40] = '\0';
                 if (sha_bin_to_hex(found, out) != 1) {
@@ -4805,10 +5237,18 @@ static int resolve_rev(struct store *store, struct refset *set,
     return 0;
 
 resolved:
-    /* Суффиксы — в порядке текста: peels[peel_count - 1] самый левый. */
-    for (i = (size_t)peel_count; i-- > 0; ) {
-        if (!peel_apply(store, arg, name, peels[i].text, peels[i].len, out))
+    /* Суффиксы применяются в порядке текста: ^{…} — peel_apply, ^N —
+     * parent_move, ~N — ancestor_move (срез 24b). */
+    for (i = 0; i < op_count; i++) {
+        if (ops[i].kind == REV_OP_PEEL) {
+            if (!peel_apply(store, arg, name, ops[i].text, ops[i].len, out))
+                return 0;
+        } else if (ops[i].kind == REV_OP_PARENT) {
+            if (!parent_move(store, out, ops[i].count))
+                return 0;
+        } else if (!ancestor_move(store, out, ops[i].count)) {
             return 0;
+        }
     }
     return 1;
 }
@@ -4872,8 +5312,12 @@ static void MG_NORETURN cat_bad_file(const char *name)
 /* Имя, которое не разрешается ни в SHA, ни в ссылку, — отказ, как у git
  * 2.53.0 (у cat-file он один и тот же для всех форм). Срез 17: если имя было
  * «<rev>:<path>» и не нашёлся сам путь, у git другой текст — строка про путь. */
-static void MG_NORETURN cat_bad_name(const char *name)
+static void MG_NORETURN cat_bad_name(struct store *store, const char *name)
 {
+    /* Срез 24b: неоднозначный сокращённый SHA — сначала диагностика git
+     * («error: short object ID … is ambiguous» и кандидаты), потом отказ. */
+    if (prefix_ambiguous)
+        prefix_ambiguous_message(store, name);
     if (path_missing)
         fputs(path_error, stderr);
     else
@@ -4893,7 +5337,7 @@ static int cat_exists(struct store *store, const char *dir, const char *name)
 
     lazy_reset(&lazy, dir);
     if (!object_hex(store, &lazy, dir, name, hex))
-        cat_bad_name(name);
+        cat_bad_name(store, name);
     /* Срез 23d: у .git -e спрашивает только «объект есть» — как
      * has_object_file: ни заголовок, ни тело не читаются, SHA-1 не сверяется. */
     if (backend == BACKEND_GIT) {
@@ -4925,7 +5369,7 @@ static void cat_typed(struct store *store, const char *dir, int want,
 
     lazy_reset(&lazy, dir);
     if (!object_hex(store, &lazy, dir, name, hex))
-        cat_bad_name(name);
+        cat_bad_name(store, name);
     lazy_release(&lazy);
     store_lookup(store, hex, &entry);
     if (entry.found != 1)
@@ -4970,6 +5414,20 @@ static void cat_typed(struct store *store, const char *dir, int want,
     }
 }
 
+/* Строка ответа batch-форм на НЕразрешённый вход (срез 24b): у git
+ * неоднозначный сокращённый SHA даёт «<вход> ambiguous» и диагностику на
+ * stderr, отсутствующий — «<вход> missing» (пробы
+ * build/minigit-12_probe_b.log); код выхода в обоих случаях 0. */
+static void cat_batch_absent(struct store *store, const char *line)
+{
+    if (prefix_ambiguous) {
+        prefix_ambiguous_message(store, line);
+        printf("%s ambiguous\n", line);
+        return;
+    }
+    printf("%s missing\n", line);
+}
+
 /* minigit cat-file --batch: <sha> <тип> <размер>, тело, перевод строки.
  * Срез 17: строка входа разрешается так же, как аргумент одиночных форм
  * (object_hex: SHA, имя ссылки, «<rev>:<path>», «<rev>^{…}»); ненайденный
@@ -4993,7 +5451,7 @@ static void cat_batch(struct store *store, const char *dir,
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
             line[--len] = '\0';
         if (!object_hex(store, &lazy, dir, line, hex)) {
-            printf("%s missing\n", line);
+            cat_batch_absent(store, line);
             continue;
         }
         store_lookup(store, hex, &entry);
@@ -5035,7 +5493,7 @@ static void cat_batch_check(struct store *store, const char *dir)
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
             line[--len] = '\0';
         if (!object_hex(store, &lazy, dir, line, hex)) {
-            printf("%s missing\n", line);
+            cat_batch_absent(store, line);
             continue;
         }
         store_lookup(store, hex, &entry);
@@ -5107,25 +5565,10 @@ static void usage_rev_parse(void)
  * git 2.53.0: --short=4 на хранилище с однозначностью 7 печатает 4 hex. */
 static void print_sha_short(struct store *store, const char *hex, int abbrev)
 {
-    odb_shortest_prefix_request request;
-    uint64_t length = 40;
+    size_t length = store_abbrev_length(store, hex, abbrev > 0 ? abbrev : 0);
 
-    if (abbrev > 0) {
-        length = (uint64_t)abbrev;
-        if (length > 40)
-            length = 40;
-        printf("%.*s\n", (int)length, hex);
-        return;
-    }
-    store_sorted_keys(store);
-    request.keys = (uint64_t)(uintptr_t)store->sorted_keys;
-    request.count = (uint64_t)store->sorted_count;
-    request.hex = (uint64_t)(uintptr_t)hex;
-    request.out = (uint64_t)(uintptr_t)&length;
-    if (odb_shortest_prefix(&request) != 1)
-        length = 7;
-    if (length > 40)
-        length = 40;
+    if (length == 0 || length > 40)
+        length = 7;             /* объекта нет в наборе — как прежние 7 hex */
     printf("%.*s\n", (int)length, hex);
 }
 
@@ -5210,6 +5653,11 @@ static int cmd_rev_parse(int argc, char **argv)
         path_flags[nargs] = (char)paths;
         args[nargs++] = arg;
     }
+    /* Срез 24b: у git «--short» — режим проверки: ровно одна ревизия, иначе
+     * «fatal: Needed a single revision» (пробы build/minigit-12_probe_b.log:
+     * «--short» без аргументов, «--short a b» и «--short -- HEAD» — код 128). */
+    if (short_abbrev != 0)
+        verify = 1;
     if (!verify && nargs == 0)
         return 0;   /* git rev-parse без аргументов ничего не печатает */
     objects_open(&store, dir);
@@ -5876,19 +6324,10 @@ static void store_sorted_keys(struct store *store)
     size_t count = 0;
     size_t i;
 
-    /* Срез 22: у .git ключи — это SHA свободных объектов (перепись
-     * objects/<xx>). Пока в objects/pack есть .idx, множество объектов
-     * неполно, и сокращение SHA было бы неверным — явный отказ 129. */
-    if (backend == BACKEND_GIT) {
-        if (store->sorted_keys != NULL)
-            return;
-        if (git_pack_present())
-            git_refuse("abbreviated object name", GIT_ABBREV_PACKED);
-        git_objects_scan();
-        store->sorted_keys = git_keys;
-        store->sorted_count = git_keys_count;
+    /* Срез 24b: у .git своего набора ключей больше нет — сокращения считает
+     * store_abbrev_length (свободные объекты плюс паки, без материализации). */
+    if (backend == BACKEND_GIT)
         return;
-    }
     lines = (size_t)store->idx_lines;
     if (store->sorted_keys != NULL || lines == 0)
         return;
@@ -6049,17 +6488,14 @@ static void ref_fill(struct store *store, struct ref_entry *entry,
     if (format->needs_peel && idx.type == OBJ_TAG)
         entry_peel(store, entry, buf, cap);
     if (format->needs_short) {
-        odb_shortest_prefix_request request;
-        uint64_t length = 0;
+        /* Срез 24b: длина — store_abbrev_length (у .git это свободные объекты
+         * плюс паки). 0 — объекта в наборе нет: у своего хранилища печатается
+         * полный SHA, как раньше. */
+        size_t length = store_abbrev_length(store, entry->sha, 0);
 
-        store_sorted_keys(store);
-        request.keys = (uint64_t)(uintptr_t)store->sorted_keys;
-        request.count = (uint64_t)store->sorted_count;
-        request.hex = (uint64_t)(uintptr_t)entry->sha;
-        request.out = (uint64_t)(uintptr_t)&length;
-        if (odb_shortest_prefix(&request) == 1 && length <= 40) {
+        if (length > 0 && length <= 40) {
             entry->has_short = 1;
-            entry->short_len = (size_t)length;
+            entry->short_len = length;
         }
     }
 }

@@ -588,6 +588,41 @@ typedef struct {
 
 extern long odb_prefix_candidates(const odb_prefix_candidates_request *request);
 
+/* ---- срез 24b: диапазон префикса в .idx v2 (срез 24a, docs/CONTRACT.md,
+ * обязательство 24) -------------------------------------------------------
+ *
+ * Нужен сокращениям SHA на УПАКОВАННОМ .git: кандидаты по префиксу — свободные
+ * объекты (перепись objects/<xx>) плюс объекты всех паков, а в паках их находит
+ * ядро двоичным поиском по именам .idx (две границы — нижняя и верхняя). */
+
+/* Результат odb_gitidx_prefix_range_s: найдено, номера имён, совпадений. */
+struct kernel_gitidx_range {
+    uint64_t found;     /* 0: 1 — диапазон найден, 0 — нет, -1 — данные не годятся */
+    uint64_t first;     /* 8: номер первого совпадающего имени в таблице (R8) */
+    uint64_t last;      /* 16: номер за последним (R9) */
+    uint64_t count;     /* 24: число совпадений (RDX) */
+};
+
+/* odb_gitidx_prefix_range_s: src/capi.asm, метка odb_gitidx_prefix_range_s.
+ * {0: .idx пака, 8: длина, 16: префикс SHA в hex (ASCII), 24: длина префикса
+ *  4..40, 32: адрес результата}. RAX = 0 — передано; -1 — битый запрос
+ * (нулевые idx, префикс или адрес результата), структура не пишется. Четыре
+ * поля результата заполняются всегда, когда запрос цел, даже при found = 0
+ * и -1 (это ответ поиска) — как у odb_gitidx_find_s.
+ *
+ * Имена в .idx v2 лежат по смещению 8 + 1024 + 20 * номер: по номерам из
+ * first/last драйвер читает 20-байтные ключи прямо из буфера индекса. */
+typedef struct {
+    uint64_t idx;        /* 0: .idx пака */
+    uint64_t idx_len;    /* 8: его длина */
+    uint64_t prefix;     /* 16: префикс в hex (ASCII) */
+    uint64_t prefix_len; /* 24: длина префикса 4..40 */
+    uint64_t out;        /* 32: struct kernel_gitidx_range * */
+} odb_gitidx_prefix_range_s_request;
+
+extern long odb_gitidx_prefix_range_s(
+    const odb_gitidx_prefix_range_s_request *request);
+
 /* ---- срез 23b: обёртки паков, которых C ещё не видел -------------------
  *
  * Их добавил срез 23a в src/capi.asm вместе с odb_gitidx_find_s, но

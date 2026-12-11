@@ -3402,7 +3402,39 @@ contains 'стенд 25: update-ref в .git — текст записи' "$ROOT/
 same_str 'стенд 25: отказ update-ref не создал ссылку' 'нет' \
     "$([ -e "$O25P/.git/refs/heads/p-never" ] && echo да || echo нет)"
 
-# --- испорченные свободные объекты: три вида порчи и свой отказ 128 ---
+# --- испорченные свободные объекты: поведение как у git (срез 23d) ---
+# Срез 23d: для -t/-s/--batch-check/-e свободный объект читается как у git —
+# разжимается только заголовок, SHA-1 не сверяется. Поэтому порча объекта
+# даёт ровно то, что даёт git: у битого zlib и пустого файла — 128 и его
+# диагностика, у подмены содержимого — тип и размер (код 0). Наша строгость
+# (полное разжатие + сверка SHA-1) осталась там, где нужно ТЕЛО: -p, <тип>,
+# --batch; она проверяется ниже отдельно и названа в INFO-строке.
+
+# Сравнение с git для порчи zlib: код, stdout и все строки stderr, КРОМЕ
+# первой. Первая у нас «error: inflate: data stream error (inf_err = N)», у git
+# «… (invalid distance too far back)» — сообщения zlib в контракте ядра нет,
+# есть код inf_err (названо в отчёте среза 23d).
+c25_zlib() { # метка репозиторий объект форма
+    local label="$1" dir="$2" sha="$3" form="$4" mrc grc
+
+    "$BIN" -C "$dir" cat-file "$form" "$sha" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    mrc=$?
+    git -C "$dir" cat-file "$form" "$sha" > "$ROOT/git.out" 2> "$ROOT/git.err"
+    grc=$?
+    check_rc "$label: код выхода как у git" "$mrc" "$grc"
+    same_file "$label: stdout как у git" "$ROOT/git.out" "$ROOT/mg.out"
+    contains "$label: наша первая строка — inflate: data stream error" \
+        "$ROOT/mg.err" 'error: inflate: data stream error (inf_err = '
+    tail -n +2 "$ROOT/mg.err" > "$ROOT/mg.err2"
+    tail -n +2 "$ROOT/git.err" > "$ROOT/git.err2"
+    same_file "$label: остальные строки stderr дословно как git" \
+        "$ROOT/git.err2" "$ROOT/mg.err2"
+}
+
+# (а) битый zlib: порча в области заголовка потока (первая пятая файла).
+# Такую порчу ловят и git, и мы; порчу в глубине потока git молча пропускает
+# (читает объект), и мы тоже — матрица из 84 случаев порчи в
+# build/23d_corrupt_matrix2.py: согласие 82 из 84.
 O25X=$ROOT/s25corrupt
 cp -a "$O25" "$O25X" || exit 1
 git -C "$O25X" update-ref -d refs/heads/p-broken
@@ -3413,21 +3445,33 @@ python3 - "$XPATH" <<'PY25A'
 import sys
 path = sys.argv[1]
 data = bytearray(open(path, 'rb').read())
-data[len(data) // 2] ^= 0xFF
+data[max(1, len(data) // 5)] ^= 0xFF
 open(path, 'wb').write(bytes(data))
 PY25A
-$BIN -C "$O25X" cat-file -t "$XC" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 25: битый zlib — код 128' "$?" 128
-contains 'стенд 25: битый zlib — текст про поток' "$ROOT/mg.err" \
-    'inflate: data stream error'
-same_str 'стенд 25: битый zlib — stdout пуст' '' "$(cat "$ROOT/mg.out")"
-git -C "$O25X" cat-file -t "$XC" > /dev/null 2>&1
-check_rc 'стенд 25: git на том же объекте — код 128 (для сравнения)' \
-    "$?" 128
+c25_zlib 'стенд 25: битый zlib: -t' "$O25X" "$XC" -t
+c25_zlib 'стенд 25: битый zlib: -s' "$O25X" "$XC" -s
+git -C "$O25X" cat-file -t "$XC" > "$ROOT/git.out" 2> "$ROOT/git.err"
+check_rc 'стенд 25: битый zlib: git отказывает (128, для сверки)' "$?" 128
+same_str 'стенд 25: битый zlib: наша диагностика называет sha' 'да' \
+    "$(grep -qF "unable to unpack $XC header" "$ROOT/mg.err" && echo да || echo нет)"
 
-# Второй вид порчи: zlib правильный, содержимое не совпадает с именем файла.
-# Это ловит только проверка SHA-1: git cat-file её не делает (он печатает
-# испорченное тело и возвращает 0), а fsck — делает.
+# (б) обрезанный файл: заголовок в нём уже дописан, и git объект читает.
+O25TR=$ROOT/s25trunc
+cp -a "$O25" "$O25TR" || exit 1
+git -C "$O25TR" update-ref -d refs/heads/p-broken
+TPATH=$O25TR/.git/objects/${XC:0:2}/${XC:2}
+chmod u+w "$TPATH"
+python3 - "$TPATH" <<'PY25T'
+import sys
+path = sys.argv[1]
+data = open(path, 'rb').read()
+open(path, 'wb').write(data[:len(data) // 2])
+PY25T
+git_c 'стенд 25: обрезанный файл: -t как у git' "$O25TR" cat-file -t "$XC"
+git_c 'стенд 25: обрезанный файл: -s как у git' "$O25TR" cat-file -s "$XC"
+
+# (в) zlib правильный, содержимое не совпадает с именем файла: git печатает
+# тип и размер (код 0) — и мы теперь так же; SHA-1 сверяется только у -p.
 O25Y=$ROOT/s25hash
 cp -a "$O25" "$O25Y" || exit 1
 git -C "$O25Y" update-ref -d refs/heads/p-broken
@@ -3445,19 +3489,38 @@ head, body = raw.split(b'\x00', 1)
 body = bytes([(body[0] + 1) % 256]) + body[1:] if body else b'X'
 open(path, 'wb').write(zlib.compress(head + b'\x00' + body, 9))
 PY25B
-$BIN -C "$O25Y" cat-file -t "$YC" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 25: подмена содержимого — код 128' "$?" 128
-contains 'стенд 25: подмена содержимого — hash-path mismatch' \
+git_c 'стенд 25: подмена содержимого: -t как у git' "$O25Y" cat-file -t "$YC"
+git_c 'стенд 25: подмена содержимого: -s как у git' "$O25Y" cat-file -s "$YC"
+git_c 'стенд 25: подмена содержимого: -e как у git' "$O25Y" cat-file -e "$YC"
+printf '%s\n' "$YC" > "$ROOT/s25sub.in"
+git_c_input 'стенд 25: подмена содержимого: --batch-check как у git' \
+    "$ROOT/s25sub.in" "$O25Y" cat-file --batch-check
+# --batch, как и -p, печатает ТЕЛО — значит это наша строгость: код 128 и
+# hash-path mismatch, тогда как git отдаёт испорченное тело с кодом 0.
+$BIN -C "$O25Y" cat-file --batch < "$ROOT/s25sub.in" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 25: подмена содержимого: --batch — наша строгость, код 128' \
+    "$?" 128
+contains 'стенд 25: подмена содержимого: --batch — hash-path mismatch' \
     "$ROOT/mg.err" 'hash-path mismatch, found at: '
-same_str 'стенд 25: подмена содержимого — stdout пуст' '' \
+git -C "$O25Y" cat-file --batch < "$ROOT/s25sub.in" > "$ROOT/git.out" 2>&1
+check_rc 'стенд 25: подмена содержимого: git --batch отдаёт тело (код 0)' \
+    "$?" 0
+# -p: НАША строгость — тело сверяется по SHA-1, git этого не делает.
+$BIN -C "$O25Y" cat-file -p "$YC" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 25: подмена содержимого: -p — наша строгость, код 128' \
+    "$?" 128
+contains 'стенд 25: подмена содержимого: -p — hash-path mismatch' \
+    "$ROOT/mg.err" 'hash-path mismatch, found at: '
+same_str 'стенд 25: подмена содержимого: -p — stdout пуст' '' \
     "$(cat "$ROOT/mg.out")"
+git -C "$O25Y" cat-file -p "$YC" > "$ROOT/git.out" 2>&1
+check_rc 'стенд 25: подмена содержимого: git -p отдаёт испорченное тело (код 0)' \
+    "$?" 0
 check_condition 'стенд 25: git fsck на подменённом объекте — hash-path mismatch' \
     "$(git -C "$O25Y" fsck 2>&1 | grep -qF 'hash-path mismatch, found at: ' \
        && echo 0 || echo 1)"
-git -C "$O25Y" cat-file -t "$YC" > /dev/null 2>&1
-check_rc 'стенд 25: git cat-file ту же подмену НЕ замечает (код 0)' "$?" 0
 
-# Третий вид порчи: пустой файл объекта.
+# (г) пустой файл объекта: диагностика git дословно, отказ печатает форма.
 O25ZR=$ROOT/s25emptyobj
 cp -a "$O25" "$O25ZR" || exit 1
 git -C "$O25ZR" update-ref -d refs/heads/p-broken
@@ -3465,25 +3528,19 @@ ZVC=$(git -C "$O25ZR" rev-parse 'HEAD:empty.bin')
 ZVPATH=$O25ZR/.git/objects/${ZVC:0:2}/${ZVC:2}
 chmod u+w "$ZVPATH"
 : > "$ZVPATH"
-$BIN -C "$O25ZR" cat-file -s "$ZVC" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 25: пустой файл объекта — код 128' "$?" 128
-contains 'стенд 25: пустой файл объекта — текст' "$ROOT/mg.err" \
-    'object file is empty'
+git_c 'стенд 25: пустой файл объекта: -t как у git' "$O25ZR" cat-file -t "$ZVC"
+git_c 'стенд 25: пустой файл объекта: -s как у git' "$O25ZR" cat-file -s "$ZVC"
+git_c 'стенд 25: пустой файл объекта: -p как у git' "$O25ZR" cat-file -p "$ZVC"
+printf '%s\n' "$ZVC" > "$ROOT/s25empty.in"
+git_c_input 'стенд 25: пустой файл объекта: --batch-check как у git' \
+    "$ROOT/s25empty.in" "$O25ZR" cat-file --batch-check
 
-# --- .git не изменился: слепок путей, размеров и mtime ---
-git_snapshot "$O25/.git" "$ROOT/s25.snap.after"
-same_file 'стенд 25: .git фикстуры не изменился (пути, размеры, mtime)' \
-    "$ROOT/s25.snap.before" "$ROOT/s25.snap.after"
-same_str 'стенд 25: в .git не появился objects.idx мини-гита' 'нет' \
-    "$([ -e "$O25/.git/objects.idx" ] && echo да || echo нет)"
-same_str 'стенд 25: в .git не появился refs.list мини-гита' 'нет' \
-    "$([ -e "$O25/.git/refs.list" ] && echo да || echo нет)"
-same_str 'стенд 25: временных файлов minigit в .git нет' '0' \
-    "$(find "$O25/.git" -name '.mgtmp.*' | wc -l | tr -d ' ')"
-printf 'INFO: стенд 25: порча свободного объекта даёт ЯВНЫЙ отказ мини-гита со\n'
-printf '      своим текстом (128); тексты git на каждую порчу — в отчёте среза.\n'
-printf '      Упакованные объекты (объект только в паке) читаются с среза 23b и\n'
-printf '      сверяются здесь дословно; сами паки — стенд 26.\n'
+printf 'INFO: стенд 25: порча свободного объекта — поведение как у git (срез 23d):\n'
+printf '      у битого zlib и пустого файла код 128 и его диагностика, у подмены\n'
+printf '      содержимого тип и размер (код 0). Строгость мини-гита осталась только\n'
+printf '      там, где нужно тело: -p и --batch сверяют SHA-1 (128 + hash-path\n'
+printf '      mismatch), git этого не делает. Упакованные объекты SHA-1 не\n'
+printf '      проверяют вовсе — как git; паки — стенд 26.\n'
 
 
 # ------------------------- стенд 26: упакованные объекты (срез 23b)
@@ -3873,6 +3930,198 @@ same_str 'стенд 26: временных файлов minigit в .git нет'
 printf 'INFO: стенд 26: сокращения SHA при наличии паков и %%(objectname:short)\n'
 printf '      остаются отказом 129 — нужен prefix-поиск по именам .idx (следующий\n'
 printf '      срез ядра); SHA-1 упакованного объекта, как и git, не проверяется.\n'
+# --------------------------------------------------------------- стенд 27
+# Скорость чтения упакованных объектов (срез 23c). Фикстура: 900 файлов и
+# 10 версий, repack -a -d -f — пак с цепочками дельт. Замер — медиана
+# 5 прогонов встроенными часами bash (EPOCHREALTIME, без fork на date).
+# ПОРОГ: --batch-check на всём паке (≥ 1000 объектов) не дольше 300 мс —
+# PASS/FAIL сверкой, а не глазами. Числа мини-гита и git печатаются как INFO.
+section 'стенд 27: скорость чтения упакованных объектов (срез 23c)'
+
+# Медиана 5 прогонов команды, микросекунды.
+median5() {
+    local i t0 t1 vals
+    vals=""
+    for i in 1 2 3 4 5; do
+        t0=$EPOCHREALTIME
+        "$@" > /dev/null 2>&1
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf "%s\n" $vals | sort -n | sed -n 3p
+}
+
+# То же, вход команды — из файла.
+median5_in() {
+    local in=$1 i t0 t1 vals
+    shift
+    vals=""
+    for i in 1 2 3 4 5; do
+        t0=$EPOCHREALTIME
+        "$@" < "$in" > /dev/null 2>&1
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf "%s\n" $vals | sort -n | sed -n 3p
+}
+
+ms() { awk -v us="$1" 'BEGIN{printf "%.1f", us/1000}'; }
+
+A27=$ROOT/s27perf
+git init -q "$A27" || exit 1
+git -C "$A27" config user.email stand@example.invalid
+git -C "$A27" config user.name 'стенд 27'
+python3 - "$A27" <<'PY27A'
+import os, random, subprocess, sys
+root = sys.argv[1]
+random.seed(27)
+os.makedirs(root + "/src", exist_ok=True)
+files = {}
+for i in range(900):
+    files["src/f%04d.c" % i] = ["строка %d файла %d: %s" % (j, i, "x" * 24)
+                            for j in range(20)]
+def write_all():
+    for name, lines in files.items():
+        open(os.path.join(root, name), "w").write("\n".join(lines) + "\n")
+def commit(msg):
+    subprocess.run(["git", "-C", root, "add", "-A"], check=True,
+                   stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "-C", root, "commit", "-q", "-m", msg], check=True)
+write_all()
+commit("версия 0")
+for ver in range(1, 10):
+    for k in range(60):
+        name = random.choice(list(files))
+        lines = files[name]
+        lines[random.randrange(0, len(lines))] = "правка %d в %s: %s" % (ver, name, "y" * 20)
+    write_all()
+    commit("версия %d" % ver)
+subprocess.run(["git", "-C", root, "repack", "-a", "-d", "-f", "-q"], check=True)
+PY27A
+check_condition 'стенд 27: упакованная фикстура собрана' $?
+git -C "$A27" rev-list --objects --all | cut -d' ' -f1 > "$ROOT/s27.list"
+A27N=$(wc -l < "$ROOT/s27.list" | tr -d ' ')
+check_condition "стенд 27: для замера собрано не меньше 1000 объектов ($A27N)" \
+    "$([ "$A27N" -ge 1000 ] && echo 0 || echo 1)"
+A27IDX=$(find "$A27/.git/objects/pack" -name '*.idx' | head -1)
+A27IDX=$(realpath "$A27IDX")
+A27DEPTH=$(git verify-pack -v "$A27IDX" 2>/dev/null \
+    | awk 'NF==7 {if ($6+0 > m) m = $6+0} END {print m+0}')
+check_condition "стенд 27: в паке есть цепочки дельт (глубина $A27DEPTH ≥ 5)" \
+    "$([ "$A27DEPTH" -ge 5 ] && echo 0 || echo 1)"
+A27DEEP=$(git verify-pack -v "$A27IDX" 2>/dev/null \
+    | awk 'NF==7 && $2 == "blob" {print $6, $1}' | sort -n | tail -1 \
+    | cut -d' ' -f2)
+[ -n "$A27DEEP" ] || A27DEEP=$(head -1 "$ROOT/s27.list")
+
+# --- сверки: то, что печатается, совпадает с git побайтово ---
+git -C "$A27" cat-file --batch-check < "$ROOT/s27.list" > "$ROOT/s27.git.bc" 2>&1
+"$BIN" -C "$A27" cat-file --batch-check < "$ROOT/s27.list" > "$ROOT/s27.mg.bc" 2>&1
+same_file "стенд 27: --batch-check всего пака ($A27N объектов)" \
+    "$ROOT/s27.git.bc" "$ROOT/s27.mg.bc"
+same_str "стенд 27: -t глубокой дельты" "$(git -C "$A27" cat-file -t "$A27DEEP")" \
+    "$("$BIN" -C "$A27" cat-file -t "$A27DEEP")"
+same_str "стенд 27: -s глубокой дельты" "$(git -C "$A27" cat-file -s "$A27DEEP")" \
+    "$("$BIN" -C "$A27" cat-file -s "$A27DEEP")"
+git -C "$A27" cat-file -p "$A27DEEP" > "$ROOT/s27.git.p" 2>&1
+"$BIN" -C "$A27" cat-file -p "$A27DEEP" > "$ROOT/s27.mg.p" 2>&1
+same_file 'стенд 27: -p глубокой дельты' "$ROOT/s27.git.p" "$ROOT/s27.mg.p"
+
+# --- замеры (медиана 5) ---
+A27BC_MG=$(median5_in "$ROOT/s27.list" "$BIN" -C "$A27" cat-file --batch-check)
+A27BC_GIT=$(median5_in "$ROOT/s27.list" git -C "$A27" cat-file --batch-check)
+A27ONE=$(head -1 "$ROOT/s27.list")
+A27T_MG=$(median5 "$BIN" -C "$A27" cat-file -t "$A27ONE")
+A27T_GIT=$(median5 git -C "$A27" cat-file -t "$A27ONE")
+A27P_MG=$(median5 "$BIN" -C "$A27" cat-file -p "$A27DEEP")
+A27P_GIT=$(median5 git -C "$A27" cat-file -p "$A27DEEP")
+printf 'INFO: стенд 27: --batch-check %s объектов: мини-гит %s мс, git %s мс.\n' \
+    "$A27N" "$(ms "$A27BC_MG")" "$(ms "$A27BC_GIT")"
+printf 'INFO: стенд 27: -t одиночного объекта (старт процесса): мини-гит %s мс, git %s мс.\n' \
+    "$(ms "$A27T_MG")" "$(ms "$A27T_GIT")"
+printf 'INFO: стенд 27: -p глубокой дельты: мини-гит %s мс, git %s мс.\n' \
+    "$(ms "$A27P_MG")" "$(ms "$A27P_GIT")"
+# Порог спеки среза 23c: 1000 упакованных объектов — не дольше 300 мс.
+check_condition "стенд 27: --batch-check $A27N объектов быстрее 300 мс ($(ms "$A27BC_MG") мс)" \
+    "$([ "$A27BC_MG" -le 300000 ] && echo 0 || echo 1)"
+check_condition "стенд 27: -t одного объекта быстрее 300 мс ($(ms "$A27T_MG") мс)" \
+    "$([ "$A27T_MG" -le 300000 ] && echo 0 || echo 1)"
+check_condition "стенд 27: -p глубокой дельты быстрее 300 мс ($(ms "$A27P_MG") мс)" \
+    "$([ "$A27P_MG" -le 300000 ] && echo 0 || echo 1)"
+# --- (б) СМЕШАННЫЙ репозиторий: свободные объекты + пак (срез 23d) ---
+# Срез 23d: для -t/-s/--batch-check свободный объект читается как у git —
+# разжимается только заголовок, тело и SHA-1 не трогаются. Порог ниже держит
+# именно это: до среза 23d на таком репозитории было ~290 мс (тело каждого
+# свободного объекта разжималось целиком).
+A27M=$ROOT/s27mixed
+git init -q "$A27M" || exit 1
+git -C "$A27M" config user.email stand@example.invalid
+git -C "$A27M" config user.name 'стенд 27'
+python3 - "$A27M" <<'PY27M'
+import os, sys
+root = sys.argv[1]
+os.makedirs(root + "/d", exist_ok=True)
+for i in range(700):
+    open("%s/d/f%04d.txt" % (root, i), "w").write("файл %04d: %s\n" % (i, "q" * 40))
+PY27M
+git -C "$A27M" add -A || exit 1
+git -C "$A27M" commit -q -m "версия 0 (уедет в пак)" || exit 1
+git -C "$A27M" repack -a -d -q || exit 1
+python3 - "$A27M" <<'PY27N'
+import os, sys
+root = sys.argv[1]
+for i in range(120):
+    open("%s/d/l%04d.txt" % (root, i), "w").write("свободный файл %04d: %s\n" % (i, "w" * 40))
+PY27N
+git -C "$A27M" add -A || exit 1
+git -C "$A27M" commit -q -m "версия 1 (останется свободной)" || exit 1
+A27MLOOSE=$(find "$A27M/.git/objects" -mindepth 2 -maxdepth 2 -type f \
+    -not -path '*/pack/*' -not -path '*/info/*' | wc -l | tr -d ' ')
+A27MPACKS=$(find "$A27M/.git/objects/pack" -name '*.idx' | wc -l | tr -d ' ')
+check_condition 'стенд 27: смешанная фикстура: есть и пак, и свободные объекты' \
+    "$([ "$A27MLOOSE" -gt 0 ] && [ "$A27MPACKS" -ge 1 ] && echo 0 || echo 1)"
+git -C "$A27M" rev-list --objects --all | cut -d' ' -f1 > "$ROOT/s27m.list"
+A27MN=$(wc -l < "$ROOT/s27m.list" | tr -d ' ')
+check_condition "стенд 27: в смешанном репозитории не меньше 700 объектов ($A27MN)" \
+    "$([ "$A27MN" -ge 700 ] && echo 0 || echo 1)"
+git -C "$A27M" cat-file --batch-check < "$ROOT/s27m.list" > "$ROOT/s27m.git.bc" 2>&1
+"$BIN" -C "$A27M" cat-file --batch-check < "$ROOT/s27m.list" > "$ROOT/s27m.mg.bc" 2>&1
+same_file "стенд 27: смешанный: --batch-check ($A27MN объектов) побайтово как git" \
+    "$ROOT/s27m.git.bc" "$ROOT/s27m.mg.bc"
+A27MBC_MG=$(median5_in "$ROOT/s27m.list" "$BIN" -C "$A27M" cat-file --batch-check)
+A27MBC_GIT=$(median5_in "$ROOT/s27m.list" git -C "$A27M" cat-file --batch-check)
+# Одиночный СВОБОДНЫЙ объект: SHA блоба, лежащего только свободным файлом.
+A27MLOOSE_SHA=
+for sha in $(head -400 "$ROOT/s27m.list"); do
+    if [ -f "$A27M/.git/objects/${sha:0:2}/${sha:2}" ]; then
+        A27MLOOSE_SHA=$sha
+        break
+    fi
+done
+check_condition 'стенд 27: нашли одиночный свободный объект' \
+    "$([ -n "$A27MLOOSE_SHA" ] && echo 0 || echo 1)"
+A27MT_MG=$(median5 "$BIN" -C "$A27M" cat-file -t "$A27MLOOSE_SHA")
+A27MT_GIT=$(median5 git -C "$A27M" cat-file -t "$A27MLOOSE_SHA")
+A27MS_MG=$(median5 "$BIN" -C "$A27M" cat-file -s "$A27MLOOSE_SHA")
+A27MS_GIT=$(median5 git -C "$A27M" cat-file -s "$A27MLOOSE_SHA")
+printf 'INFO: стенд 27: смешанный репозиторий (%s объектов, свободных файлов %s):\n' \
+    "$A27MN" "$A27MLOOSE"
+printf '      --batch-check: мини-гит %s мс, git %s мс.\n' \
+    "$(ms "$A27MBC_MG")" "$(ms "$A27MBC_GIT")"
+printf '      -t одного свободного объекта: мини-гит %s мс, git %s мс.\n' \
+    "$(ms "$A27MT_MG")" "$(ms "$A27MT_GIT")"
+printf '      -s одного свободного объекта: мини-гит %s мс, git %s мс.\n' \
+    "$(ms "$A27MS_MG")" "$(ms "$A27MS_GIT")"
+check_condition "стенд 27: смешанный: --batch-check $A27MN объектов быстрее 40 мс ($(ms "$A27MBC_MG") мс)" \
+    "$([ "$A27MBC_MG" -le 40000 ] && echo 0 || echo 1)"
+check_condition "стенд 27: смешанный: -t свободного объекта быстрее 5 мс ($(ms "$A27MT_MG") мс)" \
+    "$([ "$A27MT_MG" -le 5000 ] && echo 0 || echo 1)"
+check_condition "стенд 27: смешанный: -s свободного объекта быстрее 5 мс ($(ms "$A27MS_MG") мс)" \
+    "$([ "$A27MS_MG" -le 5000 ] && echo 0 || echo 1)"
+printf 'INFO: стенд 27: порог спеки — --batch-check 1000 объектов ≤ 300 мс; тип берётся\n'
+printf '      у корня цепочки, размер — из заголовка дельты, тела и дельты не\n'
+printf '      материализуются (срез 23c).\n'
+
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

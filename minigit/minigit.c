@@ -83,6 +83,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -381,6 +382,37 @@ static unsigned char *read_path(const char *path, uint64_t *out_len)
     return buf;
 }
 
+/* Файл, отображённый в память (mmap, MAP_PRIVATE). Срез 23c: пак и .idx
+ * читаются отображением, а не read_path — при 732 КБ пака read_path стоил
+ * 0,59 мс (startup одиночного cat-file -t), отображение — сотые доли.
+ * *len — длина файла, *mapped = 1 — память отображена (munmap на выходе не
+ * нужен: пак живёт до конца запуска). NULL — файла нет, он пуст или
+ * отображение не удалось: пара .idx + .pack тогда пропускается, как раньше
+ * пропускался пустой файл. */
+static unsigned char *map_path(const char *path, uint64_t *len, int *mapped)
+{
+    struct stat st;
+    void *p;
+    int fd;
+
+    *len = 0;
+    *mapped = 0;
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return NULL;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return NULL;
+    }
+    p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED)
+        return NULL;
+    *len = (uint64_t)st.st_size;
+    *mapped = 1;
+    return (unsigned char *)p;
+}
+
 static char *join_path(const char *dir, const char *name)
 {
     size_t dir_len = strlen(dir);
@@ -650,6 +682,49 @@ static char *git_object_path(const char *lower_hex)
     return path;
 }
 
+/* Путь файла объекта в ТЕКСТЕ сообщения — как печатает git: относительный от
+ * текущего каталога и без ведущего «./» (git: «error: object file
+ * .git/objects/2d/… is empty»). У нас путь собран от каталога метаданных,
+ * поэтому отрезаем префикс текущего каталога. Только для текстов — на чтение
+ * файлов это не влияет. */
+static const char *git_msg_path(const char *path)
+{
+    static char buf[4096];
+    const char *rel = path;
+    char cwd[PATH_MAX];
+    size_t n;
+
+    if (getcwd(cwd, sizeof(cwd)) != NULL && cwd[0] != '\0') {
+        n = strlen(cwd);
+        if (n < sizeof(buf) && strncmp(path, cwd, n) == 0) {
+            rel = path + n;
+            while (*rel == '/')
+                rel++;
+        }
+    }
+    while (rel[0] == '.' && rel[1] == '/')
+        rel += 2;
+    snprintf(buf, sizeof(buf), "%s", rel);
+    return buf;
+}
+
+/* Сколько байт сжатого файла читать, чтобы разжать ТОЛЬКО заголовок
+ * объекта: заголовок «<тип> <размер>\0» — это первые байты потока, 4 КиБ
+ * сжатых данных дают их с любым запасом (таблицы Хаффмана дефлята — сотни
+ * байт). */
+#define LOOSE_HEAD_BYTES 4096u
+/* Окна вывода для заголовка. Первое — 32 байта, как hdrbuf у git 2.53.0
+ * (самый длинный осмысленный заголовок — «commit 18446744073709551615\0» =
+ * 28 байт). Меньшее окно не всегда годно: у ядра блок «как есть» и
+ * совпадение пишутся ЦЕЛИКОМ, и блок, не влезающий в окно, не пишет ничего
+ * (zlib в такой ситуации отдаёт сколько влезло), поэтому неудачный разбор
+ * заголовка повторяется с окном 4 КиБ и 64 КиБ. Повтор — редкость (только
+ * объекты, чей вывод начинается блоком «как есть» или длинным совпадением),
+ * обычный объект укладывается в первое окно. */
+#define LOOSE_HEAD_CAP_SMALL 32u
+#define LOOSE_HEAD_CAP_MID   4096u
+#define LOOSE_HEAD_CAP_BIG   65536u
+
 /* Испорченный свободный объект: свой текст с путём файла (тексты git на
  * каждую из порч — в отчёте среза), код 128. */
 static void MG_NORETURN git_object_corrupt(const char *hex, const char *what,
@@ -718,9 +793,11 @@ struct git_pack {
     char *pack_path;        /* путь .pack */
     unsigned char *idx;     /* содержимое .idx целиком */
     uint64_t idx_len;
-    unsigned char *pack;    /* содержимое .pack целиком */
+    unsigned char *pack;    /* .pack целиком: mmap или буфер чтения */
     uint64_t pack_len;
     uint64_t objects;       /* число объектов из заголовка .pack */
+    int idx_mapped;         /* 1 — .idx отображён mmap, 0 — прочитан read */
+    int pack_mapped;        /* 1 — .pack отображён mmap */
 };
 
 static struct git_pack *git_packs;
@@ -745,6 +822,65 @@ static struct git_pobj *git_pobj_slots[PACK_CACHE_SLOTS];
 static uint64_t git_pobj_bytes;
 static unsigned long long git_pobj_tick;
 
+/* Срез 23c: индекс кэша по ключу (пак, смещение) — цепочки в гнёздах.
+ * Раньше поиск был линейным проходом по 512 гнёздам на КАЖДОЕ обращение и на
+ * каждую вставку: на цепочках дельт это давало 5 мс из 35 (фикстура big). */
+#define PACK_CACHE_BUCKETS 1024u
+static size_t git_pobj_bucket[PACK_CACHE_BUCKETS];  /* гнездо + 1, 0 — пусто */
+static size_t git_pobj_next[PACK_CACHE_SLOTS];      /* гнездо + 1, 0 — конец */
+
+static size_t git_pobj_bucket_of(size_t pack, uint64_t offset)
+{
+    uint64_t h = offset * 0x9E3779B97F4A7C15ull;
+
+    h ^= ((uint64_t)pack + 1u) * 0xC2B2AE3D27D4EB4Full;
+    h ^= h >> 33;
+    return (size_t)h & (PACK_CACHE_BUCKETS - 1u);
+}
+
+/* Гнездо записи (пак, смещение): PACK_CACHE_SLOTS — нет. */
+static size_t git_pobj_find_slot(size_t pack, uint64_t offset)
+{
+    size_t node = git_pobj_bucket[git_pobj_bucket_of(pack, offset)];
+
+    while (node != 0) {
+        const struct git_pobj *obj = git_pobj_slots[node - 1];
+
+        if (obj != NULL && obj->pack == pack && obj->offset == offset)
+            return node - 1;
+        node = git_pobj_next[node - 1];
+    }
+    return PACK_CACHE_SLOTS;
+}
+
+static void git_pobj_link(size_t slot, size_t pack, uint64_t offset)
+{
+    size_t bucket = git_pobj_bucket_of(pack, offset);
+
+    git_pobj_next[slot] = git_pobj_bucket[bucket];
+    git_pobj_bucket[bucket] = slot + 1;
+}
+
+static void git_pobj_unlink(size_t slot, size_t pack, uint64_t offset)
+{
+    size_t bucket = git_pobj_bucket_of(pack, offset);
+    size_t node = git_pobj_bucket[bucket];
+
+    if (node == slot + 1) {
+        git_pobj_bucket[bucket] = git_pobj_next[slot];
+        git_pobj_next[slot] = 0;
+        return;
+    }
+    while (node != 0) {
+        if (git_pobj_next[node - 1] == slot + 1) {
+            git_pobj_next[node - 1] = git_pobj_next[slot];
+            git_pobj_next[slot] = 0;
+            return;
+        }
+        node = git_pobj_next[node - 1];
+    }
+}
+
 /* Метка стека текущей цепочки дельт: (пак, смещение). */
 struct git_pack_mark {
     size_t pack;
@@ -755,6 +891,8 @@ static void git_pobj_acquire(const char *hex, size_t pack_index,
                              uint64_t offset, struct git_pack_mark *stack,
                              unsigned depth, struct git_pobj **out);
 static void git_objects_scan(void);
+static int git_loose_possible(void);
+static int git_object_exists(const char *hex);
 static int git_object_load(const char *hex, int want_body,
                            struct kernel_idx_entry *entry,
                            unsigned char **buf, size_t *cap);
@@ -782,6 +920,8 @@ static void git_packs_scan(void)
             unsigned char *pack;
             uint64_t idx_len = 0;
             uint64_t pack_len = 0;
+            int idx_mapped = 0;
+            int pack_mapped = 0;
             pack_read_header_s_request request;
             struct kernel_pack_header header;
 
@@ -801,8 +941,8 @@ static void git_packs_scan(void)
                 free(pack_path);
                 continue;
             }
-            idx = read_path(idx_path, &idx_len);
-            pack = read_path(pack_path, &pack_len);
+            idx = map_path(idx_path, &idx_len, &idx_mapped);
+            pack = map_path(pack_path, &pack_len, &pack_mapped);
             if (idx == NULL || pack == NULL || idx_len == 0 || pack_len == 0) {
                 free(idx);
                 free(pack);
@@ -829,6 +969,8 @@ static void git_packs_scan(void)
             git_packs[git_packs_count].idx_len = idx_len;
             git_packs[git_packs_count].pack = pack;
             git_packs[git_packs_count].pack_len = pack_len;
+            git_packs[git_packs_count].idx_mapped = idx_mapped;
+            git_packs[git_packs_count].pack_mapped = pack_mapped;
             /* Число объектов нужно только для размеров таблиц обхода
              * (rev-list): битый заголовок даёт 0 и ничего не ломает. */
             if (header.ok == 1)
@@ -891,6 +1033,7 @@ static void git_pobj_dispose(struct git_pobj *obj)
 /* Убрать запись из таблицы кэша и освободить её. */
 static void git_pobj_uncache(struct git_pobj *obj, size_t slot)
 {
+    git_pobj_unlink(slot, obj->pack, obj->offset);
     git_pobj_slots[slot] = NULL;
     obj->live = 0;
     git_pobj_bytes = git_pobj_bytes >= obj->size
@@ -928,6 +1071,7 @@ static int git_pobj_insert(struct git_pobj *obj)
             git_pobj_slots[free_slot] = obj;
             obj->live = 1;
             git_pobj_bytes += obj->size;
+            git_pobj_link(free_slot, obj->pack, obj->offset);
             return 1;
         }
         if (victim == NULL)
@@ -977,6 +1121,42 @@ static void git_pack_inflate(const struct git_pack *pack, uint64_t data_end,
     if ((uint64_t)result.code != want)
         git_object_corrupt(hex, "inflated size differs from the pack header",
                            pack->pack_path);
+}
+
+/* Заголовок записи (пак, смещение) со всеми проверками «внутри пака»:
+ * границы пака (12 байт заголовка и 20 байт трейлера), затем
+ * pack_next_header_s. Грабли среза 23a: у ядра пака нет, поэтому смещение
+ * из .idx проверяется здесь. *data_end — АДРЕС конца данных пака,
+ * *cursor — АДРЕС тела записи. Проверки и тексты — те же, что были в
+ * git_pack_read (срез 23b); вынесены, чтобы метаданные и тело читали
+ * запись одинаково (срез 23c). */
+static void git_pack_entry_header(const char *hex, size_t pack_index,
+                                  uint64_t offset,
+                                  struct kernel_pack_entry *header,
+                                  uint64_t *data_end, uint64_t *cursor)
+{
+    const struct git_pack *pack = &git_packs[pack_index];
+    pack_next_header_s_request request;
+    uint64_t base_addr;
+
+    if (pack->pack_len < PACK_HEADER_LEN + PACK_TRAILER_LEN)
+        git_object_corrupt(hex, "pack file is too small", pack->pack_path);
+    if (offset < PACK_HEADER_LEN
+        || offset > pack->pack_len - PACK_TRAILER_LEN)
+        git_object_corrupt(hex, "pack offset is outside of the pack",
+                           pack->pack_path);
+    base_addr = (uint64_t)(uintptr_t)pack->pack;
+    *data_end = base_addr + pack->pack_len - PACK_TRAILER_LEN;
+    memset(header, 0, sizeof(*header));
+    request.pack = base_addr;
+    request.end = *data_end;
+    request.cursor = base_addr + offset;
+    request.out = (uint64_t)(uintptr_t)header;
+    if (pack_next_header_s(&request) != 0)
+        fatal("pack_next_header_s: bad request");
+    if (header->ok != 1)
+        git_object_corrupt(hex, "bad pack entry header", pack->pack_path);
+    *cursor = header->cursor;
 }
 
 /* Применить дельту к телу базы. Вместимость результата неизвестна: старт —
@@ -1056,6 +1236,392 @@ static int git_pack_ref_base(const char *hex, const unsigned char key[20],
     return 1;
 }
 
+/* Позиция базы дельты по её заголовку записи (срез 23c: вынесено из
+ * git_pack_read, чтобы метаданные и тело искали базу одинаково):
+ *   1 — база в паке (*base_pack, *base_offset);
+ *   2 — в паке её нет, но она может быть свободным файлом (*key заполнен,
+ *       имя из 40 hex — в name);
+ *   0 — ключ не переводится в hex (невозможно для 20 байт) — базы нет.
+ * *cursor — курсор тела дельты (за расстоянием OFS или за 20 байтами SHA). */
+static int git_pack_delta_base(const char *hex, size_t pack_index,
+                               uint64_t offset, uint64_t data_end,
+                               const struct kernel_pack_entry *header,
+                               uint64_t *cursor, size_t *base_pack,
+                               uint64_t *base_offset, unsigned char key[20],
+                               char name[41])
+{
+    const struct git_pack *pack = &git_packs[pack_index];
+
+    if (header->type == 6) {
+        pack_read_ofs_s_request ofs_request;
+        struct kernel_pack_ofs ofs;
+
+        memset(&ofs, 0, sizeof(ofs));
+        ofs_request.pack = (uint64_t)(uintptr_t)pack->pack;
+        ofs_request.end = data_end;
+        ofs_request.cursor = *cursor;
+        ofs_request.out = (uint64_t)(uintptr_t)&ofs;
+        if (pack_read_ofs_s(&ofs_request) != 0)
+            fatal("pack_read_ofs_s: bad request");
+        if (ofs.ok != 1 || ofs.distance == 0
+            || ofs.distance > offset - PACK_HEADER_LEN)
+            git_object_corrupt(hex, "OFS_DELTA base offset is out of bound",
+                               pack->pack_path);
+        *cursor = ofs.cursor;
+        *base_pack = pack_index;
+        *base_offset = offset - ofs.distance;
+        return 1;
+    }
+    {
+        pack_read_ref_delta_s_request ref_request;
+        struct kernel_pack_ref ref;
+        size_t found_pack = 0;
+        uint64_t found_offset = 0;
+
+        memset(&ref, 0, sizeof(ref));
+        ref_request.pack = (uint64_t)(uintptr_t)pack->pack;
+        ref_request.end = data_end;
+        ref_request.cursor = *cursor;
+        ref_request.out = (uint64_t)(uintptr_t)&ref;
+        if (pack_read_ref_delta_s(&ref_request) != 0)
+            fatal("pack_read_ref_delta_s: bad request");
+        if (ref.ok != 1)
+            git_object_corrupt(hex, "REF_DELTA base name is missing",
+                               pack->pack_path);
+        memcpy(key, (const void *)(uintptr_t)ref.sha, 20);
+        *cursor = ref.cursor;
+        if (git_pack_find_index(key, &found_pack, &found_offset)) {
+            *base_pack = found_pack;
+            *base_offset = found_offset;
+            return 1;
+        }
+        name[40] = 0;
+        if (sha_bin_to_hex(key, name) != 1)
+            return 0;
+        return 2;
+    }
+}
+
+/* ---------- срез 23c: тип и размер объекта БЕЗ материализации тела --------
+ *
+ * Командам -t, -s и --batch-check тело не нужно. Тип лежит в заголовке
+ * записи (у недельтовой записи) или у КОРНЯ цепочки баз (у дельты), а
+ * размер результата дельты — во втором varint её заголовка (первый — размер
+ * базы). Поэтому здесь: обход цепочки ТОЛЬКО заголовками записей
+ * (pack_next_header_s, pack_read_ofs_s, pack_read_ref_delta_s) и разжатие
+ * тела ОДНОЙ дельты — верхней (тело дельты в паках мало: десятки–сотни
+ * байт против килобайт полного тела). Базы не разжимаются, дельты не
+ * применяются.
+ *
+ * Чего здесь нет и не было у git: проверки потока инструкций дельты и
+ * сверки заявленного размера базы с её настоящим размером — для этого
+ * дельту нужно применять, то есть материализовать всю цепочку (git в
+ * packed_object_info тоже читает только заголовки). Всё, что относится к
+ * структуре пака (границы смещения, тип записи, наличие и адрес базы,
+ * глубина 64, циклы), проверяется здесь теми же функциями и с теми же
+ * текстами отказов, что и при чтении тела.
+ *
+ * Кэш (тип, размер) по ключу (пак, смещение): --batch-check спрашивает
+ * каждый объект один раз, но -s/-t, обход истории и общие базы цепочек
+ * спрашивают повторно. Таблица — открытая адресация, 8192 гнезда; при
+ * заполнении новое гнездо занимает первое по своей цепочке (вытеснение без
+ * списка: промах кэша стоит одного обхода заголовками и одной дельты).
+ */
+#define GIT_META_SLOTS (1u << 13)
+
+struct git_meta {
+    size_t pack;        /* номер пака */
+    uint64_t offset;    /* смещение записи в .pack */
+    uint64_t size;      /* длина тела объекта */
+    unsigned type;      /* 1 commit, 2 tree, 3 blob, 4 tag */
+    int used;           /* 1 — гнездо занято */
+};
+
+static struct git_meta git_metas[GIT_META_SLOTS];
+
+static size_t git_meta_hash(size_t pack, uint64_t offset)
+{
+    uint64_t h = offset * 0x9E3779B97F4A7C15ull;
+
+    h ^= ((uint64_t)pack + 1u) * 0xC2B2AE3D27D4EB4Full;
+    h ^= h >> 31;
+    h *= 0x9E3779B97F4A7C15ull;
+    h ^= h >> 29;
+    return (size_t)h & (GIT_META_SLOTS - 1u);
+}
+
+/* 1 — в кэше (тип и размер заполнены), 0 — нет. */
+static int git_meta_get(size_t pack, uint64_t offset, unsigned *type,
+                        uint64_t *size)
+{
+    size_t slot = git_meta_hash(pack, offset);
+    size_t probes;
+
+    for (probes = 0; probes < GIT_META_SLOTS; probes++) {
+        const struct git_meta *meta = &git_metas[slot];
+
+        if (!meta->used)
+            return 0;
+        if (meta->pack == pack && meta->offset == offset) {
+            *type = meta->type;
+            *size = meta->size;
+            return 1;
+        }
+        slot = (slot + 1) & (GIT_META_SLOTS - 1u);
+    }
+    return 0;
+}
+
+static void git_meta_put(size_t pack, uint64_t offset, unsigned type,
+                         uint64_t size)
+{
+    size_t slot = git_meta_hash(pack, offset);
+    size_t probes;
+
+    for (probes = 0; probes < GIT_META_SLOTS; probes++) {
+        struct git_meta *meta = &git_metas[slot];
+
+        if (!meta->used || (meta->pack == pack && meta->offset == offset)) {
+            meta->used = 1;
+            meta->pack = pack;
+            meta->offset = offset;
+            meta->type = type;
+            meta->size = size;
+            return;
+        }
+        slot = (slot + 1) & (GIT_META_SLOTS - 1u);
+    }
+    /* Таблица полна (объектов больше, чем гнёзд): кладём в первое по цепочке. */
+    slot = git_meta_hash(pack, offset);
+    git_metas[slot].used = 1;
+    git_metas[slot].pack = pack;
+    git_metas[slot].offset = offset;
+    git_metas[slot].type = type;
+    git_metas[slot].size = size;
+}
+
+/* Varint заголовка дельты: 7 бит на байт, младшая семёрка первая, старший
+ * бит — продолжение (ровно то, что разбирает da_varint в ядре для
+ * delta_apply). 1 — число разобрано, 0 — обрыв или переполнение 64 бит.
+ *
+ * ЗАМЕНА ЭТОГО КОДА НУЖНА В ЯДРЕ: обёртка delta_varint_s (контракт — в
+ * отчёте среза 23c: запрос {0: данные, 8: длина, 16: курсор, 24: адрес
+ * результата} → {0: 1/0, 8: значение, 16: курсор за числом}, RAX обёртки
+ * 0/-1). В kernel.h её нет, а в ядро срез 23c не лезет: пока разбор один и
+ * тот же в одном месте драйвера — здесь. */
+static int mg_delta_varint(const unsigned char *delta, uint64_t len,
+                           uint64_t *cursor, uint64_t *out)
+{
+    uint64_t value = 0;
+    unsigned shift = 0;
+
+    for (;;) {
+        uint64_t bits;
+        unsigned char byte;
+
+        if (*cursor >= len)
+            return 0;
+        byte = delta[*cursor];
+        (*cursor)++;
+        bits = (uint64_t)(byte & 0x7Fu);
+        if (shift == 63 && (bits & 0x7Eu) != 0)
+            return 0;               /* старше 64 бит: размер не помещается */
+        value |= bits << shift;
+        if ((byte & 0x80u) == 0)
+            break;
+        shift += 7;
+        if (shift >= 64)
+            return 0;
+    }
+    *out = value;
+    return 1;
+}
+
+/* Тип КОРНЯ цепочки дельт: идём по базовым ссылкам заголовками, тела не
+ * разжимаются. Циклы и глубина — тот же стек, что у чтения тела. */
+static unsigned git_pack_chain_type(const char *hex, size_t pack_index,
+                                    uint64_t offset,
+                                    struct git_pack_mark *stack,
+                                    unsigned depth)
+{
+    for (;;) {
+        struct kernel_pack_entry header;
+        uint64_t data_end;
+        uint64_t cursor;
+        unsigned char key[20];
+        char name[41];
+        size_t base_pack = 0;
+        uint64_t base_offset = 0;
+        int kind;
+        unsigned i;
+
+        /* База, которую уже спрашивали, отвечает типом из кэша метаданных:
+         * обход цепочки на этом и заканчивается. */
+        {
+            unsigned cached_type = 0;
+            uint64_t cached_size = 0;
+
+            if (git_meta_get(pack_index, offset, &cached_type, &cached_size))
+                return cached_type;
+        }
+        for (i = 0; i < depth; i++) {
+            if (stack[i].pack == pack_index && stack[i].offset == offset)
+                git_object_corrupt(hex, "delta loop in the pack",
+                                   git_packs[pack_index].pack_path);
+        }
+        if (depth > PACK_DEPTH_MAX)
+            git_object_corrupt(hex, "delta chain is deeper than 64",
+                               git_packs[pack_index].pack_path);
+        stack[depth].pack = pack_index;
+        stack[depth].offset = offset;
+
+        git_pack_entry_header(hex, pack_index, offset, &header, &data_end,
+                              &cursor);
+        if (header.type >= 1 && header.type <= 4)
+            return (unsigned)header.type;
+        if (header.type != 6 && header.type != 7)
+            git_object_corrupt(hex, "unexpected pack entry type",
+                               git_packs[pack_index].pack_path);
+        kind = git_pack_delta_base(hex, pack_index, offset, data_end, &header,
+                                   &cursor, &base_pack, &base_offset, key,
+                                   name);
+        if (kind == 1) {
+            pack_index = base_pack;
+            offset = base_offset;
+            depth++;
+            continue;
+        }
+        if (kind == 2) {
+            struct kernel_idx_entry entry;
+            unsigned char *unused = NULL;
+            size_t cap = 0;
+
+            /* База — свободный файл: тип берётся у неё самой. Случай
+             * редкий (пак, собранный с базой вне пака), но он был и в
+             * срезе 23b. */
+            if (!git_object_load(name, 0, &entry, &unused, &cap)) {
+                free(unused);
+                git_object_corrupt(hex, "REF_DELTA base object is not in the "
+                                   "repository",
+                                   git_packs[pack_index].pack_path);
+            }
+            free(unused);
+            return (unsigned)entry.type;
+        }
+        git_object_corrupt(hex, "REF_DELTA base object is not in the "
+                           "repository", git_packs[pack_index].pack_path);
+    }
+}
+
+/* Два varint заголовка дельты (размер базы и размер результата) из НАЧАЛА
+ * её тела: разжимается только начало — 32 байта, которых заведомо хватает
+ * двум varint (по 10 байт максимум). Так же считает размер и git
+ * (get_size_from_delta с буфером в 20 байт).
+ *
+ * Приём безопасен: буфер заполняется байтом 0x80 (бит продолжения), поэтому
+ * НЕдописанный байт не может выглядеть законченным числом — разбор varint
+ * набредёт на 0x80 и не сойдётся. Тогда (редкий случай: тело дельты больше
+ * 32 байт и его заголовок кончается за пределами префикса) тело дельты
+ * разжимается целиком, как в срезе 23b, и разбор повторяется. */
+#define PACK_DELTA_HDR_CAP 32u
+
+static void git_pack_delta_sizes(const struct git_pack *pack,
+                                 uint64_t data_end, uint64_t cursor,
+                                 uint64_t delta_len, const char *hex,
+                                 uint64_t *base_size, uint64_t *result_size)
+{
+    unsigned char head[PACK_DELTA_HDR_CAP];
+    pack_inflate_entry_s_request request;
+    struct kernel_pack_inflate result;
+    uint64_t got;
+    uint64_t at = 0;
+
+    memset(head, 0x80, sizeof(head));
+    memset(&result, 0, sizeof(result));
+    request.pack = (uint64_t)(uintptr_t)pack->pack;
+    request.bound = data_end;
+    request.cursor = cursor;
+    request.buf = (uint64_t)(uintptr_t)head;
+    request.cap = (uint64_t)sizeof(head);
+    request.out = (uint64_t)(uintptr_t)&result;
+    if (pack_inflate_entry_s(&request) != 0)
+        fatal("pack_inflate_entry_s: bad request");
+    if (result.code == -3)
+        git_object_corrupt(hex, "pack entry starts after the end of data",
+                           pack->pack_path);
+    if (result.code == -1) {
+        fprintf(stderr, "fatal: object %s: inflate: data stream error "
+                "(inf_err = %ld): %s\n", hex, (long)result.inf_err,
+                pack->pack_path);
+        exit(128);
+    }
+    /* -2 — тело дельты не влезло в 32 байта: разбираем то, что дописано,
+     * а недописанный хвост остался 0x80 и разбор не обманет. */
+    got = result.code >= 0 ? (uint64_t)result.code : (uint64_t)sizeof(head);
+    if (mg_delta_varint(head, got, &at, base_size)
+        && mg_delta_varint(head, got, &at, result_size))
+        return;
+    {
+        unsigned char *raw = xmalloc((size_t)delta_len + 1);
+
+        git_pack_inflate(pack, data_end, cursor, raw, delta_len, hex);
+        at = 0;
+        if (!mg_delta_varint(raw, delta_len, &at, base_size)
+            || !mg_delta_varint(raw, delta_len, &at, result_size))
+            git_object_corrupt(hex, "delta does not apply to its base",
+                               pack->pack_path);
+        free(raw);
+    }
+}
+
+/* Тип и размер объекта (пак, смещение) без материализации тела. */
+static void git_pack_meta(const char *hex, size_t pack_index, uint64_t offset,
+                          unsigned *type, uint64_t *size)
+{
+    struct kernel_pack_entry header;
+    uint64_t data_end;
+    uint64_t cursor;
+
+    if (git_meta_get(pack_index, offset, type, size))
+        return;
+    git_pack_entry_header(hex, pack_index, offset, &header, &data_end, &cursor);
+    if (header.type >= 1 && header.type <= 4) {
+        /* Не дельта: тип и размер — из заголовка записи, тела не трогаем. */
+        if (header.size > PACK_OBJ_CAP_MAX)
+            git_object_corrupt(hex, "inflated object is larger than the "
+                               "256 MiB limit",
+                               git_packs[pack_index].pack_path);
+        *type = (unsigned)header.type;
+        *size = header.size;
+    } else {
+        unsigned char key[20];
+        char name[41];
+        size_t base_pack = 0;
+        uint64_t base_offset = 0;
+        uint64_t base_size = 0;
+        uint64_t result_size = 0;
+        struct git_pack_mark marks[PACK_DEPTH_MAX + 2];
+
+        if (header.type != 6 && header.type != 7)
+            git_object_corrupt(hex, "unexpected pack entry type",
+                               git_packs[pack_index].pack_path);
+        if (header.size > PACK_OBJ_CAP_MAX)
+            git_object_corrupt(hex, "delta is larger than the 256 MiB limit",
+                               git_packs[pack_index].pack_path);
+        (void)git_pack_delta_base(hex, pack_index, offset, data_end, &header,
+                                  &cursor, &base_pack, &base_offset, key,
+                                  name);
+        /* Тело дельты — единственное, что здесь разжимается, и только его
+         * начало: из него нужны два varint (размер базы и размер результата). */
+        git_pack_delta_sizes(&git_packs[pack_index], data_end, cursor,
+                             header.size, hex, &base_size, &result_size);
+        memset(marks, 0, sizeof(marks));
+        *type = git_pack_chain_type(hex, pack_index, offset, marks, 0);
+        *size = result_size;
+    }
+    git_meta_put(pack_index, offset, *type, *size);
+}
+
 /* Прочитать объект по (пак, смещение) целиком: заголовок записи, разжатие,
  * цепочку дельт. Возвращает запись без читателей (refs = 0). */
 static struct git_pobj *git_pack_read(const char *hex, size_t pack_index,
@@ -1065,8 +1631,6 @@ static struct git_pobj *git_pack_read(const char *hex, size_t pack_index,
 {
     const struct git_pack *pack = &git_packs[pack_index];
     uint64_t data_end;
-    uint64_t base_addr;
-    pack_next_header_s_request request;
     struct kernel_pack_entry header;
     uint64_t cursor;
     struct git_pobj *obj;
@@ -1085,25 +1649,8 @@ static struct git_pobj *git_pack_read(const char *hex, size_t pack_index,
     stack[depth].pack = pack_index;
     stack[depth].offset = offset;
 
-    if (pack->pack_len < PACK_HEADER_LEN + PACK_TRAILER_LEN)
-        git_object_corrupt(hex, "pack file is too small", pack->pack_path);
     /* ГРАБЛИ 23a: смещение из .idx проверяется «внутри пака» здесь. */
-    if (offset < PACK_HEADER_LEN
-        || offset > pack->pack_len - PACK_TRAILER_LEN)
-        git_object_corrupt(hex, "pack offset is outside of the pack",
-                           pack->pack_path);
-    base_addr = (uint64_t)(uintptr_t)pack->pack;
-    data_end = base_addr + pack->pack_len - PACK_TRAILER_LEN;
-    memset(&header, 0, sizeof(header));
-    request.pack = base_addr;
-    request.end = data_end;
-    request.cursor = base_addr + offset;
-    request.out = (uint64_t)(uintptr_t)&header;
-    if (pack_next_header_s(&request) != 0)
-        fatal("pack_next_header_s: bad request");
-    if (header.ok != 1)
-        git_object_corrupt(hex, "bad pack entry header", pack->pack_path);
-    cursor = header.cursor;
+    git_pack_entry_header(hex, pack_index, offset, &header, &data_end, &cursor);
     obj = xmalloc(sizeof(*obj));
     memset(obj, 0, sizeof(*obj));
     obj->pack = pack_index;
@@ -1130,44 +1677,21 @@ static struct git_pobj *git_pack_read(const char *hex, size_t pack_index,
     {
         struct git_pobj *base = NULL;
         unsigned char key[20];
+        char name[41];
+        size_t base_pack = pack_index;
+        uint64_t base_offset = offset;
+        int kind;
 
-        if (header.type == 6) {
-            pack_read_ofs_s_request ofs_request;
-            struct kernel_pack_ofs ofs;
-
-            memset(&ofs, 0, sizeof(ofs));
-            ofs_request.pack = base_addr;
-            ofs_request.end = data_end;
-            ofs_request.cursor = cursor;
-            ofs_request.out = (uint64_t)(uintptr_t)&ofs;
-            if (pack_read_ofs_s(&ofs_request) != 0)
-                fatal("pack_read_ofs_s: bad request");
-            if (ofs.ok != 1 || ofs.distance == 0
-                || ofs.distance > offset - PACK_HEADER_LEN)
-                git_object_corrupt(hex, "OFS_DELTA base offset is out of "
-                                   "bound", pack->pack_path);
-            cursor = ofs.cursor;
-            git_pobj_acquire(hex, pack_index, offset - ofs.distance,
-                             stack, depth + 1, &base);
-        } else {
-            pack_read_ref_delta_s_request ref_request;
-            struct kernel_pack_ref ref;
-
-            memset(&ref, 0, sizeof(ref));
-            ref_request.pack = base_addr;
-            ref_request.end = data_end;
-            ref_request.cursor = cursor;
-            ref_request.out = (uint64_t)(uintptr_t)&ref;
-            if (pack_read_ref_delta_s(&ref_request) != 0)
-                fatal("pack_read_ref_delta_s: bad request");
-            if (ref.ok != 1)
-                git_object_corrupt(hex, "REF_DELTA base name is missing",
-                                   pack->pack_path);
-            memcpy(key, (const void *)(uintptr_t)ref.sha, 20);
-            cursor = ref.cursor;
-            if (!git_pack_ref_base(hex, key, stack, depth + 1, &base))
-                git_object_corrupt(hex, "REF_DELTA base object is not in the "
-                                   "repository", pack->pack_path);
+        kind = git_pack_delta_base(hex, pack_index, offset, data_end, &header,
+                                   &cursor, &base_pack, &base_offset, key,
+                                   name);
+        name[40] = '\0';
+        if (kind == 1) {
+            git_pobj_acquire(hex, base_pack, base_offset, stack, depth + 1,
+                             &base);
+        } else if (!git_pack_ref_base(hex, key, stack, depth + 1, &base)) {
+            git_object_corrupt(hex, "REF_DELTA base object is not in the "
+                               "repository", pack->pack_path);
         }
         if (header.size > PACK_OBJ_CAP_MAX)
             git_object_corrupt(hex, "delta is larger than the 256 MiB limit",
@@ -1190,18 +1714,19 @@ static void git_pobj_acquire(const char *hex, size_t pack_index,
                              uint64_t offset, struct git_pack_mark *stack,
                              unsigned depth, struct git_pobj **out)
 {
-    size_t i;
+    size_t slot;
     struct git_pobj *fresh;
 
-    for (i = 0; i < PACK_CACHE_SLOTS; i++) {
-        struct git_pobj *obj = git_pobj_slots[i];
+    /* Индекс по ключу (пак, смещение) — срез 23c: раньше здесь был проход
+     * по всем 512 гнёздам. */
+    slot = git_pobj_find_slot(pack_index, offset);
+    if (slot < PACK_CACHE_SLOTS) {
+        struct git_pobj *obj = git_pobj_slots[slot];
 
-        if (obj != NULL && obj->pack == pack_index && obj->offset == offset) {
-            obj->tick = ++git_pobj_tick;
-            obj->refs++;
-            *out = obj;
-            return;
-        }
+        obj->tick = ++git_pobj_tick;
+        obj->refs++;
+        *out = obj;
+        return;
     }
     fresh = git_pack_read(hex, pack_index, offset, stack, depth);
     fresh->refs = 1;
@@ -1212,11 +1737,63 @@ static void git_pobj_acquire(const char *hex, size_t pack_index,
     *out = fresh;
 }
 
-/* Объект из паков: поиск по всем .idx, чтение с цепочками дельт.
- * 0 — объекта нет ни в одном паке (это НЕ отказ). */
+/* Объект из паков: поиск по всем .idx, тип и размер.
+ * 0 — объекта нет ни в одном паке (это НЕ отказ).
+ *
+ * Срез 23c: при want_body = 0 (это -t, -s, -e и --batch-check) тело НЕ
+ * собирается — тип и размер берутся из заголовков (git_pack_meta), дельты не
+ * применяются. Тело читается только тем формам, которым оно и нужно (-p,
+ * <тип>, --batch, обход истории). */
 static int git_packed_load(const char *hex, int want_body,
                            struct kernel_idx_entry *entry,
                            unsigned char **buf, size_t *cap)
+{
+    char name[41];
+    unsigned char key[20];
+    size_t pack_index = 0;
+    uint64_t offset = 0;
+    struct git_pack_mark marks[PACK_DEPTH_MAX + 2];
+    struct git_pobj *obj = NULL;
+    unsigned type = 0;
+    uint64_t size = 0;
+
+    if (!git_hex_ok(hex, name))
+        return 0;
+    if (sha_hex_to_bin(name, key) != 1)
+        return 0;
+    if (!git_pack_find_index(key, &pack_index, &offset))
+        return 0;
+    if (!want_body) {
+        git_pack_meta(name, pack_index, offset, &type, &size);
+        entry->found = 1;
+        entry->type = type;
+        entry->size = size;
+        entry->offset = 0;      /* смещение в objects.bin — только у своего */
+        return 1;
+    }
+    memset(marks, 0, sizeof(marks));
+    git_pobj_acquire(name, pack_index, offset, marks, 0, &obj);
+    entry->found = 1;
+    entry->type = obj->type;
+    entry->size = obj->size;
+    entry->offset = 0;          /* смещение в objects.bin — только у своего */
+    if (*cap < (size_t)obj->size + 1) {
+        *cap = (size_t)obj->size + 1;
+        *buf = xrealloc(*buf, *cap);
+    }
+    if (obj->size > 0)
+        memcpy(*buf, obj->body, (size_t)obj->size);
+    (*buf)[obj->size] = '\0';
+    git_pobj_release(obj);
+    return 1;
+}
+
+/* Тело упакованного объекта ССЫЛКОЙ: тело остаётся во владении кэша (refs
+ * держит запись от вытеснения), копии нет — срез 23c, форма -p и <тип>.
+ * 1 — тело есть (*body, *len, *pin — вернуть git_pobj_release), 0 — объекта
+ * в паках нет. */
+static int git_packed_body_ref(const char *hex, const unsigned char **body,
+                               uint64_t *len, struct git_pobj **pin)
 {
     char name[41];
     unsigned char key[20];
@@ -1233,26 +1810,171 @@ static int git_packed_load(const char *hex, int want_body,
         return 0;
     memset(marks, 0, sizeof(marks));
     git_pobj_acquire(name, pack_index, offset, marks, 0, &obj);
-    entry->found = 1;
-    entry->type = obj->type;
-    entry->size = obj->size;
-    entry->offset = 0;          /* смещение в objects.bin — только у своего */
-    if (want_body) {
-        if (*cap < (size_t)obj->size + 1) {
-            *cap = (size_t)obj->size + 1;
-            *buf = xrealloc(*buf, *cap);
-        }
-        if (obj->size > 0)
-            memcpy(*buf, obj->body, (size_t)obj->size);
-        (*buf)[obj->size] = '\0';
-    }
-    git_pobj_release(obj);
+    *body = obj->body;
+    *len = obj->size;
+    *pin = obj;
     return 1;
 }
+/* Тип и размер свободного объекта БЕЗ разжатия тела и БЕЗ сверки SHA-1 —
+ * ровно как git в loose_object_info (unpack_loose_header): читаются первые
+ * 4 КиБ файла, разжимается только заголовок «<тип> <размер>\0».
+ *
+ * Поведение при порче — как у git 2.53.0 (пробы build/23d_probe_git_corrupt.log,
+ * build/23d_probe_git_forms.log): печатается диагностика «error: …», а отказ
+ * печатает сама ФОРМА (у -t/-s «fatal: git cat-file: could not get object
+ * info», у --batch/--batch-check «<вход> missing», у -p «Not a valid object
+ * name»). Поэтому функция возвращает 0 («объекта нет»), а не выходит. Тексты:
+ *   * пустой файл — «error: object file <путь> is empty» — дословно git;
+ *   * битый поток — «error: unable to unpack <sha> header» — дословно git;
+ *     строку перед ней у git даёт zlib («error: inflate: data stream error
+ *     (invalid distance too far back)»), у ядра сообщения zlib нет — есть
+ *     код inf_err, он и печатается в скобках (названо в отчёте среза);
+ *   * заголовок не разобрался (тип вне 1..4, размер не по формату) — те же
+ *     две строки, что у битого потока.
+ *
+ * 1 — тип и размер в entry (тело НЕ читалось), 0 — объекта нет (диагностика
+ * уже напечатана). */
+static int loose_meta(const char *hex, const char *path, uint64_t file_len,
+                      struct kernel_idx_entry *entry)
+{
+    /* Вход — первые 4 КиБ файла; вывод — окно из лестницы ниже. Буферы
+     * статические: функция не рекурсивна, а 64 КиБ на стеке — лишний риск. */
+    static unsigned char head[LOOSE_HEAD_BYTES];
+    static unsigned char raw[LOOSE_HEAD_CAP_BIG];
+    static const uint64_t caps[3] = {
+        LOOSE_HEAD_CAP_SMALL, LOOSE_HEAD_CAP_MID, LOOSE_HEAD_CAP_BIG
+    };
+    uint64_t want;
+    uint64_t got = 0;
+    uint64_t cap;
+    uint64_t len;
+    uint64_t at;
+    uint64_t digits_at;
+    uint64_t size;
+    unsigned step;
+    int fd;
+
+    if (file_len == 0) {
+        fprintf(stderr, "error: object file %s is empty\n",
+                git_msg_path(path));
+        return 0;
+    }
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;               /* файл исчез — объекта нет, как у git */
+    want = file_len < (uint64_t)sizeof(head) ? file_len : (uint64_t)sizeof(head);
+    while (got < want) {
+        ssize_t n = pread(fd, head + got, (size_t)(want - got), (off_t)got);
+
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        got += (uint64_t)n;
+    }
+    close(fd);
+    if (got == 0) {
+        fprintf(stderr, "error: object file %s is empty\n",
+                git_msg_path(path));
+        return 0;
+    }
+    for (step = 0; step < 3; step++) {
+        inflate_lim_s_request request;
+        struct kernel_inflate_result result;
+        obj_parse_header_s_request parse;
+        struct kernel_obj_header header;
+        int parsed = 0;
+
+        cap = caps[step];
+        /* Хвост окна — 0xFF: недописанный байт не может оказаться ни нулём,
+         * ни цифрой, поэтому разбор не «прочитает» мусор, а не сойдётся. */
+        memset(raw, 0xFF, (size_t)cap);
+        memset(&result, 0, sizeof(result));
+        request.stream = (uint64_t)(uintptr_t)head;
+        request.len = got;
+        request.out = (uint64_t)(uintptr_t)raw;
+        request.cap = cap;
+        request.result = (uint64_t)(uintptr_t)&result;
+        if (inflate_lim_s(&request) != 0)
+            fatal("inflate_lim_s: bad request");
+        if (result.code >= 0) {
+            len = (uint64_t)result.code;
+        } else if (result.code == -2 || result.inf_err == 4) {
+            /* -2 — вывод не влез в окно (заголовок короткий, дальше тело);
+             * inf_err 4 — вход исчерпан: сжатый файл обрезан, но заголовок в
+             * нём уже дописан, и git такой объект читает (build/23d_probe_
+             * window.log: обрезанное тело → код 0). В обоих случаях разбираем
+             * префикс; недописанные байты остались 0xFF и заголовком не
+             * станут — ядро вернёт тип 0. */
+            len = cap;
+        } else {
+            /* Настоящая порча потока: у git это «error: inflate: data stream
+             * error (<сообщение zlib>)» + «unable to unpack <sha> header».
+             * Сообщения zlib у ядра нет — печатаем его код inf_err. */
+            fprintf(stderr, "error: inflate: data stream error "
+                    "(inf_err = %ld)\n", (long)result.inf_err);
+            fprintf(stderr, "error: unable to unpack %s header\n", hex);
+            return 0;
+        }
+        memset(&header, 0, sizeof(header));
+        parse.data = (uint64_t)(uintptr_t)raw;
+        parse.len = len;
+        parse.out = (uint64_t)(uintptr_t)&header;
+        if (obj_parse_header_s(&parse) != 0)
+            fatal("obj_parse_header_s: bad request");
+        /* Формат «<тип> <размер>\0» (размер десятичный, без ведущих нулей и
+         * знака) проверяет ядро: тип 1..4 и смещение тела за нулём. Здесь
+         * только перевод цифр в число — такой обёртки в ядре нет (нужна
+         * obj_header_size_s, контракт — в отчёте среза 23d). */
+        if (header.type >= 1 && header.type <= 4 && header.offset >= 3
+            && header.offset <= len) {
+            digits_at = len;
+            for (at = 0; at + 1 < header.offset; at++) {
+                if (raw[at] == ' ') {
+                    digits_at = at + 1;
+                    break;
+                }
+            }
+            if (digits_at < header.offset - 1) {
+                size = 0;
+                parsed = 1;
+                for (at = digits_at; at + 1 < header.offset; at++) {
+                    if (size > (UINT64_MAX - 9) / 10) {
+                        parsed = 0;
+                        break;
+                    }
+                    size = size * 10 + (uint64_t)(raw[at] - '0');
+                }
+            }
+        }
+        if (parsed) {
+            entry->found = 1;
+            entry->type = header.type;
+            entry->size = size;
+            entry->offset = 0;  /* смещение в objects.bin — только у своего */
+            return 1;
+        }
+        /* Заголовок не собрался из этого окна: у ядра блок «как есть» и
+         * совпадение пишутся целиком — пробуем окно больше. */
+    }
+    fprintf(stderr, "error: unable to unpack %s header\n", hex);
+    return 0;
+}
+
 /* Разжать и проверить свободный объект по имени: 1 — прочитан (тип и длина
  * тела в entry, тело — в *buf, если want_body); 0 — файла объекта нет (это
  * НЕ отказ: вызывающий решает, что делать). Битый zlib, битый заголовок, не
- * влезшее в предел тело и расхождение SHA-1 — отказ 128 прямо здесь. */
+ * влезшее в предел тело и расхождение SHA-1 — отказ 128 прямо здесь.
+ *
+ * Срез 23d: при want_body = 0 (это -t, -s, -e, --batch-check и любые
+ * внутренние проверки типа/наличия) тело НЕ разжимается и SHA-1 НЕ
+ * сверяется — как у git (loose_meta читает только заголовок). Полное
+ * разжатие и сверка SHA-1 остались там, где нужно тело (-p, --batch,
+ * <тип> <объект>): это НАША строгость, git её не делает, и стенд 25
+ * проверяет её именно на -p. */
 static int git_object_load(const char *hex, int want_body,
                            struct kernel_idx_entry *entry,
                            unsigned char **buf, size_t *cap)
@@ -1274,11 +1996,29 @@ static int git_object_load(const char *hex, int want_body,
 
     if (!git_hex_ok(hex, name))
         return 0;               /* не 40 hex — файла объекта быть не может */
+    /* Срез 23c: перепись свободных объектов (objects_open → git_objects_scan)
+     * уже знает, что их нет вовсе — тогда stat по каждому объекту чистая
+     * потеря времени (741 stat = 1,2 мс в замере --batch-check). Признак
+     * надёжен только у готовой переписи; в смешанном репозитории (свободные
+     * объекты есть) всё идёт прежним путём. */
+    if (!git_loose_possible())
+        return git_packed_load(hex, want_body, entry, buf, cap);
     path = git_object_path(name);
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
         free(path);
         /* Срез 23b: свободного файла нет — объект может лежать в паке. */
         return git_packed_load(hex, want_body, entry, buf, cap);
+    }
+    if (!want_body) {
+        /* Срез 23d: только заголовок, как git. Порча объекта — диагностика
+         * git + «объекта нет» для формы (см. loose_meta); в пак не идём:
+         * свободный файл — это и есть объект (порядок «свободный → паки»). */
+        int ok;
+
+        memset(entry, 0, sizeof(*entry));
+        ok = loose_meta(name, path, (uint64_t)st.st_size, entry);
+        free(path);
+        return ok;
     }
     memset(entry, 0, sizeof(*entry));
     if (git_cache_ready && strcmp(name, git_cache_hex) == 0) {
@@ -1386,6 +2126,34 @@ static int git_object_load(const char *hex, int want_body,
     return 1;
 }
 
+/* Есть ли объект: как has_object_file у git — свободный файл ЕСТЬ или объект
+ * лежит в паке. Тело и заголовок не читаются вовсе, SHA-1 не сверяется:
+ * git для cat-file -e на испорченном, но существующем объекте отвечает 0
+ * (проба build/23d_probe_git_forms.log), и мы теперь так же. */
+static int git_object_exists(const char *hex)
+{
+    char name[41];
+    unsigned char key[20];
+    size_t pack_index = 0;
+    uint64_t offset = 0;
+    char *path;
+    struct stat st;
+    int exists;
+
+    if (!git_hex_ok(hex, name))
+        return 0;
+    if (git_loose_possible()) {
+        path = git_object_path(name);
+        exists = stat(path, &st) == 0 && S_ISREG(st.st_mode);
+        free(path);
+        if (exists)
+            return 1;
+    }
+    if (sha_hex_to_bin(name, key) != 1)
+        return 0;
+    return git_pack_find_index(key, &pack_index, &offset);
+}
+
 /* Тип и размер свободного объекта — это store_lookup на git-бэкенде. */
 static void git_store_lookup(const char *hex, struct kernel_idx_entry *entry)
 {
@@ -1412,6 +2180,37 @@ static uint64_t git_store_body(const char *hex, unsigned char **buf,
 static int git_key_cmp(const void *left, const void *right)
 {
     return memcmp(left, right, 20);
+}
+
+static int git_loose_seen = -1;   /* -1 не смотрели, 0 — каталогов xx нет, 1 — есть */
+
+/* Возможны ли свободные объекты: есть ли в objects/ хоть один каталог xx.
+ * Один readdir против переписи 248 каталогов. У полностью упакованного
+ * репозитория таких каталогов нет (git оставляет objects/pack и
+ * objects/info), поэтому отсутствие xx доказывает, что stat по пути
+ * objects/<xx>/<38 hex> обречён, и его можно не делать (срез 23c). */
+static int git_loose_possible(void)
+{
+    DIR *dir;
+    struct dirent *entry;
+    char prefix[3];
+    int possible = 1;      /* не смогли посмотреть — считаем, что возможны */
+
+    if (git_loose_seen >= 0)
+        return git_loose_seen;
+    dir = opendir(git_objects_root());
+    if (dir != NULL) {
+        possible = 0;
+        while ((entry = readdir(dir)) != NULL) {
+            if (strlen(entry->d_name) == 2 && git_hex2(entry->d_name, prefix)) {
+                possible = 1;
+                break;
+            }
+        }
+        closedir(dir);
+    }
+    git_loose_seen = possible;
+    return possible;
 }
 
 /* Перепись свободных объектов: SHA по 20 байт, по возрастанию (короткие
@@ -1536,8 +2335,21 @@ static void objects_open(struct store *store, const char *dir)
     store->table = xmalloc(1);
     /* Срез 23b: число объектов — свободные файлы И объекты паков: у
      * упакованного репозитория свободных может не быть вовсе, а таблицы
-     * обхода истории (rev-list) растут от этого числа. */
-    store->idx_lines = (long)git_object_total();
+     * обхода истории (rev-list) растут от этого числа.
+     * Срез 23c: считается ЛЕНИВО (-1 — не считали). Перепись свободных
+     * объектов — это readdir по всем objects/xx (на этом репозитории 248
+     * каталогов, 3,5 мс на запуск), а нужно число только таблицам rev-list.
+     * cat-file и for-each-ref его не спрашивают. */
+    store->idx_lines = -1;
+}
+
+/* Число объектов .git для таблиц обхода истории (rev-list): свободные файлы
+ * плюс объекты паков. Считается при первом обращении (срез 23c). */
+static long store_index_lines(struct store *store)
+{
+    if (store->idx_lines < 0)
+        store->idx_lines = (long)git_object_total();
+    return store->idx_lines;
 }
 
 /* Каталог хранилища: MINIGIT_DIR или текущий. С глобальной опцией -C
@@ -1697,6 +2509,59 @@ static uint64_t store_body(struct store *store, const char *hex, uint64_t size,
     if (got < 0)
         fatal("cannot read object %s: odb_get_hashed = %ld", hex, got);
     return (uint64_t)got;
+}
+
+/* Тело для вывода: у .git это ССЫЛКА на готовое тело в кэше паков (копии
+ * нет — срез 23c), у своего хранилища — копия в буфере вызывающего, как
+ * раньше. Освобождать обязательно через body_view_put. */
+struct body_view {
+    const unsigned char *data;
+    uint64_t len;
+    struct git_pobj *pin;   /* NULL — тело в буфере вызывающего */
+};
+
+static void store_body_view(struct store *store, const char *hex, uint64_t size,
+                            unsigned char **buf, size_t *cap,
+                            struct body_view *view)
+{
+    view->data = NULL;
+    view->len = 0;
+    view->pin = NULL;
+    if (backend == BACKEND_GIT
+        && git_packed_body_ref(hex, &view->data, &view->len, &view->pin))
+        return;
+    view->len = store_body(store, hex, size, buf, cap);
+    view->data = *buf;
+}
+
+static void body_view_put(struct body_view *view)
+{
+    if (view->pin != NULL) {
+        git_pobj_release(view->pin);
+        view->pin = NULL;
+    }
+}
+
+/* Тело и тип ОДНИМ проходом (срез 23d): формам, которым нужны и тип, и
+ * тело (rev-list), иначе свободный объект читался бы дважды — сначала
+ * заголовок ради типа (срез 23d), потом тело. 1 — объект есть (entry
+ * заполнен, тело в *buf), 0 — объекта нет; длина тела — в entry.size. */
+static int store_body_typed(struct store *store, const char *hex,
+                            struct kernel_idx_entry *entry,
+                            unsigned char **buf, size_t *cap)
+{
+    if (backend == BACKEND_GIT) {
+        if (!git_object_load(hex, 1, entry, buf, cap)) {
+            memset(entry, 0, sizeof(*entry));
+            return 0;
+        }
+        return 1;
+    }
+    store_lookup(store, hex, entry);
+    if (entry->found != 1)
+        return 0;
+    entry->size = store_body(store, hex, entry->size, buf, cap);
+    return 1;
 }
 
 /* mkdir -p. */
@@ -2055,14 +2920,21 @@ static void cat_one(struct store *store, const char *dir, const char *name,
     case 's':
         printf("%" PRIu64 "\n", entry.size);
         break;
-    case 'p':
-        len = store_body(store, hex, entry.size, buf, cap);
+    case 'p': {
+        /* Срез 23c: у упакованного объекта тело приходит ССЫЛКОЙ из кэша,
+         * без копии в буфер вызывающего. */
+        struct body_view view;
+
+        store_body_view(store, hex, entry.size, buf, cap, &view);
+        len = view.len;
         if (entry.type == OBJ_TREE) {
-            print_tree(*buf, len);
-        } else if (fwrite(*buf, 1, (size_t)len, stdout) != (size_t)len) {
+            print_tree((unsigned char *)(uintptr_t)view.data, len);
+        } else if (fwrite(view.data, 1, (size_t)len, stdout) != (size_t)len) {
             fatal("write error: %s", strerror(errno));
         }
+        body_view_put(&view);
         break;
+    }
     }
 }
 
@@ -4022,6 +4894,13 @@ static int cat_exists(struct store *store, const char *dir, const char *name)
     lazy_reset(&lazy, dir);
     if (!object_hex(store, &lazy, dir, name, hex))
         cat_bad_name(name);
+    /* Срез 23d: у .git -e спрашивает только «объект есть» — как
+     * has_object_file: ни заголовок, ни тело не читаются, SHA-1 не сверяется. */
+    if (backend == BACKEND_GIT) {
+        exists = git_object_exists(hex);
+        lazy_release(&lazy);
+        return exists;
+    }
     store_lookup(store, hex, &entry);
     exists = entry.found == 1;
     lazy_release(&lazy);
@@ -4079,10 +4958,15 @@ static void cat_typed(struct store *store, const char *dir, int want,
     if (entry.found != 1 || (int)entry.type != want)
         cat_bad_file(name);
     {
-        uint64_t len = store_body(store, hex, entry.size, buf, cap);
+        struct body_view view;
+        uint64_t len;
 
-        if (fwrite(*buf, 1, (size_t)len, stdout) != (size_t)len)
+        /* Срез 23c: тело упакованного объекта — ссылкой из кэша. */
+        store_body_view(store, hex, entry.size, buf, cap, &view);
+        len = view.len;
+        if (fwrite(view.data, 1, (size_t)len, stdout) != (size_t)len)
             fatal("write error: %s", strerror(errno));
+        body_view_put(&view);
     }
 }
 
@@ -4104,6 +4988,7 @@ static void cat_batch(struct store *store, const char *dir,
         char hex[41];
         struct kernel_idx_entry entry;
         uint64_t body_len;
+        struct body_view view;
 
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
             line[--len] = '\0';
@@ -4116,10 +5001,12 @@ static void cat_batch(struct store *store, const char *dir,
             printf("%s missing\n", line);
             continue;
         }
-        body_len = store_body(store, hex, entry.size, buf, cap);
+        store_body_view(store, hex, entry.size, buf, cap, &view);
+        body_len = view.len;
         printf("%s %s %" PRIu64 "\n", hex, type_name(entry.type), entry.size);
-        if (fwrite(*buf, 1, (size_t)body_len, stdout) != (size_t)body_len)
+        if (fwrite(view.data, 1, (size_t)body_len, stdout) != (size_t)body_len)
             fatal("write error: %s", strerror(errno));
+        body_view_put(&view);
         fputc('\n', stdout);
     }
     lazy_release(&lazy);
@@ -4984,7 +5871,7 @@ static int sorted_key_cmp(const void *left, const void *right)
 
 static void store_sorted_keys(struct store *store)
 {
-    size_t lines = (size_t)store->idx_lines;
+    size_t lines;               /* у .git — своя перепись, ниже */
     size_t pos = 0;
     size_t count = 0;
     size_t i;
@@ -5002,6 +5889,7 @@ static void store_sorted_keys(struct store *store)
         store->sorted_count = git_keys_count;
         return;
     }
+    lines = (size_t)store->idx_lines;
     if (store->sorted_keys != NULL || lines == 0)
         return;
     store->sorted_keys = xmalloc(lines * 20);
@@ -5630,14 +6518,15 @@ struct revlist {
 
 static void revlist_begin(struct revlist *list, struct store *store)
 {
-    uint64_t lines = store->idx_lines > 0 ? (uint64_t)store->idx_lines : 1;
+    long total = store_index_lines(store);
+    uint64_t lines = total > 0 ? (uint64_t)total : 1;
 
     memset(list, 0, sizeof(*list));
     list->store = store;
-    list->seen_bits = table_bits_for(store->idx_lines);
+    list->seen_bits = table_bits_for(total);
     list->seen = xmalloc((size_t)24 << list->seen_bits);
     memset(list->seen, 0, (size_t)24 << list->seen_bits);
-    list->excl_bits = table_bits_for(store->idx_lines);
+    list->excl_bits = table_bits_for(total);
     list->excl_table = xmalloc((size_t)24 << list->excl_bits);
     memset(list->excl_table, 0, (size_t)24 << list->excl_bits);
     list->queue_cap = lines;
@@ -5701,13 +6590,13 @@ static uint64_t revlist_body(struct revlist *list, const char *hex)
 {
     struct kernel_idx_entry entry;
 
-    store_lookup(list->store, hex, &entry);
-    if (entry.found != 1 || entry.type != OBJ_COMMIT) {
+    if (!store_body_typed(list->store, hex, &entry, &list->buf,
+                          &list->buf_cap)
+        || entry.type != OBJ_COMMIT) {
         fprintf(stderr, "fatal: bad object %s\n", hex);
         exit(128);
     }
-    return store_body(list->store, hex, entry.size, &list->buf,
-                      &list->buf_cap);
+    return entry.size;
 }
 
 static void excl_add(struct revlist *list, const unsigned char sha[20])

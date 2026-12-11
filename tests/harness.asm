@@ -407,7 +407,7 @@ _start:
     xor     r14d, r14d
 .next_vector:
     cmp     r12d, VECTOR_COUNT
-    jae     .ofs_start
+    jae     .ad26_start
     mov     r15, rsi
     mov     rsi, [r15]
     mov     edx, [r15 + 8]
@@ -442,6 +442,37 @@ _start:
     lea     rsi, [r15 + 24]
     inc     r12d
     jmp     .next_vector
+
+; --- ADLER-32 (срез 26): блоки NMAX, развёртка, хвосты и границы ---
+; Таблица adler_case_table (tools/vectors.py:adler_cases) — 32 байта на запись:
+; данные, start, end, начальный adler, эталон zlib.adler32. Покрывают все
+; остатки развёртки 0..15 (длины 1..16), поддиапазон со start > 0, пустой
+; диапазон (start == end), продолжение с ненулевым adler, границы блока
+; NMAX = 5552 (5551, 5552, 5553) и ровно два полных блока (11104).
+.ad26_start:
+    lea     rsi, [adler_case_table]
+    xor     r12d, r12d
+.ad26_next:
+    cmp     r12d, ADLER_COUNT
+    jae     .ofs_start
+    mov     r15, rsi
+    mov     rsi, [r15]              ; данные
+    mov     rdx, [r15 + 8]          ; start
+    mov     rcx, [r15 + 16]         ; end
+    mov     edi, [r15 + 24]         ; начальный adler
+    call    adler32_update
+    cmp     eax, [r15 + 28]         ; эталон zlib.adler32
+    jne     .ad26_fail
+    mov     byte [rbx + r13], '.'
+    jmp     .ad26_case_next
+.ad26_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.ad26_case_next:
+    inc     r13d
+    lea     rsi, [r15 + 32]
+    inc     r12d
+    jmp     .ad26_next
 
 ; --- OFS_DELTA: длина и байты против эталона ---
 .ofs_start:

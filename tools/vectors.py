@@ -2419,6 +2419,140 @@ def emit_delta(vectors, path):
         handle.write("\n".join(lines))
 
 
+# --- Adler-32 (срез 26): блочная обработка, границы NMAX и хвосты ---
+#
+# Ядро считает Adler блоками не длиннее NMAX = 5552 байт: за блок 32-битные
+# аккумуляторы a и b не переполняются (255*n*(n+1)/2 + (n+1)*(65521-1) < 2^32),
+# поэтому модуль берётся один раз на блок, а не на каждом байте.
+ADLER_PATTERN_LEN = 11104          # два полных блока NMAX (11104 = 2 * 5552)
+# Длины сверх двух блоков: в харнесс они не идут (гейт покрытия ставит точку
+# останова на каждую инструкцию, а развёрнутый цикл — три инструкции на байт:
+# прогон на мегабайте занял бы часы). Ядро сверяется с zlib на этих длинах в
+# build/26_check.c, здесь эталон печатается и сверяется с моделью на Python.
+ADLER_LONG_LENS = (65535, 65536, 1 << 20)
+
+
+def adler_pattern(length):
+    """Байтовый узор харнесса: pattern[i] = (i * 7 + 3) & 0xFF."""
+    return bytes([(i * 7 + 3) & 0xFF for i in range(length)])
+
+
+def adler_ff(length):
+    return bytes([0xFF]) * length
+
+
+# (имя, данные: "p" — узор, "f" — одни 0xFF, start, end, начальный adler).
+# Начальный adler "cont" — продолжение: адлер узора [0:5552), то есть второй
+# вызов подряд даёт то же, что один вызов на всём диапазоне.
+ADLER_CASES = [
+    ("empty", "p", 0, 0, 1),
+    ("empty_mid", "p", 5, 5, 0x00010001),
+] + [
+    ("len%d" % size, "p", 0, size, 1) for size in range(1, 18)
+] + [
+    ("len255", "p", 0, 255, 1),
+    ("len256_ff", "f", 0, 256, 1),
+    ("ff5", "f", 0, 5, 1),
+    ("sub_start", "p", 7, 23, 1),
+    ("sub_start_ff", "f", 3, 19, 0x00020003),
+    ("cont_tail", "p", 5552, 5572, "cont"),
+    ("nmax_m1", "p", 0, 5551, 1),
+    ("nmax_ff", "f", 0, 5552, 0x00010001),
+    ("nmax_p1", "p", 0, 5553, 1),
+    ("blocks2", "f", 0, 11104, 1),
+]
+
+
+def adler_model(chunk, init=1):
+    """Адлер по определению, без разбиения на блоки: вторая модель.
+
+    a = (a0 + сумма байт) mod BASE;
+    b = (b0 + n*a0 + сумма (n-i)*x[i]) mod BASE.
+    """
+    count = len(chunk)
+    total = sum(chunk)
+    weighted = 0
+    for index, byte in enumerate(chunk):
+        weighted += (count - index) * byte
+    low = init & 0xFFFF
+    high = (init >> 16) & 0xFFFF
+    a = (low + total) % 65521
+    b = (high + count * low + weighted) % 65521
+    return (a | (b << 16)) & 0xFFFFFFFF
+
+
+def adler_cases():
+    """Случаи для харнесса: эталон — zlib.adler32, вторая проверка — модель."""
+    pattern = adler_pattern(ADLER_PATTERN_LEN)
+    ff = adler_ff(ADLER_PATTERN_LEN)
+    continuation = zlib.adler32(pattern[:5552]) & 0xFFFFFFFF
+    rows = []
+    for name, kind, start, end, init in ADLER_CASES:
+        data = ff if kind == "f" else pattern
+        init_value = continuation if init == "cont" else init
+        chunk = data[start:end]
+        expected = zlib.adler32(chunk, init_value) & 0xFFFFFFFF
+        model = adler_model(chunk, init_value)
+        if model != expected:
+            raise SystemExit("adler: модель 0x%08X не равна zlib 0x%08X на %s"
+                             % (model, expected, name))
+        rows.append({"name": name, "kind": kind, "start": start, "end": end,
+                     "init": init_value, "expected": expected})
+    return rows
+
+
+def adler_long_cases():
+    """Длины сверх двух блоков: только эталон для отчёта, в харнесс не идут."""
+    rows = []
+    for size in ADLER_LONG_LENS:
+        for label, data in (("pattern", adler_pattern(size)), ("ff", adler_ff(size))):
+            rows.append({"name": "len%d_%s" % (size, label), "bytes": size,
+                         "expected": zlib.adler32(data) & 0xFFFFFFFF})
+    return rows
+
+
+def print_adler(rows, long_rows):
+    print("")
+    print("ADLER-32 (блоки NMAX = 5552, харнесс):")
+    for row in rows:
+        print("  %-13s байт=%-6d старт=%-6d adler=0x%08X" % (
+            row["name"], row["end"] - row["start"], row["start"], row["expected"]))
+    print("  длины сверх двух блоков (эталон; ядро сверяется в build/26_check):")
+    for row in long_rows:
+        print("    %-16s байт=%-8d adler=0x%08X" % (
+            row["name"], row["bytes"], row["expected"]))
+
+
+def emit_adler(rows, path):
+    pattern = adler_pattern(ADLER_PATTERN_LEN)
+    lines = []
+    lines.append("")
+    lines.append("; --- ADLER-32 (срез 26): блоки NMAX, развёртка и хвосты ---")
+    lines.append("%%define ADLER_COUNT %d" % len(rows))
+    lines.append("section .rodata align=16")
+    lines.append("adler_pattern_data:")
+    for offset in range(0, len(pattern), 16):
+        chunk = pattern[offset:offset + 16]
+        lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+    lines.append("adler_ff_data:")
+    lines.append("    times %d db 0xFF" % ADLER_PATTERN_LEN)
+    lines.append("adler_empty_data:")
+    lines.append("    db 0")
+    lines.append("")
+    lines.append("align 8")
+    lines.append("adler_case_table:")
+    for row in rows:
+        base = "adler_ff_data" if row["kind"] == "f" else "adler_pattern_data"
+        lines.append("    dq %s" % base)
+        lines.append("    dq %d" % row["start"])
+        lines.append("    dq %d" % row["end"])
+        lines.append("    dd 0x%08X" % row["init"])
+        lines.append("    dd 0x%08X" % row["expected"])
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
 def main():
     parser = argparse.ArgumentParser(description="эталонные векторы модуля")
     parser.add_argument("--out", default=None, help="путь к сгенерированному vectors.inc")
@@ -2548,6 +2682,8 @@ def main():
     print_capi21(capi21)
     capi25 = capi25_vectors()
     print_capi25(capi25)
+    adler_rows = adler_cases()
+    print_adler(adler_rows, adler_long_cases())
     if args.out:
         emit_inc(rows, args.out)
         emit_ofs(ofs_rows, args.out)
@@ -2573,6 +2709,7 @@ def main():
         emit_capi25(capi25, args.out)
         emit_gitidx(gitidx, args.out)
         emit_gitidx_prefix(gitidx_prefix, args.out)
+        emit_adler(adler_rows, args.out)
         print("")
         print("ПАК С ДЕЛЬТОЙ: база %d байт, цель %d байт, дельта %d байт" % (
             len(base), len(target), len(delta)))

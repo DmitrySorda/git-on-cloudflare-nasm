@@ -150,6 +150,10 @@ global pack_inflate_entry_s
 global pack_inflate_entry_s_end
 global odb_gitidx_prefix_range_s
 global odb_gitidx_prefix_range_s_end
+global inflate_head_s
+global inflate_head_s_end
+global delta_varint_s
+global delta_varint_s_end
 
 extern odb_idx_find
 extern tree_next_entry
@@ -163,6 +167,8 @@ extern tag_field
 extern ref_short_name
 extern inflate_lim
 extern inf_err
+extern inf_out
+extern delta_varint_at
 extern obj_parse_header
 extern odb_gitidx_find
 extern odb_gitidx_prefix_range
@@ -173,6 +179,90 @@ extern pack_read_ref_delta
 extern pack_inflate_entry
 
 section .text align=16
+
+; inflate_head_s (срез 25а): разжать НАЧАЛО потока — не больше «сколько байт
+; вывода нужно» — и отдать драйверу фактически дописанное.
+; RDI = запрос {0: сжатый поток, 8: длина потока, 16: буфер вывода,
+; 24: сколько байт вывода нужно, 32: адрес результата}.
+; Результат — 4 поля по 8 байт: {0: код inflate_lim (число байт, -1, -2),
+; 8: адрес первого байта за zlib-потоком, 16: сколько байт вывода ДОПИСАНО,
+; 24: inf_err (dword со знаковым расширением в 8 байт)}.
+; RAX = 0 — передано; -1 — битый запрос (нулевой адрес потока, буфера вывода
+; или результата), структура не пишется. Вместимость 0 — законный запрос:
+; вывода не будет, код -2 и «дописано» 0.
+; «Дописано» — разность inf_out и начала буфера: предел проверяется до записи,
+; поэтому при -2 в буфер легло столько байт, сколько ядро успело, и драйверу
+; нужно именно это число, а не вместимость.
+inflate_head_s:
+    push    rbx
+    push    r12
+    sub     rsp, 8                 ; выравнивание: перед call RSP кратен 16
+    mov     rbx, rdi               ; запрос
+    mov     rdi, [rbx]             ; сжатый поток
+    test    rdi, rdi
+    jz      .oihs_bad
+    mov     r12, [rbx + 32]        ; адрес результата
+    test    r12, r12
+    jz      .oihs_bad
+    mov     rdx, [rbx + 16]        ; буфер вывода
+    test    rdx, rdx
+    jz      .oihs_bad
+    mov     rsi, [rbx + 8]         ; длина потока
+    mov     rcx, [rbx + 24]        ; сколько байт вывода нужно
+    call    inflate_lim
+    mov     [r12], rax             ; число байт, -1, -2
+    mov     [r12 + 8], r9          ; первый байт за zlib-потоком
+    mov     r10, [inf_out]         ; сколько ядро реально дописало
+    sub     r10, [rbx + 16]
+    mov     [r12 + 16], r10
+    movsxd  rcx, dword [inf_err]
+    mov     [r12 + 24], rcx        ; код ошибки со знаком
+    xor     eax, eax               ; передано
+    jmp     .oihs_ret
+.oihs_bad:
+    mov     rax, -1                ; битый запрос
+.oihs_ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+inflate_head_s_end:
+
+; delta_varint_s (срез 25а): varint формата дельты по смещению.
+; RDI = запрос {0: данные, 8: длина, 16: курсор (смещение от начала, 0 —
+; сначала), 24: адрес результата}.
+; Результат — 3 поля по 8 байт: {0: 1 — разобрано, 0 — обрыв или переполнение
+; 64 бит, 8: значение, 16: курсор за числом}.
+; RAX = 0 — передано; -1 — битый запрос (нулевые данные или адрес
+; результата), структура не пишется. При 0 в поле 0 значение 0, а курсор —
+; переданный (не сдвинут).
+delta_varint_s:
+    push    rbx
+    push    r12
+    sub     rsp, 8                 ; выравнивание: перед call RSP кратен 16
+    mov     rbx, rdi               ; запрос
+    mov     rdi, [rbx]             ; данные
+    test    rdi, rdi
+    jz      .odvs_bad
+    mov     r12, [rbx + 24]        ; адрес результата
+    test    r12, r12
+    jz      .odvs_bad
+    mov     rsi, [rbx + 8]         ; длина данных
+    mov     rdx, [rbx + 16]        ; курсор
+    call    delta_varint_at
+    mov     [r12], rax             ; 1 — разобрано, 0 — нет
+    mov     [r12 + 8], r8          ; значение
+    mov     [r12 + 16], rdx        ; курсор за числом
+    xor     eax, eax               ; передано
+    jmp     .odvs_ret
+.odvs_bad:
+    mov     rax, -1                ; битый запрос
+.odvs_ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+delta_varint_s_end:
 
 ; odb_idx_find в структуру: RAX = 1 / 0 / -1, поля — по адресу 24 запроса.
 odb_idx_find_s:

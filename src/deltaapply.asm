@@ -23,12 +23,24 @@
 ; регистры (RBX, RBP, R12-R15) не изменяются; стек — точечными push/pop
 ; вокруг rep movsb (в нём заняты RSI/RDI, а RSI хранит длину базы).
 ; Вспомогательная da_varint стоит сразу за телом delta_apply и входит в
-; границы delta_apply..delta_apply_end, как inf_dyn_table у inflate.
+; границы delta_apply..delta_apply_end, как inf_dyn_table у inflate. Она же
+; обслуживает delta_varint_at — отдельную функцию того же разбора по смещению
+; (срез 25а): той же логики в ядре по-прежнему одна копия, а обёртка
+; delta_varint_s в src/capi.asm даёт её драйверу из C.
+;
+; Контракт (срез 25а, docs/CONTRACT.md):
+;   delta_varint_at: RDI = данные, RSI = длина, RDX = курсор (смещение от
+;                    начала данных, 0 — сначала).
+;                    RAX = 1 — число разобрано: R8 = значение, RDX = курсор
+;                    за числом; RAX = 0 — обрыв или переполнение 64 бит:
+;                    R8 = 0, RDX не сдвинут.
 
 default rel
 
 global delta_apply
 global delta_apply_end
+global delta_varint_at
+global delta_varint_at_end
 
 section .text align=16
 
@@ -222,3 +234,36 @@ da_varint:
     clc
     ret
 delta_apply_end:
+
+; delta_varint_at: разбор varint формата дельты по смещению (срез 25а).
+; RDI = данные, RSI = длина, RDX = курсор (смещение от начала данных).
+; RAX = 1 — число разобрано: R8 = значение, RDX = курсор за числом;
+; RAX = 0 — обрыв или переполнение 64 бит: R8 = 0, RDX не сдвинут.
+; Читает только байты [0, длина) — за концом данных не читается. Callee-saved
+; (R12, R13 в da_varint) сохраняются; стек — точечными push/pop.
+; Меняет rax, rcx, r8, r9, r10, r11, rdx.
+delta_varint_at:
+    push    r12
+    push    r13
+    sub     rsp, 8                  ; выравнивание: перед call RSP кратен 16
+    mov     r11, rdi                ; начало данных
+    mov     r9, rdx                 ; переданный курсор — на случай отказа
+    mov     r10, rdi
+    add     r10, rsi                ; первый байт за данными
+    add     rdx, rdi                ; курсор-указатель
+    call    da_varint
+    jc      .dva_bad
+    sub     rdx, r11                ; курсор за числом — снова смещение
+    mov     r8, rax                 ; значение
+    mov     eax, 1                  ; разобрано
+    jmp     .dva_ret
+.dva_bad:
+    mov     rdx, r9                 ; курсор не сдвинут
+    xor     r8d, r8d                ; значения нет
+    xor     eax, eax
+.dva_ret:
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    ret
+delta_varint_at_end:

@@ -93,12 +93,15 @@ build/scan_git_forms.py с учётом продолжений строк по �
   refs.list) продолжает работать как раньше.
 - Платформа: ядро — NASM, -f elf64, System V AMD64 (5595 инструкций);
   драйвер — portable C без __asm__, ввод-вывод через pread/pwrite; сборка
-  make + nasm -f elf64; бинарник build/minigit — 217 408 байт, ELF x86-64,
+  make + nasm -f elf64; бинарник build/minigit — 222 624 байта, ELF x86-64,
   glibc. Целей под aarch64, Android, iOS, Windows, macOS нет ни одной.
 - Стенд и проверки: make verify-minigit — PASS 3570 сверок (стенды срезов
-  16–24); make test — 3168 точек, 0 F; make check-c-call — 21/0; make gate по
-  reports/coverage.md — 6267 из 6267 инструкций, 120 функций, PASS.
+  16–24); make test — 3195 точек, 0 F; make check-c-call — 21/0; make fuzz —
+  121 случай, 0 провалов; make gate по reports/coverage.md — 6478 из 6478
+  инструкций, 123 функции, PASS.
 - Скорость — ВЕДЁТСЯ инструментом tools/bench_read.py (`make bench-minigit`).
+  Срез 25a ускорил ядро разжатия: stored 59 → 444 МБ/с, текст 225 → 386 МБ/с,
+  cat-file -p 4 МиБ несжимаемого 76,6 → 14,3 мс; --batch на синтетике 2,26x → 1,37x gi.
   Три фикстуры (упакованный клон, свободные объекты, синтетика с дельтами),
   9 команд, медиана 5 прогонов, бюджеты наш/git: точечные 2,0x,
   --batch-check 2,5x, --batch 3,5x; нарушение — код 1. Снимок 2026-12-11
@@ -111,9 +114,9 @@ build/scan_git_forms.py с учётом продолжений строк по �
   и запись снимка в этот раздел; история чисел — docs/PROTOCOL.md §55, §57, §58.
 - Дерево git: коммиты 92d3e84 (срезы 15–17), 63cb966 (18), 59fb2c2 (19),
   46fac19 (20), b55379b (21), 9490ad8 (22), 8089af3 (23a), 8bf516f (23b),
-  2d8026e (23c–23d), 41f2224 (24a) и 6fc913f (24b); поверх — снимок показателя
-  скорости (tools/bench_read.py, `make bench-minigit`); документация — разделы
-  44–58 PROTOCOL.
+  2d8026e (23c–23d), 41f2224 (24a) и 6fc913f (24b); поверх — срез 25a (скорость
+  inflate в ядре) и снимок показателя скорости (tools/bench_read.py);
+  документация — разделы 44–59 PROTOCOL.
 
 ## 4. Порядок закрытия разрыва
 

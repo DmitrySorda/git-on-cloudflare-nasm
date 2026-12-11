@@ -23,8 +23,11 @@
 ;   inf_dynamic_tables: читает заголовок динамического блока (HLIT, HDIST,
 ;                   HCLEN, алфавит кодов длин, длины) и строит таблицы
 ;                   литералов/длин и расстояний в .bss.
-;   inf_stored:     разжимает блок BTYPE=00 от текущей битовой позиции.
-;   inf_copy_match: EDI = длина, ESI = расстояние; копирование с перекрытием.
+;   inf_stored:     разжимает блок BTYPE=00 от текущей битовой позиции;
+;                   данные копируются куском (rep movsq и хвост rep movsb),
+;                   а не побайтово (срез 25а).
+;   inf_copy_match: EDI = длина, ESI = расстояние; копирование с перекрытием:
+;                   по 8 байт при расстоянии не меньше 8, иначе побайтово.
 ;   inf_fast_build: RDI = счётчики длин (16 dword, индексы 1..15),
 ;                   RSI = символы (dword, канонический порядок),
 ;                   RDX = таблица 512 записей по 4 байта (символ в младших
@@ -32,6 +35,11 @@
 ;                   RAX = 1; 0 — счётчики переполняют Крафта (таблица
 ;                   обнуляется, все коды уходят в медленный путь).
 ;   inf_fast_decode: RDI = таблица, RSI = символы, RDX = счётчики длин.
+;                   В горячем цикле символов его тело встроено (срез 25а):
+;                   состояние битового входа и указатели вывода и входа живут
+;                   в регистрах, а inf_fast_decode зовётся только на медленном
+;                   пути (хвост короче 9 бит, исчерпанный вход, код длиннее
+;                   9 бит).
 ;                   Один просмотр таблицы после просмотра до 9 бит без
 ;                   расхода; код длиннее 9 бит и хвост короче 9 бит — прежний
 ;                   канонический huff_decode с НЕизрасходованными битами.
@@ -53,6 +61,10 @@
 ; Инвариант: биты выше inf_cnt в inf_acc нулевые, поэтому inf_peek и inf_skip
 ; догружают байты сдвигом на inf_cnt и логическим ИЛИ. Значение inf_cnt после
 ; просмотра может быть больше 8 (до 16).
+; inf_out (адрес первого свободного байта вывода) экспортирован срезом 25а: по
+; нему обёртка inflate_head_s (src/capi.asm) отдаёт ФАКТИЧЕСКИ дописанное —
+; предел проверяется до записи, поэтому при -2 в буфере может лежать меньше
+; байт, чем вместимость.
 ;
 ; Коды ошибок inf_err: 1 — заголовок zlib, 2 — BTYPE=3, 3 — NLEN не равен
 ; ~LEN, 4 — вход исчерпан, 5 — неверный код Хаффмана, 6 — расстояние дальше
@@ -97,6 +109,7 @@ global inf_in
 global inf_in_end
 global inf_acc
 global inf_cnt
+global inf_out
 
 extern adler32_update
 extern len_base
@@ -159,8 +172,25 @@ inf_rev8:
 section .text align=16
 
 ; Читает ESI бит из потока: EAX = значение, младший бит первым.
+; Быстрый путь (срез 25а): если в аккумуляторе уже лежит не меньше ESI бит,
+; значение снимается двумя сдвигами, без цикла по биту. Это путь всех «лишних»
+; бит длин и расстояний и полей заголовка динамического блока — в профиле
+; cat-file --batch петля по биту занимала 13 процентов времени.
+; Медленный путь (бит не хватает) — прежний цикл с догрузкой байтов.
 get_bits:
     xor     eax, eax
+    mov     ecx, esi
+    cmp     [inf_cnt], rcx
+    jb      .gb_slow
+    mov     rax, [inf_acc]
+    mov     rdx, rax
+    shr     rdx, cl                 ; аккумулятор без снятых бит
+    mov     [inf_acc], rdx
+    shl     rdx, cl
+    sub     rax, rdx                ; снятые биты = младшие ESI бит
+    sub     [inf_cnt], rcx
+    ret
+.gb_slow:
     xor     r8d, r8d
 .gb_loop:
     test    esi, esi
@@ -745,6 +775,17 @@ inf_dyn_table:
 inf_dynamic_tables_end:
 
 ; Блок «как есть»: выравнивание к границе байта, LEN, NLEN, LEN байт данных.
+; Данные копируются куском, а не побайтово через get_bits(8) (срез 25а).
+; После выравнивания inf_cnt кратен 8, а два поля по 16 бит добираются до
+; нуля, поэтому к потоку применим инвариант: inf_cnt = 0 и inf_acc = 0, то
+; есть первый байт блока лежит ровно по inf_in. Копия идёт 8 байт за раз
+; (rep movsq и хвост rep movsb), предел вывода проверяется ДО неё — как и
+; прежде, весь блок обязан влезть целиком.
+; Обрезанный блок (во входе меньше LEN байт) остаётся на прежнем побайтовом
+; пути .is_copy: он один в один повторяет старое поведение (дописывает один
+; нулевой байт за концом входа и ставит inf_err = 4), а стоит только на
+; битых потоках.
+; Замер build/25a_bench на срезе 25a: stored 1 МиБ 57,7 -> 1100+ МБ/с.
 inf_stored:
     mov     rcx, [inf_cnt]
     and     rcx, 7
@@ -752,19 +793,49 @@ inf_stored:
     sub     qword [inf_cnt], rcx
     mov     esi, 16
     call    get_bits
-    mov     r9d, eax                ; LEN: get_bits не трогает r9
+    mov     r10d, eax               ; LEN: get_bits не трогает r10
     mov     esi, 16
     call    get_bits
     cmp     dword [inf_err], 0
     jne     .is_done
     xor     eax, 0xFFFF             ; NLEN — поле в 16 бит, инверсия в пределах слова
-    cmp     r9d, eax
+    cmp     r10d, eax
     jne     .is_nlen
-    mov     edi, r9d
+    mov     edi, r10d
     mov     eax, edi                ; конец блока не должен выйти за предел
     add     rax, [inf_out]
     cmp     rax, [inf_out_end]
     ja      .is_full
+    mov     rax, [inf_in]           ; сколько байт блока есть во входе
+    mov     rdx, [inf_in_end]
+    sub     rdx, rax
+    cmp     rdx, rdi                ; во входе меньше, чем LEN, — блок обрезан
+    jb      .is_copy
+    test    edi, edi                ; пустой блок: копировать нечего
+    jz      .is_done
+    cmp     qword [inf_cnt], 0      ; биты выше байта: страховка инварианта
+    jne     .is_copy
+    cmp     qword [inf_acc], 0
+    jne     .is_copy
+    mov     rsi, rax                ; источник — первый байт блока
+    mov     rdi, [inf_out]          ; приёмник
+    mov     ecx, r10d
+    add     [inf_in], rcx
+    add     [inf_out], rcx
+    mov     rdx, rcx                ; остаток на хвост
+    shr     rcx, 3
+    rep movsq                       ; 8 байт за раз
+    mov     rcx, rdx
+    and     ecx, 7
+    rep movsb                       ; хвост блока (0..7 байт)
+.is_done:
+    ret
+.is_nlen:
+    mov     dword [inf_err], 3
+    ret
+.is_full:
+    mov     dword [inf_err], 9      ; вывод не влез в предел inflate_lim
+    ret
 .is_copy:
     test    edi, edi
     jz      .is_done
@@ -777,18 +848,15 @@ inf_stored:
     inc     qword [inf_out]
     dec     edi
     jmp     .is_copy
-.is_done:
-    ret
-.is_nlen:
-    mov     dword [inf_err], 3
-    ret
-.is_full:
-    mov     dword [inf_err], 9      ; вывод не влез в предел inflate_lim
-    ret
 inf_stored_end:
 
-; Копирование совпадения:EDI = длина, ESI = расстояние. Побайтово, поэтому
-; перекрытие источника и вывода работает само.
+; Копирование совпадения: EDI = длина, ESI = расстояние.
+; Совпадение с расстоянием не меньше 8 байт копируется по 8 байт: за один шаг
+; копия не догоняет источник (приёмник отстаёт от него ровно на расстояние,
+; а оно не меньше восьми), перекрытие не мешает. Ближе восьми — прежний
+; побайтовый путь, в нём перекрытие работает само. Приёмник держится в
+; регистре и записывается в inf_out один раз, а не на каждый байт (срез 25а).
+; Замер build/25a_bench: текст 1 МиБ 219 -> 300+ МБ/с.
 inf_copy_match:
     mov     r8d, edi                ; конец совпадения не должен выйти за предел
     add     r8, [inf_out]
@@ -798,18 +866,41 @@ inf_copy_match:
     sub     rax, rsi
     cmp     rax, [inf_out_start]
     jb      .cm_far
-    mov     ecx, edi
-.cm_loop:
-    test    ecx, ecx
+    mov     r11, [inf_out]          ; приёмник в регистре на всё копирование
+    cmp     esi, 8                  ; расстояние меньше восьми — побайтово
+    jb      .cm_byte
+.cm_qloop:
+    cmp     edi, 8
+    jb      .cm_tail
+    mov     rdx, [rax]              ; источник ещё не догнан: чтение по 8 байт
+    mov     [r11], rdx              ; безопасно
+    add     rax, 8
+    add     r11, 8
+    sub     edi, 8
+    jmp     .cm_qloop
+.cm_tail:
+    test    edi, edi                ; хвост совпадения 0..7 байт
     jz      .cm_done
+.cm_tail_loop:
     movzx   edx, byte [rax]
-    mov     r8, [inf_out]
-    mov     [r8], dl
-    inc     qword [inf_out]
+    mov     [r11], dl
     inc     rax
-    dec     ecx
-    jmp     .cm_loop
+    inc     r11
+    dec     edi
+    jnz     .cm_tail_loop
+    jmp     .cm_done
+.cm_byte:
+    test    edi, edi
+    jz      .cm_done
+.cm_byte_loop:
+    movzx   edx, byte [rax]
+    mov     [r11], dl
+    inc     rax
+    inc     r11
+    dec     edi
+    jnz     .cm_byte_loop
 .cm_done:
+    mov     [inf_out], r11
     ret
 .cm_far:
     mov     dword [inf_err], 6
@@ -824,7 +915,13 @@ inf_copy_match_end:
 ; RDX + RCX. Больше вместимости вывод не пишется: каждая из трёх точек
 ; записи сверяется с пределом до записи и при превышении даёт RAX = -2.
 inflate_lim:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
     push    r15
+    sub     rsp, 8                  ; выравнивание: перед call RSP кратен 16
     mov     rax, rdx
     add     rax, rcx                ; первый байт за буфером
     mov     [inf_out_end], rax
@@ -833,7 +930,13 @@ inflate_lim_end:
 
 ; Разжатие целиком: заголовок zlib, блоки, трейлер Adler-32.
 inflate:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
     push    r15
+    sub     rsp, 8                  ; выравнивание: перед call RSP кратен 16
     mov     qword [inf_out_end], -1 ; предела нет: старый контракт не меняется
 inflate_body:
     mov     [inf_in], rdi
@@ -898,20 +1001,74 @@ inflate_body:
     lea     rsi, [inf_dist_sym]
     lea     rdx, [inf_fast_dist]
     call    inf_fast_build
+    ; адреса таблиц и символов литералов — в callee-saved регистрах на весь
+    ; блок: горячий цикл символов их не перезагружает (срез 25а)
+    lea     r12, [inf_fast_lit]
+    lea     r13, [inf_lit_sym]
+    lea     r14, [inf_lit_counts]
 .if_sym:
     cmp     dword [inf_err], 0
     jne     .if_bad
-    lea     rdi, [inf_fast_lit]
-    lea     rsi, [inf_lit_sym]
-    lea     rdx, [inf_lit_counts]
-    call    inf_fast_decode
-    cmp     dword [inf_err], 0
-    jne     .if_bad
+    mov     r8, [inf_acc]           ; битовый аккумулятор, его длина, указатель
+    mov     r9, [inf_cnt]           ; вывода и указатель входа — в регистрах,
+    mov     r10, [inf_out]          ; а не в .bss: на символ было четыре
+    mov     rbx, [inf_in]           ; обмена с памятью
+    mov     rbp, [inf_in_end]
+    jmp     .if_sym_fill
+    ; Цикл символа: таблица на 9 бит, литерал пишется прямо в вывод.
+.if_sym_loop:
+    mov     rax, r8
+    and     eax, 0x1FF
+    mov     r11d, [r12 + rax * 4]   ; запись таблицы литералов и длин
+    mov     ecx, r11d
+    shr     ecx, 16                 ; длина кода (выше 24 бит в записи нули)
+    test    cl, cl
+    jz      .if_sym_slow            ; код длиннее девяти бит — медленный путь
+    shr     r8, cl                  ; код израсходован
+    sub     r9, rcx
+    movzx   eax, r11w               ; символ — младшие 16 бит записи
+    cmp     eax, 256
+    jae     .if_sym_other
+    cmp     r10, [inf_out_end]      ; литерал пишется только ниже предела
+    jae     .if_sym_full
+    mov     [r10], al
+    inc     r10
+    ; догрузка: пока в аккумуляторе меньше девяти бит. Четыре байта берутся
+    ; одним чтением — тогда догрузка случается раз на пять символов, а не на
+    ; каждый (восьмибитные коды фиксированного блока съедают по восемь бит).
+.if_sym_fill:
+    cmp     r9, 9
+    jae     .if_sym_loop
+    mov     rax, rbp
+    sub     rax, rbx                ; сколько байт входа осталось
+    jbe     .if_sym_slow            ; вход исчерпан — прежний медленный путь
+    cmp     rax, 4
+    jb      .if_sym_fill1
+    mov     eax, [rbx]
+    add     rbx, 4
+    mov     rcx, r9
+    shl     rax, cl
+    or      r8, rax
+    add     r9, 32
+    jmp     .if_sym_loop
+.if_sym_fill1:
+    movzx   eax, byte [rbx]         ; у конца входа — по байту
+    inc     rbx
+    mov     rcx, r9
+    shl     rax, cl
+    or      r8, rax
+    add     r9, 8
+    jmp     .if_sym_loop
+.if_sym_other:                      ; 256 — конец блока, 257..285 — длина
+    mov     [inf_acc], r8           ; дальше — общий путь по .bss
+    mov     [inf_cnt], r9
+    mov     [inf_out], r10
+    mov     [inf_in], rbx
     cmp     eax, 256
     je      .if_next
-    jb      .if_lit
     cmp     eax, 286
     jae     .if_lit_bad
+.if_match:
     sub     eax, 257
     mov     r9d, eax                ; индекс символа длины
     movzx   esi, byte [len_extra + r9]
@@ -933,6 +1090,31 @@ inflate_body:
     mov     edi, [fx_len]
     call    inf_copy_match
     jmp     .if_sym
+.if_sym_slow:
+    ; прежний путь inf_fast_decode: хвост короче девяти бит, исчерпанный вход
+    ; или код длиннее девяти бит. Состояние возвращается в .bss.
+    mov     [inf_acc], r8
+    mov     [inf_cnt], r9
+    mov     [inf_out], r10
+    mov     [inf_in], rbx
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r14
+    call    inf_fast_decode
+    cmp     eax, -1                 ; ошибка: код уже в inf_err
+    je      .if_bad
+    cmp     eax, 256
+    je      .if_next
+    jb      .if_lit
+    cmp     eax, 286
+    jae     .if_lit_bad
+    jmp     .if_match
+.if_sym_full:
+    mov     [inf_out], r10          ; вывод не влез в предел inflate_lim
+    mov     [inf_in], rbx
+.if_full:                           ; та же точка и у литерала медленного пути
+    mov     dword [inf_err], 9
+    jmp     .if_bad
 .if_lit:
     mov     rdx, [inf_out]
     cmp     rdx, [inf_out_end]      ; литерал пишется только ниже предела
@@ -983,7 +1165,13 @@ inflate_body:
     mov     rax, [inf_out]
     sub     rax, r15
     mov     r9, [inf_in]            ; первый байт за zlib-потоком
+    add     rsp, 8
     pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
     ret
 .if_adler_bad:
     mov     dword [inf_err], 7
@@ -993,11 +1181,14 @@ inflate_body:
     jne     .if_bad_ret
     mov     rax, -2
 .if_bad_ret:
+    add     rsp, 8
     pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
     ret
-.if_full:
-    mov     dword [inf_err], 9
-    jmp     .if_bad
 .if_hdr_err:
     mov     dword [inf_err], 1
     jmp     .if_bad

@@ -91,6 +91,8 @@ extern odb_shortest_prefix
 extern tag_target_s
 extern odb_resolve_deref_s
 extern inflate_lim_s
+extern inflate_head_s
+extern delta_varint_s
 extern obj_parse_header_s
 extern odb_gitidx_find
 extern odb_gitidx_find_s
@@ -114,6 +116,7 @@ extern inf_in
 extern inf_in_end
 extern inf_acc
 extern inf_cnt
+extern inf_out
 
 %include "vectors.inc"
 
@@ -365,6 +368,21 @@ capi21_stream:   resq 1          ; начало копии входа у guard-�
 capi21_grd_in:   resq 1          ; guard-страница входа (поток и хвост)
 capi21_fill:     resb 8          ; 8 байт мусора для битых запросов
 capi21_outbuf:   resb CAPI21_OUT_MAX + 8 ; буфер вывода обёртки
+
+; --- CAPI (срез 25a): обёртки inflate_head_s и delta_varint_s ---
+; Запрос — 5 полей (самое длинное — у inflate_head_s), структура результата —
+; 4 поля. Вход (поток с хвостом и данные varint) копируется вплотную к
+; guard-странице: чтение за переданной длиной — падение. Мусор в структуре
+; перед вызовом показывает, что обёртка пишет все поля, а при битом запросе —
+; ни одного.
+%define CAPI25_SENT 0x5A5A5A5A
+capi25_req:     resq 5           ; запрос обёрток среза 25a
+capi25_res:     resq 4           ; структура результата обёрток
+capi25_grd_in:  resq 1           ; guard-страница входа (поток и данные varint)
+capi25_stream:  resq 1           ; начало копии входа
+capi25_written: resq 1           ; сколько байт вывода дописано (по inf_out)
+capi25_outbuf:  resb CAPI25_OUT_MAX + 8 ; буфер вывода inflate_head_s
+capi25_fill:    resb 8           ; 8 байт мусора для битых запросов
 
 ; --- GITIDX (срез 23a): .idx v2 пака, запросы обёрток и их результаты ---
 ; Запрос обёртки — 6 полей (самое длинное — у pack_inflate_entry_s), структура
@@ -7048,6 +7066,215 @@ _start:
     cmp     rax, -1
     jne     .o_capi21_badreq5_fail
     OCHECK capi21_badreq5
+
+    ; --- CAPI среза 25а: inflate_head_s и delta_varint_s ---
+    ; inflate_head_s разжимает только начало потока: в структуре — код
+    ; inflate_lim, адрес за потоком, ФАКТИЧЕСКИ дописанное и inf_err.
+    ; Дописанное сверяется дважды: с ожиданием таблицы (оно посчитано по
+    ; формату: stored-блок проверяется целиком до записи, поэтому не влезший
+    ; даёт 0; литерал пишется по одному, поэтому 32-байтный префикс даёт ровно
+    ; 32; два stored-блока по 2 байта при вместимости 3 дают 2) и с указателем
+    ; вывода ядра inf_out. Вход прижат к guard-странице: за переданной длиной
+    ; не читается.
+    mov     edi, CAPI25_IN_MAX
+    call    guard_map
+    mov     [capi25_grd_in], rax
+
+.capi25_head_start:
+    lea     r15, [capi25_head_table]
+    xor     r12d, r12d
+.capi25_head_case:
+    cmp     r12d, CAPI25_HEAD_COUNT
+    jae     .capi25_varint_start
+
+    mov     rdi, [r15]              ; поток вместе с хвостом чужих байт
+    mov     esi, [r15 + 16]
+    mov     rdx, [capi25_grd_in]
+    call    pi_copy_in
+    mov     [capi25_stream], rax
+
+    mov     [capi25_req], rax       ; поля запроса
+    mov     eax, [r15 + 16]
+    mov     [capi25_req + 8], rax
+    lea     rax, [capi25_outbuf]
+    mov     [capi25_req + 16], rax
+    mov     eax, [r15 + 24]         ; сколько байт вывода нужно
+    mov     [capi25_req + 24], rax
+    lea     rax, [capi25_res]
+    mov     [capi25_req + 32], rax
+
+    mov     rax, CAPI25_SENT        ; структура — мусор
+    mov     [capi25_res], rax
+    mov     [capi25_res + 8], rax
+    mov     [capi25_res + 16], rax
+    mov     [capi25_res + 24], rax
+
+    lea     rdi, [capi25_req]
+    call    inflate_head_s
+    test    rax, rax                ; RAX = 0 — передано
+    jne     .o_capi25_head_fail
+
+    movsxd  r11, dword [r15 + 28]   ; ожидаемый код inflate_lim
+    cmp     [capi25_res], r11
+    jne     .o_capi25_head_fail
+    movsxd  r11, dword [r15 + 36]   ; ожидаемый inf_err (со знаком)
+    cmp     [capi25_res + 24], r11
+    jne     .o_capi25_head_fail
+
+    mov     rax, [inf_out]          ; сколько ядро реально дописало
+    lea     r11, [capi25_outbuf]
+    sub     rax, r11
+    mov     [capi25_written], rax
+    cmp     [capi25_res + 16], rax  ; обёртка отдаёт именно это число
+    jne     .o_capi25_head_fail
+    cmp     dword [r15 + 40], 0     ; ожидание дописанного известно?
+    je      .capi25_head_end
+    movsxd  r11, dword [r15 + 32]   ; дописано — как в таблице
+    cmp     [capi25_res + 16], r11
+    jne     .o_capi25_head_fail
+    lea     rdi, [capi25_outbuf]    ; и сами байты против эталона
+    mov     rsi, [r15 + 8]
+    mov     rdx, [capi25_written]
+    call    pi_cmp
+    test    eax, eax
+    jz      .o_capi25_head_fail
+.capi25_head_end:
+    cmp     qword [capi25_res], 0   ; у -1 и -2 конец потока не определён
+    jl      .capi25_head_pass
+    mov     rax, [capi25_stream]    ; адрес за потоком — первый байт хвоста
+    mov     ecx, [r15 + 20]         ; длина zlib-потока без хвоста
+    add     rax, rcx
+    cmp     [capi25_res + 8], rax
+    jne     .o_capi25_head_fail
+.capi25_head_pass:
+    OCHECK capi25_head
+    add     r15, 56
+    inc     r12d
+    jmp     .capi25_head_case
+
+    ; --- delta_varint_s: varint формата дельты по смещению ---
+.capi25_varint_start:
+    lea     r15, [capi25_varint_table]
+    xor     r12d, r12d
+.capi25_varint_case:
+    cmp     r12d, CAPI25_VARINT_COUNT
+    jae     .capi25_badreq_start
+
+    mov     rdi, [r15]              ; данные — к guard-странице
+    mov     esi, [r15 + 8]
+    mov     rdx, [capi25_grd_in]
+    call    pi_copy_in
+
+    mov     [capi25_req], rax
+    mov     eax, [r15 + 8]          ; длина данных
+    mov     [capi25_req + 8], rax
+    mov     eax, [r15 + 12]         ; курсор
+    mov     [capi25_req + 16], rax
+    lea     rax, [capi25_res]
+    mov     [capi25_req + 24], rax
+
+    mov     rax, CAPI25_SENT
+    mov     [capi25_res], rax
+    mov     [capi25_res + 8], rax
+    mov     [capi25_res + 16], rax
+
+    lea     rdi, [capi25_req]
+    call    delta_varint_s
+    test    rax, rax
+    jne     .o_capi25_varint_fail
+    movsxd  r11, dword [r15 + 16]   ; разобрано 1 / 0
+    cmp     [capi25_res], r11
+    jne     .o_capi25_varint_fail
+    mov     r11, [r15 + 24]         ; значение
+    cmp     [capi25_res + 8], r11
+    jne     .o_capi25_varint_fail
+    mov     r11, [r15 + 32]         ; курсор за числом
+    cmp     [capi25_res + 16], r11
+    jne     .o_capi25_varint_fail
+    OCHECK capi25_varint
+    add     r15, 40
+    inc     r12d
+    jmp     .capi25_varint_case
+
+    ; --- битые запросы обеих обёрток: RAX = -1, структура не пишется ---
+.capi25_badreq_start:
+    ; inflate_head_s: нулевой поток
+    mov     qword [capi25_req], 0
+    mov     qword [capi25_req + 8], 4
+    lea     rax, [capi25_outbuf]
+    mov     [capi25_req + 16], rax
+    mov     qword [capi25_req + 24], 8
+    lea     rax, [capi25_res]
+    mov     [capi25_req + 32], rax
+    mov     rax, CAPI25_SENT
+    mov     [capi25_res], rax
+    lea     rdi, [capi25_req]
+    call    inflate_head_s
+    cmp     rax, -1
+    jne     .o_capi25_headbad1_fail
+    cmp     qword [capi25_res], CAPI25_SENT
+    jne     .o_capi25_headbad1_fail
+    OCHECK capi25_headbad1
+
+    ; inflate_head_s: нулевой буфер вывода
+    lea     rax, [capi25_fill]
+    mov     [capi25_req], rax
+    mov     qword [capi25_req + 8], 4
+    mov     qword [capi25_req + 16], 0
+    mov     qword [capi25_req + 24], 8
+    lea     rax, [capi25_res]
+    mov     [capi25_req + 32], rax
+    mov     rax, CAPI25_SENT
+    mov     [capi25_res], rax
+    lea     rdi, [capi25_req]
+    call    inflate_head_s
+    cmp     rax, -1
+    jne     .o_capi25_headbad2_fail
+    cmp     qword [capi25_res], CAPI25_SENT
+    jne     .o_capi25_headbad2_fail
+    OCHECK capi25_headbad2
+
+    ; inflate_head_s: нулевой адрес результата
+    lea     rax, [capi25_fill]
+    mov     [capi25_req], rax
+    mov     qword [capi25_req + 8], 4
+    lea     rax, [capi25_outbuf]
+    mov     [capi25_req + 16], rax
+    mov     qword [capi25_req + 24], 8
+    mov     qword [capi25_req + 32], 0
+    lea     rdi, [capi25_req]
+    call    inflate_head_s
+    cmp     rax, -1
+    jne     .o_capi25_headbad3_fail
+    OCHECK capi25_headbad3
+
+    ; delta_varint_s: нулевые данные
+    mov     qword [capi25_req], 0
+    mov     qword [capi25_req + 8], 4
+    mov     qword [capi25_req + 16], 0
+    lea     rax, [capi25_res]
+    mov     [capi25_req + 24], rax
+    mov     rax, CAPI25_SENT
+    mov     [capi25_res], rax
+    lea     rdi, [capi25_req]
+    call    delta_varint_s
+    cmp     rax, -1
+    jne     .o_capi25_varbad1_fail
+    cmp     qword [capi25_res], CAPI25_SENT
+    jne     .o_capi25_varbad1_fail
+    OCHECK capi25_varbad1
+
+    ; delta_varint_s: нулевой адрес результата
+    lea     rax, [capi25_fill]
+    mov     [capi25_req], rax
+    mov     qword [capi25_req + 8], 4
+    mov     qword [capi25_req + 16], 0
+    mov     qword [capi25_req + 24], 0
+    lea     rdi, [capi25_req]
+    call    delta_varint_s
+    cmp     rax, -1
+    jne     .o_capi25_varbad2_fail
+    OCHECK capi25_varbad2
 
     ; --- GITIDX (срез 23a): поиск в .idx v2 пака и обёртки чтения пака ---
     ; .idx собран настоящим git index-pack; ключи — из его же индекса: каждый

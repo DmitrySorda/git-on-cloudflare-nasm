@@ -893,6 +893,258 @@ def emit_capi21(capi21, path):
         handle.write("\n".join(lines))
 
 
+# --- Срез 25a: обёртки inflate_head_s и delta_varint_s -------------------
+# inflate_head_s разжимает только начало потока: вместимость равна «сколько
+# байт вывода нужно», а в структуре результата — ФАКТИЧЕСКИ дописанное.
+# Ожидания посчитаны по формату DEFLATE, а не по ядру:
+#   * блок «как есть» проверяется на предел целиком до записи, поэтому не
+#     влезший блок не дописывает ничего;
+#   * литерал пишется по одному байту, поэтому 32-байтный префикс даёт ровно
+#     32 дописанных байта;
+#   * два stored-блока по 2 байта при вместимости 3 дают 2 дописанных.
+# delta_varint_s разбирает varint формата дельты по смещению; модель — тот же
+# разбор семи бит на байт с пределом 64 бита (десятая семёрка несёт только
+# бит 63).
+
+
+def _literal_fixed_stream(data):
+    """Поток zlib с одним фиксированным блоком из одних литералов."""
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(1, 2)
+    for byte in data:
+        _fixed_emit_literal(writer, byte)
+    _fixed_emit_literal(writer, 256)
+    return writer.stream(adler_of=data)
+
+
+def _varint_bytes(value):
+    """Кодирование varint формата дельты: семь бит на байт, старший — продолжение."""
+    out = bytearray()
+    current = value
+    while True:
+        group = current & 0x7F
+        current >>= 7
+        if current:
+            out.append(group | 0x80)
+        else:
+            out.append(group)
+            return bytes(out)
+
+
+def _varint_model(data, cursor):
+    """Модель da_varint: (значение, курсор за числом) или None — обрыв/переполнение."""
+    value = 0
+    shift = 0
+    position = cursor
+    while True:
+        if position >= len(data):
+            return None
+        byte = data[position]
+        position += 1
+        payload = byte & 0x7F
+        if shift == 63 and payload & 0x7E:
+            return None
+        value = (value | (payload << shift)) & 0xFFFFFFFFFFFFFFFF
+        if not byte & 0x80:
+            return value, position
+        shift += 7
+        if shift >= 64:
+            return None
+
+
+def capi25_head_vectors():
+    """(имя, поток, хвост, нужно, код, дописано, inf_err, дописано_известно, тело)."""
+    cases = {name: (stream, expected, err)
+             for name, stream, expected, err in inflate_cases()}
+    hand_stream, hand_expected, _ = cases["hand_fixed"]
+    stored_stream, stored_expected, _ = cases["zlib_stored_text"]
+    two_stream, two_expected, _ = cases["hand_two_blocks"]
+    dyn_stream, dyn_expected, _ = cases["zlib_dyn_text"]
+    lit_data = b"a" * 40
+    lit_stream = _literal_fixed_stream(lit_data)
+    vectors = [
+        # вывод помещается целиком: код равен длине тела и равно дописанному
+        ("full_fixed", hand_stream, b"", len(hand_expected),
+         len(hand_expected), len(hand_expected), 0, 1, hand_expected),
+        ("full_dyn_tail", dyn_stream, CAPI21_TAIL, len(dyn_expected),
+         len(dyn_expected), len(dyn_expected), 0, 1, dyn_expected),
+        # «нужно» больше тела: разжимается всё, дописано — длина тела
+        ("needed_larger", hand_stream, b"", len(hand_expected) + 100,
+         len(hand_expected), len(hand_expected), 0, 1, hand_expected),
+        # stored-блок проверяется целиком до записи: не влез — дописано 0
+        ("stored_short", stored_stream, b"", len(stored_expected) - 1, -2, 0, 9, 1,
+         stored_expected),
+        # два stored-блока по 2 байта, нужно 3: первый лёг, второй — нет
+        ("two_blocks_short", two_stream, b"", 3, -2, 2, 9, 1, two_expected),
+        # 32-байтный префикс (заголовок дельты): легли ровно 32 литерала
+        ("lit_prefix32", lit_stream, b"", 32, -2, 32, 9, 1, lit_data),
+        # нужен один байт: первый символ потока — литерал
+        ("lit_one", hand_stream, b"", 1, -2, 1, 9, 1, hand_expected),
+        # вместимость 0 — законный запрос, вывода нет
+        ("zero_cap", hand_stream, b"", 0, -2, 0, 9, 1, hand_expected),
+        # битый поток: код -1 из inf_err, дописано не проверяется
+        ("truncated", cases["trunc_adler"][0], b"", 64, -1, 0, 4, 0, b""),
+    ]
+    for name, stream, _tail, needed, code, written, err, known, body in vectors:
+        if code >= 0:
+            if written != code:
+                raise SystemExit(
+                    "inflate_head_s-вектор %s: код %d и дописано %d" % (name, code, written))
+            if err != 0:
+                raise SystemExit(
+                    "inflate_head_s-вектор %s: код %d с ошибкой %d" % (name, code, err))
+        if known and code == -2 and err != 9:
+            raise SystemExit("inflate_head_s-вектор %s: -2 с inf_err %d" % (name, err))
+        if known and written > needed:
+            raise SystemExit(
+                "inflate_head_s-вектор %s: дописано %d больше вместимости %d"
+                % (name, written, needed))
+        if code == -1:
+            try:
+                zlib.decompress(stream)
+            except zlib.error:
+                continue
+            raise SystemExit(
+                "inflate_head_s-вектор %s: zlib принял поток, помеченный битым" % name)
+        got = zlib.decompress(stream)
+        if got != body:
+            raise SystemExit(
+                "inflate_head_s-вектор %s: zlib.decompress дал другое тело" % name)
+        if written and got[:written] != body[:written]:
+            raise SystemExit(
+                "inflate_head_s-вектор %s: дописанные байты не совпали" % name)
+        if code == -2 and written == len(body) and len(body) <= needed:
+            raise SystemExit(
+                "inflate_head_s-вектор %s: тело %d влезает во вместимость %d"
+                % (name, len(body), needed))
+    return vectors
+
+
+def capi25_varint_vectors():
+    """(имя, данные, курсор, разобрано 0/1, значение, курсор за числом)."""
+    delta_header = _varint_bytes(20) + _varint_bytes(1200) + b"\x90\x12"
+    cases = [
+        ("first", bytes([0x12, 0x12, 0x90, 0x12]), 0),
+        ("second", bytes([0x12, 0x12, 0x90, 0x12]), 1),
+        ("delta_base", delta_header, 0),
+        ("delta_result", delta_header, 1),
+        ("delta_instr_as_varint", delta_header, len(_varint_bytes(20)) + len(_varint_bytes(1200))),
+        ("zero_byte", b"\x00", 0),
+        ("max64", b"\x80" * 9 + b"\x01", 0),
+        ("cut", b"\x80", 0),
+        ("cut_mid", b"\xac\x80", 0),
+        ("overflow10", b"\x80" * 9 + b"\x02", 0),
+        ("empty", b"", 0),
+        ("end", bytes([0x12, 0x12, 0x90, 0x12]), 4),
+        ("past_end", bytes([0x12, 0x12, 0x90, 0x12]), 5),
+    ]
+    vectors = []
+    for name, data, cursor in cases:
+        model = _varint_model(data, cursor)
+        if model is None:
+            vectors.append((name, data, cursor, 0, 0, cursor))
+        else:
+            value, position = model
+            vectors.append((name, data, cursor, 1, value, position))
+    return vectors
+
+
+def capi25_vectors():
+    """Векторы обёрток среза 25a и размеры буферов харнесса."""
+    head = capi25_head_vectors()
+    varint = capi25_varint_vectors()
+    return {
+        "head": head,
+        "varint": varint,
+        "in_max": max(len(stream) + len(tail) for _n, stream, tail, *_r in head),
+        "out_max": max(max(needed, len(stream)) for _n, stream, _t, needed, *_r in head),
+        "data_max": max(len(data) for _n, data, *_r in varint),
+    }
+
+
+def print_capi25(vectors):
+    head = vectors["head"]
+    varint = vectors["varint"]
+    print("")
+    print("CAPI срез 25a (inflate_head_s, delta_varint_s):")
+    print("  inflate_head_s: векторов %d (-2: %d, -1: %d), вход до %d байт, "
+          "вывод до %d байт" % (
+              len(head),
+              sum(1 for case in head if case[4] == -2),
+              sum(1 for case in head if case[4] == -1),
+              vectors["in_max"], vectors["out_max"]))
+    print("  delta_varint_s: векторов %d (разобрано %d, отказов %d), данные до %d байт" % (
+        len(varint),
+        sum(1 for case in varint if case[3] == 1),
+        sum(1 for case in varint if case[3] == 0),
+        vectors["data_max"]))
+
+
+def emit_capi25(vectors, path):
+    lines = []
+    lines.append("")
+    lines.append("; --- CAPI (срез 25a): inflate_head_s и delta_varint_s ---")
+    lines.append("%%define CAPI25_HEAD_COUNT %d" % len(vectors["head"]))
+    lines.append("%%define CAPI25_VARINT_COUNT %d" % len(vectors["varint"]))
+    lines.append("%%define CAPI25_IN_MAX %d" % vectors["in_max"])
+    lines.append("%%define CAPI25_OUT_MAX %d" % vectors["out_max"])
+    lines.append("%%define CAPI25_DATA_MAX %d" % vectors["data_max"])
+    lines.append("section .rodata align=16")
+    for index, case in enumerate(vectors["head"]):
+        _name, stream, tail, _needed, _code, _written, _err, _known, body = case
+        lines.append("capi25_stream_%d:" % index)
+        blob = stream + tail
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+        lines.append("capi25_body_%d:" % index)
+        blob = body if body else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+    for index, case in enumerate(vectors["varint"]):
+        _name, data, _cursor, _ok, _value, _out = case
+        lines.append("capi25_varint_%d:" % index)
+        for offset in range(0, len(data), 16):
+            chunk = data[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+        if not data:
+            lines.append("    db 0x00")
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi25_head_table:")
+    for index, case in enumerate(vectors["head"]):
+        _name, stream, tail, needed, code, written, err, known, body = case
+        lines.append("    dq capi25_stream_%d" % index)
+        lines.append("    dq capi25_body_%d" % index)
+        lines.append("    dd %d" % (len(stream) + len(tail)))
+        lines.append("    dd %d" % len(stream))
+        lines.append("    dd %d" % needed)
+        lines.append("    dd %d" % code)
+        lines.append("    dd %d" % written)
+        lines.append("    dd %d" % err)
+        lines.append("    dd %d" % known)
+        lines.append("    dd %d" % len(body))
+        lines.append("    dd 0")
+        lines.append("    dd 0")
+    lines.append("")
+    lines.append("align 8")
+    lines.append("capi25_varint_table:")
+    for index, case in enumerate(vectors["varint"]):
+        _name, data, cursor, ok, value, out_cursor = case
+        lines.append("    dq capi25_varint_%d" % index)
+        lines.append("    dd %d" % len(data))
+        lines.append("    dd %d" % cursor)
+        lines.append("    dd %d" % ok)
+        lines.append("    dd 0")
+        lines.append("    dq %d" % value)
+        lines.append("    dq %d" % out_cursor)
+    lines.append("")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines))
+
+
 # --- Срез 23a: поиск в .idx v2 пака и обёртки чтения записи пака ----------
 # Индекс строит настоящий git: `git hash-object -w` пишет блобы, SHA-1 которых
 # начинается с нужного байта (0x00, 0x7f, 0x80, 0xff), `git rev-list --objects --all |
@@ -2294,6 +2546,8 @@ def main():
     print_fast_huff(fh_vectors)
     capi21 = capi21_vectors()
     print_capi21(capi21)
+    capi25 = capi25_vectors()
+    print_capi25(capi25)
     if args.out:
         emit_inc(rows, args.out)
         emit_ofs(ofs_rows, args.out)
@@ -2316,6 +2570,7 @@ def main():
         emit_inflate(args.out)
         emit_fast_huff(args.out)
         emit_capi21(capi21, args.out)
+        emit_capi25(capi25, args.out)
         emit_gitidx(gitidx, args.out)
         emit_gitidx_prefix(gitidx_prefix, args.out)
         print("")

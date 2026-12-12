@@ -25,6 +25,12 @@
  *            %T %t %P %p %s %b %B %an %ae %cn %ce %at %ct %n %% %xNN (срез 27);
  *   minigit merge-base --is-ancestor <a> <b>
  *            — предок ли a для b: код 0/1, тишина в stdout и stderr (срез 27);
+ *   minigit mktree [-z] [--missing]                 — дерево из строк stdin
+ *            «<режим> <тип> <sha>\t<имя>»: записи сортируются, объект
+ *            пишется в хранилище, печатается SHA (срез 29);
+ *   minigit commit-tree [-p <родитель>]... [-m <текст>]... [-F <файл>]... <дерево>
+ *            — объект коммита: автор и коммитер из GIT_AUTHOR_… и GIT_COMMITTER_…,
+ *            даты из GIT_*_DATE, сообщение из -m/-F или stdin (срез 29);
  *   minigit update-ref <ref> <new> [<old>] | -d <ref> [<old>] | --stdin
  *            — запись ссылок: свободный файл, refs.list, packed-refs; --stdin
  *            со строками update/create/delete — одна транзакция (срез 18).
@@ -47,7 +53,11 @@
  *            «<rev>:<path>», сокращённым SHA и навигацией к родителям
  *            («<rev>~N», «<rev>^N»), поля объектов в for-each-ref (включая
  *            %(objectname:short) при паках), hash-object без -w.
- *            Запись в .git запрещена с среза 20.
+ *            Срез 29 снял запрет на ЗАПИСЬ ОБЪЕКТОВ: hash-object -w,
+ *            mktree и commit-tree пишут свободные объекты objects/<xx>/…
+ *            (zlib ядром, SHA-1 через object_sha, временный файл + rename).
+ *            Ссылки и index по-прежнему не трогаются: update-ref на .git —
+ *            отказ 129.
  *
  * Ссылки читаются из раскладки сервера: свободные файлы refs/…, сводный
  * refs.list и packed-refs (приоритет источников — в этом же порядке:
@@ -88,6 +98,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <pwd.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -96,6 +107,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "kernel.h"
@@ -137,8 +149,9 @@ static void store_sorted_keys(struct store *store);
  * упакованные через .idx + .pack с цепочками дельт, срез 23b): cat-file во
  * всех формах, rev-list, rev-parse с ^{…}, <rev>:<path>, сокращённым SHA и
  * ~N/^N (срез 24b), поля объектов в for-each-ref (включая
- * %(objectname:short) при паках), hash-object без -w. Запись по-прежнему
- * запрещена вовсе.
+ * %(objectname:short) при паках), hash-object без -w. Срез 29 добавил запись
+ * ОБЪЕКТОВ (hash-object -w, mktree, commit-tree) — свободные объекты в
+ * objects/ общего каталога; ссылки и index не трогаются.
  *
  * Каталог ссылок и каталог HEAD разведены: у связанного worktree HEAD лежит
  * в своём каталоге метаданных (.git/worktrees/<имя>), а refs/ и packed-refs —
@@ -172,6 +185,15 @@ static void cat_batch_check(struct store *store, const char *dir);
 static void cat_batch(struct store *store, const char *dir,
                       unsigned char **buf, size_t *cap);
 static void cat_bad_name(struct store *store, const char *name) MG_NORETURN;
+
+/* Срез 29: запись объекта в хранилище (свободный файл .git или строка
+ * objects.idx) — описана ниже, рядом с mktree и commit-tree; hash-object -w
+ * зовёт её раньше по файлу. */
+static void object_write(struct store *store, int type,
+                         const unsigned char *body, uint64_t len,
+                         const char *hex);
+static void store_open_writable(struct store *store, const char *dir);
+static void store_close(struct store *store);
 
 /* Срез 17: имя вида «<rev>:<path>» или «<rev>^{…}» в 40 hex. Объявлено
  * здесь, а описано рядом с object_hex: cat-file -t/-s/-p разбирает
@@ -254,6 +276,8 @@ static void usage_main(void)
           "   show              Show various types of objects\n"
           "   ls-tree           List the contents of a tree object\n"
           "   merge-base        Find as good common ancestors as possible for a merge\n"
+          "   mktree            Build a tree-object from ls-tree formatted text\n"
+          "   commit-tree       Create a new commit object\n"
           "   update-ref        Update the object name stored in a ref safely\n"
           "   pack-refs         Pack heads and tags for efficient repository access\n"
           "\n"
@@ -3047,10 +3071,11 @@ static int cmd_hash_object(int argc, char **argv)
         return 129;
     }
     if (write) {
-        /* Срез 20: -w пишет объект в хранилище, а git-бэкенд только читается. */
-        if (backend == BACKEND_GIT)
-            git_refuse("hash-object -w", GIT_READ_ONLY);
-        store_open(&store, store_dir(), 1);
+        /* Срез 29: -w пишет объект и в своё хранилище, и в настоящий .git.
+         * У .git каталога objects.idx нет, поэтому хранилище открывается
+         * «пустым» (store_open_writable), а запись идёт свободным объектом
+         * objects/<xx>/<38 hex> — см. object_write. */
+        store_open_writable(&store, store_dir());
         store_ready = 1;
     }
     for (i = 0; i < nfiles; i++) {
@@ -3074,33 +3099,12 @@ static int cmd_hash_object(int argc, char **argv)
         if (sha_bin_to_hex(digest, hex) != 1)
             fatal("sha_bin_to_hex failed");
         printf("%s\n", hex);
-        if (write) {
-            struct kernel_idx_entry entry;
-
-            store_lookup(&store, hex, &entry);
-            if (entry.found == 0) {
-                char line[LINE_BUF];
-                odb_put_request put;
-
-                put.type = (uint64_t)type;
-                put.body = (uint64_t)(uintptr_t)body;
-                put.len = len;
-                put.cb_bin = (uint64_t)(uintptr_t)write_callback;
-                put.ctx = (uint64_t)(uintptr_t)&store;
-                put.cb_idx = (uint64_t)(uintptr_t)idx_callback;
-                put.line = (uint64_t)(uintptr_t)line;
-                put.bin_len = 0;   /* смещение решает callback bin */
-                if (odb_put(&put) != 1)
-                    fatal("cannot write object %s", hex);
-                store_reload_index(&store);
-            }
-        }
+        if (write)
+            object_write(&store, type, body, len, hex);
         free(body);
     }
-    if (store_ready) {
-        close(store.idx_fd);
-        close(store.bin_fd);
-    }
+    if (store_ready)
+        store_close(&store);
     return 0;
 }
 
@@ -9673,6 +9677,1091 @@ static void write_atomic(const char *dir, const char *path, const void *data,
     free(tmp);
 }
 
+/* ====================== запись объектов (срез 29) ====================== */
+
+/* Запись объектов — и в НАСТОЯЩИЙ .git, и в своё хранилище. Правила git
+ * 2.53.0 сняты пробами build/minigit-18_probe_{a,b,b2,c,d,e,f,g,h}.log.
+ *
+ * В .git объект лежит свободным файлом objects/<xx>/<38 hex>, тело — zlib-
+ * поток от «<тип> <размер>\0» + тело. Сжатие делает ЯДРО: deflate_dyn
+ * (выбирает динамический или фиксированный блок по стоимости), SHA-1 —
+ * object_sha (считается по НЕсжатому телу, поэтому уровень сжатия git
+ * не важен), заголовок — obj_header_encode. Ритуал записи как у git:
+ * временный файл в каталоге objects/<xx> и rename поверх готового имени,
+ * файл 0444, каталог 0777 с umask (проба A1: mode=444, каталог 775).
+ * Существующий объект не перезаписывается — ни свободный, ни упакованный
+ * (проба A2: ни inode, ни mtime не меняются; A9: объект из пака свободным
+ * файлом не дублируется). refs/ и index не трогаются вовсе. */
+
+static unsigned long obj_tmp_seq;
+
+/* Сжатие тела объекта потоком zlib. Буфер — двойной с запасом: у
+ * фиксированного блока худший случай 9 бит на литерал (1,125 длины), у
+ * динамического код символа длиннее, поэтому 2*len + 1024 закрывает оба. */
+static unsigned char *zlib_pack(const unsigned char *data, uint64_t len,
+                                uint64_t *out_len)
+{
+    uint64_t cap;
+    unsigned char *buf;
+    long got;
+
+    if (len > (((uint64_t)SIZE_MAX) - 1024) / 2)
+        fatal("%llu bytes are too large to compress",
+              (unsigned long long)len);
+    cap = len * 2 + 1024;
+    buf = xmalloc((size_t)cap);
+    got = deflate_dyn(data, len, buf);
+    if (got <= 0)
+        fatal("deflate_dyn failed: %ld", got);
+    *out_len = (uint64_t)got;
+    return buf;
+}
+
+/* «<тип> <размер>\0» + тело — то, что сжимается в файл свободного объекта.
+ * Размер в заголовке — 32 бита (ESI у obj_header_encode), поэтому объект
+ * длиннее 4 ГиБ отвергается, а не портит заголовок. */
+static unsigned char *object_payload(int type, const unsigned char *body,
+                                     uint64_t len, uint64_t *out_len)
+{
+    unsigned char header[32];
+    unsigned char *buf;
+    long hlen;
+
+    if (len > 0xFFFFFFFFu)
+        fatal("object of %llu bytes is too large for a header",
+              (unsigned long long)len);
+    hlen = obj_header_encode((unsigned)type, (unsigned)len, header);
+    if (hlen <= 0)
+        fatal("obj_header_encode failed (type %d)", type);
+    buf = xmalloc((size_t)hlen + (size_t)len);
+    memcpy(buf, header, (size_t)hlen);
+    if (len > 0)
+        memcpy(buf + hlen, body, (size_t)len);
+    *out_len = (uint64_t)hlen + len;
+    return buf;
+}
+
+/* Каталог objects/<xx>: mkdir 0777, как у git (umask урезает права сам). */
+static void git_objects_subdir(const char *path)
+{
+    if (mkdir(path, 0777) != 0 && errno != EEXIST)
+        fatal("cannot create directory '%s': %s", path, strerror(errno));
+}
+
+/* Свободный объект в .git: временный файл в objects/<xx> + rename, файл
+ * 0444. Любая ошибка снимает временный файл — после прогона их не остаётся
+ * (стенд 31 это проверяет). */
+static void git_loose_write(int type, const unsigned char *body, uint64_t len,
+                            const char *hex)
+{
+    unsigned char *payload;
+    unsigned char *packed;
+    uint64_t payload_len = 0;
+    uint64_t packed_len = 0;
+    char sub[3];
+    char *dir_path;
+    char *object_path;
+    char *tmp_path;
+    size_t done = 0;
+    int fd;
+
+    payload = object_payload(type, body, len, &payload_len);
+    packed = zlib_pack(payload, payload_len, &packed_len);
+    free(payload);
+
+    sub[0] = hex[0];
+    sub[1] = hex[1];
+    sub[2] = '\0';
+    dir_path = join_path(git_objects_root(), sub);
+    git_objects_subdir(dir_path);
+    object_path = join_path(dir_path, hex + 2);
+    tmp_path = xmalloc(strlen(dir_path) + 48);
+    sprintf(tmp_path, "%s/tmp_obj_%ld_%lu", dir_path, (long)getpid(),
+            ++obj_tmp_seq);
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0444);
+    if (fd < 0) {
+        free(tmp_path);
+        fatal("cannot create '%s': %s", object_path, strerror(errno));
+    }
+    while (done < (size_t)packed_len) {
+        ssize_t n = write(fd, (const char *)packed + done,
+                          (size_t)packed_len - done);
+
+        if (n < 0) {
+            int saved = errno;
+
+            if (saved == EINTR)
+                continue;
+            close(fd);
+            unlink(tmp_path);
+            fatal("cannot write '%s': %s", tmp_path, strerror(saved));
+        }
+        done += (size_t)n;
+    }
+    if (close(fd) != 0) {
+        int saved = errno;
+
+        unlink(tmp_path);
+        fatal("cannot write '%s': %s", tmp_path, strerror(saved));
+    }
+    if (rename(tmp_path, object_path) != 0) {
+        int saved = errno;
+
+        unlink(tmp_path);
+        fatal("cannot rename '%s': %s", object_path, strerror(saved));
+    }
+    free(tmp_path);
+    free(object_path);
+    free(dir_path);
+    free(packed);
+}
+
+/* Объект в СВОЁ хранилище: тело в objects.bin, строка в objects.idx
+ * (odb_put пишет тело раньше строки), затем индекс перечитывается —
+ * запись редкая, а поиск идёт по таблице. */
+static void store_object_put(struct store *store, int type,
+                             const unsigned char *body, uint64_t len)
+{
+    char line[LINE_BUF];
+    odb_put_request put;
+
+    put.type = (uint64_t)type;
+    put.body = (uint64_t)(uintptr_t)body;
+    put.len = len;
+    put.cb_bin = (uint64_t)(uintptr_t)write_callback;
+    put.ctx = (uint64_t)(uintptr_t)store;
+    put.cb_idx = (uint64_t)(uintptr_t)idx_callback;
+    put.line = (uint64_t)(uintptr_t)line;
+    put.bin_len = 0;        /* смещение решает callback bin */
+    if (odb_put(&put) != 1)
+        fatal("cannot write object (type %d)", type);
+    store_reload_index(store);
+}
+
+/* Объект по его SHA: у .git — свободный файл, у своего хранилища — строка
+ * индекса. Существующий объект не перезаписывается. */
+static void object_write(struct store *store, int type,
+                         const unsigned char *body, uint64_t len,
+                         const char *hex)
+{
+    struct kernel_idx_entry entry;
+
+    if (backend == BACKEND_GIT) {
+        if (!git_object_exists(hex))
+            git_loose_write(type, body, len, hex);
+        return;
+    }
+    store_lookup(store, hex, &entry);
+    if (entry.found == 1)
+        return;
+    store_object_put(store, type, body, len);
+}
+
+/* SHA-1 объекта (заголовок «<тип> <размер>\0» + тело) — ядром. */
+static void object_sha_hex(int type, const unsigned char *body, uint64_t len,
+                           char hex[41])
+{
+    unsigned char digest[20];
+    object_sha_request sha;
+
+    sha.type = (uint64_t)type;
+    sha.body = (uint64_t)(uintptr_t)body;
+    sha.len = len;
+    sha.out = (uint64_t)(uintptr_t)digest;
+    if (object_sha(&sha) != 1)
+        fatal("object_sha failed (type %d)", type);
+    if (sha_bin_to_hex(digest, hex) != 1)
+        fatal("sha_bin_to_hex failed");
+    hex[40] = '\0';
+}
+
+/* Хранилище для записи: у .git каталога objects.idx нет — структура
+ * инициализируется пустой, как в objects_open, а запись идёт свободными
+ * объектами. У своего хранилища оба файла открываются на запись. */
+static void store_open_writable(struct store *store, const char *dir)
+{
+    if (backend != BACKEND_GIT) {
+        store_open(store, dir, 1);
+        return;
+    }
+    memset(store, 0, sizeof(*store));
+    store->idx_fd = -1;
+    store->bin_fd = -1;
+    store->idx = xmalloc(1);
+    store->idx[0] = '\0';
+    store->table = xmalloc(1);
+    store->idx_lines = -1;
+}
+
+static void store_close(struct store *store)
+{
+    if (store->idx_fd >= 0)
+        close(store->idx_fd);
+    if (store->bin_fd >= 0)
+        close(store->bin_fd);
+    store->idx_fd = -1;
+    store->bin_fd = -1;
+}
+
+/* ------------------------------------------------------------ mktree ---
+ *
+ * Вход — строки «<режим> <тип> <sha>\t<имя>» (при -z разделитель NUL).
+ * Правила git 2.53.0 (пробы build/minigit-18_probe_b*.log, e, f, h):
+ *   * пустой ввод — пустое дерево 4b825dc642cb6eb9a060e54bf8d69288fbee4904;
+ *   * записи СОРТИРУЮТСЯ: git mktree даёт один SHA на любом порядке ввода, а
+ *     имя каталога сравнивается как имя с добавленным «/» — поэтому «foo.c»
+ *     идёт раньше каталога «foo», а файл «aa» раньше каталога «aa»;
+ *   * режим печатается в теле восьмеричным БЕЗ ведущих нулей (40000,
+ *     100644, 0): у git так же, иначе fsck --strict ругается
+ *     zeroPaddedFilemode;
+ *   * объекта нет — «entry '<имя>' object <sha> is unavailable», --missing
+ *     проверку снимает;
+ *   * тип объекта обязан отвечать режиму (040000 — tree, 160000 — commit,
+ *     прочее — blob): «entry '<имя>' object type (X) doesn't match mode
+ *     type (Y)»;
+ *   * битая строка — «input format error: <строка>»; имя с «/» — «path
+ *     <имя> contains slash»; неверное слово типа — «invalid object type
+ *     \"<слово>\"»; лишние аргументы git молча игнорирует (проба B12).
+ * Не поддержано (129): --batch. */
+
+struct mktree_entry {
+    char *name;
+    size_t name_len;
+    uint64_t mode;
+    int type;
+    char hex[41];
+};
+
+/* Порядок записей дерева — base_name_compare git: побайтовое сравнение имён,
+ * а при совпадении общего префикса каталог считается именем с «/» на конце. */
+static int mktree_entry_cmp(const void *left, const void *right)
+{
+    const struct mktree_entry *a = (const struct mktree_entry *)left;
+    const struct mktree_entry *b = (const struct mktree_entry *)right;
+    size_t len = a->name_len < b->name_len ? a->name_len : b->name_len;
+    int cmp = memcmp(a->name, b->name, len);
+    unsigned char ca;
+    unsigned char cb;
+
+    if (cmp != 0)
+        return cmp;
+    ca = a->name_len > len ? (unsigned char)a->name[len]
+                           : (a->mode == 040000 ? (unsigned char)'/' : 0);
+    cb = b->name_len > len ? (unsigned char)b->name[len]
+                           : (b->mode == 040000 ? (unsigned char)'/' : 0);
+    return (int)ca - (int)cb;
+}
+
+/* Строка входа в запись. 1 — разобрана, 0 — битая (вызывающий печатает
+ * «input format error» с самой строкой). */
+static int mktree_parse_line(struct mktree_entry *entry,
+                             const unsigned char *line, size_t len)
+{
+    const unsigned char *p = line;
+    const unsigned char *end = line + len;
+    const unsigned char *word;
+    size_t word_len;
+    char type_buf[16];
+    char sha_text[41];
+    unsigned long mode = 0;
+    int digits = 0;
+    int type;
+
+    memset(entry, 0, sizeof(*entry));
+    while (p < end && (*p == ' ' || *p == '\t'))
+        p++;
+    /* Режим — 32 бита, как `unsigned int` у git: strtoul плюс приведение
+     * МОЛЧА обрезает длинную запись, ошибкой это не считается (проба
+     * build/minigit-18_modes2.log: «17777777777» пишется как 037777777777). */
+    while (p < end && *p >= '0' && *p <= '7') {
+        mode = (mode * 8 + (unsigned long)(*p - '0')) & 0xFFFFFFFFul;
+        digits++;
+        p++;
+    }
+    if (digits == 0 || p >= end || *p != ' ')
+        return 0;
+    p++;
+    word = p;
+    while (p < end && *p != ' ' && *p != '\t')
+        p++;
+    word_len = (size_t)(p - word);
+    if (word_len == 0 || word_len >= sizeof(type_buf) || p >= end
+        || *p != ' ')
+        return 0;
+    memcpy(type_buf, word, word_len);
+    type_buf[word_len] = '\0';
+    type = type_code(type_buf);
+    if (type == 0) {
+        fprintf(stderr, "fatal: invalid object type \"%s\"\n", type_buf);
+        exit(128);
+    }
+    p++;
+    if ((size_t)(end - p) < 40)
+        return 0;
+    memcpy(sha_text, p, 40);
+    sha_text[40] = '\0';
+    if (!normalize_hex(sha_text, entry->hex))
+        return 0;
+    p += 40;
+    if (p >= end || *p != '\t')
+        return 0;
+    p++;
+    entry->name_len = (size_t)(end - p);
+    entry->name = xmalloc(entry->name_len + 1);
+    memcpy(entry->name, p, entry->name_len);
+    entry->name[entry->name_len] = '\0';
+    entry->mode = (uint64_t)mode;
+    entry->type = type;
+    if (memchr(entry->name, '/', entry->name_len) != NULL) {
+        fprintf(stderr, "fatal: path %s contains slash\n", entry->name);
+        exit(128);
+    }
+    return 1;
+}
+
+/* Объект записи существует и его тип отвечает режиму (--missing снимает
+ * обе проверки). Тексты — git 2.53.0 дословно. */
+static void mktree_check_object(struct store *store,
+                                const struct mktree_entry *entry,
+                                int allow_missing)
+{
+    const char *want = tree_mode_type(entry->mode);
+    struct kernel_idx_entry got;
+
+    if (allow_missing)
+        return;
+    store_lookup(store, entry->hex, &got);
+    if (got.found != 1) {
+        fprintf(stderr, "fatal: entry '%s' object %s is unavailable\n",
+                entry->name, entry->hex);
+        exit(128);
+    }
+    if (strcmp(type_name(got.type), want) != 0) {
+        fprintf(stderr, "fatal: entry '%s' object type (%s) doesn't match "
+                        "mode type (%s)\n", entry->name,
+                type_name(got.type), want);
+        exit(128);
+    }
+}
+
+/* Тело дерева: «<режим> <тип>\0» + 20 байт SHA + имя, записи по порядку. */
+static unsigned char *mktree_body(const struct mktree_entry *items,
+                                 size_t count, uint64_t *out_len)
+{
+    struct bytebuf buf;
+    size_t i;
+
+    memset(&buf, 0, sizeof(buf));
+    for (i = 0; i < count; i++) {
+        unsigned char bin[20];
+        char head[32];
+        int head_len;
+
+        /* Тело записи — «<режим восьмеричным> <имя>\0<20 байт SHA>»:
+         * слова типа в нём НЕТ (тип git выводит из режима), а режим
+         * печатается без ведущих нулей (проба h: «100644 a.txt\0…»). */
+        head_len = snprintf(head, sizeof(head), "%o ",
+                            (unsigned)items[i].mode);
+        if (head_len <= 0 || (size_t)head_len >= sizeof(head))
+            fatal("tree entry header is too long");
+        bytebuf_add(&buf, head, (size_t)head_len);
+        bytebuf_add(&buf, items[i].name, items[i].name_len);
+        bytebuf_add(&buf, "", 1);
+        if (sha_hex_to_bin(items[i].hex, bin) != 1)
+            fatal("cannot parse object name %s", items[i].hex);
+        bytebuf_add(&buf, bin, sizeof(bin));
+    }
+    *out_len = (uint64_t)buf.len;
+    return buf.data;
+}
+
+static void usage_mktree(void)
+{
+    fputs("usage: " PROGRAM " mktree [-z] [--missing]\n", stderr);
+}
+
+/* minigit mktree [-z] [--missing] */
+static int cmd_mktree(int argc, char **argv)
+{
+    int nul_sep = 0;
+    int allow_missing = 0;
+    int end_opts = 0;
+    int i;
+    const char *dir = refs_root();
+    unsigned char *input;
+    uint64_t input_len = 0;
+    uint64_t pos = 0;
+    struct mktree_entry *items = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    unsigned char *body;
+    uint64_t body_len = 0;
+    char hex[41];
+    struct store store;
+
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "-z") == 0) {
+            nul_sep = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--missing") == 0) {
+            allow_missing = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--batch") == 0)
+            unsupported("mktree --batch",
+                        "gitsignals calls mktree only with plain lines");
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            unknown_flag(arg);
+            usage_mktree();
+            return 129;
+        }
+        /* Лишние аргументы git молча игнорирует (проба B12). */
+    }
+
+    input = read_fd_all(STDIN_FILENO, &input_len);
+    if (input == NULL)
+        fatal("cannot read standard input: %s", strerror(errno));
+    store_open_writable(&store, dir);
+    while (pos < input_len) {
+        uint64_t start = pos;
+        size_t len;
+        struct mktree_entry entry;
+
+        while (pos < input_len
+               && input[pos] != (nul_sep ? (unsigned char)'\0'
+                                         : (unsigned char)'\n'))
+            pos++;
+        len = (size_t)(pos - start);
+        if (pos < input_len)
+            pos++;          /* разделитель */
+        if (!mktree_parse_line(&entry, input + start, len)) {
+            fprintf(stderr, "fatal: input format error: ");
+            fwrite(input + start, 1, len, stderr);
+            fputc('\n', stderr);
+            exit(128);
+        }
+        mktree_check_object(&store, &entry, allow_missing);
+        if (count == cap) {
+            cap = cap > 0 ? cap * 2 : 16;
+            items = xrealloc(items, cap * sizeof(*items));
+        }
+        items[count++] = entry;
+    }
+    if (count > 1)
+        qsort(items, count, sizeof(*items), mktree_entry_cmp);
+    body = mktree_body(items, count, &body_len);
+    object_sha_hex(OBJ_TREE, body, body_len, hex);
+    printf("%s\n", hex);
+    object_write(&store, OBJ_TREE, body, body_len, hex);
+    store_close(&store);
+    return 0;
+}
+
+/* ------------------------------------------------------- commit-tree ---
+ *
+ * Формат объекта снят пробами build/minigit-18_probe_{c,d,e,f,g}.log:
+ *   «tree <sha>\n», «parent <sha>\n» на каждого родителя в порядке -p,
+ *   «author <имя> <адрес> <время> <пояс>\n», «committer …\n», пустая строка
+ *   и сообщение;
+ *   * автор и коммитер — из GIT_AUTHOR_… и GIT_COMMITTER_… (имя, адрес, дата),
+ *     дата по умолчанию — текущее время и местный пояс;
+ *   * -m/-F склеиваются абзацами через пустую строку с одним переводом
+ *     строки в хвосте («-m x -m ""» даёт «x\n\n»), а сообщение из stdin
+ *     берётся КАК ЕСТЬ (проба H2: git его не дополняет);
+ *   * повторный родитель отбрасывается с «error: duplicate parent <sha>
+ *     ignored» на stderr и кодом 0 — git 2.53 дедуплицирует (D8, E15);
+ *   * родитель не коммит — «fatal: <sha> is not a valid 'commit' object»,
+ *     дерево не дерево — «fatal: <sha> is not a valid 'tree' object»,
+ *     объекта нет — «fatal: <sha> is not a valid object»;
+ *   * не ровно одно дерево — «fatal: must give exactly one tree»;
+ *   * пустое имя (GIT_AUTHOR_NAME="") — «fatal: empty ident name (for
+ *     <адрес>) not allowed».
+ * Осознанное расхождение: git берёт автора и коммитера ещё и из конфигурации
+ * (user.name/user.email) и из EMAIL; конфигурацию мини-гит не читает, поэтому
+ * без переменных окружения он отвечает так же, как git при пустой
+ * конфигурации (проба E5): блок «… identity unknown» и «fatal: unable to
+ * auto-detect email address». Строка «encoding» не пишется — она появляется
+ * только при i18n.commitEncoding (проба E11), а конфигурация не читается. */
+
+struct commit_ident {
+    char *name;
+    char *email;
+    int64_t when;
+    long tz;                /* секунды на восток от UTC */
+};
+
+/* Сутки от 1970-01-01 по гражданской дате (алгоритм days_from_civil). */
+static int64_t days_from_civil(int64_t y, int m, int d)
+{
+    int64_t era;
+    int64_t yoe;
+    int64_t doy;
+    int64_t doe;
+
+    y -= m <= 2 ? 1 : 0;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (int64_t)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+/* Местный пояс в секундах на восток для момента when: разница полей
+ * местного времени и UTC со сдвигом через сутки (у реальных поясов |пояс|
+ * не больше 14 часов, порог 20 часов не путает переход суток). */
+static long local_tz_offset(int64_t when)
+{
+    time_t t = (time_t)when;
+    struct tm local = *localtime(&t);
+    struct tm utc = *gmtime(&t);
+    long diff = (long)((local.tm_hour - utc.tm_hour) * 3600
+                       + (local.tm_min - utc.tm_min) * 60
+                       + (local.tm_sec - utc.tm_sec));
+
+    if (diff > 20L * 3600)
+        diff -= 24L * 3600;
+    else if (diff < -20L * 3600)
+        diff += 24L * 3600;
+    return diff;
+}
+
+/* Пояс «+ЧЧММ» / «-ЧЧММ» в секунды на восток. 1 — разобран. */
+static int parse_tz(const char *text, size_t len, long *out)
+{
+    long hours;
+    long minutes;
+    int sign;
+    size_t i;
+
+    if (len != 5)
+        return 0;
+    if (text[0] == '+')
+        sign = 1;
+    else if (text[0] == '-')
+        sign = -1;
+    else
+        return 0;
+    for (i = 1; i < 5; i++) {
+        if (text[i] < '0' || text[i] > '9')
+            return 0;
+    }
+    hours = (long)(text[1] - '0') * 10 + (long)(text[2] - '0');
+    minutes = (long)(text[3] - '0') * 10 + (long)(text[4] - '0');
+    if (hours > 14 || minutes > 59)
+        return 0;
+    *out = sign * (hours * 3600 + minutes * 60);
+    return 1;
+}
+
+/* Ровно n цифр из *pos; *pos сдвигается. 1 — прочитано. */
+static int date_digits(const char **pos, int n, int *out)
+{
+    const char *p = *pos;
+    int value = 0;
+    int i;
+
+    for (i = 0; i < n; i++) {
+        if (p[i] < '0' || p[i] > '9')
+            return 0;
+        value = value * 10 + (p[i] - '0');
+    }
+    *pos = p + n;
+    *out = value;
+    return 1;
+}
+
+/* Разбор GIT_*_DATE: «<эпоха>[ <пояс>]», «@<эпоха>[ <пояс>]» и
+ * «ГГГГ-ММ-ДД[T ]ЧЧ:ММ:СС[ <пояс>]». Без пояса — местный пояс. 1 —
+ * разобрано, 0 — формат не наш (вызывающий печатает «invalid date format»). */
+static int parse_date_value(const char *text, int64_t *when, long *tz)
+{
+    const char *p = text;
+    long offset = 0;
+    int has_tz = 0;
+
+    if (p[0] == '@')
+        p++;
+    {
+        const char *digits = p;
+        int64_t epoch = 0;
+        int overflow = 0;
+
+        while (*p >= '0' && *p <= '9') {
+            if (epoch > (INT64_MAX - 9) / 10)
+                overflow = 1;
+            else
+                epoch = epoch * 10 + (int64_t)(*p - '0');
+            p++;
+        }
+        /* Число — эпоха только если за ним конец строки или пояс; иначе это
+         * начало гражданской даты («2005-04-07T…»), и разбор идёт дальше. */
+        if (p > digits && !overflow) {
+            if (*p == '\0') {
+                *when = epoch;
+                *tz = local_tz_offset(epoch);
+                return 1;
+            }
+            if (*p == ' ') {
+                if (parse_tz(p + 1, strlen(p + 1), &offset)) {
+                    *when = epoch;
+                    *tz = offset;
+                    return 1;
+                }
+                return 0;
+            }
+        }
+    }
+    {
+        const char *q = text;
+        int year, month, day, hour, minute, second;
+        int64_t days;
+        int64_t seconds;
+
+        if (!date_digits(&q, 4, &year) || *q != '-')
+            return 0;
+        q++;
+        if (!date_digits(&q, 2, &month) || *q != '-')
+            return 0;
+        q++;
+        if (!date_digits(&q, 2, &day))
+            return 0;
+        if (*q != 'T' && *q != ' ')
+            return 0;
+        q++;
+        if (!date_digits(&q, 2, &hour) || *q != ':')
+            return 0;
+        q++;
+        if (!date_digits(&q, 2, &minute) || *q != ':')
+            return 0;
+        q++;
+        if (!date_digits(&q, 2, &second))
+            return 0;
+        while (*q == ' ')
+            q++;
+        if (*q != '\0') {
+            if (!parse_tz(q, strlen(q), &offset))
+                return 0;
+            has_tz = 1;
+        }
+        if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23
+            || minute > 59 || second > 60)
+            return 0;
+        days = days_from_civil((int64_t)year, month, day);
+        seconds = days * 86400 + (int64_t)hour * 3600
+                  + (int64_t)minute * 60 + (int64_t)second;
+        if (!has_tz)
+            offset = local_tz_offset(seconds);
+        *when = seconds - offset;
+        *tz = offset;
+        return 1;
+    }
+}
+
+/* Пояс в вид «+ЧЧММ». */
+static void ident_tz_string(long tz, char out[8])
+{
+    long abs_tz = tz < 0 ? -tz : tz;
+    long hours = abs_tz / 3600;
+    long minutes = (abs_tz % 3600) / 60;
+
+    /* Без snprintf: поля «%02ld» дают предупреждение о возможном
+     * усечении, хотя пояс всегда в пределах двух цифр. */
+    out[0] = tz < 0 ? '-' : '+';
+    out[1] = (char)('0' + (hours / 10) % 10);
+    out[2] = (char)('0' + hours % 10);
+    out[3] = (char)('0' + (minutes / 10) % 10);
+    out[4] = (char)('0' + minutes % 10);
+    out[5] = '\0';
+}
+
+/* Имя из поля gecos пользователя — как git при пустой конфигурации. */
+static char *ident_auto_name(void)
+{
+    struct passwd *pw = getpwuid(getuid());
+    char *comma;
+
+    if (pw == NULL || pw->pw_gecos == NULL || pw->pw_gecos[0] == '\0')
+        return NULL;
+    comma = strchr(pw->pw_gecos, ',');
+    if (comma != NULL) {
+        size_t len = (size_t)(comma - pw->pw_gecos);
+        char *name = xmalloc(len + 1);
+
+        memcpy(name, pw->pw_gecos, len);
+        name[len] = '\0';
+        return name;
+    }
+    return xstrdup(pw->pw_gecos);
+}
+
+/* «Мусорные» символы имени у git (ident.c): . , : ; < > " \ ' */
+static int ident_crud(unsigned char c)
+{
+    switch (c) {
+    case '.':
+    case ',':
+    case ':':
+    case ';':
+    case '<':
+    case '>':
+    case '"':
+    case '\\':
+    case '\'':
+        return 1;
+    }
+    return 0;
+}
+
+static int ident_space(unsigned char c)
+{
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+/* Имя без мусора и без лишних пробелов — как strbuf_addstr_without_crud.
+ * Проба H5: «A <b>» у git становится «A b». */
+static char *ident_clean_name(const char *raw)
+{
+    size_t len = strlen(raw);
+    size_t i = 0;
+    size_t out_len = 0;
+    char *out = xmalloc(len + 1);
+    int pending_space = 0;
+
+    while (i < len && (ident_crud((unsigned char)raw[i])
+                       || ident_space((unsigned char)raw[i])))
+        i++;
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)raw[i];
+
+        if (ident_crud(c))
+            continue;
+        if (ident_space(c)) {
+            pending_space = 1;
+            continue;
+        }
+        if (pending_space && out_len > 0)
+            out[out_len++] = ' ';
+        pending_space = 0;
+        out[out_len++] = (char)c;
+    }
+    out[out_len] = '\0';
+    return out;
+}
+
+/* Отказ «кого не хватает» — текст git 2.53.0 дословно (проба E5): блок
+ * «… identity unknown» и fatal с автоматически определённым адресом. */
+static void MG_NORETURN ident_fatal(const char *who)
+{
+    char host[256];
+    char user[256];
+    struct passwd *pw;
+
+    host[0] = '\0';
+    if (gethostname(host, sizeof(host) - 1) != 0)
+        host[0] = '\0';
+    host[sizeof(host) - 1] = '\0';
+    pw = getpwuid(getuid());
+    if (pw != NULL && pw->pw_name != NULL)
+        snprintf(user, sizeof(user), "%s", pw->pw_name);
+    else
+        snprintf(user, sizeof(user), "unknown");
+    fprintf(stderr,
+            "%s identity unknown\n\n"
+            "*** Please tell me who you are.\n\n"
+            "Run\n\n"
+            "  git config --global user.email \"you@example.com\"\n"
+            "  git config --global user.name \"Your Name\"\n\n"
+            "to set your account's default identity.\n"
+            "Omit --global to set the identity only in this repository.\n\n"
+            "fatal: unable to auto-detect email address (got '%s@%s.(none)')\n",
+            who, user, host);
+    exit(128);
+}
+
+/* Автор или коммитер: имя, адрес и дата из окружения. */
+static void ident_resolve(const char *prefix, const char *who,
+                          struct commit_ident *out)
+{
+    char name_var[32];
+    char email_var[32];
+    char date_var[32];
+    const char *raw_name;
+    const char *email;
+    const char *date;
+
+    snprintf(name_var, sizeof(name_var), "GIT_%s_NAME", prefix);
+    snprintf(email_var, sizeof(email_var), "GIT_%s_EMAIL", prefix);
+    snprintf(date_var, sizeof(date_var), "GIT_%s_DATE", prefix);
+    raw_name = getenv(name_var);
+    email = getenv(email_var);
+    date = getenv(date_var);
+    if (email == NULL || email[0] == '\0') {
+        const char *fallback = getenv("EMAIL");
+
+        if (fallback != NULL && fallback[0] != '\0')
+            email = fallback;
+    }
+    if (email == NULL || email[0] == '\0')
+        ident_fatal(who);
+    if (raw_name == NULL) {
+        /* Переменной нет — имя ищется в пароле пользователя, как у git
+         * при пустой конфигурации. Пустая переменная — это ЯВНО пустое
+         * имя: git на неё отвечает «empty ident name» (проба H4). */
+        char *auto_name = ident_auto_name();
+
+        if (auto_name == NULL)
+            ident_fatal(who);
+        out->name = ident_clean_name(auto_name);
+        free(auto_name);
+    } else {
+        out->name = ident_clean_name(raw_name);
+    }
+    if (out->name[0] == '\0') {
+        fprintf(stderr, "fatal: empty ident name (for <%s>) not allowed\n",
+                email);
+        exit(128);
+    }
+    out->email = xstrdup(email);
+    if (date != NULL && date[0] != '\0') {
+        if (!parse_date_value(date, &out->when, &out->tz))
+            fatal("invalid date format: %s", date);
+    } else {
+        out->when = (int64_t)time(NULL);
+        out->tz = local_tz_offset(out->when);
+    }
+}
+
+/* Строка «<ключ> <sha>\n» тела коммита. */
+static void commit_add_hex(struct bytebuf *buf, const char *label,
+                           const char *hex)
+{
+    char line[64];
+    int len = snprintf(line, sizeof(line), "%s %s\n", label, hex);
+
+    if (len <= 0 || (size_t)len >= sizeof(line))
+        fatal("commit header is too long");
+    bytebuf_add(buf, line, (size_t)len);
+}
+
+/* Строка «author <имя> <адрес> <эпоха> <пояс>\n». */
+static void commit_add_ident(struct bytebuf *buf, const char *label,
+                             const struct commit_ident *ident)
+{
+    char tz[8];
+    size_t need = strlen(label) + strlen(ident->name)
+                  + strlen(ident->email) + 64;
+    char *line = xmalloc(need);
+    int len;
+
+    ident_tz_string(ident->tz, tz);
+    len = snprintf(line, need, "%s %s <%s> %lld %s\n", label, ident->name,
+                   ident->email, (long long)ident->when, tz);
+    if (len <= 0 || (size_t)len >= need)
+        fatal("commit identity is too long");
+    bytebuf_add(buf, line, (size_t)len);
+    free(line);
+}
+
+/* Абзац сообщения: перед ним пустая строка (хвост приводится к «\n\n»),
+ * пустой первый абзац не добавляет ничего (проба H3). */
+static void message_add_paragraph(struct bytebuf *buf,
+                                  const unsigned char *text, size_t len)
+{
+    if (buf->len > 0) {
+        while (buf->len > 0 && buf->data[buf->len - 1] == '\n')
+            buf->len--;
+        bytebuf_add(buf, "\n\n", 2);
+    }
+    if (len > 0)
+        bytebuf_add(buf, text, len);
+}
+
+/* Хвост сообщения из -m/-F — ровно один перевод строки. */
+static void message_finish(struct bytebuf *buf)
+{
+    if (buf->len > 0 && buf->data[buf->len - 1] != '\n')
+        bytebuf_add(buf, "\n", 1);
+}
+
+static void usage_commit_tree(void)
+{
+    fputs("usage: " PROGRAM " commit-tree [-p <parent>]... [-m <message>]..."
+          " [-F <file>]... <tree>\n", stderr);
+}
+
+/* Объект по SHA обязан быть нужного типа; тексты git 2.53.0 (пробы D9, D10, I4). */
+static void require_object_type(struct store *store, const char *hex,
+                                int type)
+{
+    struct kernel_idx_entry entry;
+
+    store_lookup(store, hex, &entry);
+    if (entry.found != 1)
+        fatal("%s is not a valid object", hex);
+    if ((int)entry.type != type)
+        fatal("%s is not a valid '%s' object", hex,
+              type_name((uint64_t)type));
+}
+
+/* minigit commit-tree [-p <parent>]... [-m <message>]... [-F <file>]... <tree> */
+static int cmd_commit_tree(int argc, char **argv)
+{
+    const char *treeish = NULL;
+    int end_opts = 0;
+    int nargs = 0;
+    int i;
+    char **parent_args = NULL;
+    size_t parent_args_count = 0;
+    size_t parent_args_cap = 0;
+    char **parent_hexes = NULL;
+    size_t parent_count = 0;
+    struct bytebuf message;
+    int have_message = 0;
+    struct store store;
+    struct lazy_refs lazy;
+    const char *dir = refs_root();
+    char tree_hex[41];
+    struct commit_ident author;
+    struct commit_ident committer;
+    struct bytebuf body;
+    unsigned char *raw_message = NULL;
+    uint64_t raw_len = 0;
+    char hex[41];
+
+    memset(&message, 0, sizeof(message));
+    memset(&body, 0, sizeof(body));
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "-p") == 0) {
+            if (i + 1 >= argc) {
+                fputs("error: switch `p' requires a value\n", stderr);
+                usage_commit_tree();
+                return 129;
+            }
+            if (parent_args_count == parent_args_cap) {
+                parent_args_cap = parent_args_cap > 0
+                                  ? parent_args_cap * 2 : 8;
+                parent_args = xrealloc(parent_args,
+                                       parent_args_cap * sizeof(*parent_args));
+            }
+            parent_args[parent_args_count++] = argv[++i];
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "-m") == 0) {
+            if (i + 1 >= argc) {
+                fputs("error: switch `m' requires a value\n", stderr);
+                usage_commit_tree();
+                return 129;
+            }
+            message_add_paragraph(&message,
+                                  (const unsigned char *)argv[i + 1],
+                                  strlen(argv[i + 1]));
+            have_message = 1;
+            i++;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "-F") == 0) {
+            unsigned char *text;
+            uint64_t text_len = 0;
+
+            if (i + 1 >= argc) {
+                fputs("error: switch `F' requires a value\n", stderr);
+                usage_commit_tree();
+                return 129;
+            }
+            text = read_path(argv[i + 1], &text_len);
+            if (text == NULL)
+                fatal("could not open '%s' for reading: %s", argv[i + 1],
+                      strerror(errno));
+            message_add_paragraph(&message, text, (size_t)text_len);
+            free(text);
+            have_message = 1;
+            i++;
+            continue;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            unknown_flag(arg);
+            usage_commit_tree();
+            return 129;
+        }
+        if (nargs == 0)
+            treeish = arg;
+        nargs++;
+    }
+    if (nargs != 1)
+        fatal("must give exactly one tree");
+    store_open_writable(&store, dir);
+    lazy_reset(&lazy, dir);
+    if (!resolve_rev(&store, NULL, &lazy, dir, treeish, tree_hex)) {
+        fprintf(stderr, "fatal: not a valid object name %s\n", treeish);
+        exit(128);
+    }
+    require_object_type(&store, tree_hex, OBJ_TREE);
+    if (parent_args_count > 0)
+        parent_hexes = xmalloc(parent_args_count * sizeof(*parent_hexes));
+    for (i = 0; i < (int)parent_args_count; i++) {
+        char resolved[41];
+        size_t j;
+        int seen = 0;
+
+        if (!resolve_rev(&store, NULL, &lazy, dir, parent_args[i],
+                         resolved)) {
+            fprintf(stderr, "fatal: not a valid object name %s\n",
+                    parent_args[i]);
+            exit(128);
+        }
+        require_object_type(&store, resolved, OBJ_COMMIT);
+        for (j = 0; j < parent_count; j++) {
+            if (strcmp(parent_hexes[j], resolved) == 0) {
+                seen = 1;
+                break;
+            }
+        }
+        if (seen) {
+            fprintf(stderr, "error: duplicate parent %s ignored\n",
+                    resolved);
+            continue;
+        }
+        parent_hexes[parent_count++] = xstrdup(resolved);
+    }
+    if (!have_message) {
+        raw_message = read_fd_all(STDIN_FILENO, &raw_len);
+        if (raw_message == NULL)
+            fatal("cannot read standard input: %s", strerror(errno));
+        bytebuf_add(&message, raw_message, (size_t)raw_len);
+    } else {
+        message_finish(&message);
+    }
+    ident_resolve("AUTHOR", "Author", &author);
+    ident_resolve("COMMITTER", "Committer", &committer);
+    commit_add_hex(&body, "tree", tree_hex);
+    for (i = 0; i < (int)parent_count; i++)
+        commit_add_hex(&body, "parent", parent_hexes[i]);
+    commit_add_ident(&body, "author", &author);
+    commit_add_ident(&body, "committer", &committer);
+    bytebuf_add(&body, "\n", 1);
+    if (message.len > 0)
+        bytebuf_add(&body, message.data, message.len);
+    object_sha_hex(OBJ_COMMIT, body.data, (uint64_t)body.len, hex);
+    printf("%s\n", hex);
+    object_write(&store, OBJ_COMMIT, body.data, (uint64_t)body.len, hex);
+    store_close(&store);
+    free(raw_message);
+    return 0;
+}
+
 /* Годное имя ссылки. HEAD — особая символическая ссылка хранилища (git её в
  * update-ref разрешает, проба H1). Остальные имена — правила ядра
  * ref_name_valid (docs/CONTRACT.md, п. 16: хотя бы один '/'). Имя без "refs/"
@@ -11036,6 +12125,10 @@ int main(int argc, char **argv)
         return cmd_show(argc, argv);
     if (strcmp(command, "ls-tree") == 0)
         return cmd_ls_tree(argc, argv);
+    if (strcmp(command, "mktree") == 0)
+        return cmd_mktree(argc, argv);
+    if (strcmp(command, "commit-tree") == 0)
+        return cmd_commit_tree(argc, argv);
     if (strcmp(command, "update-ref") == 0)
         return cmd_update_ref(argc, argv);
     if (strcmp(command, "pack-refs") == 0)

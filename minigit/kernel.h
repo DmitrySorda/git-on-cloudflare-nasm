@@ -808,4 +808,28 @@ typedef struct {
 
 extern long delta_varint_s(const delta_varint_s_request *request);
 
+/* ---------------- срез 29: сжатие и заголовок для ЗАПИСИ объектов .git ---
+ *
+ * Запись свободного объекта .git — это zlib-поток от «<тип> <размер>\0» +
+ * тело. Поток целиком делает ядро: SHA-1 считается по НЕсжатому телу
+ * (object_sha), поэтому уровень сжатия git не важен — важно, чтобы поток
+ * разжимался и совпадал побайтово. Обёртки со структурным выходом не нужны:
+ * у всех трёх функций результат в RAX, а аргументы уже лежат по System V
+ * AMD64 (RDI, RSI, RDX — и EDI, ESI, RDX у заголовка), и callee-saved
+ * (RBX, RBP, R12-R15) они сохраняют сами (docs/CONTRACT.md, обязательства 1
+ * и 2), поэтому C зовёт их напрямую. */
+
+/* deflate_fixed: RDI = данные, RSI = длина, RDX = буфер (не меньше длины плюс
+ * запас). RAX = число записанных байт; поток zlib целиком: заголовок 0x78
+ * 0x01, один блок фиксированного Хаффмана с LZ77, трейлер Adler-32. */
+extern long deflate_fixed(const void *data, uint64_t len, void *buf);
+
+/* deflate_dyn: тот же контракт, блок выбирается по стоимости (динамический
+ * или фиксированный); данные крупнее 262144 байт идут в несколько блоков. */
+extern long deflate_dyn(const void *data, uint64_t len, void *buf);
+
+/* obj_header_encode: EDI = тип 1..4, ESI = размер, RDX = буфер >= 32 байт.
+ * RAX = записано байт («commit 6\0»); 0 — неверный тип. */
+extern long obj_header_encode(unsigned type, unsigned size, void *buf);
+
 #endif /* MINIGIT_KERNEL_H */

@@ -24,6 +24,17 @@
 #     нет: команды, которым они нужны, отвечают отказом 129, запись запрещена;
 #   * .git не тронут: слепок путей, размеров и mtime до и после прогона.
 #
+# Срез 29 (запись объектов в настоящий .git):
+#   * hash-object -w кладёт свободный объект objects/<xx>/<38 hex> (zlib ядром,
+#     SHA-1 через object_sha, временный файл + rename, права 444);
+#   * mktree и commit-tree собирают дерево и коммит и пишут их туда же;
+#   * главная проверка — настоящий git читает записанное нами: cat-file -t/-s/-p
+#     дословно, git fsck --strict без единой ошибки, git log --format=%H видит
+#     наши коммиты, git ls-tree -l нашего дерева побайтово равно дереву git;
+#   * те же три команды на своём хранилище (objects.idx + objects.bin) и в трёх
+#     раскладках .git: рабочее дерево, голый репозиторий, worktree (commondir);
+#   * идемпотентность (тот же SHA, файл не тронут), отсутствие временных файлов.
+#
 # Срез 10 (команды чтения ссылок и истории):
 #   * check-ref-format, rev-parse, for-each-ref, rev-list против git на
 #     хранилищах из фикстур mkfixture.py (история как в срезе history-1,
@@ -3123,12 +3134,14 @@ git_c 'стенд 24: for-each-ref --sort=committerdate' "$S24W" for-each-ref \
 git_c 'стенд 24: rev-list' "$S24W" rev-list HEAD
 git_c 'стенд 24: rev-list --count' "$S24W" rev-list --count HEAD
 
-# --- отказы, которые остались: запись в .git запрещена (129) ---
+# --- отказы, которые остались: запись ССЫЛОК и индекса (129) ---
+# Срез 29 снял отказ только с ЗАПИСИ ОБЪЕКТОВ: hash-object -w стал работать
+# (проверка — ниже, после слепков: это единственная команда стенда 24,
+# которая .git меняет, и именно этого от среза 29 и ждут).
 git_no 'стенд 24: update-ref' "$S24W" update-ref refs/heads/p-never "$S24C3"
 git_no 'стенд 24: update-ref -d' "$S24W" update-ref -d refs/heads/side
 git_no 'стенд 24: update-ref --stdin' "$S24W" update-ref --stdin
 git_no 'стенд 24: pack-refs --all' "$S24W" pack-refs --all
-git_no 'стенд 24: hash-object -w' "$S24W" hash-object -w "$S24W/g1.txt"
 git_no 'стенд 24: init поверх рабочего дерева' "$S24W" init
 git_no 'стенд 24: init поверх голого' "$S24BARE" init --bare
 
@@ -3168,10 +3181,23 @@ same_str 'стенд 24: в .git не появился refs.list мини-гит
 same_str 'стенд 24: временных файлов minigit нет' '0' \
     "$(find "$S24W/.git" "$S24PK/.git" "$S24BARE" -name '.mgtmp.*' \
         | wc -l | tr -d ' ')"
+# --- срез 29: hash-object -w в .git ПИШЕТ объект (три сверки вместо отказов) ---
+# Проверка стоит после слепков: до неё .git не тронут ни одной командой.
+S24WSHA=$(cd "$S24W" && "$BIN" hash-object -w "$S24W/g1.txt")
+same_str 'стенд 24: hash-object -w в .git == git hash-object' \
+    "$(git -C "$S24W" hash-object g1.txt)" "$S24WSHA"
+same_str 'стенд 24: объект лёг в objects/<xx> с правами 444' '444' \
+    "$(stat -c '%a' "$S24W/.git/objects/${S24WSHA:0:2}/${S24WSHA:2}" \
+        2> /dev/null)"
+same_str 'стенд 24: git читает записанный нами объект' 'blob' \
+    "$(git -C "$S24W" cat-file -t "$S24WSHA" 2> /dev/null)"
+same_str 'стенд 24: временных файлов объекта не осталось' '0' \
+    "$(find "$S24W/.git/objects" -name 'tmp_obj_*' | wc -l | tr -d ' ')"
 printf 'INFO: расхождения стенда 24 названы и осознаны: срез 22 включил чтение\n'
 printf '      СВОБОДНЫХ объектов .git, поэтому 21 прежний отказ 129 стал сверкой\n'
-printf '      с git (то же число сверок: код, stdout и stderr); остались отказы\n'
-printf '      на запись (update-ref, pack-refs, hash-object -w, init) — они\n'
+printf '      с git (то же число сверок: код, stdout и stderr); срез 29 снял\n'
+printf '      отказ ещё и с hash-object -w (объект пишется свободным файлом);\n'
+printf '      остались отказы на запись ССЫЛОК (update-ref, pack-refs, init); они\n'
 printf '      печатают СВОЙ текст, у git те же команды работают; -C в каталог\n'
 printf '      вне git даёт своё прежнее сообщение (код тот же 128); граница\n'
 printf '      файловой системы при поиске вверх не проверяется — подъём до "/".\n'
@@ -5490,6 +5516,360 @@ printf '      --name-status/--object-only/--full-name/--full-tree/--abbrev/--for
 printf '      Расхождения текстов: своя строка usage у merge-base и ls-tree (у git\n'
 printf '      многострочная справка), у show на незнакомую опцию текст совпадает.\n'
 
+# ============== срез minigit-18: запись объектов в настоящий .git ==========
+# Срез 29: gitsignals публикует результат черед hash-object -w, mktree и
+# commit-tree, поэтому запись объектов в .git разрешена (ссылки и index —
+# нет). Проверяется ГЛАВНОЕ: настоящий git читает то, что записал мини-гит.
+section 'стенд 31: запись объектов — hash-object -w, mktree, commit-tree (срез 29)'
+
+S31=$ROOT/s31work
+git init -q "$S31" || exit 1
+S31BARE=$ROOT/s31bare.git
+git init -q --bare "$S31BARE" || exit 1
+S31WT=$ROOT/s31wt
+S31STORE=$ROOT/s31store
+S31TIMEMG=$ROOT/s31timemg
+S31TIMEGIT=$ROOT/s31timegit
+git init -q "$S31TIMEMG" || exit 1
+git init -q "$S31TIMEGIT" || exit 1
+
+printf 'one\n' > "$S31/one.txt"
+printf '#!/bin/sh\necho hi\n' > "$S31/run.sh"
+chmod 0755 "$S31/run.sh"
+ln -s one.txt "$S31/link"
+mkdir -p "$S31/sub"
+printf 'inner\n' > "$S31/sub/inner.txt"
+: > "$S31/empty.bin"
+check_condition 'стенд 31: фикстура собрана (репозиторий без коммитов)' \
+    "$([ -f "$S31/.git/HEAD" ] && [ ! -e "$S31/.git/objects.idx" ] \
+       && echo 0 || echo 1)"
+
+# --- (а) hash-object -w: SHA как у git, файл в objects/<xx>, права 444 ---
+for f in one.txt run.sh link empty.bin sub/inner.txt; do
+    g=$(git -C "$S31" hash-object "$f")
+    m=$("$BIN" -C "$S31" hash-object -w "$f")
+    same_str "стенд 31: hash-object -w $f == git hash-object" "$g" "$m"
+    same_str "стенд 31: git cat-file -t $f == blob" 'blob' \
+        "$(git -C "$S31" cat-file -t "$m" 2> /dev/null)"
+    same_str "стенд 31: наш cat-file -p $f == git cat-file -p" \
+        "$(git -C "$S31" cat-file -p "$m" 2> /dev/null)" \
+        "$("$BIN" -C "$S31" cat-file -p "$m" 2> /dev/null)"
+    same_str "стенд 31: cat-file -s $f == git" \
+        "$(git -C "$S31" cat-file -s "$m" 2> /dev/null)" \
+        "$("$BIN" -C "$S31" cat-file -s "$m" 2> /dev/null)"
+done
+S31BLOB=$(git -C "$S31" hash-object one.txt)
+same_str 'стенд 31: файл объекта лежит в objects/<xx> с правами 444' '444' \
+    "$(stat -c '%a' "$S31/.git/objects/${S31BLOB:0:2}/${S31BLOB:2}" \
+        2> /dev/null)"
+same_str 'стенд 31: каталог объекта — 0777 с umask, как у git' \
+    "$(printf '%o' $(( 0777 & ~0$(umask) )))" \
+    "$(stat -c '%a' "$S31/.git/objects/${S31BLOB:0:2}" 2> /dev/null | \
+       sed 's/^0*//;s/^$/0/')"
+
+# --- (б) mktree: наше дерево == дерево git на том же вводе ---
+s31_tree_cmp() { # label dir input
+    local gm mm
+    gm=$(printf '%s\n' "$3" | git -C "$2" mktree 2> "$ROOT/s31.git.err")
+    mm=$(printf '%s\n' "$3" | "$BIN" -C "$2" mktree 2> "$ROOT/s31.mg.err")
+    same_str "$1: наш mktree == git mktree" "$gm" "$mm"
+    same_file "$1: stderr mktree" "$ROOT/s31.git.err" "$ROOT/s31.mg.err"
+}
+S31INNER=$(git -C "$S31" hash-object sub/inner.txt)
+s31_tree_cmp 'стенд 31: поддерево sub' "$S31" \
+    "100644 blob       $S31INNER	inner.txt"
+S31SUB=$("$BIN" -C "$S31" hash-object sub/inner.txt)
+S31SUBTREE=$(printf '100644 blob %s\tinner.txt\n' "$S31SUB" \
+    | "$BIN" -C "$S31" mktree)
+same_str 'стенд 31: git читает наше дерево sub (путь inner.txt)' \
+    '100644 blob '"$S31SUB"'	inner.txt' \
+    "$(git -C "$S31" ls-tree "$S31SUBTREE")"
+S31RUN=$(git -C "$S31" hash-object run.sh)
+S31LINK=$(git -C "$S31" hash-object link)
+S31EMPTY=$(git -C "$S31" hash-object empty.bin)
+S31ROOTIN=$(printf '100644 blob %s\tone.txt\n100755 blob %s\trun.sh\n120000 blob %s\tlink\n100644 blob %s\tempty.bin\n040000 tree %s\tsub\n' \
+    "$S31BLOB" "$S31RUN" "$S31LINK" "$S31EMPTY" "$S31SUBTREE")
+s31_tree_cmp 'стенд 31: корневое дерево (4 режима и поддерево)' "$S31" \
+    "$S31ROOTIN"
+S31T1=$(printf '%s\n' "$S31ROOTIN" | "$BIN" -C "$S31" mktree)
+same_str 'стенд 31: git ls-tree -l нашего дерева == дерева git mktree' \
+    "$(git -C "$S31" ls-tree -l "$(printf '%s\n' "$S31ROOTIN" \
+        | git -C "$S31" mktree)")" \
+    "$(git -C "$S31" ls-tree -l "$S31T1")"
+same_str 'стенд 31: git cat-file tree нашего дерева == дерева git mktree' \
+    "$(git -C "$S31" cat-file tree "$(printf '%s\n' "$S31ROOTIN" \
+        | git -C "$S31" mktree)" | od -An -c)" \
+    "$(git -C "$S31" cat-file tree "$S31T1" | od -An -c)"
+
+# --- (в) commit-tree: наш коммит == коммит git при тех же GIT_* ---
+export GIT_AUTHOR_NAME='A U Thor'
+export GIT_AUTHOR_EMAIL='author@example.invalid'
+export GIT_COMMITTER_NAME='C O Mitter'
+export GIT_COMMITTER_EMAIL='committer@example.invalid'
+export GIT_AUTHOR_DATE='1112911993 -0700'
+export GIT_COMMITTER_DATE='1112912053 +0230'
+S31C1G=$(git -C "$S31" commit-tree "$S31T1" -m 'первый коммит')
+S31C1=$(cd "$S31" && "$BIN" commit-tree "$S31T1" -m 'первый коммит')
+same_str 'стенд 31: наш commit-tree == git commit-tree' "$S31C1G" "$S31C1"
+same_str 'стенд 31: git cat-file -p нашего коммита == коммита git' \
+    "$(git -C "$S31" cat-file -p "$S31C1G")" \
+    "$(git -C "$S31" cat-file -p "$S31C1")"
+same_str 'стенд 31: наш cat-file -p нашего коммита == git' \
+    "$(git -C "$S31" cat-file -p "$S31C1")" \
+    "$("$BIN" -C "$S31" cat-file -p "$S31C1")"
+same_str 'стенд 31: cat-file -t нашего коммита == commit' 'commit' \
+    "$(git -C "$S31" cat-file -t "$S31C1" 2> /dev/null)"
+
+# Дерево с gitlink (160000) — после того, как появился коммит.
+S31ROOTIN2=$(printf '100644 blob %s\tone.txt\n100755 blob %s\trun.sh\n120000 blob %s\tlink\n100644 blob %s\tempty.bin\n040000 tree %s\tsub\n160000 commit %s\tsubmod\n' \
+    "$S31BLOB" "$S31RUN" "$S31LINK" "$S31EMPTY" "$S31SUBTREE" "$S31C1")
+s31_tree_cmp 'стенд 31: дерево с gitlink 160000' "$S31" "$S31ROOTIN2"
+S31T2=$(printf '%s\n' "$S31ROOTIN2" | "$BIN" -C "$S31" mktree)
+S31C2G=$(git -C "$S31" commit-tree "$S31T2" -p "$S31C1G" -m 'второй коммит' \
+    -m 'второй абзац')
+S31C2=$("$BIN" -C "$S31" commit-tree "$S31T2" -p "$S31C1" -m 'второй коммит' \
+    -m 'второй абзац')
+same_str 'стенд 31: коммит с родителем и двумя -m == git' "$S31C2G" "$S31C2"
+same_str 'стенд 31: git cat-file -p коммита с родителем == git' \
+    "$(git -C "$S31" cat-file -p "$S31C2G")" \
+    "$(git -C "$S31" cat-file -p "$S31C2")"
+
+# --- (г) настоящий git: log, fsck --strict, ls-tree по нашим объектам ---
+git -C "$S31" update-ref refs/heads/main "$S31C2" || exit 1
+same_str 'стенд 31: git log --format=%H видит наши коммиты' \
+    "$(printf '%s\n%s\n' "$S31C2" "$S31C1")" \
+    "$(git -C "$S31" log --format=%H)"
+same_str 'стенд 31: наш log --format=%H == git' \
+    "$(git -C "$S31" log --format=%H)" \
+    "$("$BIN" -C "$S31" log --format=%H 2> /dev/null)"
+same_str 'стенд 31: git fsck --strict — код 0 и ни одной строки вывода' '0 0' \
+    "$(git -C "$S31" fsck --strict > "$ROOT/s31.fsck.out" 2>&1; \
+       printf '%s %s' "$?" \
+       "$(wc -l < "$ROOT/s31.fsck.out" | tr -d ' ')")"
+same_str 'стенд 31: git cat-file -t дерева из нашего коммита' 'tree' \
+    "$(git -C "$S31" cat-file -t "$S31T2" 2> /dev/null)"
+
+# --- (д) идемпотентность: повторная запись — тот же SHA, файл не портится ---
+S31OBJ="$S31/.git/objects/${S31BLOB:0:2}/${S31BLOB:2}"
+S31STAT1=$(stat -c '%i %Y %s' "$S31OBJ")
+S31AGAIN=$("$BIN" -C "$S31" hash-object -w one.txt)
+same_str 'стенд 31: повторный hash-object -w даёт тот же SHA' \
+    "$S31BLOB" "$S31AGAIN"
+same_str 'стенд 31: повторная запись не тронула файл (inode, mtime, размер)' \
+    "$S31STAT1" "$(stat -c '%i %Y %s' "$S31OBJ")"
+S31C1AGAIN=$("$BIN" -C "$S31" commit-tree "$S31T1" -m 'первый коммит')
+same_str 'стенд 31: повторный commit-tree даёт тот же SHA' \
+    "$S31C1" "$S31C1AGAIN"
+same_str 'стенд 31: после повторов git читает коммит так же' \
+    "$(git -C "$S31" cat-file -p "$S31C1")" \
+    "$(git -C "$S31" cat-file -p "$S31C1AGAIN")"
+
+# --- (е) голый репозиторий: те же три команды ---
+printf 'bare payload\n' > "$ROOT/s31bare.txt"
+S31BB=$("$BIN" -C "$S31BARE" hash-object -w "$ROOT/s31bare.txt")
+same_str 'стенд 31 (голый): hash-object -w == git' \
+    "$(git -C "$S31BARE" hash-object "$ROOT/s31bare.txt")" "$S31BB"
+S31BT=$(printf '100644 blob %s\tf.txt\n' "$S31BB" \
+    | "$BIN" -C "$S31BARE" mktree)
+same_str 'стенд 31 (голый): mktree == git' \
+    "$(printf '100644 blob %s\tf.txt\n' "$S31BB" | git -C "$S31BARE" mktree)" \
+    "$S31BT"
+S31BCG=$(git -C "$S31BARE" commit-tree "$S31BT" -m 'в голом')
+S31BC=$("$BIN" -C "$S31BARE" commit-tree "$S31BT" -m 'в голом')
+same_str 'стенд 31 (голый): commit-tree == git' "$S31BCG" "$S31BC"
+same_str 'стенд 31 (голый): git cat-file -p нашего коммита == git' \
+    "$(git -C "$S31BARE" cat-file -p "$S31BCG")" \
+    "$(git -C "$S31BARE" cat-file -p "$S31BC")"
+git -C "$S31BARE" update-ref refs/heads/main "$S31BC" || exit 1
+same_str 'стенд 31 (голый): git fsck --strict — код 0 и ни одной строки' '0 0' \
+    "$(git -C "$S31BARE" fsck --strict > "$ROOT/s31.fsckb.out" 2>&1; \
+       printf '%s %s' "$?" \
+       "$(wc -l < "$ROOT/s31.fsckb.out" | tr -d ' ')")"
+
+# --- (ж) worktree: объекты уходят в ОБЩИЙ каталог (commondir) ---
+git -C "$S31" worktree add -q "$S31WT" -b wt31 "$S31C2" || exit 1
+printf 'wt payload\n' > "$S31WT/wt.txt"
+S31WB=$("$BIN" -C "$S31WT" hash-object -w wt.txt)
+same_str 'стенд 31 (worktree): hash-object -w == git' \
+    "$(git -C "$S31WT" hash-object wt.txt)" "$S31WB"
+S31WTREE=$(printf '100644 blob %s\twt.txt\n' "$S31WB" | "$BIN" -C "$S31WT" mktree)
+same_str 'стенд 31 (worktree): mktree == git' \
+    "$(printf '100644 blob %s\twt.txt\n' "$S31WB" | git -C "$S31WT" mktree)" \
+    "$S31WTREE"
+S31WCG=$(git -C "$S31WT" commit-tree "$S31WTREE" -p "$S31C2" -m 'из worktree')
+S31WC=$("$BIN" -C "$S31WT" commit-tree "$S31WTREE" -p "$S31C2" -m 'из worktree')
+same_str 'стенд 31 (worktree): commit-tree == git' "$S31WCG" "$S31WC"
+same_str 'стенд 31 (worktree): объект лёг в общий objects/, а не в свой' \
+    'да' \
+    "$([ -f "$S31/.git/objects/${S31WB:0:2}/${S31WB:2}" ] && echo да || echo нет)"
+same_str 'стенд 31 (worktree): git cat-file -p читает наш объект' \
+    "$(git -C "$S31WT" cat-file -p "$S31WB" 2> /dev/null)" \
+    "$(printf 'wt payload\n')"
+
+# --- (з) своё хранилище мини-гита: те же три команды и своё чтение ---
+# Эталон считает git в ОТДЕЛЬНОМ репозитории: SHA объекта зависит только от
+# содержимого и окружения, поэтому дерево и коммит совпадают побайтово,
+# хотя гитом хранится другой файл.
+S31CALC=$ROOT/s31calc
+git init -q "$S31CALC" || exit 1
+mkdir -p "$S31STORE"
+"$BIN" init -q "$S31STORE" || exit 1
+printf 'store payload\n' > "$ROOT/s31store.txt"
+S31SB=$("$BIN" -C "$S31STORE" hash-object -w "$ROOT/s31store.txt")
+same_str 'стенд 31 (своё): hash-object -w == git hash-object' \
+    "$(git -C "$S31CALC" hash-object -w "$ROOT/s31store.txt")" "$S31SB"
+S31ST=$(printf '100644 blob %s\tf.txt\n' "$S31SB" \
+    | "$BIN" -C "$S31STORE" mktree)
+S31STG=$(printf '100644 blob %s\tf.txt\n' "$S31SB" \
+    | git -C "$S31CALC" mktree)
+same_str 'стенд 31 (своё): mktree == git mktree' "$S31STG" "$S31ST"
+S31SC=$("$BIN" -C "$S31STORE" commit-tree "$S31ST" -m 'своё хранилище')
+S31SCG=$(git -C "$S31CALC" commit-tree "$S31STG" -m 'своё хранилище')
+same_str 'стенд 31 (своё): commit-tree == git commit-tree' "$S31SCG" "$S31SC"
+same_str 'стенд 31 (своё): наш cat-file -t коммита' 'commit' \
+    "$("$BIN" -C "$S31STORE" cat-file -t "$S31SC" 2> /dev/null)"
+same_str 'стенд 31 (своё): наш cat-file -p коммита == git' \
+    "$(git -C "$S31CALC" cat-file -p "$S31SCG")" \
+    "$("$BIN" -C "$S31STORE" cat-file -p "$S31SC" 2> /dev/null)"
+same_str 'стенд 31 (своё): три объекта в objects.idx' '3' \
+    "$(wc -l < "$S31STORE/objects.idx" | tr -d ' ')"
+same_str 'стенд 31 (своё): повторная запись не добавила строку' '3' \
+    "$("$BIN" -C "$S31STORE" hash-object -w "$ROOT/s31store.txt" \
+       > /dev/null; wc -l < "$S31STORE/objects.idx" | tr -d ' ')"
+
+# --- (и) отказы: ссылки и index в .git по-прежнему 129 ---
+"$BIN" -C "$S31" update-ref refs/heads/s31 "$S31C2" \
+    > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 31: update-ref в .git — код 129' "$?" 129
+contains 'стенд 31: update-ref в .git — текст отказа' "$ROOT/mg.err" \
+    'writing into .git is disabled'
+"$BIN" -C "$S31" mktree --batch < /dev/null > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 31: mktree --batch — код 129' "$?" 129
+contains 'стенд 31: mktree --batch — причина' "$ROOT/mg.err" \
+    'is not supported by minigit'
+"$BIN" -C "$S31" mktree -Q < /dev/null > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 31: mktree -Q — код 129' "$?" 129
+"$BIN" -C "$S31" commit-tree -Q "$S31T1" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+check_rc 'стенд 31: commit-tree -Q — код 129' "$?" 129
+same_str 'стенд 31: отказы не создали ссылку' 'нет' \
+    "$([ -e "$S31/.git/refs/heads/s31" ] && echo да || echo нет)"
+
+# --- (к) временных файлов не осталось ни в одной раскладке ---
+same_str 'стенд 31: временных файлов объекта нет' '0' \
+    "$(find "$S31/.git" "$S31BARE" -name 'tmp_obj_*' -o -name '.mgtmp.*' \
+        2> /dev/null | wc -l | tr -d ' ')"
+same_str 'стенд 31: каталог объекта не засорён посторонними файлами' '0' \
+    "$(ls "$S31/.git/objects/${S31BLOB:0:2}" | grep -vc "^${S31BLOB:2}$" \
+        || true)"
+
+# --- (м) упакованные объекты: mktree и commit-tree их видят, -w не дублирует ---
+# Настоящие репозитории упакованы: если объекта нет свободным файлом, он ищется
+# в .idx/.pack (срез 23b), и запись нового объекта от этого не должна ломаться.
+S31PK=$ROOT/s31packed
+git init -q "$S31PK" || exit 1
+git -C "$S31PK" config user.email pack@example.invalid
+git -C "$S31PK" config user.name 'стенд 31'
+printf 'packed payload\n' > "$S31PK/p.txt"
+git -C "$S31PK" add p.txt || exit 1
+git -C "$S31PK" commit -q -m one || exit 1
+git -C "$S31PK" gc -q --aggressive || exit 1
+S31PB=$(git -C "$S31PK" rev-parse HEAD:p.txt)
+same_str 'стенд 31 (пак): блоб лежит ТОЛЬКО в паке' 'нет' \
+    "$([ -f "$S31PK/.git/objects/${S31PB:0:2}/${S31PB:2}" ] \
+       && echo есть || echo нет)"
+same_str 'стенд 31 (пак): mktree по упакованному блобу == git' \
+    "$(printf '100644 blob %s\tp.txt\n' "$S31PB" \
+        | git -C "$S31PK" mktree)" \
+    "$(printf '100644 blob %s\tp.txt\n' "$S31PB" \
+        | "$BIN" -C "$S31PK" mktree)"
+"$BIN" -C "$S31PK" hash-object -w p.txt > /dev/null 2>&1
+same_str 'стенд 31 (пак): hash-object -w упакованного объекта не пишет файл' \
+    'нет' \
+    "$([ -f "$S31PK/.git/objects/${S31PB:0:2}/${S31PB:2}" ] \
+       && echo есть || echo нет)"
+S31PP=$(git -C "$S31PK" rev-parse HEAD)
+S31PT=$(git -C "$S31PK" rev-parse 'HEAD^{tree}')
+same_str 'стенд 31 (пак): commit-tree с родителем и деревом из пака == git' \
+    "$(git -C "$S31PK" commit-tree "$S31PT" -p "$S31PP" -m x)" \
+    "$("$BIN" -C "$S31PK" commit-tree "$S31PT" -p "$S31PP" -m x)"
+
+# --- (л) замеры: запись против git (медиана 5, каждый прогон — новый объект) ---
+# Медиана 5 прогонов hash-object -w на СВЕЖЕМ содержимом: мерится запись,
+# а не проверка «объект уже есть».
+s31_hash_median() { # репозиторий команда...
+    local repo=$1 vals='' i t0 t1
+    shift
+    for i in 1 2 3 4 5; do
+        printf '%s-%0100d\n' "$i" "$i" > "$repo/t$i.txt"
+        t0=$EPOCHREALTIME
+        "$@" -C "$repo" hash-object -w "t$i.txt" > /dev/null 2>&1
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf '%s\n' $vals | sort -n | sed -n 3p
+}
+
+# Медиана 5 прогонов mktree: в каждом прогоне новое имя записи (новое дерево).
+s31_mktree_median() { # репозиторий команда...
+    local repo=$1 vals='' i t0 t1 in=$ROOT/s31.tree.in
+    shift
+    for i in 1 2 3 4 5; do
+        printf '100644 blob %s\tname%s\n' "$S31BLOB" "$i" > "$in"
+        t0=$EPOCHREALTIME
+        "$@" -C "$repo" mktree < "$in" > /dev/null 2>&1
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf '%s\n' $vals | sort -n | sed -n 3p
+}
+
+# Медиана 5 прогонов commit-tree: в каждом прогоне своё сообщение.
+s31_commit_median() { # репозиторий команда...
+    local repo=$1 vals='' i t0 t1
+    shift
+    for i in 1 2 3 4 5; do
+        t0=$EPOCHREALTIME
+        "$@" -C "$repo" commit-tree "$S31T1" -m "msg $i" \
+            > /dev/null 2>&1
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf '%s\n' $vals | sort -n | sed -n 3p
+}
+
+S31HM=$(s31_hash_median "$S31TIMEMG" "$BIN")
+S31HG=$(s31_hash_median "$S31TIMEGIT" git)
+S31MM=$(s31_mktree_median "$S31TIMEMG" "$BIN")
+S31MG=$(s31_mktree_median "$S31TIMEGIT" git)
+S31CM=$(s31_commit_median "$S31TIMEMG" "$BIN")
+S31CG=$(s31_commit_median "$S31TIMEGIT" git)
+printf 'INFO: стенд 31: замеры (медиана 5, каждый прогон — новый объект):\n'
+printf '      hash-object -w:  мини-гит %s мс, git %s мс\n' \
+    "$(ms "$S31HM")" "$(ms "$S31HG")"
+printf '      mktree:          мини-гит %s мс, git %s мс\n' \
+    "$(ms "$S31MM")" "$(ms "$S31MG")"
+printf '      commit-tree:     мини-гит %s мс, git %s мс\n' \
+    "$(ms "$S31CM")" "$(ms "$S31CG")"
+printf 'INFO: стенд 31: не поддержано и осознанные расхождения:\n'
+printf '      * hash-object --stdin: у нас stdin — это файл «-» (прежнее решение\n'
+printf '        срезов 28-29); --batch у mktree — отказ 129 с причиной;\n'
+printf '      * git 2.53 перед записью объекта гоняет fsck и битое дерево,\n'
+printf '        коммит или тег НЕ пишет («refusing to create malformed\n'
+printf '        object»), мини-гит пишет: проверка такая же по объёму, как\n'
+printf '        вычитывание объектов, ядром не покрыта;\n'
+printf '      * автор и коммитер берутся ТОЛЬКО из GIT_AUTHOR_*/GIT_COMMITTER_*\n'
+printf '        и EMAIL: конфигурацию (user.name/user.email, i18n.commitEncoding,\n'
+printf '        GIT_CONFIG_*) мини-гит не читает, поэтому там, где git берёт\n'
+printf '        автора из конфигурации, мини-гит отвечает 128 с текстом git для\n'
+printf '        пустой конфигурации; строки «encoding» в коммите нет;\n'
+printf '      * lock-файла, reflog и fsync при записи объекта нет (как и у\n'
+printf '        прежних записей мини-гита): атомарность для читателя — rename;\n'
+printf '      * порядок равных имён в mktree при совпадении ключей (одинаковые\n'
+printf '        имена с разными режимами) — qsort без устойчивости, как и\n'
+printf '        у git; в стенде такого ввода нет.\n'
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

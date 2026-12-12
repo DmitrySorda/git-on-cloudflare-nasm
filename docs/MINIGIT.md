@@ -93,10 +93,10 @@ build/scan_git_forms.py с учётом продолжений строк по �
   refs.list) продолжает работать как раньше.
 - Платформа: ядро — NASM, -f elf64, System V AMD64 (5595 инструкций);
   драйвер — portable C без __asm__, ввод-вывод через pread/pwrite; сборка
-  make + nasm -f elf64; бинарник build/minigit — 253 224 байта, ELF x86-64,
+  make + nasm -f elf64; бинарник build/minigit — 267 176 байт, ELF x86-64,
   glibc. Целей под aarch64, Android, iOS, Windows, macOS нет ни одной.
-- Стенд и проверки: make verify-minigit — PASS 4253 сверки (стенды срезов
-  16–28; стенд 27 держит пороги массовой выдачи); make test — 3224 точки, 0 F;
+- Стенд и проверки: make verify-minigit — PASS 4330 сверок (стенды срезов
+  16–29; стенд 27 держит пороги массовой выдачи); make test — 3224 точки, 0 F;
   make check-c-call — 21/0; make fuzz —
   121 случай, 0 провалов; make gate по reports/coverage.md — 6596 из 6596
   инструкций, 123 функции, PASS.
@@ -122,7 +122,7 @@ build/scan_git_forms.py с учётом продолжений строк по �
   46fac19 (20), b55379b (21), 9490ad8 (22), 8089af3 (23a), 8bf516f (23b),
   2d8026e (23c–23d), 41f2224 (24a) и 6fc913f (24b); поверх — срез 25a (скорость
   inflate в ядре) и снимок показателя скорости (tools/bench_read.py);
-  документация — разделы 44–63 PROTOCOL.
+  документация — разделы 44–64 PROTOCOL.
 
 ## 4. Порядок закрытия разрыва
 
@@ -146,7 +146,10 @@ build/scan_git_forms.py с учётом продолжений строк по �
    (раздел 62); общий предок `merge-base <a> <b>` (7-й вызов, найден
    исполнителем), `show -s` и `ls-tree -l` — срез 28 (раздел 63). ВЫПОЛНЕНО,
    из чтения у gitsignals не осталось ничего.
-5. Сборка объектов: mktree (4), commit-tree (2), fast-import (1).
+5. Сборка объектов: `hash-object -w`, `mktree` (4), `commit-tree` (2) в НАСТОЯЩИЙ
+   .git — ВЫПОЛНЕНО срезом 29 (раздел 64): объекты пишутся сжатием ядра, настоящий
+   git их читает, `git fsck --strict` даёт 0 ошибок. Осталось: fast-import (1);
+   запись ссылок в .git (update-ref/pack-refs) — следующий срез.
 6. Транспорт и обслуживание: remote (5), bundle (3), fetch (1), push (1),
    gc (1), count-objects (2), fsck (1).
 7. Кросс-платформа: порт ядра и цели сборки под aarch64, Android, iOS,

@@ -93,10 +93,10 @@ build/scan_git_forms.py с учётом продолжений строк по �
   refs.list) продолжает работать как раньше.
 - Платформа: ядро — NASM, -f elf64, System V AMD64 (5595 инструкций);
   драйвер — portable C без __asm__, ввод-вывод через pread/pwrite; сборка
-  make + nasm -f elf64; бинарник build/minigit — 222 816 байт, ELF x86-64,
+  make + nasm -f elf64; бинарник build/minigit — 235 968 байт, ELF x86-64,
   glibc. Целей под aarch64, Android, iOS, Windows, macOS нет ни одной.
-- Стенд и проверки: make verify-minigit — PASS 3577 сверок (стенды срезов
-  16–26; стенд 27 держит пороги массовой выдачи); make test — 3224 точки, 0 F;
+- Стенд и проверки: make verify-minigit — PASS 3877 сверок (стенды срезов
+  16–27; стенд 27 держит пороги массовой выдачи); make test — 3224 точки, 0 F;
   make check-c-call — 21/0; make fuzz —
   121 случай, 0 провалов; make gate по reports/coverage.md — 6596 из 6596
   инструкций, 123 функции, PASS.
@@ -122,7 +122,7 @@ build/scan_git_forms.py с учётом продолжений строк по �
   46fac19 (20), b55379b (21), 9490ad8 (22), 8089af3 (23a), 8bf516f (23b),
   2d8026e (23c–23d), 41f2224 (24a) и 6fc913f (24b); поверх — срез 25a (скорость
   inflate в ядре) и снимок показателя скорости (tools/bench_read.py);
-  документация — разделы 44–61 PROTOCOL.
+  документация — разделы 44–62 PROTOCOL.
 
 ## 4. Порядок закрытия разрыва
 

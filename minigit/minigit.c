@@ -18,6 +18,13 @@
  *             даты creatordate/committerdate/taggerdate);
  *   minigit rev-list [--count] [--parents] [--no-merges] [-n] <коммит>...
  *                                                     — обход истории;
+ *   minigit log [-N|-n <n>|--max-count=<n>] [--no-merges] [--merges]
+ *            [--max-parents=<n>] [--min-parents=<n>] [--reverse]
+ *            [--date-order] --format=<формат> [<ревизия>...]
+ *            — история коммитов: тема, родители, время и автор; поля %H %h
+ *            %T %t %P %p %s %b %B %an %ae %cn %ce %at %ct %n %% %xNN (срез 27);
+ *   minigit merge-base --is-ancestor <a> <b>
+ *            — предок ли a для b: код 0/1, тишина в stdout и stderr (срез 27);
  *   minigit update-ref <ref> <new> [<old>] | -d <ref> [<old>] | --stdin
  *            — запись ссылок: свободный файл, refs.list, packed-refs; --stdin
  *            со строками update/create/delete — одна транзакция (срез 18).
@@ -243,6 +250,8 @@ static void usage_main(void)
           "   rev-parse         Pick out and massage parameters\n"
           "   for-each-ref      Output information on each ref\n"
           "   rev-list          List commit objects in reverse chronological order\n"
+          "   log               Show commit logs\n"
+          "   merge-base        Find as good common ancestors as possible for a merge\n"
           "   update-ref        Update the object name stored in a ref safely\n"
           "   pack-refs         Pack heads and tags for efficient repository access\n"
           "\n"
@@ -6923,12 +6932,15 @@ static int cmd_for_each_ref(int argc, char **argv)
     return 0;
 }
 
-/* ------------------------------------------------------------- rev-list --
+/* ------------------------------------------------------------- обход ----
  *
- * Обход — только ядром: очередь hist_pq_push/hist_pq_pop даёт порядок
+ * Обход истории — только ядром: очередь hist_pq_push/hist_pq_pop даёт порядок
  * `git rev-list` (наибольшее время коммитера первым, при равных — порядок
- * постановки), метка «видели» — hist_seen, родители — commit_next_parent,
- * тела объектов — odb_get_hashed. Своего порядка обхода в C нет.
+ * постановки), метка «видели» — hist_seen, родители — commit_next_parent_s,
+ * тела объектов — odb_get_hashed (своё хранилище) и свободные/упакованные
+ * объекты .git. Своего порядка обхода в C нет — и второй копии обхода тоже:
+ * rev-list и log (срез 27) идут ОДНИМ проходом walk_history, а различаются
+ * только отбором на выдаче и печатью.
  */
 
 struct revlist {
@@ -7130,6 +7142,125 @@ static int excl_has(const struct revlist *list, const unsigned char sha[20])
     return bsearch(sha, list->excl, list->excl_count, 20, excl_cmp) != NULL;
 }
 
+/* Отбор коммитов на выдаче. Это отбор ВЫВОДА, а не обхода: --no-merges у
+ * git 2.53.0 отсеивает только печать, а до конца истории обход всё равно
+ * доходит (build/minigit4_probe_nm.log).
+ *
+ * Полей ровно два, потому что у git это ОДНИ И ТЕ ЖЕ числа: --no-merges
+ * записывает max_parents = 1, --merges — min_parents = 2, а «побеждает
+ * последняя опция» (пробы build/minigit-16_probe4.log: «--max-parents=0
+ * --no-merges» даёт 15 не-слияний, а «--no-merges --max-parents=0» — один
+ * корень). Поэтому отдельных флагов no_merges/merges в структуре нет. */
+struct walk_filter {
+    int64_t max_parents;    /* --max-parents=<n> / --no-merges (=1); -1 — нет */
+    int64_t min_parents;    /* --min-parents=<n> / --merges (=2); -1 — нет */
+};
+
+/* Годен ли коммит к выдаче по числу родителей. */
+static int walk_wanted(const struct walk_filter *filter, size_t parents)
+{
+    if (filter == NULL)
+        return 1;
+    if (filter->max_parents >= 0 && (int64_t)parents > filter->max_parents)
+        return 0;
+    if (filter->min_parents >= 0 && (int64_t)parents < filter->min_parents)
+        return 0;
+    return 1;
+}
+
+/* Выдача одного коммита обходом. Тело и список родителей валидны только на
+ * время вызова: буферы обхода после возврата переиспользуются. Возврат 0 —
+ * закончить обход досрочно. */
+typedef int (*walk_emit)(void *ctx, const char *hex, const unsigned char *body,
+                         uint64_t len, const unsigned char *parents,
+                         size_t parent_count);
+
+/* Общий обход истории для rev-list и log (срез 27). Возвращает число выданных
+ * коммитов. max_count: -1 — без предела, 0 — не выдавать ничего (обход при
+ * этом всё равно идёт до первого годного коммита — ровно как было у rev-list,
+ * на видимый вывод это не влияет). */
+static uint64_t walk_history(struct store *store, const unsigned char *starts,
+                             size_t start_count,
+                             const unsigned char *excludes, size_t excl_count,
+                             const struct walk_filter *filter,
+                             int64_t max_count, walk_emit emit, void *ctx)
+{
+    struct revlist list;
+    uint64_t emitted = 0;
+    size_t i;
+
+    revlist_begin(&list, store);
+    for (i = 0; i < excl_count; i++)
+        excl_mark(&list, excludes + 20 * i);
+    if (list.excl_count > 1)        /* qsort(NULL, 0) — UB по стандарту */
+        qsort(list.excl, list.excl_count, 20, excl_cmp);
+
+    /* Стартовые коммиты — в очередь по времени коммитера. */
+    for (i = 0; i < start_count; i++) {
+        char hex[41];
+        uint64_t len;
+        long when;
+
+        if (excl_has(&list, starts + 20 * i))
+            continue;
+        if (seen_call(list.seen, list.seen_bits, starts + 20 * i) != 0)
+            continue;
+        hex_of(starts + 20 * i, hex);
+        len = revlist_body(&list, hex);
+        when = commit_committer_time(list.buf, len);
+        queue_push(&list, when < 0 ? 0 : (int64_t)when, starts + 20 * i);
+    }
+
+    for (;;) {
+        unsigned char sha[20];
+        char hex[41];
+        uint64_t len;
+        int64_t when = 0;
+
+        if (!queue_pop(&list, &when, sha))
+            break;
+        if (excl_has(&list, sha))
+            continue;
+        hex_of(sha, hex);
+        len = revlist_body(&list, hex);
+        collect_parents(&list, list.buf, len);
+        if (walk_wanted(filter, list.parent_count)) {
+            if (max_count == 0)
+                break;
+            if (emit(ctx, hex, list.buf, len, list.parents,
+                     list.parent_count) == 0)
+                break;
+            emitted++;
+            if (max_count > 0 && emitted >= (uint64_t)max_count)
+                break;
+        }
+        for (i = 0; i < list.parent_count; i++) {
+            const unsigned char *parent = list.parents + 20 * i;
+            char parent_hex[41];
+            uint64_t parent_len;
+            long parent_when;
+
+            if (excl_has(&list, parent))
+                continue;
+            if (seen_call(list.seen, list.seen_bits, parent) != 0)
+                continue;
+            hex_of(parent, parent_hex);
+            parent_len = revlist_body(&list, parent_hex);
+            parent_when = commit_committer_time(list.buf, parent_len);
+            queue_push(&list, parent_when < 0 ? 0 : (int64_t)parent_when,
+                       parent);
+        }
+    }
+    free(list.seen);
+    free(list.excl_table);
+    free(list.excl);
+    free(list.stack);
+    free(list.queue);
+    free(list.buf);
+    free(list.parents);
+    return emitted;
+}
+
 /* Стартовый коммит или исключение: git 2.53.0 молча пропускает дерево и
  * блоб, а цепочку annotated tag разыменовывает до итогового объекта
  * (rev-list --count тега на коммит считает коммиты, на дерево/блоб — 0;
@@ -7156,10 +7287,11 @@ static void usage_rev_list(void)
           "[-n <n>|--max-count=<n>] <commit>...\n", stderr);
 }
 
-/* Отказ разбора ревизии в rev-list: git 2.53.0 печатает те же строки, что
- * rev-parse без --verify, — сначала диагностику неоднозначного префикса (без
- * списка кандидатов: его ядро не отдаёт), затем «fatal: ambiguous argument». */
-static void MG_NORETURN rev_list_bad(struct store *store, const char *arg)
+/* Отказ разбора ревизии у rev-list и log: git 2.53.0 печатает те же строки,
+ * что rev-parse без --verify, — сначала диагностику неоднозначного префикса
+ * (без списка кандидатов: его ядро не отдаёт), затем «fatal: ambiguous
+ * argument». Проба minigit-16 (r11) подтверждает: у log текст тот же. */
+static void MG_NORETURN revision_bad(struct store *store, const char *arg)
 {
     if (prefix_ambiguous)
         prefix_ambiguous_message(store, arg);
@@ -7169,6 +7301,102 @@ static void MG_NORETURN rev_list_bad(struct store *store, const char *arg)
         exit(128);
     }
     ambiguous_argument(arg);
+}
+
+/* Разбор одного аргумента-ревизии обхода: «^<rev>», «<a>..<b>» и обычная
+ * ревизия. «<a>...<b>» (симметрическая разность) не поддержано — отказ 129.
+ * Старт-дерево и старт-блоб молча пропускаются (пробы r9, r10: git log от
+ * блоба и от дерева даёт код 0 и пустой вывод), исключение-не-коммит — тоже.
+ * Разбор общий у rev-list и log, поэтому живёт здесь. */
+static void walk_add_rev(struct store *store, struct lazy_refs *lazy,
+                         const char *dir, const char *arg,
+                         unsigned char *starts, size_t *start_count,
+                         unsigned char *excludes, size_t *excl_count)
+{
+    char hex[41];
+    unsigned char bin[20];
+    const char *range;
+
+    if (arg[0] == '^') {
+        if (!resolve_rev(store, NULL, lazy, dir, arg + 1, hex))
+            revision_bad(store, arg);
+        if (rev_accept(store, hex)) {
+            if (sha_hex_to_bin(hex, bin) != 1)
+                fatal("sha_hex_to_bin failed");
+            memcpy(excludes + 20 * (*excl_count), bin, 20);
+            (*excl_count)++;
+        }
+        return;
+    }
+    range = strstr(arg, "..");
+    if (range != NULL && strncmp(range, "...", 3) == 0)
+        unsupported("range '<a>...<b>'",
+                    "symmetric difference is not implemented");
+    if (range != NULL) {
+        char left[4096];
+        size_t left_len = (size_t)(range - arg);
+
+        if (left_len == 0 || left_len >= sizeof(left) || range[2] == '\0')
+            revision_bad(store, arg);
+        memcpy(left, arg, left_len);
+        left[left_len] = '\0';
+        if (!resolve_rev(store, NULL, lazy, dir, left, hex))
+            revision_bad(store, arg);
+        if (rev_accept(store, hex)) {
+            if (sha_hex_to_bin(hex, bin) != 1)
+                fatal("sha_hex_to_bin failed");
+            memcpy(excludes + 20 * (*excl_count), bin, 20);
+            (*excl_count)++;
+        }
+        if (!resolve_rev(store, NULL, lazy, dir, range + 2, hex))
+            revision_bad(store, arg);
+        if (rev_accept(store, hex)) {
+            if (sha_hex_to_bin(hex, bin) != 1)
+                fatal("sha_hex_to_bin failed");
+            memcpy(starts + 20 * (*start_count), bin, 20);
+            (*start_count)++;
+        }
+        return;
+    }
+    if (!resolve_rev(store, NULL, lazy, dir, arg, hex))
+        revision_bad(store, arg);
+    if (rev_accept(store, hex)) {
+        if (sha_hex_to_bin(hex, bin) != 1)
+            fatal("sha_hex_to_bin failed");
+        memcpy(starts + 20 * (*start_count), bin, 20);
+        (*start_count)++;
+    }
+}
+
+/* Выдача rev-list: SHA, а по --parents — ещё и родители через пробел. */
+struct revlist_out {
+    int count_only;
+    int with_parents;
+};
+
+static int revlist_emit(void *ctx, const char *hex, const unsigned char *body,
+                        uint64_t len, const unsigned char *parents,
+                        size_t parent_count)
+{
+    struct revlist_out *out = ctx;
+    size_t p;
+
+    (void)body;
+    (void)len;
+    if (out->count_only)
+        return 1;
+    fputs(hex, stdout);
+    if (out->with_parents) {
+        for (p = 0; p < parent_count; p++) {
+            char parent_hex[41];
+
+            hex_of(parents + 20 * p, parent_hex);
+            fputc(' ', stdout);
+            fputs(parent_hex, stdout);
+        }
+    }
+    fputc('\n', stdout);
+    return 1;
 }
 
 /* minigit rev-list [--count] [--parents] [--no-merges]
@@ -7187,10 +7415,11 @@ static int cmd_rev_list(int argc, char **argv)
     size_t start_count = 0;
     size_t excl_count = 0;
     int64_t max_count = -1;
-    uint64_t printed = 0;
+    uint64_t printed;
     struct lazy_refs lazy;
     struct store store;
-    struct revlist list;
+    struct walk_filter filter;
+    struct revlist_out out;
     const char *dir = refs_root();   /* у .git — общий каталог репозитория */
 
     revs = xmalloc(sizeof(char *) * (size_t)(argc > 0 ? argc : 1));
@@ -7271,93 +7500,907 @@ static int cmd_rev_list(int argc, char **argv)
     }
     /* Срез 22: обход истории читает тела коммитов — у .git это свободные
      * объекты (objects_open), на своём хранилище прежние objects.idx. */
+    memset(&filter, 0, sizeof(filter));
+    filter.max_parents = no_merges ? 1 : -1;    /* у git --no-merges = max 1 */
+    filter.min_parents = -1;
     objects_open(&store, dir);
     lazy_reset(&lazy, dir);
     starts = xmalloc((size_t)nrevs * 20);
     excludes = xmalloc((size_t)nrevs * 20);
-    for (i = 0; i < nrevs; i++) {
-        char hex[41];
-        unsigned char bin[20];
-        const char *arg = revs[i];
+    for (i = 0; i < nrevs; i++)
+        walk_add_rev(&store, &lazy, dir, revs[i], starts, &start_count,
+                     excludes, &excl_count);
+    /* Обход — общий с log (walk_history): порядок, отбор и предел выдачи живут
+     * в одном месте, второй копии обхода в драйвере нет. */
+    out.count_only = count_only;
+    out.with_parents = with_parents;
+    printed = walk_history(&store, starts, start_count, excludes, excl_count,
+                           &filter, max_count, revlist_emit, &out);
+    if (count_only)
+        printf("%" PRIu64 "\n", printed);
+    if (fflush(stdout) != 0)
+        fatal("write error: %s", strerror(errno));
+    free(starts);
+    free(excludes);
+    free(revs);
+    lazy_release(&lazy);
+    close(store.idx_fd);
+    close(store.bin_fd);
+    return 0;
+}
 
-        if (arg[0] == '^') {
-            if (!resolve_rev(&store, NULL, &lazy, dir, arg + 1, hex))
-                rev_list_bad(&store, arg);
-            if (rev_accept(&store, hex)) {
-                if (sha_hex_to_bin(hex, bin) != 1)
-                    fatal("sha_hex_to_bin failed");
-                memcpy(excludes + 20 * excl_count, bin, 20);
-                excl_count++;
+/* ---------------------------------------------------------------- log ----
+ *
+ * gitsignals зовёт log семью вызовами (grep -n 'git -C.* log' gitsignals.sh):
+ *   log -1 --format=%s <rev>                          — тема коммита;
+ *   log --max-parents=0 --format='%ct %an' <ref>      — корень: время и автор;
+ *   log --max-parents=0 --format='%ct' <ref>          — время корня;
+ *   log -1 --format=%p <rev>                          — родители (wc -w);
+ *   log --no-merges --date-order --reverse --format='%H %ct %an' <ref>
+ *                                                     — история версии.
+ * Все они работают на ОБОИХ бэкендах: настоящее .git (свободные и упакованные
+ * объекты) и своё хранилище (objects.idx + objects.bin). Обход — общий с
+ * rev-list (walk_history), порядок — по времени коммитера.
+ *
+ * Правила печати сняты с git 2.53.0 пробами build/minigit-16_probe_all.log и
+ * build/minigit-16_probe2.log:
+ *   * --format=<fmt> и --pretty=tformat:<fmt> печатают фрагмент и ДОБАВЛЯЮТ
+ *     '\n', если фрагмент непустой; пустой фрагмент не печатает ничего
+ *     (проба b3: «--format=» даёт 0 байт), пустой на несколько коммитов — тоже
+ *     (b9);
+ *   * --pretty=format:<fmt> добавленного перевода строки НЕ имеет (y6:
+ *     последний коммит кончается без '\n');
+ *   * %s — тема: первый абзац сообщения, строки склеены ОДНИМ пробелом (b1);
+ *     правило то же, что у %(contents:subject) в for-each-ref (body_split);
+ *   * %p — родители через пробел в СОКРАЩЁННОМ виде, %P — полными (g3, g4,
+ *     b11); %h и %t тоже сокращённые;
+ *   * порядок — по времени коммитера; --date-order даёт ровно то же, что и
+ *     порядок по умолчанию (o1 == o2), а --reverse переворачивает УЖЕ
+ *     ОТОБРАННОЕ (o4, o5: «-2 --reverse» печатает два самых новых в обратном
+ *     порядке);
+ *   * старт-дерево и старт-блоб молча пропускаются, код 0 (r9, r10).
+ *
+ * Не поддержано — отказ 129 с причиной, тихих пустых ответов нет: формат по
+ * умолчанию (medium/short/full/raw) и --pretty=<имя>, --oneline, --graph,
+ * -p/--patch, --stat, --all, --follow, --date=<что>, поля %d/%D (украшения) и
+ * даты в %ad/%cd, пути после «--». Причина: gitsignals их не зовёт, а дословное
+ * совпадение с git требует diff, украшений ссылок и чужих поясов дат — того,
+ * чего драйвер не делает.
+ *
+ * «--format» без «=» git 2.53.0 молча пропускает, и следующий аргумент
+ * становится ревизией (проба y1) — здесь так же, чтобы тексты совпали.
+ */
+
+/* Поля --format, которые поддержаны. Всё остальное — отказ 129 с причиной. */
+enum {
+    LOG_TEXT,           /* литерал формата */
+    LOG_H,              /* %H — полный SHA коммита */
+    LOG_h,              /* %h — сокращённый SHA коммита */
+    LOG_T,              /* %T — полный SHA дерева */
+    LOG_t,              /* %t — сокращённый SHA дерева */
+    LOG_P,              /* %P — родители полными SHA */
+    LOG_p,              /* %p — родители сокращёнными SHA */
+    LOG_s,              /* %s — тема (первый абзац) */
+    LOG_b,              /* %b — всё после темы */
+    LOG_B,              /* %B — сообщение целиком */
+    LOG_an,             /* %an — имя автора */
+    LOG_ae,             /* %ae — почта автора */
+    LOG_cn,             /* %cn — имя коммиттера */
+    LOG_ce,             /* %ce — почта коммиттера */
+    LOG_at,             /* %at — время автора в секундах Unix */
+    LOG_ct              /* %ct — время коммиттера в секундах Unix */
+};
+
+/* Куски формата: литерал (LOG_TEXT) или поле. Литералы указывают либо в
+ * дубликат строки формата (format->text), либо в байты %xNN (format->bytes):
+ * байты лежат отдельно, потому что %x00 даёт NUL, а C-строкой его не записать. */
+struct log_seg {
+    int field;
+    const char *text;
+    size_t len;
+};
+
+struct log_format {
+    char *text;                 /* дубликат строки формата */
+    unsigned char *bytes;       /* байты %xNN подряд (по одному на %xNN) */
+    size_t bytes_count;
+    size_t bytes_cap;
+    struct log_seg *segs;
+    size_t count;
+    size_t cap;
+    int needs_short;            /* в формате есть %h, %t или %p */
+    int needs_message;          /* в формате есть %s, %b или %B */
+    int needs_tree;             /* в формате есть %T или %t */
+};
+
+/* Фрагмент вывода: свои байты без C-строки — %x00 проходит как есть. */
+struct log_buf {
+    char *data;
+    size_t len;
+    size_t cap;
+};
+
+/* Контекст выдачи log: фрагменты собираются по одному; --reverse заставляет
+ * копить их целиком и печатать в обратном порядке. */
+struct log_out {
+    struct store *store;
+    struct log_format *format;
+    int tformat;                /* 1 — '\n' терминатор; 0 — разделитель */
+    int reverse;
+    int missing_newline;        /* у --pretty=format: прошлый фрагмент без '\n' */
+    struct log_buf *blocks;
+    size_t block_count;
+    size_t block_cap;
+};
+
+/* Значение одного hex-разряда; -1 — не hex. */
+static int log_hex_digit(char ch)
+{
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+        return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return ch - 'A' + 10;
+    return -1;
+}
+
+static void log_buf_add(struct log_buf *buf, const void *data, size_t len)
+{
+    if (len == 0)
+        return;
+    while (buf->len + len + 1 > buf->cap) {
+        buf->cap = buf->cap > 0 ? buf->cap * 2 : 128;
+        buf->data = xrealloc(buf->data, buf->cap);
+    }
+    memcpy(buf->data + buf->len, data, len);
+    buf->len += len;
+    buf->data[buf->len] = '\0';
+}
+
+static void log_seg_add(struct log_format *format, int field, const char *text,
+                        size_t len)
+{
+    if (format->count == format->cap) {
+        format->cap = format->cap > 0 ? format->cap * 2 : 16;
+        format->segs = xrealloc(format->segs,
+                                format->cap * sizeof(*format->segs));
+    }
+    format->segs[format->count].field = field;
+    format->segs[format->count].text = text;
+    format->segs[format->count].len = len;
+    format->count++;
+}
+
+/* Один байт %xNN в буфер байт; вместимость выделена под всю строку формата
+ * заранее, поэтому указатели на байты не переезжают. */
+static const char *log_byte_add(struct log_format *format, unsigned char byte)
+{
+    if (format->bytes_count >= format->bytes_cap)
+        unsupported("%xNN", "more bytes than the format string length");
+    format->bytes[format->bytes_count] = byte;
+    format->bytes_count++;
+    return (const char *)(format->bytes + format->bytes_count - 1);
+}
+
+static void log_format_free(struct log_format *format)
+{
+    free(format->text);
+    free(format->bytes);
+    free(format->segs);
+    memset(format, 0, sizeof(*format));
+}
+
+/* Разбор строки формата. Поля вне списка (украшения %d/%D, даты %ad/%cd,
+ * почта в кавычках %aE/%cE, цвета %C…) — отказ 129 с причиной: печатать
+ * наугад хуже, чем честно отказаться. */
+static void log_format_parse(struct log_format *format, const char *fmt)
+{
+    size_t length = strlen(fmt);
+    const char *literal;
+    size_t i = 0;
+
+    memset(format, 0, sizeof(*format));
+    format->text = xstrdup(fmt);
+    format->bytes = xmalloc(length > 0 ? length : 1);
+    format->bytes_cap = length;
+    literal = format->text;
+    while (i < length) {
+        int field = -1;
+        char what[8];
+        char ch;
+
+        if (format->text[i] != '%') {
+            i++;
+            continue;
+        }
+        if ((size_t)(format->text + i - literal) > 0)
+            log_seg_add(format, LOG_TEXT, literal,
+                        (size_t)(format->text + i - literal));
+        i++;
+        ch = i < length ? format->text[i] : '\0';
+        i++;
+        switch (ch) {
+        case 'H':
+            field = LOG_H;
+            break;
+        case 'h':
+            field = LOG_h;
+            format->needs_short = 1;
+            break;
+        case 'T':
+            field = LOG_T;
+            format->needs_tree = 1;
+            break;
+        case 't':
+            field = LOG_t;
+            format->needs_tree = 1;
+            format->needs_short = 1;
+            break;
+        case 'P':
+            field = LOG_P;
+            break;
+        case 'p':
+            field = LOG_p;
+            format->needs_short = 1;
+            break;
+        case 's':
+            field = LOG_s;
+            format->needs_message = 1;
+            break;
+        case 'b':
+            field = LOG_b;
+            format->needs_message = 1;
+            break;
+        case 'B':
+            field = LOG_B;
+            format->needs_message = 1;
+            break;
+        case 'a':
+        case 'c': {
+            char second = i < length ? format->text[i] : '\0';
+
+            if (second == 'n')
+                field = ch == 'a' ? LOG_an : LOG_cn;
+            else if (second == 'e')
+                field = ch == 'a' ? LOG_ae : LOG_ce;
+            else if (second == 't')
+                field = ch == 'a' ? LOG_at : LOG_ct;
+            else {
+                snprintf(what, sizeof(what), "%%%c%c", ch,
+                         second != '\0' ? second : ' ');
+                unsupported(what, "only %an %ae %at %cn %ce %ct are "
+                                  "implemented from the ident fields");
+                break;
             }
+            i++;
+            break;
+        }
+        case 'n':
+            log_seg_add(format, LOG_TEXT, "\n", 1);
+            break;
+        case '%':
+            log_seg_add(format, LOG_TEXT, "%", 1);
+            break;
+        case '\0':
+            /* «%» в конце формата: git печатает сам знак процента. */
+            log_seg_add(format, LOG_TEXT, "%", 1);
+            break;
+        case 'x': {
+            int hi = i < length ? log_hex_digit(format->text[i]) : -1;
+            int lo = i + 1 < length ? log_hex_digit(format->text[i + 1]) : -1;
+
+            if (hi < 0 || lo < 0)
+                unsupported("%xNN", "%x needs two hex digits (git 2.53.0 "
+                                    "stops with «fatal: invalid format»)");
+            log_seg_add(format, LOG_TEXT,
+                        log_byte_add(format, (unsigned char)((hi << 4) | lo)),
+                        1);
+            i += 2;
+            break;
+        }
+        default:
+            snprintf(what, sizeof(what), "%%%c", ch);
+            unsupported(what, "not implemented: only %H %h %T %t %P %p %s %b "
+                              "%B %an %ae %cn %ce %at %ct %n %% %xNN are "
+                              "supported; gitsignals asks for %H %s %p %ct %an");
+        }
+        if (field >= 0)
+            log_seg_add(format, field, NULL, 0);
+        literal = format->text + i;
+    }
+    if ((size_t)(format->text + length - literal) > 0)
+        log_seg_add(format, LOG_TEXT, literal,
+                    (size_t)(format->text + length - literal));
+}
+
+/* Сокращённый SHA в фрагмент. Длина — как у rev-parse --short среза 24b
+ * (store_abbrev_length: у .git свободные объекты плюс паки, у своего
+ * хранилища уникальный префикс по objects.idx); 0 — объекта в наборе нет,
+ * тогда печатается полный SHA (правило for-each-ref). */
+static void log_short_add(struct log_out *out, struct log_buf *buf,
+                          const char *hex)
+{
+    size_t length = store_abbrev_length(out->store, hex, 0);
+
+    if (length == 0 || length > 40)
+        length = 40;
+    log_buf_add(buf, hex, length);
+}
+
+/* Имя и почта из строки идентификации (author/committer) тела коммита.
+ * Правило git 2.53.0 (split_ident_line): имя — байты до « <», почта — между
+ * '<' и '>'. Нет угловых скобок — обе части пусты (печатать нечего). */
+static void ident_parts(const unsigned char *body, uint64_t len,
+                        const char *keyword, const unsigned char **name,
+                        size_t *name_len, const unsigned char **email,
+                        size_t *email_len)
+{
+    size_t keyword_len = strlen(keyword);
+    size_t line = 0;
+
+    *name = NULL;
+    *name_len = 0;
+    *email = NULL;
+    *email_len = 0;
+    while (line < len) {
+        size_t end = line;
+        const unsigned char *value;
+        size_t value_len;
+        const unsigned char *lt;
+        const unsigned char *gt;
+
+        while (end < len && body[end] != '\n')
+            end++;
+        if (end == line)        /* пустая строка — конец заголовков */
+            return;
+        if (end - line > keyword_len + 1
+            && memcmp(body + line, keyword, keyword_len) == 0
+            && body[line + keyword_len] == ' ') {
+            value = body + line + keyword_len + 1;
+            value_len = end - line - keyword_len - 1;
+            lt = memchr(value, '<', value_len);
+            if (lt == NULL)
+                return;
+            gt = memchr(lt + 1, '>', value_len - (size_t)(lt + 1 - value));
+            if (gt == NULL)
+                return;
+            *name = value;
+            *name_len = (size_t)(lt - value);
+            while (*name_len > 0 && value[*name_len - 1] == ' ')
+                (*name_len)--;
+            *email = lt + 1;
+            *email_len = (size_t)(gt - (lt + 1));
+            return;
+        }
+        line = end + 1;
+    }
+}
+
+/* Печать фрагмента. Правило git 2.53.0 (пробы b1-b9, y6, y7):
+ *   * --format= и --pretty=tformat: — '\n' ТЕРМИНАТОР: он добавляется после
+ *     каждого фрагмента, даже если фрагмент пуст (log -1 --format=%p у корня
+ *     печатает одну пустую строку); пустая СТРОКА формата не печатает ничего
+ *     вовсе (b3, b9: --format= даёт 0 байт);
+ *   * --pretty=format: — '\n' РАЗДЕЛИТЕЛЬ: он появляется только между
+ *     фрагментами и только если предыдущий не кончился переводом строки
+ *     (y6: три темы — два перевода строки, в конце ничего). */
+static void log_print_block(struct log_out *out, const struct log_buf *block)
+{
+    if (out->format->count == 0)
+        return;                 /* пустая строка формата — ни байта */
+    if (out->tformat) {
+        if (block->len > 0)
+            fwrite(block->data, 1, block->len, stdout);
+        fputc('\n', stdout);
+        return;
+    }
+    if (out->missing_newline)
+        fputc('\n', stdout);
+    if (block->len > 0)
+        fwrite(block->data, 1, block->len, stdout);
+    out->missing_newline = block->len == 0
+                           || block->data[block->len - 1] != '\n';
+}
+
+/* Фрагмент одного коммита по формату. */
+static int log_emit(void *ctx, const char *hex, const unsigned char *body,
+                    uint64_t len, const unsigned char *parents,
+                    size_t parent_count)
+{
+    struct log_out *out = ctx;
+    struct log_buf block;
+    char *contents = NULL;
+    char *subject = NULL;
+    char *tail_body = NULL;
+    char tree_hex[41];
+    unsigned char tree_bin[20];
+    int has_tree = 0;
+    size_t i;
+
+    memset(&block, 0, sizeof(block));
+    if (out->format->needs_message)
+        body_split(body, len, &contents, &subject, &tail_body);
+    if (out->format->needs_tree && commit_tree_sha(body, len, tree_bin) == 1) {
+        hex_of(tree_bin, tree_hex);
+        has_tree = 1;
+    }
+    for (i = 0; i < out->format->count; i++) {
+        const struct log_seg *seg = &out->format->segs[i];
+        char text[64];
+
+        switch (seg->field) {
+        case LOG_TEXT:
+            log_buf_add(&block, seg->text, seg->len);
+            break;
+        case LOG_H:
+            log_buf_add(&block, hex, 40);
+            break;
+        case LOG_h:
+            log_short_add(out, &block, hex);
+            break;
+        case LOG_T:
+            if (has_tree)
+                log_buf_add(&block, tree_hex, 40);
+            break;
+        case LOG_t:
+            if (has_tree)
+                log_short_add(out, &block, tree_hex);
+            break;
+        case LOG_P:
+        case LOG_p: {
+            size_t p;
+
+            for (p = 0; p < parent_count; p++) {
+                char parent_hex[41];
+
+                if (p > 0)
+                    log_buf_add(&block, " ", 1);
+                hex_of(parents + 20 * p, parent_hex);
+                if (seg->field == LOG_P)
+                    log_buf_add(&block, parent_hex, 40);
+                else
+                    log_short_add(out, &block, parent_hex);
+            }
+            break;
+        }
+        case LOG_s:
+            if (subject != NULL)
+                log_buf_add(&block, subject, strlen(subject));
+            break;
+        case LOG_b:
+            if (tail_body != NULL)
+                log_buf_add(&block, tail_body, strlen(tail_body));
+            break;
+        case LOG_B:
+            if (contents != NULL)
+                log_buf_add(&block, contents, strlen(contents));
+            break;
+        case LOG_an:
+        case LOG_ae:
+        case LOG_cn:
+        case LOG_ce: {
+            const unsigned char *name = NULL;
+            const unsigned char *email = NULL;
+            size_t name_len = 0;
+            size_t email_len = 0;
+
+            ident_parts(body, len,
+                        seg->field == LOG_an || seg->field == LOG_ae
+                            ? "author" : "committer",
+                        &name, &name_len, &email, &email_len);
+            if (seg->field == LOG_an || seg->field == LOG_cn) {
+                if (name != NULL)
+                    log_buf_add(&block, name, name_len);
+            } else if (email != NULL) {
+                log_buf_add(&block, email, email_len);
+            }
+            break;
+        }
+        case LOG_at:
+        case LOG_ct: {
+            int has = 0;
+            int64_t when = -1;
+            int64_t offset = 0;
+            int off_set = 0;
+            int length;
+
+            ident_fill(body, len,
+                       seg->field == LOG_at ? "author" : "committer", &has,
+                       &when, &offset, &off_set);
+            if (!has)
+                break;
+            length = snprintf(text, sizeof(text), "%" PRId64, when);
+            log_buf_add(&block, text, (size_t)length);
+            break;
+        }
+        }
+    }
+    free(contents);
+    free(subject);
+    free(tail_body);
+    if (out->reverse) {
+        if (out->block_count == out->block_cap) {
+            out->block_cap = out->block_cap > 0 ? out->block_cap * 2 : 16;
+            out->blocks = xrealloc(out->blocks,
+                                   out->block_cap * sizeof(*out->blocks));
+        }
+        out->blocks[out->block_count++] = block;
+    } else {
+        log_print_block(out, &block);
+        free(block.data);
+    }
+    return 1;
+}
+
+static void usage_log(void)
+{
+    fputs("usage: " PROGRAM " log [-N|-n <n>|--max-count=<n>] [--no-merges] "
+          "[--merges] [--max-parents=<n>] [--min-parents=<n>] [--reverse] "
+          "[--date-order] --format=<format> [<revision>...]\n", stderr);
+}
+
+/* Незнакомый аргумент log: git 2.53.0 отвечает 128 и этой строкой (проба
+ * r12) — не так, как rev-list (там 129 и «unknown option»). */
+static void MG_NORETURN log_bad_argument(const char *arg)
+{
+    fprintf(stderr, "fatal: unrecognized argument: %s\n", arg);
+    exit(128);
+}
+
+/* minigit log [-N|-n <n>|--max-count=<n>] [--no-merges] [--merges]
+ *            [--max-parents=<n>] [--min-parents=<n>] [--reverse] [--date-order]
+ *            --format=<format> [<revision>...] */
+static int cmd_log(int argc, char **argv)
+{
+    int end_opts = 0;
+    int have_paths = 0;
+    int reverse = 0;
+    int tformat = 1;
+    int have_format = 0;
+    int i;
+    int nrevs = 0;
+    char **revs;
+    unsigned char *starts;
+    unsigned char *excludes;
+    size_t start_count = 0;
+    size_t excl_count = 0;
+    int64_t max_count = -1;
+    struct log_format format;
+    struct walk_filter filter;
+    struct log_out out;
+    struct lazy_refs lazy;
+    struct store store;
+    const char *dir = refs_root();   /* у .git — общий каталог репозитория */
+
+    memset(&format, 0, sizeof(format));
+    memset(&filter, 0, sizeof(filter));
+    filter.max_parents = -1;
+    filter.min_parents = -1;
+    revs = xmalloc(sizeof(char *) * (size_t)(argc + 1));
+    for (i = 0; i < argc; i++) {
+        char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (end_opts) {
+            /* Путь после «--» отбирал бы коммиты по путям — этого у драйвера
+             * нет; молча отдать всю историю нельзя (ниже отказ 129). */
+            have_paths = 1;
             continue;
         }
         {
-            const char *range = strstr(arg, "..");
+            const char *value = NULL;
+            const char *number = NULL;
 
-            if (range != NULL && strncmp(range, "...", 3) == 0)
-                unsupported("range '<a>...<b>'",
-                            "symmetric difference is not implemented");
-            if (range != NULL) {
-                char left[4096];
-                size_t left_len = (size_t)(range - arg);
+            if (strcmp(arg, "--reverse") == 0) {
+                reverse = 1;
+                continue;
+            }
+            if (strcmp(arg, "--date-order") == 0) {
+                /* Пробы o1/o2: порядок git по умолчанию и есть --date-order
+                 * (очередь по времени коммитера) — сворачивать нечего. */
+                continue;
+            }
+            if (strcmp(arg, "--no-merges") == 0) {
+                /* У git это то же самое число, что --max-parents=1, и
+                 * побеждает последняя опция (пробы minigit-16_probe4). */
+                filter.max_parents = 1;
+                continue;
+            }
+            if (strcmp(arg, "--merges") == 0) {
+                filter.min_parents = 2;
+                continue;
+            }
+            if (option_match(arg, "--max-parents", &value)) {
+                int ok = 1;
 
-                if (left_len == 0 || left_len >= sizeof(left)
-                    || range[2] == '\0')
-                    rev_list_bad(&store, arg);
-                memcpy(left, arg, left_len);
-                left[left_len] = '\0';
-                if (!resolve_rev(&store, NULL, &lazy, dir, left, hex))
-                    rev_list_bad(&store, arg);
-                if (rev_accept(&store, hex)) {
-                    if (sha_hex_to_bin(hex, bin) != 1)
-                        fatal("sha_hex_to_bin failed");
-                    memcpy(excludes + 20 * excl_count, bin, 20);
-                    excl_count++;
+                if (value == NULL && ++i >= argc) {
+                    fputs("error: option `max-parents' requires a value\n",
+                          stderr);
+                    usage_log();
+                    return 129;
                 }
-                if (!resolve_rev(&store, NULL, &lazy, dir, range + 2, hex))
-                    rev_list_bad(&store, arg);
-                if (rev_accept(&store, hex)) {
-                    if (sha_hex_to_bin(hex, bin) != 1)
-                        fatal("sha_hex_to_bin failed");
-                    memcpy(starts + 20 * start_count, bin, 20);
-                    start_count++;
+                number = value != NULL ? value : argv[i];
+                filter.max_parents = (int64_t)option_number(number, &ok);
+                if (!ok) {
+                    fprintf(stderr, "fatal: '%s': not an integer\n", number);
+                    return 128;
                 }
                 continue;
             }
+            if (option_match(arg, "--min-parents", &value)) {
+                int ok = 1;
+
+                if (value == NULL && ++i >= argc) {
+                    fputs("error: option `min-parents' requires a value\n",
+                          stderr);
+                    usage_log();
+                    return 129;
+                }
+                number = value != NULL ? value : argv[i];
+                filter.min_parents = (int64_t)option_number(number, &ok);
+                if (!ok) {
+                    fprintf(stderr, "fatal: '%s': not an integer\n", number);
+                    return 128;
+                }
+                continue;
+            }
+            if (option_match(arg, "--max-count", &value)) {
+                int ok = 1;
+
+                if (value == NULL && ++i >= argc) {
+                    fputs("error: option `max-count' requires a value\n",
+                          stderr);
+                    usage_log();
+                    return 129;
+                }
+                number = value != NULL ? value : argv[i];
+                max_count = (int64_t)option_number(number, &ok);
+                if (!ok) {
+                    fprintf(stderr, "fatal: '%s': not an integer\n", number);
+                    return 128;
+                }
+                continue;
+            }
+            if (option_match(arg, "--format", &value)) {
+                if (value == NULL) {
+                    /* Проба y1: «--format» без «=» git пропускает молча, и
+                     * следующий аргумент становится ревизией. */
+                    continue;
+                }
+                log_format_free(&format);
+                log_format_parse(&format, value);
+                have_format = 1;
+                tformat = 1;
+                continue;
+            }
+            if (option_match(arg, "--pretty", &value)) {
+                if (value == NULL)
+                    unsupported("--pretty without a value",
+                                "the default pretty formats (medium/short/"
+                                "full/raw) are not implemented; pass "
+                                "--format=<fmt>");
+                if (strncmp(value, "tformat:", 8) == 0) {
+                    log_format_free(&format);
+                    log_format_parse(&format, value + 8);
+                    tformat = 1;
+                } else if (strncmp(value, "format:", 7) == 0) {
+                    log_format_free(&format);
+                    log_format_parse(&format, value + 7);
+                    tformat = 0;
+                } else {
+                    unsupported("--pretty=<name>",
+                                "only --pretty=format:<fmt> and "
+                                "--pretty=tformat:<fmt> are implemented; "
+                                "gitsignals passes --format=<fmt>");
+                }
+                have_format = 1;
+                continue;
+            }
+            if (strncmp(arg, "-n", 2) == 0) {
+                int ok = 1;
+
+                number = arg + 2;
+                if (*number == '\0') {
+                    if (++i >= argc) {
+                        fputs("error: option `n' requires a value\n", stderr);
+                        usage_log();
+                        return 129;
+                    }
+                    number = argv[i];
+                }
+                max_count = (int64_t)option_number(number, &ok);
+                if (!ok) {
+                    fprintf(stderr, "fatal: '%s': not an integer\n", number);
+                    return 128;
+                }
+                continue;
+            }
+            if (arg[0] == '-' && arg[1] >= '0' && arg[1] <= '9') {
+                int ok = 1;
+
+                max_count = (int64_t)option_number(arg + 1, &ok);
+                if (!ok) {
+                    fprintf(stderr, "fatal: '%s': not an integer\n", arg + 1);
+                    return 128;
+                }
+                continue;
+            }
+            if (strcmp(arg, "--oneline") == 0
+                || strcmp(arg, "--graph") == 0
+                || strcmp(arg, "-p") == 0
+                || strcmp(arg, "--patch") == 0
+                || strcmp(arg, "--stat") == 0
+                || strcmp(arg, "--all") == 0
+                || strcmp(arg, "--follow") == 0)
+                unsupported(arg, "not implemented: gitsignals asks only for "
+                                 "--format, -N/--max-count, --no-merges, "
+                                 "--max-parents/--min-parents, --reverse and "
+                                 "--date-order");
+            if (option_match(arg, "--date", &value))
+                unsupported("--date=<what>",
+                            "date display is needed only by the default pretty "
+                            "formats, which are not implemented");
+            if (arg[0] == '-' && arg[1] != '\0')
+                log_bad_argument(arg);
         }
-        if (!resolve_rev(&store, NULL, &lazy, dir, arg, hex))
-            rev_list_bad(&store, arg);
-        if (rev_accept(&store, hex)) {
-            if (sha_hex_to_bin(hex, bin) != 1)
-                fatal("sha_hex_to_bin failed");
-            memcpy(starts + 20 * start_count, bin, 20);
-            start_count++;
-        }
+        revs[nrevs++] = arg;
     }
+    if (have_paths)
+        unsupported("pathspec after '--'",
+                    "history filtering by paths is not implemented; "
+                    "gitsignals passes no paths to log");
+    if (nrevs == 0)
+        revs[nrevs++] = "HEAD";     /* как git log без ревизий (r15) */
+    objects_open(&store, dir);
+    lazy_reset(&lazy, dir);
+    starts = xmalloc((size_t)nrevs * 20);
+    excludes = xmalloc((size_t)nrevs * 20);
+    for (i = 0; i < nrevs; i++)
+        walk_add_rev(&store, &lazy, dir, revs[i], starts, &start_count,
+                     excludes, &excl_count);
+    /* «--format» без «=» git пропускает молча (проба y1), поэтому отказ на
+     * отсутствие формата идёт ПОСЛЕ разбора ревизий: «log --format %s HEAD»
+     * у git падает на ревизии «%s», а не на формате. */
+    if (!have_format)
+        unsupported("log without --format",
+                    "the default pretty format is not implemented; pass "
+                    "--format=<fmt> (gitsignals always does)");
+    memset(&out, 0, sizeof(out));
+    out.store = &store;
+    out.format = &format;
+    out.tformat = tformat;
+    out.reverse = reverse;
+    walk_history(&store, starts, start_count, excludes, excl_count, &filter,
+                 max_count, log_emit, &out);
+    if (out.reverse) {
+        size_t k = out.block_count;
 
-    revlist_begin(&list, &store);
-    for (i = 0; i < (int)excl_count; i++)
-        excl_mark(&list, excludes + 20 * i);
-    if (list.excl_count > 1)
-        if (list.excl_count > 1)         /* qsort(NULL, 0) — UB по стандарту */
-            qsort(list.excl, list.excl_count, 20, excl_cmp);
+        out.missing_newline = 0;
+        while (k > 0) {
+            k--;
+            log_print_block(&out, &out.blocks[k]);
+            free(out.blocks[k].data);
+        }
+        free(out.blocks);
+    }
+    if (fflush(stdout) != 0)
+        fatal("write error: %s", strerror(errno));
+    free(starts);
+    free(excludes);
+    free(revs);
+    log_format_free(&format);
+    lazy_release(&lazy);
+    close(store.idx_fd);
+    close(store.bin_fd);
+    return 0;
+}
 
-    /* Стартовые коммиты — в очередь по времени коммитера. */
-    for (i = 0; i < (int)start_count; i++) {
+/* ---------------------------------------------------------- merge-base --
+ *
+ * gitsignals зовёт ровно одну форму — «merge-base --is-ancestor <a> <b>»
+ * (6 вызовов, строки 4300-4573 gitsignals.sh): код 0, если a — предок b или
+ * равен ему, 1 — если нет; stdout и stderr пусты (пробы m1-m9). Обход —
+ * ядром: hist_seen, hist_pq_push/hist_pq_pop, commit_next_parent_s, тела через
+ * odb_get_hashed; системный git не зовётся.
+ *
+ * Отказы сняты с git 2.53.0 дословно:
+ *   * неразрешимая ревизия — «fatal: Not a valid object name <arg>», 128
+ *     (m10-m12, x1, x2);
+ *   * блоб или дерево вместо коммита — «error: object <sha> is a blob, not a
+ *     commit» и «fatal: Not a valid commit name <arg>», 128 (m13, m14, x4, x5);
+ *   * больше двух ревизий — «fatal: --is-ancestor takes exactly two commits»,
+ *     128 (m17); меньше двух — usage и 129 (m16);
+ *   * незнакомый флаг — «error: unknown option `имя'» и usage, 129 (m19).
+ *
+ * Прочие формы merge-base (общий предок, --all/-a, --octopus, --independent,
+ * --fork-point) не поддержаны — отказ 129 с причиной. Это названный пробел:
+ * в gitsignals есть ещё один вызов — обычный «git merge-base <a> <b>»
+ * (строка 4338), — он закрывается отдельным срезом, здесь его нет.
+ */
+
+static void usage_merge_base(void)
+{
+    fputs("usage: " PROGRAM " merge-base --is-ancestor <commit> <commit>\n",
+          stderr);
+}
+
+/* Слово типа объекта в сообщении git. */
+static const char *object_type_word(unsigned type)
+{
+    switch (type) {
+    case OBJ_TREE:
+        return "tree";
+    case OBJ_BLOB:
+        return "blob";
+    case OBJ_TAG:
+        return "tag";
+    case OBJ_COMMIT:
+        return "commit";
+    }
+    return "unknown";
+}
+
+/* Аргумент merge-base в коммит: hex — итоговый коммит. Отказы — текстами git
+ * (пробы m10-m14, x1-x5), код 128. */
+static void merge_base_commit(struct store *store, struct lazy_refs *lazy,
+                              const char *dir, const char *arg, char hex[41])
+{
+    char resolved[41];
+    unsigned char *buf = NULL;
+    size_t cap = 0;
+    unsigned type = 0;
+    long got;
+
+    if (!resolve_rev(store, NULL, lazy, dir, arg, resolved)) {
+        /* У merge-base отказ проще, чем у log и rev-parse: одна строка
+         * «Not a valid object name», без «ambiguous argument» (x1, x2). */
+        fprintf(stderr, "fatal: Not a valid object name %s\n", arg);
+        exit(128);
+    }
+    got = resolve_deref(store, resolved, hex, &type, &buf, &cap);
+    free(buf);
+    if (got <= 0) {
+        /* 40 hex git принимает за имя объекта, не проверяя его наличия
+         * (в отличие от короткого префикса), и падает уже на коммите:
+         * «Not a valid commit name» (проба build/minigit-16_probe3.log). */
+        fprintf(stderr, "fatal: Not a valid commit name %s\n", arg);
+        exit(128);
+    }
+    if (type != OBJ_COMMIT) {
+        fprintf(stderr, "error: object %s is a %s, not a commit\n", hex,
+                object_type_word(type));
+        fprintf(stderr, "fatal: Not a valid commit name %s\n", arg);
+        exit(128);
+    }
+}
+
+/* Есть ли target среди start и его предков. Порядок — общий с историей
+ * (hist_pq по времени коммитера), поэтому положительный ответ находится сразу;
+ * отрицательный требует осмотреть всё достижимое от start: индекса детей и
+ * номеров поколений у нас нет, короче честно не выходит (числа — в отчёте). */
+static int ancestry_reach(struct store *store, const unsigned char target[20],
+                          const unsigned char start[20])
+{
+    struct revlist list;
+    int found = 0;
+    size_t i;
+
+    revlist_begin(&list, store);
+    {
         char hex[41];
         uint64_t len;
         long when;
 
-        if (excl_has(&list, starts + 20 * i))
-            continue;
-        if (seen_call(list.seen, list.seen_bits, starts + 20 * i) != 0)
-            continue;
-        hex_of(starts + 20 * i, hex);
+        hex_of(start, hex);
         len = revlist_body(&list, hex);
         when = commit_committer_time(list.buf, len);
-        queue_push(&list, when < 0 ? 0 : (int64_t)when, starts + 20 * i);
+        seen_call(list.seen, list.seen_bits, start);
+        queue_push(&list, when < 0 ? 0 : (int64_t)when, start);
     }
-
     for (;;) {
         unsigned char sha[20];
         char hex[41];
@@ -7366,44 +8409,19 @@ static int cmd_rev_list(int argc, char **argv)
 
         if (!queue_pop(&list, &when, sha))
             break;
-        if (excl_has(&list, sha))
-            continue;
+        if (memcmp(sha, target, 20) == 0) {
+            found = 1;
+            break;
+        }
         hex_of(sha, hex);
         len = revlist_body(&list, hex);
         collect_parents(&list, list.buf, len);
-        /* --no-merges отсеивает только ВЫВОД: обход идёт через слияния
-         * дальше, --count и -n считают напечатанное (git 2.53.0,
-         * build/minigit4_probe_nm.log). */
-        if (!(no_merges && list.parent_count > 1)) {
-            if (max_count == 0)
-                break;
-            if (!count_only) {
-                fputs(hex, stdout);
-                if (with_parents) {
-                    size_t p;
-
-                    for (p = 0; p < list.parent_count; p++) {
-                        char parent_hex[41];
-
-                        hex_of(list.parents + 20 * p, parent_hex);
-                        fputc(' ', stdout);
-                        fputs(parent_hex, stdout);
-                    }
-                }
-                fputc('\n', stdout);
-            }
-            printed++;
-            if (max_count > 0 && printed >= (uint64_t)max_count)
-                break;
-        }
-        for (i = 0; i < (int)list.parent_count; i++) {
+        for (i = 0; i < list.parent_count; i++) {
             const unsigned char *parent = list.parents + 20 * i;
             char parent_hex[41];
             uint64_t parent_len;
             long parent_when;
 
-            if (excl_has(&list, parent))
-                continue;
             if (seen_call(list.seen, list.seen_bits, parent) != 0)
                 continue;
             hex_of(parent, parent_hex);
@@ -7413,14 +8431,6 @@ static int cmd_rev_list(int argc, char **argv)
                        parent);
         }
     }
-    if (count_only)
-        printf("%" PRIu64 "\n", printed);
-    if (fflush(stdout) != 0)
-        fatal("write error: %s", strerror(errno));
-    free(starts);
-    free(excludes);
-    free(revs);
-    lazy_release(&lazy);
     free(list.seen);
     free(list.excl_table);
     free(list.excl);
@@ -7428,9 +8438,79 @@ static int cmd_rev_list(int argc, char **argv)
     free(list.queue);
     free(list.buf);
     free(list.parents);
+    return found;
+}
+
+/* minigit merge-base --is-ancestor <commit> <commit> */
+static int cmd_merge_base(int argc, char **argv)
+{
+    int is_ancestor = 0;
+    int end_opts = 0;
+    int count = 0;
+    int i;
+    const char *first = NULL;
+    const char *second = NULL;
+    char one[41];
+    char two[41];
+    unsigned char bin_one[20];
+    unsigned char bin_two[20];
+    struct lazy_refs lazy;
+    struct store store;
+    const char *dir = refs_root();   /* у .git — общий каталог репозитория */
+
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--is-ancestor") == 0) {
+            is_ancestor = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "--all") == 0 || strcmp(arg, "-a") == 0
+                          || strcmp(arg, "--octopus") == 0
+                          || strcmp(arg, "--independent") == 0
+                          || strcmp(arg, "--fork-point") == 0))
+            unsupported(arg, "gitsignals asks only for --is-ancestor; no other "
+                             "merge-base form is implemented");
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "error: unknown option `%s'\n", skip_dashes(arg));
+            usage_merge_base();
+            return 129;
+        }
+        if (count == 0)
+            first = arg;
+        else if (count == 1)
+            second = arg;
+        count++;
+    }
+    if (!is_ancestor)
+        unsupported("merge-base without --is-ancestor",
+                    "only `merge-base --is-ancestor <commit> <commit>` is "
+                    "implemented; gitsignals asks for nothing else");
+    if (count > 2) {
+        fputs("fatal: --is-ancestor takes exactly two commits\n", stderr);
+        return 128;
+    }
+    if (count < 2) {
+        usage_merge_base();
+        return 129;
+    }
+    objects_open(&store, dir);
+    lazy_reset(&lazy, dir);
+    merge_base_commit(&store, &lazy, dir, first, one);
+    merge_base_commit(&store, &lazy, dir, second, two);
+    if (sha_hex_to_bin(one, bin_one) != 1)
+        fatal("sha_hex_to_bin failed");
+    if (sha_hex_to_bin(two, bin_two) != 1)
+        fatal("sha_hex_to_bin failed");
+    i = ancestry_reach(&store, bin_one, bin_two);
+    lazy_release(&lazy);
     close(store.idx_fd);
     close(store.bin_fd);
-    return 0;
+    return i ? 0 : 1;
 }
 
 /* ------------------------------------------------- update-ref (срез 18) ----
@@ -8954,6 +10034,10 @@ int main(int argc, char **argv)
         return cmd_for_each_ref(argc, argv);
     if (strcmp(command, "rev-list") == 0)
         return cmd_rev_list(argc, argv);
+    if (strcmp(command, "log") == 0)
+        return cmd_log(argc, argv);
+    if (strcmp(command, "merge-base") == 0)
+        return cmd_merge_base(argc, argv);
     if (strcmp(command, "update-ref") == 0)
         return cmd_update_ref(argc, argv);
     if (strcmp(command, "pack-refs") == 0)

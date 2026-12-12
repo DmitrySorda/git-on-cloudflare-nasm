@@ -4637,6 +4637,393 @@ printf '      удлиняется до однозначности — там с
 printf '      14 и 18, у .git правило теперь общее с git).\n'
 
 
+# ==================== срез minigit-16: log и merge-base (срез 27) ==========
+section 'стенд 29: log и merge-base --is-ancestor (срез 27)'
+
+# Формы log и merge-base --is-ancestor из gitsignals сверяются с git ДОСЛОВНО
+# (код выхода, stdout, stderr) на четырёх хранилищах одной истории: свободный
+# .git, его упакованная копия, смешанный .git (пак + свободные объекты) и своё
+# хранилище (objects.idx + objects.bin из make_store.py — в нём нет ссылок,
+# поэтому ревизии задаются SHA). Фикстура: слияние, октопус, перекос часов,
+# два коммита с равным временем, 60+ коммитов цепочкой, annotated и
+# lightweight теги.
+
+A29=$ROOT/s29repo
+git init -q -b main "$A29" || exit 1
+git -C "$A29" config user.email stand@example.invalid
+git -C "$A29" config user.name 'стенд 29'
+# Дата коммита номер $1 из первой пятёрки.
+A29D() { printf '2025-01-0%sT00:00:00+0000' "$1"; }
+# Коммит с заданной датой в заданном каталоге.
+A29GC_AT() { # каталог дата аргументы git
+    local dir=$1 when=$2
+    shift 2
+    GIT_COMMITTER_DATE=$when GIT_AUTHOR_DATE=$when git -C "$dir" "$@"
+}
+A29GC() { # дата аргументы git
+    local when=$1
+    shift
+    GIT_COMMITTER_DATE=$when GIT_AUTHOR_DATE=$when git -C "$A29" "$@"
+}
+
+for i in 1 2 3 4 5; do
+    printf 'строка %s\n' "$i" >> "$A29/f.txt"
+    git -C "$A29" add f.txt
+    A29GC "$(A29D "$i")" commit -q -m "коммит $i"
+done
+git -C "$A29" checkout -q -b side 'HEAD~2'
+printf 'сторона\n' > "$A29/s.txt"
+git -C "$A29" add s.txt
+A29GC '2025-01-20T00:00:00+0000' commit -q -m 'сторона: правка'
+git -C "$A29" checkout -q main
+printf 'главная\n' >> "$A29/f.txt"
+git -C "$A29" add f.txt
+A29GC '2025-01-25T00:00:00+0000' commit -q -m 'мастер: до слияния'
+A29GC '2025-01-26T00:00:00+0000' merge -q --no-ff -m 'слияние side' side
+for b in o1 o2 o3; do
+    git -C "$A29" branch "$b" HEAD
+done
+git -C "$A29" checkout -q o1
+printf 'o1\n' > "$A29/o1.txt"
+git -C "$A29" add o1.txt
+A29GC '2025-02-01T00:00:00+0000' commit -q -m 'octo 1'
+git -C "$A29" checkout -q o2
+printf 'o2\n' > "$A29/o2.txt"
+git -C "$A29" add o2.txt
+A29GC '2025-02-02T00:00:00+0000' commit -q -m 'octo 2'
+git -C "$A29" checkout -q o3
+printf 'o3\n' > "$A29/o3.txt"
+git -C "$A29" add o3.txt
+A29GC '2025-02-03T00:00:00+0000' commit -q -m 'octo 3'
+git -C "$A29" checkout -q main
+A29GC '2025-02-04T00:00:00+0000' merge -q --no-ff -m 'октопус: o1 o2 o3' o1 o2 o3
+A29GC '2025-03-01T00:00:00+0000' commit -q --allow-empty -m 'перекос: свежий'
+A29GC '2024-06-01T00:00:00+0000' commit -q --allow-empty -m 'перекос: назад в прошлое'
+A29GC '2025-04-01T00:00:00+0000' commit -q --allow-empty -m 'равное время A'
+A29GC '2025-04-01T00:00:00+0000' commit -q --allow-empty -m 'равное время B'
+printf 'msg\n' > "$A29/m.txt"
+git -C "$A29" add m.txt
+printf 'Тема первая строка\nпродолжение темы\n\nтело абзац первый\nвторая строка тела\n\nещё абзац\n' \
+    > "$ROOT/s29.msg"
+A29GC '2025-05-01T00:00:00+0000' commit -q -F "$ROOT/s29.msg"
+for i in $(seq 1 60); do
+    printf 'цепочка %s\n' "$i" >> "$A29/c.txt"
+    git -C "$A29" add c.txt
+    A29GC '2025-06-01T00:00:00+0000' commit -q -m "цепочка $i"
+done
+A29H=$(git -C "$A29" rev-parse HEAD)
+A29H3=$(git -C "$A29" rev-parse 'HEAD~3')
+A29ROOT=$(git -C "$A29" rev-list --max-parents=0 HEAD)
+A29MERGE=$(git -C "$A29" rev-list --merges -1 HEAD)
+A29OCTO=$(git -C "$A29" rev-list --min-parents=3 -1 HEAD)
+A29SIDE=$(git -C "$A29" rev-parse side)
+A29O1=$(git -C "$A29" rev-parse o1)
+A29BLOB=$(git -C "$A29" rev-parse 'HEAD:f.txt')
+A29COUNT=$(git -C "$A29" rev-list --count HEAD)
+A29MISS=0123456789abcdef0123456789abcdef01234567
+git -C "$A29" tag -a -m 'annotated v1' v1 "$A29MERGE"
+git -C "$A29" tag light "$A29ROOT"
+check_condition "стенд 29: фикстура собрана (коммитов $A29COUNT)" \
+    "$([ "$A29COUNT" -ge 70 ] && echo 0 || echo 1)"
+
+# --- упакованная копия: паки и packed-refs, свободных объектов нет ---
+A29P=$ROOT/s29packed
+git clone -q --no-local "$A29" "$A29P" || exit 1
+git -C "$A29P" repack -a -d -q || exit 1
+git -C "$A29P" pack-refs --all || exit 1
+A29PLOOSE=$(find "$A29P/.git/objects" -mindepth 2 -maxdepth 2 -type f \
+    -not -path '*/pack/*' -not -path '*/info/*' | wc -l | tr -d ' ')
+A29PPACKS=$(find "$A29P/.git/objects/pack" -name '*.idx' | wc -l | tr -d ' ')
+check_condition "стенд 29: упакованная копия (паков $A29PPACKS, свободных $A29PLOOSE)" \
+    "$([ "$A29PPACKS" -ge 1 ] && [ "$A29PLOOSE" -eq 0 ] && echo 0 || echo 1)"
+
+# --- смешанный .git: пак и свободные объекты вместе ---
+A29M=$ROOT/s29mixed
+git init -q -b main "$A29M" || exit 1
+git -C "$A29M" config user.email stand@example.invalid
+git -C "$A29M" config user.name 'стенд 29'
+for i in 1 2; do
+    printf 'смесь %s\n' "$i" > "$A29M/m$i.txt"
+    git -C "$A29M" add -A
+    A29GC_AT "$A29M" "2025-07-0$i"T00:00:00+0000 commit -q -m "смесь $i"
+done
+git -C "$A29M" repack -a -d -q || exit 1
+for i in 3 4; do
+    printf 'смесь %s\n' "$i" > "$A29M/m$i.txt"
+    git -C "$A29M" add -A
+    A29GC_AT "$A29M" "2025-07-0$i"T00:00:00+0000 commit -q -m "смесь $i"
+done
+A29MLOOSE=$(find "$A29M/.git/objects" -mindepth 2 -maxdepth 2 -type f \
+    -not -path '*/pack/*' -not -path '*/info/*' | wc -l | tr -d ' ')
+A29MPACKS=$(find "$A29M/.git/objects/pack" -name '*.idx' | wc -l | tr -d ' ')
+check_condition 'стенд 29: смешанный .git (пак и свободные объекты вместе)' \
+    "$([ "$A29MLOOSE" -gt 0 ] && [ "$A29MPACKS" -ge 1 ] && echo 0 || echo 1)"
+
+# --- своё хранилище из той же фикстуры (ссылок в нём нет: ревизии — SHA) ---
+A29S=$ROOT/s29store
+if python3 "$MAKE_STORE" "$A29" "$A29S" > "$ROOT/make_store_s29.log" 2>&1; then
+    check_condition 'стенд 29: своё хранилище из фикстуры собрано' 0
+else
+    check_condition 'стенд 29: своё хранилище из фикстуры собрано' 1
+fi
+
+# Отказ мини-гита «не поддержано»: код 129, своё сообщение, stdout пуст.
+s29_no() { # label dir args...
+    local label="$1" dir="$2"
+    shift 2
+    "$BIN" -C "$dir" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    check_rc "$label: код 129" "$?" 129
+    contains "$label: сообщение" "$ROOT/mg.err" 'is not supported by minigit'
+    same_str "$label: stdout пуст" '' "$(cat "$ROOT/mg.out")"
+}
+
+# Отказ по числу ревизий: код 129 и наша строка usage (у git тут своя
+# пятистрочная подсказка про неподдержанные формы — расхождение названо).
+s29_usage() { # label dir args...
+    local label="$1" dir="$2"
+    shift 2
+    "$BIN" -C "$dir" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    check_rc "$label: код 129" "$?" 129
+    contains "$label: usage" "$ROOT/mg.err" \
+        'usage: minigit merge-base --is-ancestor'
+    same_str "$label: stdout пуст" '' "$(cat "$ROOT/mg.out")"
+}
+
+# Незнакомый флаг merge-base: первая строка как у git, дальше наша usage.
+s29_flag() { # label dir args...
+    local label="$1" dir="$2"
+    shift 2
+    "$BIN" -C "$dir" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    check_rc "$label: код 129" "$?" 129
+    # Первая строка берётся у самого git (текст про незнакомую опцию) —
+    # она обязана совпасть дословно; дальше у нас своя строка usage.
+    same_str "$label: первая строка как у git" \
+        "$(git -C "$dir" "$@" 2>&1 | sed -n 1p)" \
+        "$(sed -n 1p "$ROOT/mg.err")"
+    contains "$label: далее наша usage" "$ROOT/mg.err" \
+        'usage: minigit merge-base'
+}
+
+# --- (а) свободный .git: формы gitsignals ---
+git_c 'стенд 29: log -1 --format=%s' "$A29" log -1 --format=%s "$A29H3"
+git_c 'стенд 29: log -1 --format=%s слияния' "$A29" log -1 --format=%s "$A29MERGE"
+git_c 'стенд 29: log --max-parents=0 --format=%ct %an' "$A29" \
+    log --max-parents=0 --format='%ct %an' HEAD
+git_c 'стенд 29: log --max-parents=0 --format=%ct от ветки' "$A29" \
+    log --max-parents=0 --format='%ct' "$A29SIDE"
+git_c 'стенд 29: log -1 --format=%p слияния' "$A29" \
+    log -1 --format=%p "$A29MERGE"
+git_c 'стенд 29: log -1 --format=%p октопуса' "$A29" \
+    log -1 --format=%p "$A29OCTO"
+git_c 'стенд 29: log -1 --format=%p корня' "$A29" log -1 --format=%p "$A29ROOT"
+git_c 'стенд 29: log --no-merges --date-order --reverse' "$A29" \
+    log --no-merges --date-order --reverse --format='%H %ct %an' HEAD
+git_c 'стенд 29: без --date-order порядок тот же' "$A29" \
+    log --no-merges --reverse --format='%H %ct %an' HEAD
+git_c 'стенд 29: порядок по умолчанию' "$A29" \
+    log --format='%H %ct' HEAD
+
+# --- (б) --format с набором полей, разделители, терминаторы ---
+git_c 'стенд 29: %H %h %T %t %P %p %s %an %ae %cn %ce %at %ct' "$A29" \
+    log -1 --format='H=%H h=%h T=%T t=%t P=%P p=%p s=%s an=%an ae=%ae cn=%cn ce=%ce at=%at ct=%ct' HEAD
+git_c 'стенд 29: %B %b %s на многоабзацном' "$A29" \
+    log -1 --format='[%B][%b][%s]' HEAD
+git_c 'стенд 29: %n %% %x41' "$A29" log -1 --format='a%nb%%c%x41d' HEAD
+git_c 'стенд 29: пустой --format=' "$A29" log -1 --format= HEAD
+git_c 'стенд 29: --pretty=format: (без терминатора)' "$A29" \
+    log --pretty=format:%s HEAD
+git_c 'стенд 29: --pretty=tformat: (с терминатором)' "$A29" \
+    log --pretty=tformat:'%H %s' -2 HEAD
+
+# --- (в) отбор и порядок ---
+git_c 'стенд 29: -2' "$A29" log -2 --format=%s HEAD
+git_c 'стенд 29: -n 2' "$A29" log -n 2 --format=%H HEAD
+git_c 'стенд 29: -n5' "$A29" log -n5 --format=%H HEAD
+git_c 'стенд 29: --max-count=2' "$A29" log --max-count=2 --format=%H HEAD
+git_c 'стенд 29: -0' "$A29" log -0 --format=%s HEAD
+git_c 'стенд 29: --reverse -2 (сначала отбор)' "$A29" \
+    log --reverse -2 --format='%H %ct' HEAD
+git_c 'стенд 29: --max-parents=0 --reverse' "$A29" \
+    log --max-parents=0 --reverse --format=%H HEAD
+git_c 'стенд 29: --no-merges' "$A29" log --no-merges --format='%H %p' HEAD
+git_c 'стенд 29: --merges' "$A29" log --merges --format='%H %p' HEAD
+git_c 'стенд 29: --min-parents=3 (октопус)' "$A29" \
+    log --min-parents=3 --format=%H HEAD
+git_c 'стенд 29: --max-parents=1' "$A29" log --max-parents=1 --format=%H HEAD
+git_c 'стенд 29: --max-parents=0 --no-merges' "$A29" \
+    log --max-parents=0 --no-merges --format=%H HEAD
+git_c 'стенд 29: --no-merges --max-parents=0 (последняя опция сильнее)' \
+    "$A29" log --no-merges --max-parents=0 --format=%H HEAD
+git_c 'стенд 29: --merges --min-parents=3' "$A29" \
+    log --merges --min-parents=3 --format=%H HEAD
+git_c 'стенд 29: --min-parents=3 --merges (последняя опция сильнее)' \
+    "$A29" log --min-parents=3 --merges --format=%H HEAD
+
+# --- (г) диапазоны, несколько стартов, теги, не-коммиты ---
+git_c 'стенд 29: A..B' "$A29" log --format=%s "$A29H3..$A29H"
+git_c 'стенд 29: ^rev' "$A29" log --format=%s "$A29OCTO" "^$A29MERGE"
+git_c 'стенд 29: два старта' "$A29" log --format='%H %s' "$A29SIDE" "$A29OCTO"
+git_c 'стенд 29: старт от annotated тега' "$A29" log --format=%s v1
+git_c 'стенд 29: старт от lightweight тега' "$A29" log --format=%s light
+git_c 'стенд 29: старт-блоб (код 0, пустой вывод)' "$A29" \
+    log --format=%H "$A29BLOB"
+git_c 'стенд 29: старт-дерево (код 0, пустой вывод)' "$A29" \
+    log --format=%H 'HEAD^{tree}'
+
+# --- (д) отказы log: тексты и коды git дословно ---
+git_c 'стенд 29: log несуществующей ревизии' "$A29" log -1 --format=%s bogus-rev
+git_c 'стенд 29: log отсутствующего объекта' "$A29" log -1 --format=%s "$A29MISS"
+git_c 'стенд 29: log незнакомой опции (128)' "$A29" log --bogus HEAD
+git_c 'стенд 29: log -n без числа' "$A29" log -n HEAD
+git_c 'стенд 29: log --format без «=» (ревизия «%s»)' "$A29" log --format %s HEAD
+
+# --- (е) merge-base --is-ancestor: пары ---
+git_c 'стенд 29: is-ancestor предок' "$A29" \
+    merge-base --is-ancestor "$A29H3" "$A29H"
+git_c 'стенд 29: is-ancestor не предок' "$A29" \
+    merge-base --is-ancestor "$A29H" "$A29H3"
+git_c 'стенд 29: is-ancestor равные' "$A29" \
+    merge-base --is-ancestor "$A29H" "$A29H"
+git_c 'стенд 29: is-ancestor сторона в слиянии' "$A29" \
+    merge-base --is-ancestor "$A29SIDE" "$A29MERGE"
+git_c 'стенд 29: is-ancestor слияние в октопусе' "$A29" \
+    merge-base --is-ancestor "$A29MERGE" "$A29OCTO"
+git_c 'стенд 29: is-ancestor ветвь октопуса' "$A29" \
+    merge-base --is-ancestor "$A29O1" "$A29OCTO"
+git_c 'стенд 29: is-ancestor корень истории' "$A29" \
+    merge-base --is-ancestor "$A29ROOT" "$A29H"
+git_c 'стенд 29: is-ancestor annotated тег' "$A29" \
+    merge-base --is-ancestor v1 "$A29H"
+git_c 'стенд 29: is-ancestor lightweight тег' "$A29" \
+    merge-base --is-ancestor light "$A29H"
+git_c 'стенд 29: is-ancestor HEAD в тег (не предок)' "$A29" \
+    merge-base --is-ancestor "$A29H" v1
+git_c 'стенд 29: is-ancestor несуществующей ревизии' "$A29" \
+    merge-base --is-ancestor bogus-rev "$A29H"
+git_c 'стенд 29: is-ancestor отсутствующего объекта' "$A29" \
+    merge-base --is-ancestor "$A29MISS" "$A29H"
+git_c 'стенд 29: is-ancestor блоба' "$A29" \
+    merge-base --is-ancestor "$A29BLOB" "$A29H"
+git_c 'стенд 29: is-ancestor дерева' "$A29" \
+    merge-base --is-ancestor 'HEAD^{tree}' "$A29H"
+git_c 'стенд 29: is-ancestor после «--»' "$A29" \
+    merge-base --is-ancestor -- "$A29H3" "$A29H"
+git_c 'стенд 29: is-ancestor трёх аргументов' "$A29" \
+    merge-base --is-ancestor "$A29H" "$A29H" "$A29H"
+
+# --- (ж) несвязанная история: чужой SHA не разрешается ни у нас, ни у git ---
+A29U=$ROOT/s29unrelated
+git init -q -b main "$A29U" || exit 1
+git -C "$A29U" config user.email stand@example.invalid
+git -C "$A29U" config user.name 'стенд 29'
+printf 'чужой\n' > "$A29U/u.txt"
+git -C "$A29U" add u.txt
+git -C "$A29U" commit -q -m 'несвязанный'
+A29USHA=$(git -C "$A29U" rev-parse HEAD)
+git_c 'стенд 29: is-ancestor чужого SHA слева' "$A29" \
+    merge-base --is-ancestor "$A29USHA" "$A29H"
+git_c 'стенд 29: is-ancestor чужого SHA справа' "$A29" \
+    merge-base --is-ancestor "$A29H" "$A29USHA"
+
+# --- (з) упакованная копия: те же формы на объектах пака ---
+git_snapshot "$A29P/.git" "$ROOT/s29.snap.before"
+git_c 'стенд 29 (пак): log -1 --format=%s' "$A29P" \
+    log -1 --format=%s "$A29H3"
+git_c 'стенд 29 (пак): log --max-parents=0 --format=%ct %an' "$A29P" \
+    log --max-parents=0 --format='%ct %an' HEAD
+git_c 'стенд 29 (пак): log --no-merges --date-order --reverse' "$A29P" \
+    log --no-merges --date-order --reverse --format='%H %ct %an' HEAD
+git_c 'стенд 29 (пак): log %H %p' "$A29P" log --format='%H %p' HEAD
+git_c 'стенд 29 (пак): is-ancestor предок' "$A29P" \
+    merge-base --is-ancestor "$A29H3" "$A29H"
+git_c 'стенд 29 (пак): is-ancestor не предок' "$A29P" \
+    merge-base --is-ancestor "$A29H" "$A29H3"
+git_snapshot "$A29P/.git" "$ROOT/s29.snap.after"
+same_file 'стенд 29: .git упакованной фикстуры не изменился' \
+    "$ROOT/s29.snap.before" "$ROOT/s29.snap.after"
+same_str 'стенд 29: в .git не появился objects.idx мини-гита' 'нет' \
+    "$([ -e "$A29P/.git/objects.idx" ] && echo да || echo нет)"
+
+# --- (и) смешанный .git ---
+git_c 'стенд 29 (смешанный): log -1 --format=%s' "$A29M" \
+    log -1 --format=%s HEAD~3
+git_c 'стенд 29 (смешанный): log --no-merges --reverse' "$A29M" \
+    log --no-merges --reverse --format='%H %ct %an' HEAD
+git_c 'стенд 29 (смешанный): is-ancestor предок' "$A29M" \
+    merge-base --is-ancestor HEAD~3 HEAD
+
+# --- (к) своё хранилище: те же сверки дословно, ревизии — SHA ---
+same_cmd 'стенд 29 (своё): log -1 --format=%s' "$A29S" "$A29" \
+    log -1 --format=%s "$A29H"
+same_cmd 'стенд 29 (своё): log --max-parents=0' "$A29S" "$A29" \
+    log --max-parents=0 --format='%ct %an' "$A29H"
+same_cmd 'стенд 29 (своё): log --no-merges --date-order --reverse' \
+    "$A29S" "$A29" \
+    log --no-merges --date-order --reverse --format='%H %ct %an' "$A29H"
+same_cmd 'стенд 29 (своё): log %H %p' "$A29S" "$A29" \
+    log --format='%H %p' "$A29H"
+same_cmd 'стенд 29 (своё): log --reverse -3' "$A29S" "$A29" \
+    log --reverse -3 --format=%H "$A29H"
+same_cmd 'стенд 29 (своё): is-ancestor предок' "$A29S" "$A29" \
+    merge-base --is-ancestor "$A29H3" "$A29H"
+same_cmd 'стенд 29 (своё): is-ancestor не предок' "$A29S" "$A29" \
+    merge-base --is-ancestor "$A29H" "$A29H3"
+same_cmd 'стенд 29 (своё): is-ancestor равные' "$A29S" "$A29" \
+    merge-base --is-ancestor "$A29H" "$A29H"
+
+# --- (л) неподдержанное: отказ 129 с причиной, без тихих пустых ответов ---
+s29_no 'стенд 29: log без --format' "$A29" log -1 HEAD
+s29_no 'стенд 29: log --pretty=medium' "$A29" log -1 --pretty=medium HEAD
+s29_no 'стенд 29: log --oneline' "$A29" log --oneline -1 HEAD
+s29_no 'стенд 29: log --graph' "$A29" log --graph -1 HEAD
+s29_no 'стенд 29: log -p' "$A29" log -p -1 HEAD
+s29_no 'стенд 29: log --stat' "$A29" log --stat -1 HEAD
+s29_no 'стенд 29: log --all' "$A29" log --all --format=%H
+s29_no 'стенд 29: log --follow' "$A29" log --follow --format=%H HEAD
+s29_no 'стенд 29: log --date=local' "$A29" log -1 --date=local \
+    --format=%ad HEAD
+s29_no 'стенд 29: log --format=%d (украшения)' "$A29" log -1 --format=%d HEAD
+s29_no 'стенд 29: log --format=%ad (дата)' "$A29" log -1 --format=%ad HEAD
+s29_no 'стенд 29: log с путём после «--»' "$A29" log --format=%s HEAD -- f.txt
+s29_no 'стенд 29: merge-base без --is-ancestor' "$A29" \
+    merge-base "$A29H3" "$A29H"
+s29_no 'стенд 29: merge-base --all' "$A29" merge-base --all "$A29H3" "$A29H"
+s29_no 'стенд 29: merge-base --octopus' "$A29" merge-base --octopus "$A29H"
+s29_no 'стенд 29: merge-base --fork-point' "$A29" \
+    merge-base --fork-point main HEAD
+s29_no 'стенд 29 (своё): log без --format' "$A29S" log -1 "$A29H"
+s29_usage 'стенд 29: is-ancestor без ревизий' "$A29" merge-base --is-ancestor
+s29_usage 'стенд 29: is-ancestor с одной ревизией' "$A29" \
+    merge-base --is-ancestor "$A29H"
+s29_flag 'стенд 29: merge-base незнакомого флага' "$A29" \
+    merge-base --bogus "$A29H" "$A29H"
+
+# --- (м) замер --is-ancestor на 60-коммитной истории (без порога) ---
+A29MB_POS_MG=$(median5 "$BIN" -C "$A29" merge-base --is-ancestor \
+    "$A29H3" "$A29H")
+A29MB_POS_GIT=$(median5 git -C "$A29" merge-base --is-ancestor \
+    "$A29H3" "$A29H")
+A29MB_NEG_MG=$(median5 "$BIN" -C "$A29" merge-base --is-ancestor \
+    "$A29H" "$A29H3")
+A29MB_NEG_GIT=$(median5 git -C "$A29" merge-base --is-ancestor \
+    "$A29H" "$A29H3")
+printf 'INFO: стенд 29: --is-ancestor (медиана 5, история %s коммитов):\n' \
+    "$A29COUNT"
+printf '      предок:    мини-гит %s мс, git %s мс\n' \
+    "$(ms "$A29MB_POS_MG")" "$(ms "$A29MB_POS_GIT")"
+printf '      не предок: мини-гит %s мс, git %s мс\n' \
+    "$(ms "$A29MB_NEG_MG")" "$(ms "$A29MB_NEG_GIT")"
+printf '      (положительный ответ кончается на найденном коммите;\n'
+printf '      отрицательный обходит всё достижимое от второго —\n'
+printf '      номеров поколений у драйвера нет)\n'
+printf 'INFO: стенд 29: не поддержано, отказ 129 с причиной: формат git по\n'
+printf '      умолчанию (medium/short/full/raw) и --pretty=<имя>, --oneline,\n'
+printf '      --graph, -p/--stat, --all, --follow, --date=…, украшения\n'
+printf '      %%d/%%D, даты %%ad/%%cd, пути после «--»; у merge-base — все\n'
+printf '      формы кроме --is-ancestor (в gitsignals есть ещё обычный\n'
+printf '      «git merge-base <a> <b>», строка 4338 — в этом срезе не покрыт).\n'
+
+
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

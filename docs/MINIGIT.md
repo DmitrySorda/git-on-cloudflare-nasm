@@ -142,7 +142,10 @@ build/scan_git_forms.py с учётом продолжений строк по �
    ~N/^N — срез 24b (раздел 57). ИЗ ЧТЕНИЯ GITSIGNALS НЕ ОСТАЛОСЬ НЕПОДДЕРЖАННЫХ
    ФОРМ. Осталось вне чтения: log, merge-base, show/ls-tree, mktree/commit-tree,
    транспорт, запись в .git, кросс-платформа; .idx v1; скорость inflate в ядре.
-4. История и вывод: log (7), merge-base --is-ancestor (6), show (1),
+4. История и вывод: `log` (7) и `merge-base --is-ancestor` (6) — ВЫПОЛНЕНО
+   срезом 27 (раздел 62). Обнаружено сверх замера: gitsignals зовёт ещё и
+   обычный `git merge-base "$L" "$X"` (строка 4338) — седьмой вызов, общий
+   предок не реализован (отказ 129) — следующий срез. Осталось: show (1),
    ls-tree (1).
 5. Сборка объектов: mktree (4), commit-tree (2), fast-import (1).
 6. Транспорт и обслуживание: remote (5), bundle (3), fetch (1), push (1),

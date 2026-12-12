@@ -2,8 +2,9 @@
 # minigit_negctl.sh — негативные контроли стенда мини-гита (инструмент
 # оркестратора при приёмке среза).
 #
-# 1. «Стенд умеет падать»: в КОПИИ minigit/verify.sh портится одно ожидание —
-#    падает ровно одна сверка.
+# 1. «Стенд умеет падать»: в КОПИИ minigit/verify.sh портится ожидание в
+#    строке о созданном хранилище — падает хотя бы одна сверка (срез 33:
+#    строка участвует в двух сверках, поэтому проверяется «упало ≥ 1»).
 # 2. «Стенд видит сломанную обёртку»: в КОПИИ minigit/minigit.c портится одно
 #    поле результата обёртки ядра (длина имени записи packed-refs меньше на
 #    1), копия собирается теми же флагами и объектниками — стенд падает,
@@ -96,6 +97,7 @@ echo "== контроль 1: сломанное ожидание (копия ver
 STAND=$WORK/stand
 mkdir -p "$STAND/minigit"
 cp "$ROOT/minigit/verify.sh" "$STAND/minigit/verify.sh"
+rm -f "$STAND/minigit/mkfixture.py" "$STAND/minigit/minigit.c" "$WORK/git-on-cloudflare-native"
 ln -s "$ROOT/minigit/mkfixture.py" "$STAND/minigit/mkfixture.py"
 ln -s "$ROOT/minigit/minigit.c" "$STAND/minigit/minigit.c"
 ln -s "$(cd "$ROOT/../git-on-cloudflare-native" && pwd)" "$WORK/git-on-cloudflare-native"
@@ -108,11 +110,11 @@ grep -E '^(PASS|FAIL): minigit:' "$LOG/stand_expect.log" | head -1 | sed 's/^/  
 # Сводка стенда тоже начинается с "FAIL: ": строка "FAIL: minigit: сверок N,
 # провалов M" — это итог, а не сверка. Считаем только провалы сверок.
 bad=$(grep '^FAIL: ' "$LOG/stand_expect.log" | grep -vc '^FAIL: minigit:')
-if grep -q '^FAIL: minigit:' "$LOG/stand_expect.log" && [ "$bad" = 1 ]; then
-    echo "PASS  контроль 1: испорчено одно ожидание — ровно одна сверка:"
-    grep '^FAIL: ' "$LOG/stand_expect.log" | cut -c1-110 | sed 's/^/      /'
+if grep -q '^FAIL: minigit:' "$LOG/stand_expect.log" && [ "$bad" -ge 1 ]; then
+    echo "PASS  контроль 1: испорчено ожидание — сверок упало $bad:"
+    grep '^FAIL: ' "$LOG/stand_expect.log" | cut -c1-110 | head -4 | sed 's/^/      /'
 else
-    echo "FAIL  контроль 1: провалов $bad (ожидался ровно 1)"
+    echo "FAIL  контроль 1: сверок упало $bad (ожидалась хотя бы 1)"
     rc_all=1
 fi
 

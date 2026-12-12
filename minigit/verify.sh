@@ -7658,6 +7658,789 @@ printf '        равных временах возможен другой по
 printf '      * remote remove/rename/set-url/show/prune/update, bundle\n'
 printf '        list-heads/unbundle — отказ 129 (gitsignals их не зовёт).\n'
 
+
+# ============================================================================
+# Стенд 35 (срез 33): транспорт (2) — fetch и push по локальному каталогу и
+# бандлу. Правила сняты пробами build/minigit-22_probe_{a..p}.{sh,log}.
+#
+# Сверяется «git против мини-гита» в ОДИНАКОВЫХ приёмниках (clone --bare даёт
+# один и тот же SHA, поэтому предсостояние совпадает): код выхода, stdout,
+# stderr и СОСТОЯНИЕ приёмника (for-each-ref, FETCH_HEAD, набор объектов).
+# Приёмка настоящим git: fsck --strict на приёмнике мини-гита после каждой
+# формы. Отдельно — своё хранилище как приёмник и как источник, упакованный и
+# голый источник, бандлы (свой и git), отказы и сеть (129).
+section 'стенд 35: транспорт (2) — fetch и push (срез 33)'
+
+S35ROOT=$ROOT/s35
+mkdir -p "$S35ROOT" || exit 1
+S35CALLS=0
+S35PAIRS=0
+S35G='git -c user.email=s35@example.invalid -c user.name=s35'
+
+s35_state_git() { # каталог файл
+    { git -C "$1" for-each-ref --format='%(objectname) %(refname)' 2>&1
+      printf -- '--- FETCH_HEAD\n'
+      cat "$1/FETCH_HEAD" 2>/dev/null || printf -- '(нет)\n'
+      printf -- '--- objects\n'
+      git -C "$1" cat-file --batch-all-objects \
+          --batch-check='%(objectname) %(objecttype)' 2>/dev/null | sort
+    } > "$2"
+}
+s35_state_store() { # корень файл
+    { ( cd "$1" && "$BIN" for-each-ref --format='%(objectname) %(refname)' ) 2>&1
+      printf -- '--- FETCH_HEAD\n'
+      cat "$1/FETCH_HEAD" 2>/dev/null || printf -- '(нет)\n'
+      printf -- '--- objects\n'
+      ( cd "$1" && "$BIN" count-objects -v 2>/dev/null | grep -E '^(count|in-pack):' )
+    } > "$2"
+}
+s35_fsck_check() { # метка каталог
+    git -C "$2" fsck --strict --no-dangling > "$S35ROOT/fsck.out" 2>&1
+    local rc=$?
+    local errs
+    errs=$(grep -c '^error:' "$S35ROOT/fsck.out" 2>/dev/null || true)
+    check_condition "$1" \
+        "$([ "$rc" = 0 ] && [ "${errs:-0}" = 0 ] && echo 0 || echo 1)"
+}
+s35_refs_git() { git -C "$1" for-each-ref --format='%(objectname) %(refname)'; }
+s35_refs_store() { ( cd "$1" && "$BIN" for-each-ref --format='%(objectname) %(refname)' ); }
+s35_objects_git() {
+    git -C "$1" cat-file --batch-all-objects \
+        --batch-check='%(objectname) %(objecttype)' 2>/dev/null | sort
+}
+
+s35_mk_src() { # каталог
+    git init -q "$1" || exit 1
+    ( cd "$1" || exit 1
+      printf 's35-1\n' > a.txt; git add a.txt
+      $S35G commit -q -m 'коммит 1'
+      printf 's35-2\n' > b.txt; git add b.txt
+      $S35G commit -q -m 'коммит 2'
+      printf 's35-3\n' > c.txt; git add c.txt
+      $S35G commit -q -m 'коммит 3'
+      c1=$(git rev-parse HEAD~2); c2=$(git rev-parse HEAD~1); c3=$(git rev-parse HEAD)
+      git update-ref refs/signals/node/todo__a "$c1"
+      git update-ref refs/signals/node/todo__b "$c3"
+      git update-ref refs/signals/node/meta__x "$c2"
+      git update-ref refs/signals/node/todo_ids1 "$c3"
+      git update-ref refs/signals/node/views1 "$c2"
+      git update-ref refs/signals/dct/abc "$c3"
+      git update-ref refs/signals/ver/7 "$c2"
+      git update-ref refs/signals/other/z "$c3"
+      $S35G tag -a -m 'тег один' t1 "$c1"
+      $S35G tag light "$c2" )
+}
+
+S35SRC=$S35ROOT/src
+s35_mk_src "$S35SRC"
+S35C1=$(git -C "$S35SRC" rev-parse refs/signals/node/todo__a)
+S35C3=$(git -C "$S35SRC" rev-parse refs/signals/node/todo__b)
+
+S35RS='+refs/signals/node/todo__*:refs/signals-sync/node/todo__*
++refs/signals/node/meta__*:refs/signals-sync/node/meta__*
++refs/signals/node/todo_ids*:refs/signals-sync/node/todo_ids*
++refs/signals/node/views*:refs/signals-sync/node/views*
++refs/signals/dct/*:refs/signals-sync/dct/*
++refs/signals/ver/*:refs/signals-sync/ver/*'
+
+# --- (а) fetch: шесть форм gitsignals в двух одинаковых приёмниках ----------
+s35_fetch_pair() { # метка «сравнивать stderr»(1/0) спец аргументы...
+    local label="$1" cmp_err="$2" spec="$3"
+    shift 3
+    rm -rf "$S35ROOT/fg" "$S35ROOT/fm"
+    cp -a "$S35ROOT/base" "$S35ROOT/fg" || exit 1
+    cp -a "$S35ROOT/base" "$S35ROOT/fm" || exit 1
+    S35PAIRS=$((S35PAIRS + 1))
+    ( cd "$S35ROOT" && git -C fg fetch "$spec" "$@" ) \
+        > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"
+    local grc=$?
+    S35CALLS=$((S35CALLS + 1))
+    ( cd "$S35ROOT" && "$BIN" -C fm fetch "$spec" "$@" ) \
+        > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+    local mrc=$?
+    check_rc "$label: код выхода" "$mrc" "$grc"
+    same_file "$label: stdout" "$S35ROOT/g.out" "$S35ROOT/m.out"
+    if [ "$cmp_err" = 1 ]; then
+        same_file "$label: stderr" "$S35ROOT/g.err" "$S35ROOT/m.err"
+    fi
+    s35_state_git "$S35ROOT/fg" "$S35ROOT/g.state"
+    s35_state_git "$S35ROOT/fm" "$S35ROOT/m.state"
+    same_file "$label: состояние приёмника" "$S35ROOT/g.state" \
+        "$S35ROOT/m.state"
+    s35_fsck_check "$label: git fsck --strict на приёмнике мини-гита" \
+        "$S35ROOT/fm"
+}
+
+git init -q --bare "$S35ROOT/base" || exit 1
+git -C "$S35ROOT/base" config user.email s35@example.invalid
+git -C "$S35ROOT/base" config user.name s35
+check_condition 'стенд 35: общий приёмник-основа собран' $?
+
+printf 'INFO: стенд 35: форма gitsignals — fetch --quiet --no-tags шести шаблонов\n'
+s35_fetch_pair 'стенд 35: git fetch --quiet --no-tags (6 форм)' 1 "$S35SRC" \
+    --quiet --no-tags $S35RS
+s35_fetch_pair 'стенд 35: fetch --no-tags без --quiet (код, stdout, состояние)' 0 "$S35SRC" \
+    --no-tags $S35RS
+s35_fetch_pair 'стенд 35: fetch с автоследованием тегов' 0 "$S35SRC" $S35RS
+s35_fetch_pair 'стенд 35: fetch одной точной ссылки' 1 "$S35SRC" --quiet --no-tags \
+    '+refs/signals/node/todo__a:refs/signals-sync/node/todo__a'
+s35_fetch_pair 'стенд 35: fetch одной точной ссылки без --quiet' 1 "$S35SRC" \
+    --no-tags '+refs/signals/dct/*:refs/signals-sync/dct/*'
+s35_fetch_pair 'стенд 35: fetch тега явным refspec' 1 "$S35SRC" --no-tags \
+    '+refs/tags/t1:refs/tags/t1'
+s35_fetch_pair 'стенд 35: fetch ветки без dst (только FETCH_HEAD)' 1 "$S35SRC" \
+    --quiet --no-tags 'refs/heads/main'
+s35_fetch_pair 'стенд 35: fetch без refspec (HEAD источника)' 1 "$S35SRC" \
+    --quiet --no-tags
+s35_fetch_pair 'стенд 35: fetch несуществующей ссылки (128)' 1 "$S35SRC" \
+    --quiet '+refs/signals/node/nope:refs/x/nope'
+s35_fetch_pair 'стенд 35: fetch шаблона без совпадений (0 и тишина)' 1 "$S35SRC" \
+    --quiet '+refs/signals/nope/*:refs/x/*'
+s35_fetch_pair 'стенд 35: fetch с мусорным refspec (128)' 1 "$S35SRC" --quiet 'a:b:c'
+s35_fetch_pair 'стенд 35: fetch из не-репозитория (128)' 1 "$S35ROOT/plain" \
+    --quiet '+refs/heads/main:refs/x/m'
+
+printf 'INFO: стенд 35: обновления существующих ссылок (ff, откат, +, --force)\n'
+s35_pre_ff() { # приёмники с известным предсостоянием
+    rm -rf "$S35ROOT/fg" "$S35ROOT/fm"
+    cp -a "$S35ROOT/base" "$S35ROOT/fg"
+    cp -a "$S35ROOT/base" "$S35ROOT/fm"
+    git -C "$S35ROOT/fg" fetch -q "$S35SRC" --no-tags \
+        '+refs/signals/node/todo__*:refs/signals-sync/node/todo__*'
+    "$BIN" -C "$S35ROOT/fm" fetch --quiet --no-tags "$S35SRC" \
+        '+refs/signals/node/todo__*:refs/signals-sync/node/todo__*' \
+        > /dev/null 2>&1
+}
+s35_pre_ff
+S35PAIRS=$((S35PAIRS + 2))
+( cd "$S35ROOT" && git -C fg fetch --no-tags "$S35SRC" \
+    '+refs/signals/node/todo__a:refs/signals-sync/node/todo__a' ) \
+    > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"; grc=$?
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35ROOT" && "$BIN" -C fm fetch --no-tags "$S35SRC" \
+    '+refs/signals/node/todo__a:refs/signals-sync/node/todo__a' ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"; mrc=$?
+check_rc 'стенд 35: fetch уже совпадающей ссылки: код' "$mrc" "$grc"
+same_file 'стенд 35: fetch уже совпадающей ссылки: stderr' \
+    "$S35ROOT/g.err" "$S35ROOT/m.err"
+
+# откат: приёмник знает обе вершины, локальная ссылка впереди
+s35_pre_nonff() {
+    rm -rf "$S35ROOT/fg" "$S35ROOT/fm"
+    cp -a "$S35ROOT/base" "$S35ROOT/fg"
+    cp -a "$S35ROOT/base" "$S35ROOT/fm"
+    for d in fg fm; do
+        git -C "$S35ROOT/$d" fetch -q "$S35SRC" --no-tags \
+            '+refs/signals/node/todo__*:refs/signals-sync/node/todo__*' \
+            > /dev/null 2>&1
+        git -C "$S35ROOT/$d" update-ref refs/x/rew "$S35C3"
+        git -C "$S35ROOT/$d" update-ref refs/x/back "$S35C3"
+    done
+    S35PAIRS=$((S35PAIRS + 2))
+}
+s35_pre_nonff
+# src = todo__a (C1) в dst, где лежит C3 — откат без «+» отвергается
+( cd "$S35ROOT" && git -C fg fetch --no-tags "$S35SRC" \
+    'refs/signals/node/todo__a:refs/x/back' ) \
+    > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"; grc=$?
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35ROOT" && "$BIN" -C fm fetch --no-tags "$S35SRC" \
+    'refs/signals/node/todo__a:refs/x/back' ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"; mrc=$?
+check_rc 'стенд 35: fetch отката без «+»: код 1' "$mrc" "1"
+check_rc 'стенд 35: fetch отката без «+»: код как у git' "$mrc" "$grc"
+same_file 'стенд 35: fetch отката без «+»: stderr' "$S35ROOT/g.err" \
+    "$S35ROOT/m.err"
+check_condition 'стенд 35: fetch отката без «+»: ссылка не сдвинулась' \
+    "$([ "$(git -C "$S35ROOT/fm" rev-parse refs/x/back)" = "$S35C3" ] \
+        && echo 0 || echo 1)"
+( cd "$S35ROOT" && git -C fg fetch --no-tags "$S35SRC" \
+    '+refs/signals/node/todo__a:refs/x/back' ) \
+    > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"; grc=$?
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35ROOT" && "$BIN" -C fm fetch --no-tags "$S35SRC" \
+    '+refs/signals/node/todo__a:refs/x/back' ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"; mrc=$?
+check_rc 'стенд 35: fetch отката с «+»: код' "$mrc" "$grc"
+same_file 'стенд 35: fetch отката с «+»: stderr' "$S35ROOT/g.err" \
+    "$S35ROOT/m.err"
+same_str 'стенд 35: fetch отката с «+»: ссылка на месте' \
+    "$(git -C "$S35ROOT/fg" rev-parse refs/x/back)" \
+    "$(git -C "$S35ROOT/fm" rev-parse refs/x/back)"
+
+printf 'INFO: стенд 35: бандлы (свой и git), голый и упакованный источник\n'
+S35GB=$S35ROOT/git.bundle
+git -C "$S35SRC" bundle create --quiet "$S35GB" --all
+S35OB=$S35ROOT/our.bundle
+( cd "$S35SRC" && "$BIN" bundle create "$S35OB" --all --quiet ) > /dev/null 2>&1
+check_condition 'стенд 35: свой бандл собран' $?
+s35_bundle_fetch() { # метка файл
+    local label="$1" file="$2"
+    rm -rf "$S35ROOT/bg" "$S35ROOT/bm"
+    git init -q --bare "$S35ROOT/bg"; git init -q --bare "$S35ROOT/bm"
+    S35PAIRS=$((S35PAIRS + 1))
+    ( cd "$S35ROOT" && git -C bg fetch "$file" \
+        '+refs/signals/node/todo__b:refs/signals-sync/node/todo__b' \
+        '+refs/tags/t1:refs/tags/t1' ) > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"
+    local grc=$?
+    S35CALLS=$((S35CALLS + 1))
+    ( cd "$S35ROOT" && "$BIN" -C bm fetch "$file" \
+        '+refs/signals/node/todo__b:refs/signals-sync/node/todo__b' \
+        '+refs/tags/t1:refs/tags/t1' ) > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+    local mrc=$?
+    check_rc "$label: код" "$mrc" "$grc"
+    same_file "$label: stderr" "$S35ROOT/g.err" "$S35ROOT/m.err"
+    s35_state_git "$S35ROOT/bg" "$S35ROOT/g.state"
+    s35_state_git "$S35ROOT/bm" "$S35ROOT/m.state"
+    same_file "$label: состояние приёмника" "$S35ROOT/g.state" \
+        "$S35ROOT/m.state"
+    s35_fsck_check "$label: git fsck --strict" "$S35ROOT/bm"
+}
+s35_bundle_fetch 'стенд 35: fetch из бандла git' "$S35GB"
+s35_bundle_fetch 'стенд 35: fetch из НАШЕГО бандла (приёмка git)' "$S35OB"
+
+# бандл с предпосылкой, которой у приёмника нет
+S35PB=$S35ROOT/part.bundle
+git -C "$S35SRC" bundle create --quiet "$S35PB" \
+    refs/signals/node/todo__b '^refs/signals/node/todo__a'
+rm -rf "$S35ROOT/pg" "$S35ROOT/pm"
+git init -q --bare "$S35ROOT/pg"; git init -q --bare "$S35ROOT/pm"
+S35PAIRS=$((S35PAIRS + 1))
+( cd "$S35ROOT" && git -C pg fetch "$S35PB" \
+    '+refs/signals/node/todo__b:refs/x/b' ) \
+    > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"; grc=$?
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35ROOT" && "$BIN" -C pm fetch "$S35PB" \
+    '+refs/signals/node/todo__b:refs/x/b' ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"; mrc=$?
+check_rc 'стенд 35: бандл без предпосылки: код' "$mrc" "$grc"
+same_file 'стенд 35: бандл без предпосылки: stderr' "$S35ROOT/g.err" \
+    "$S35ROOT/m.err"
+check_condition 'стенд 35: бандл без предпосылки: объекты не уложены' \
+    "$([ -z "$(s35_objects_git "$S35ROOT/pm")" ] && echo 0 || echo 1)"
+
+# голый и упакованный источник
+git clone -q --bare "$S35SRC" "$S35ROOT/baresrc.git"
+git -C "$S35ROOT/baresrc.git" update-ref refs/signals/node/todo__a "$S35C1"
+for i in 1 2 3; do
+    printf 'pack %s\n' "$i" > "$S35ROOT/baresrc.git/p$i.txt"
+done
+git -C "$S35ROOT/baresrc.git" gc -q > /dev/null 2>&1
+s35_src_pair() { # метка каталог-источник
+    local label="$1" src="$2"
+    rm -rf "$S35ROOT/sg" "$S35ROOT/sm"
+    git init -q "$S35ROOT/sg"; git init -q "$S35ROOT/sm"
+    S35PAIRS=$((S35PAIRS + 1))
+    ( cd "$S35ROOT" && git -C sg fetch --quiet --no-tags "$src" \
+        '+refs/signals/node/todo__a:refs/x/a' ) \
+        > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"; grc=$?
+    S35CALLS=$((S35CALLS + 1))
+    ( cd "$S35ROOT" && "$BIN" -C sm fetch --quiet --no-tags "$src" \
+        '+refs/signals/node/todo__a:refs/x/a' ) \
+        > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"; mrc=$?
+    check_rc "$label: код" "$mrc" "$grc"
+    same_file "$label: stderr" "$S35ROOT/g.err" "$S35ROOT/m.err"
+    s35_state_git "$S35ROOT/sg" "$S35ROOT/g.state"
+    s35_state_git "$S35ROOT/sm" "$S35ROOT/m.state"
+    same_file "$label: состояние приёмника" "$S35ROOT/g.state" \
+        "$S35ROOT/m.state"
+    s35_fsck_check "$label: git fsck --strict" "$S35ROOT/sm"
+}
+s35_src_pair 'стенд 35: fetch из голого упакованного источника' \
+    "$S35ROOT/baresrc.git"
+S35PACKS=$(ls "$S35ROOT/baresrc.git/objects/pack"/*.pack 2>/dev/null | wc -l)
+check_condition "стенд 35: голый источник упакован (паков $S35PACKS)" \
+    "$([ "$S35PACKS" -ge 1 ] && echo 0 || echo 1)"
+
+# --- (б) push: шесть форм в голый приёмник ---------------------------------
+s35_push_pair() { # метка приёмник-голый(1) аргументы...
+    local label="$1"
+    shift 1
+    rm -rf "$S35ROOT/pg" "$S35ROOT/pm"
+    cp -a "$S35ROOT/pbase" "$S35ROOT/pg" || exit 1
+    cp -a "$S35ROOT/pbase" "$S35ROOT/pm" || exit 1
+    S35PAIRS=$((S35PAIRS + 1))
+    ( cd "$S35SRC" && git push "$S35ROOT/pg" "$@" ) \
+        > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"
+    local grc=$?
+    S35CALLS=$((S35CALLS + 1))
+    ( cd "$S35SRC" && "$BIN" push "$S35ROOT/pm" "$@" ) \
+        > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+    local mrc=$?
+    sed -i "s|$S35ROOT/pg|DST|g" "$S35ROOT/g.err"
+    sed -i "s|$S35ROOT/pm|DST|g" "$S35ROOT/m.err"
+    check_rc "$label: код выхода" "$mrc" "$grc"
+    same_file "$label: stdout" "$S35ROOT/g.out" "$S35ROOT/m.out"
+    same_file "$label: stderr" "$S35ROOT/g.err" "$S35ROOT/m.err"
+    s35_state_git "$S35ROOT/pg" "$S35ROOT/g.state"
+    s35_state_git "$S35ROOT/pm" "$S35ROOT/m.state"
+    same_file "$label: состояние приёмника" "$S35ROOT/g.state" \
+        "$S35ROOT/m.state"
+    s35_fsck_check "$label: git fsck --strict на приёмнике" "$S35ROOT/pm"
+}
+git init -q --bare "$S35ROOT/pbase" || exit 1
+check_condition 'стенд 35: приёмник для push собран' $?
+
+S35PRS='refs/signals/node/todo__*:refs/signals-sync/node/todo__*
+refs/signals/node/meta__*:refs/signals-sync/node/meta__*
+refs/signals/node/todo_ids*:refs/signals-sync/node/todo_ids*
+refs/signals/node/views*:refs/signals-sync/node/views*
+refs/signals/dct/*:refs/signals-sync/dct/*
+refs/signals/ver/*:refs/signals-sync/ver/*'
+printf 'INFO: стенд 35: форма gitsignals — push --quiet шести шаблонов\n'
+s35_push_pair 'стенд 35: git push --quiet (6 форм)' --quiet $S35PRS
+s35_push_pair 'стенд 35: push без --quiet (одна форма)' \
+    'refs/signals/node/todo__*:refs/signals-sync/node/todo__*'
+s35_push_pair 'стенд 35: push без --no-follow-tags (тег едет)' \
+    'refs/signals/node/todo__b:refs/signals-sync/node/todo__b'
+s35_push_pair 'стенд 35: push с --no-follow-tags' --no-follow-tags \
+    'refs/signals/node/todo__b:refs/signals-sync/node/todo__b'
+s35_push_pair 'стенд 35: push несуществующей ссылки источника' \
+    'refs/signals/nope:refs/x/nope'
+
+printf 'INFO: стенд 35: push — non-ff, --force, удаление, не-голый приёмник\n'
+s35_push_seeded() { # метка side-value аргументы...
+    local label="$1" pre="$2"
+    shift 2
+    rm -rf "$S35ROOT/pg" "$S35ROOT/pm"
+    git clone -q --bare "$S35SRC" "$S35ROOT/pg" || exit 1
+    cp -a "$S35ROOT/pg" "$S35ROOT/pm" || exit 1
+    for d in pg pm; do
+        git --git-dir="$S35ROOT/$d" update-ref refs/heads/side "$pre"
+        git --git-dir="$S35ROOT/$d" update-ref refs/signals-sync/node/todo__a "$pre"
+    done
+    S35PAIRS=$((S35PAIRS + 1))
+    ( cd "$S35SRC" && git push "$S35ROOT/pg" "$@" ) \
+        > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"; local grc=$?
+    S35CALLS=$((S35CALLS + 1))
+    ( cd "$S35SRC" && "$BIN" push "$S35ROOT/pm" "$@" ) \
+        > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"; local mrc=$?
+    sed -i "s|$S35ROOT/pg|DST|g" "$S35ROOT/g.err"
+    sed -i "s|$S35ROOT/pm|DST|g" "$S35ROOT/m.err"
+    check_rc "$label: код выхода" "$mrc" "$grc"
+    same_file "$label: stdout" "$S35ROOT/g.out" "$S35ROOT/m.out"
+    same_file "$label: stderr" "$S35ROOT/g.err" "$S35ROOT/m.err"
+    s35_state_git "$S35ROOT/pg" "$S35ROOT/g.state"
+    s35_state_git "$S35ROOT/pm" "$S35ROOT/m.state"
+    same_file "$label: состояние приёмника" "$S35ROOT/g.state" \
+        "$S35ROOT/m.state"
+}
+s35_push_seeded 'стенд 35: push не-fast-forward ветки (код 1, отказ)' \
+    "$S35C3" 'refs/signals/node/todo__a:refs/heads/side'
+check_condition 'стенд 35: non-ff push не сдвинул ветку приёмника' \
+    "$([ "$(git -C "$S35ROOT/pm" rev-parse refs/heads/side)" = "$S35C3" ] \
+        && echo 0 || echo 1)"
+s35_push_seeded 'стенд 35: push не-fast-forward с --force' \
+    "$S35C3" --force 'refs/signals/node/todo__a:refs/heads/side'
+same_str 'стенд 35: push --force сдвинул ветку приёмника' "$S35C1" \
+    "$(git -C "$S35ROOT/pm" rev-parse refs/heads/side)"
+s35_push_seeded 'стенд 35: push не-fast-forward с «+» в refspec' \
+    "$S35C3" '+refs/signals/node/todo__a:refs/heads/side'
+s35_push_seeded 'стенд 35: push отката не-branch ссылки (отклонён)' \
+    "$S35C3" 'refs/signals/node/todo__a:refs/signals-sync/node/todo__a'
+same_str 'стенд 35: push отката non-branch: ссылка не сдвинулась' "$S35C3" \
+    "$(git -C "$S35ROOT/pm" rev-parse refs/signals-sync/node/todo__a)"
+s35_push_seeded 'стенд 35: push отката не-branch ссылки с «+»' \
+    "$S35C3" '+refs/signals/node/todo__a:refs/signals-sync/node/todo__a'
+same_str 'стенд 35: push отката non-branch с «+»: на C1' "$S35C1" \
+    "$(git -C "$S35ROOT/pm" rev-parse refs/signals-sync/node/todo__a)"
+
+# удаление ссылки
+rm -rf "$S35ROOT/dg" "$S35ROOT/dm"
+git clone -q --bare "$S35SRC" "$S35ROOT/dg"; cp -a "$S35ROOT/dg" "$S35ROOT/dm"
+( cd "$S35SRC" && git push --quiet "$S35ROOT/dg" \
+    'refs/signals/node/todo__a:refs/signals-sync/node/todo__a' )
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35SRC" && "$BIN" push --quiet "$S35ROOT/dm" \
+    'refs/signals/node/todo__a:refs/signals-sync/node/todo__a' )
+S35PAIRS=$((S35PAIRS + 1))
+( cd "$S35SRC" && git push "$S35ROOT/dg" ':refs/signals-sync/node/todo__a' ) \
+    > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"; grc=$?
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35SRC" && "$BIN" push "$S35ROOT/dm" ':refs/signals-sync/node/todo__a' ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"; mrc=$?
+sed -i "s|$S35ROOT/dg|DST|g" "$S35ROOT/g.err"
+sed -i "s|$S35ROOT/dm|DST|g" "$S35ROOT/m.err"
+check_rc 'стенд 35: push удаления ссылки: код' "$mrc" "$grc"
+same_file 'стенд 35: push удаления ссылки: stderr' "$S35ROOT/g.err" \
+    "$S35ROOT/m.err"
+check_condition 'стенд 35: push удаления ссылки: ссылки нет' \
+    "$(! git -C "$S35ROOT/dm" rev-parse --verify -q \
+        refs/signals-sync/node/todo__a > /dev/null && echo 0 || echo 1)"
+
+# приёмник не репозиторий / в не-голый / в проверенную ветку
+mkdir -p "$S35ROOT/plain"
+( cd "$S35SRC" && "$BIN" push "$S35ROOT/plain" \
+    'refs/heads/main:refs/heads/main' ) > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+mrc=$?
+( cd "$S35SRC" && git push "$S35ROOT/plain" \
+    'refs/heads/main:refs/heads/main' ) > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"
+grc=$?
+S35CALLS=$((S35CALLS + 1))
+check_rc 'стенд 35: push в не-репозиторий: код' "$mrc" "$grc"
+same_file 'стенд 35: push в не-репозиторий: stderr' "$S35ROOT/g.err" \
+    "$S35ROOT/m.err"
+
+rm -rf "$S35ROOT/wg" "$S35ROOT/wm"
+git clone -q "$S35SRC" "$S35ROOT/wg"; cp -a "$S35ROOT/wg" "$S35ROOT/wm"
+S35PAIRS=$((S35PAIRS + 1))
+( cd "$S35SRC" && git push "$S35ROOT/wg" \
+    'refs/signals/node/todo__a:refs/signals-sync/node/todo__a' ) \
+    > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"; grc=$?
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35SRC" && "$BIN" push "$S35ROOT/wm" \
+    'refs/signals/node/todo__a:refs/signals-sync/node/todo__a' ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"; mrc=$?
+sed -i "s|$S35ROOT/wg|WT|g" "$S35ROOT/g.err"
+sed -i "s|$S35ROOT/wm|WT|g" "$S35ROOT/m.err"
+check_rc 'стенд 35: push в не-голый (новая ссылка): код' "$mrc" "$grc"
+same_file 'стенд 35: push в не-голый (новая ссылка): stderr' \
+    "$S35ROOT/g.err" "$S35ROOT/m.err"
+same_str 'стенд 35: push в не-голый: ссылка на месте' \
+    "$(git -C "$S35ROOT/wg" rev-parse refs/signals-sync/node/todo__a)" \
+    "$(git -C "$S35ROOT/wm" rev-parse refs/signals-sync/node/todo__a)"
+
+rm -rf "$S35ROOT/wt2"
+git clone -q "$S35SRC" "$S35ROOT/wt2"
+( cd "$S35SRC" && "$BIN" push "$S35ROOT/wt2" \
+    '+refs/signals/node/todo__a:refs/heads/main' ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"; mrc=$?
+S35CALLS=$((S35CALLS + 1))
+check_condition 'стенд 35: push в проверенную ветку: отказ (код 1)' \
+    "$([ "$mrc" = 1 ] && echo 0 || echo 1)"
+contains 'стенд 35: push в проверенную ветку: текст отказа' \
+    "$S35ROOT/m.err" 'refusing to update checked out branch: refs/heads/main'
+same_str 'стенд 35: push в проверенную ветку: ветка не сдвинулась' \
+    "$(git -C "$S35SRC" rev-parse refs/heads/main)" \
+    "$(git -C "$S35ROOT/wt2" rev-parse refs/heads/main)"
+
+# push в бандл — отказ 129 с причиной
+( cd "$S35SRC" && "$BIN" push "$S35GB" \
+    'refs/heads/main:refs/heads/main' ) > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+brc=$?
+S35CALLS=$((S35CALLS + 1))
+check_rc 'стенд 35: push в бандл — отказ 129' "$brc" "129"
+contains 'стенд 35: push в бандл: причина' "$S35ROOT/m.err" \
+    'a bundle is created for fetch only'
+
+# --- (в) своё хранилище как приёмник и как источник ------------------------
+rm -rf "$S35ROOT/store"
+mkdir -p "$S35ROOT/store"
+( cd "$S35ROOT/store" && "$BIN" init -q . ) > /dev/null 2>&1
+check_condition 'стенд 35: своё хранилище-приёмник создано' $?
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35ROOT/store" && "$BIN" fetch --quiet --no-tags "$S35SRC" $S35RS ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+check_rc 'стенд 35: fetch в своё хранилище: код' "$?" "0"
+rm -rf "$S35ROOT/sref"
+cp -a "$S35ROOT/base" "$S35ROOT/sref"
+git -C "$S35ROOT/sref" fetch -q --no-tags "$S35SRC" $S35RS
+S35PAIRS=$((S35PAIRS + 1))
+S35GREF=$(s35_refs_git "$S35ROOT/sref" | sort)
+S35MREF=$(s35_refs_store "$S35ROOT/store" | sort)
+same_str 'стенд 35: своё хранилище держит те же ссылки' "$S35GREF" "$S35MREF"
+check_condition 'стенд 35: своё хранилище: FETCH_HEAD записан' \
+    "$([ -s "$S35ROOT/store/FETCH_HEAD" ] && echo 0 || echo 1)"
+check_condition 'стенд 35: своё хранилище: fsck мини-гита' \
+    "$( cd "$S35ROOT/store" && "$BIN" fsck --strict --no-dangling \
+        > /dev/null 2>&1; echo $?)"
+
+# своё хранилище как ИСТОЧНИК: приёмник — настоящий .git, приёмка git'ом
+rm -rf "$S35ROOT/fromstore"
+git init -q "$S35ROOT/fromstore"
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35ROOT/fromstore" && "$BIN" fetch --quiet --no-tags \
+    "$S35ROOT/store" '+refs/signals-sync/node/todo__*:refs/x/*' ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+check_rc 'стенд 35: fetch ИЗ своего хранилища в .git: код' "$?" "0"
+check_condition 'стенд 35: fetch из хранилища: git fsck --strict' \
+    "$(git -C "$S35ROOT/fromstore" fsck --strict --no-dangling \
+        > "$S35ROOT/fsck.out" 2>&1; [ -s "$S35ROOT/fsck.out" ] && echo 1 \
+        || echo 0)"
+same_str 'стенд 35: fetch из хранилища: набор объектов равен git-стороне' \
+    "$(s35_objects_git "$S35ROOT/fm")" \
+    "$(s35_objects_git "$S35ROOT/fromstore")"
+S35PAIRS=$((S35PAIRS + 1))
+
+# push из git в своё хранилище и обратно
+rm -rf "$S35ROOT/pstore"
+mkdir -p "$S35ROOT/pstore"
+( cd "$S35ROOT/pstore" && "$BIN" init -q . ) > /dev/null 2>&1
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35SRC" && "$BIN" push --quiet "$S35ROOT/pstore" \
+    'refs/signals/node/todo__a:refs/signals-sync/node/todo__a' ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+check_rc 'стенд 35: push в своё хранилище: код' "$?" "0"
+same_str 'стенд 35: push в своё хранилище: ссылка' "$S35C1" \
+    "$( cd "$S35ROOT/pstore" && "$BIN" rev-parse \
+        refs/signals-sync/node/todo__a )"
+rm -rf "$S35ROOT/frompstore"
+git init -q --bare "$S35ROOT/frompstore"
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35ROOT/pstore" && "$BIN" push --quiet "$S35ROOT/frompstore" \
+    'refs/signals-sync/node/todo__a:refs/signals-sync/node/todo__a' ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+check_rc 'стенд 35: push из своего хранилища в .git: код' "$?" "0"
+check_condition 'стенд 35: push из хранилища: git fsck --strict' \
+    "$(git -C "$S35ROOT/frompstore" fsck --strict --no-dangling \
+        > "$S35ROOT/fsck.out" 2>&1; [ -s "$S35ROOT/fsck.out" ] && echo 1 \
+        || echo 0)"
+same_str 'стенд 35: push из хранилища: ссылка' "$S35C1" \
+    "$(git -C "$S35ROOT/frompstore" rev-parse refs/signals-sync/node/todo__a)"
+
+# --- (г) сеть и прочие отказы ---------------------------------------------
+for spec in 'https://example.invalid/x.git' 'ssh://host/x.git' 'user@host:x.git'; do
+    S35CALLS=$((S35CALLS + 1))
+    ( cd "$S35ROOT/fm" && "$BIN" fetch --quiet "$spec" \
+        '+refs/heads/main:refs/x/m' ) > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+    mrc=$?
+    check_rc "стенд 35: fetch сети ($spec) — отказ 129" "$mrc" "129"
+    contains "стенд 35: fetch сети ($spec): причина" "$S35ROOT/m.err" \
+        'no network, ssh or http'
+    S35CALLS=$((S35CALLS + 1))
+    ( cd "$S35SRC" && "$BIN" push --quiet "$spec" \
+        'refs/heads/main:refs/heads/main' ) \
+        > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+    mrc=$?
+    check_rc "стенд 35: push сети ($spec) — отказ 129" "$mrc" "129"
+done
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35SRC" && "$BIN" fetch --depth=1 "$S35SRC" ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+check_rc 'стенд 35: fetch --depth — отказ 129' "$?" "129"
+contains 'стенд 35: fetch --depth: причина' "$S35ROOT/m.err" \
+    'fetch option'
+
+# --- (г2) срез 33, доработка по приёмке: file://, fetch без dst, метки,
+# --- отказ пушу в проверенную ветку, тишина --quiet при отказе ------------
+printf 'INFO: стенд 35: file://, no-dst, метки по источнику, проверенная ветка\n'
+s35_fetch_pair 'стенд 35: fetch из file:// источника' 1 "file://$S35SRC" \
+    --quiet --no-tags '+refs/signals/node/todo__*:refs/signals-sync/node/todo__*'
+s35_fetch_pair 'стенд 35: fetch без dst по тегу (метка tag, без тегов-соседей)' \
+    1 "$S35SRC" 'refs/tags/t1'
+s35_fetch_pair 'стенд 35: fetch без dst по ветке (метка branch, теги не едут)' \
+    1 "$S35SRC" 'refs/heads/main'
+s35_fetch_pair 'стенд 35: fetch без dst по refs/signals (метка branch)' 1 \
+    "$S35SRC" 'refs/signals/node/todo__a'
+s35_fetch_pair 'стенд 35: метка [new branch] по источнику (heads -> refs/x)' \
+    1 "$S35SRC" '+refs/heads/main:refs/x/main'
+s35_fetch_pair 'стенд 35: fetch без dst по лёгкому тегу' 1 \
+    "$S35SRC" 'refs/tags/light'
+# no-dst рядом с refspec С dst: теги следуют (проба Q3). ПОРЯДОК строк
+# автоследованных тегов у git — порядок его внутренней карты ссылок (пробы
+# dbg9..dbg11: он разный в разных наборах refspec), у нас — по именам;
+# поэтому здесь сверяются код, stdout, набор строк FETCH_HEAD, ссылки и
+# объекты, а не байты (расхождение названо в отчёте и ниже).
+rm -rf "$S35ROOT/ng" "$S35ROOT/nm"
+cp -a "$S35ROOT/base" "$S35ROOT/ng"; cp -a "$S35ROOT/base" "$S35ROOT/nm"
+S35PAIRS=$((S35PAIRS + 1))
+( cd "$S35ROOT" && git -C ng fetch "$S35SRC" 'refs/signals/node/todo__a' \
+    '+refs/heads/main:refs/x/main' ) > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"
+grc=$?
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35ROOT" && "$BIN" -C nm fetch "$S35SRC" 'refs/signals/node/todo__a' \
+    '+refs/heads/main:refs/x/main' ) > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+mrc=$?
+check_rc 'стенд 35: no-dst рядом с refspec с dst: код' "$mrc" "$grc"
+same_file 'стенд 35: no-dst рядом с refspec с dst: stdout' \
+    "$S35ROOT/g.out" "$S35ROOT/m.out"
+same_str 'стенд 35: no-dst рядом с refspec с dst: набор строк FETCH_HEAD' \
+    "$(sort "$S35ROOT/ng/FETCH_HEAD")" "$(sort "$S35ROOT/nm/FETCH_HEAD")"
+same_str 'стенд 35: no-dst рядом с refspec с dst: ссылки' \
+    "$(s35_refs_git "$S35ROOT/ng" | sort)" "$(s35_refs_git "$S35ROOT/nm" | sort)"
+same_str 'стенд 35: no-dst рядом с refspec с dst: объекты' \
+    "$(s35_objects_git "$S35ROOT/ng")" "$(s35_objects_git "$S35ROOT/nm")"
+same_str 'стенд 35: no-dst рядом с refspec с dst: строки тегов (набор)' \
+    "$(grep 'new tag' "$S35ROOT/g.err" | sed 's/  */ /g' | sort)" \
+    "$(grep 'new tag' "$S35ROOT/m.err" | sed 's/  */ /g' | sort)"
+s35_fsck_check 'стенд 35: no-dst рядом с refspec с dst: git fsck --strict' \
+    "$S35ROOT/nm"
+s35_fetch_pair 'стенд 35: fetch из file://localhost/<путь>' 1 \
+    "file://localhost$S35SRC" 'refs/heads/main:refs/x/main'
+# file:// с непустым «хостом» — наш 129 с причиной (у git 128 и хост
+# игнорируется: объявленное расхождение)
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35ROOT/fm" && "$BIN" fetch --quiet 'file://relative/tmp/nope' \
+    '+refs/heads/main:refs/x/m' ) > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+frc=$?
+check_rc 'стенд 35: file:// с «хостом» — отказ 129' "$frc" "129"
+contains 'стенд 35: file:// с «хостом»: причина' "$S35ROOT/m.err" \
+    'only file:// with a local absolute path is supported'
+
+# push в НЕ-голый приёмник, где dst — ветка символического HEAD (git откажет)
+rm -rf "$S35ROOT/wg" "$S35ROOT/wm"
+git init -q -b main "$S35ROOT/wg"; cp -a "$S35ROOT/wg" "$S35ROOT/wm"
+S35PAIRS=$((S35PAIRS + 1))
+( cd "$S35SRC" && git push --quiet "$S35ROOT/wg" \
+    'refs/heads/main:refs/heads/main' ) > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"
+grc=$?
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35SRC" && "$BIN" push --quiet "$S35ROOT/wm" \
+    'refs/heads/main:refs/heads/main' ) > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+mrc=$?
+sed -i "s|$S35ROOT/wg|WT|g" "$S35ROOT/g.err"
+sed -i "s|$S35ROOT/wm|WT|g" "$S35ROOT/m.err"
+check_rc 'стенд 35: push в unborn-ветку не-голого приёмника: код как у git' \
+    "$mrc" "$grc"
+check_rc 'стенд 35: push в проверенную ветку: отказ 1' "$mrc" "1"
+same_file 'стенд 35: push в проверенную ветку: stderr дословно' \
+    "$S35ROOT/g.err" "$S35ROOT/m.err"
+same_str 'стенд 35: push в проверенную ветку: ссылка НЕ создана' "" \
+    "$(git -C "$S35ROOT/wm" for-each-ref --format='%(refname)' refs/heads/main)"
+s35_fsck_check 'стенд 35: push в проверенную ветку: git fsck --strict' \
+    "$S35ROOT/wm"
+
+# receive.denyCurrentBranch=warn: git разрешает с предупреждением (байт в байт)
+rm -rf "$S35ROOT/ww_g" "$S35ROOT/ww_m"
+git init -q -b main "$S35ROOT/ww_g"; cp -a "$S35ROOT/ww_g" "$S35ROOT/ww_m"
+git -C "$S35ROOT/ww_g" config receive.denyCurrentBranch warn
+git -C "$S35ROOT/ww_m" config receive.denyCurrentBranch warn
+S35PAIRS=$((S35PAIRS + 1))
+( cd "$S35SRC" && git push "$S35ROOT/ww_g" \
+    '+refs/heads/main:refs/heads/main' ) > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"
+grc=$?
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35SRC" && "$BIN" push "$S35ROOT/ww_m" \
+    '+refs/heads/main:refs/heads/main' ) > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+mrc=$?
+sed -i "s|$S35ROOT/ww_g|WT|g" "$S35ROOT/g.err"
+sed -i "s|$S35ROOT/ww_m|WT|g" "$S35ROOT/m.err"
+check_rc 'стенд 35: denyCurrentBranch=warn: код' "$mrc" "$grc"
+same_file 'стенд 35: denyCurrentBranch=warn: stderr дословно' \
+    "$S35ROOT/g.err" "$S35ROOT/m.err"
+same_str 'стенд 35: denyCurrentBranch=warn: ветка обновлена' \
+    "$(git -C "$S35ROOT/ww_g" rev-parse refs/heads/main)" \
+    "$(git -C "$S35ROOT/ww_m" rev-parse refs/heads/main)"
+
+# receive.denyCurrentBranch=ignore: git разрешает, и мы тоже
+rm -rf "$S35ROOT/wi"
+git init -q -b main "$S35ROOT/wi"
+git -C "$S35ROOT/wi" config receive.denyCurrentBranch ignore
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35SRC" && "$BIN" push --quiet "$S35ROOT/wi" \
+    '+refs/heads/main:refs/heads/main' ) > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"
+check_rc 'стенд 35: denyCurrentBranch=ignore — пуш проходит' "$?" "0"
+same_str 'стенд 35: denyCurrentBranch=ignore — ветка обновлена' "$S35C3" \
+    "$(git -C "$S35ROOT/wi" rev-parse refs/heads/main)"
+
+# --quiet при ОТКАЗЕ не глушит вывод (проба V)
+rm -rf "$S35ROOT/qg" "$S35ROOT/qm"
+git clone -q --bare "$S35SRC" "$S35ROOT/qg"; cp -a "$S35ROOT/qg" "$S35ROOT/qm"
+for d in qg qm; do
+    git --git-dir="$S35ROOT/$d" update-ref refs/heads/older "$S35C3"
+    git --git-dir="$S35ROOT/$d" update-ref refs/heads/newer "$S35C3"
+done
+S35PAIRS=$((S35PAIRS + 1))
+( cd "$S35SRC" && git push --quiet "$S35ROOT/qg" \
+    'refs/signals/node/todo__a:refs/heads/newer' ) \
+    > "$S35ROOT/g.out" 2> "$S35ROOT/g.err"; grc=$?
+S35CALLS=$((S35CALLS + 1))
+( cd "$S35SRC" && "$BIN" push --quiet "$S35ROOT/qm" \
+    'refs/signals/node/todo__a:refs/heads/newer' ) \
+    > "$S35ROOT/m.out" 2> "$S35ROOT/m.err"; mrc=$?
+sed -i "s|$S35ROOT/qg|DST|g" "$S35ROOT/g.err"
+sed -i "s|$S35ROOT/qm|DST|g" "$S35ROOT/m.err"
+check_rc 'стенд 35: --quiet при отказе: код' "$mrc" "$grc"
+same_file 'стенд 35: --quiet при отказе: вывод как у git' "$S35ROOT/g.err" \
+    "$S35ROOT/m.err"
+
+# --- (д) замеры против git (медиана 5) ------------------------------------
+S35MB=$S35ROOT/bench
+rm -rf "$S35MB"
+mkdir -p "$S35MB"
+git init -q "$S35MB/w" || exit 1
+( cd "$S35MB/w"
+  printf 'b\n' > b.txt; git add b.txt
+  $S35G commit -q -m 'бенч 1'
+  printf 'b2\n' > b2.txt; git add b2.txt
+  $S35G commit -q -m 'бенч 2'
+  printf 'b3\n' > b3.txt; git add b3.txt
+  $S35G commit -q -m 'бенч 3'
+  c1=$(git rev-parse HEAD~2); c3=$(git rev-parse HEAD)
+  git update-ref refs/signals/node/todo__a "$c1"
+  git update-ref refs/signals/node/todo__b "$c3"
+  git update-ref refs/signals/dct/abc "$c3" )
+S35MEDIAN() { printf '%s\n' $1 | sort -n | awk 'NR==3{print}'; }
+s35_fetch_median() { # сторона (git|mg)
+    local side=$1 vals='' i t0 t1 dir
+    for i in 1 2 3 4 5; do
+        dir=$S35MB/recv.$side.$i
+        rm -rf "$dir"
+        git init -q --bare "$dir"
+        t0=$EPOCHREALTIME
+        if [ "$side" = git ]; then
+            git -C "$dir" fetch --quiet --no-tags "$S35MB/w" \
+                '+refs/signals/node/todo__*:refs/signals-sync/node/todo__*' \
+                '+refs/signals/dct/*:refs/signals-sync/dct/*' > /dev/null 2>&1
+        else
+            "$BIN" -C "$dir" fetch --quiet --no-tags "$S35MB/w" \
+                '+refs/signals/node/todo__*:refs/signals-sync/node/todo__*' \
+                '+refs/signals/dct/*:refs/signals-sync/dct/*' > /dev/null 2>&1
+        fi
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    S35MEDIAN "$vals"
+}
+s35_push_median() { # сторона (git|mg)
+    local side=$1 vals='' i t0 t1 dir
+    for i in 1 2 3 4 5; do
+        dir=$S35MB/recv.$side.p$i
+        rm -rf "$dir"
+        git init -q --bare "$dir"
+        t0=$EPOCHREALTIME
+        if [ "$side" = git ]; then
+            git -C "$S35MB/w" push --quiet "$dir" \
+                'refs/signals/node/todo__*:refs/signals-sync/node/todo__*' \
+                > /dev/null 2>&1
+        else
+            "$BIN" push --quiet "$dir" \
+                'refs/signals/node/todo__*:refs/signals-sync/node/todo__*' \
+                > /dev/null 2>&1
+        fi
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    S35MEDIAN "$vals"
+}
+S35CALLS=$((S35CALLS + 1))
+S35FMG=$(s35_fetch_median mg)
+S35FGIT=$(s35_fetch_median git)
+printf '      fetch (2 refspec):  мини-гит %s, git %s\n' \
+    "$(ms "$S35FMG")" "$(ms "$S35FGIT")"
+check_condition "стенд 35: fetch не хуже 3x git ($(ms "$S35FMG") против $(ms "$S35FGIT"))" \
+    "$([ "$S35FMG" -le $((S35FGIT * 3 + 2000)) ] && echo 0 || echo 1)"
+S35PMG=$(s35_push_median mg)
+S35PGIT=$(s35_push_median git)
+printf '      push (1 refspec):   мини-гит %s, git %s\n' \
+    "$(ms "$S35PMG")" "$(ms "$S35PGIT")"
+check_condition "стенд 35: push не хуже 3x git ($(ms "$S35PMG") против $(ms "$S35PGIT"))" \
+    "$([ "$S35PMG" -le $((S35PGIT * 3 + 2000)) ] && echo 0 || echo 1)"
+
+printf 'INFO: стенд 35: парных сверок %d, вызовов мини-гита в парах %d\n' \
+    "$S35PAIRS" "$S35CALLS"
+check_condition 'стенд 35: мини-гит вызывался в парах (барьер счётчика)' \
+    "$([ "$S35CALLS" -ge "$S35PAIRS" ] && echo 0 || echo 1)"
+printf 'INFO: стенд 35: осознанные расхождения (названы в отчёте среза):\n'
+printf '      * объекты ставятся СВОБОДНЫМИ всегда; git пакует, когда\n'
+printf '        объектов больше своего порога (на объёмах gitsignals\n'
+printf '        расхождения нет — проба A6), поэтому набор объектов\n'
+printf '        сравнивается списком, а не count-objects;\n'
+printf '      * выравнивание имени источника в негромком fetch: у git\n'
+printf '        ширина зависит от его внутренних партий, у мини-гита —\n'
+printf '        на строку; сверка stderr идёт на формах, где git\n'
+printf '        выравнивает одинаково (одна ссылка, формы gitsignals);\n'
+printf '      * отказ пушу в проверенную ветку не повторяет хвостовых\n'
+printf '        пробелов sideband-передачи git (проверяется текст и код);\n'
+printf '      * порядок строк автоследованных тегов, когда fetch смешивает\n'
+printf '        refspec без dst и refspec с dst: у git это порядок его\n'
+printf '        внутренней карты ссылок (в разных наборах разный), у нас —\n'
+printf '        по именам; сверяются набор строк, ссылки и объекты;\n'
+printf '      * сети (http/ssh/scp) — 129 с причиной, у git 128;\n'
+printf '      * update-ref --no-deref, reflog и хуки приёмника не пишутся\n'
+printf '        (решение срезов 30/33).\n'
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

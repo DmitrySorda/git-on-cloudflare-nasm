@@ -45,23 +45,24 @@
 
 ## Мини-git (C поверх ядра)
 
-Каталог `minigit/`: программа на C поверх ядра — `init`, `hash-object`,
-`cat-file`, `check-ref-format`, `rev-parse`, `for-each-ref`, `rev-list`,
-`update-ref`, `pack-refs`; хранилище — формат сервера, системный git не нужен.
-Опция `-C <путь>` и чтение настоящего `.git` целиком (ссылки — срез 20,
-свободные объекты — срез 22, упакованные объекты и цепочки дельт — срез 23b),
-режим только чтение. Обёртки ядра со
+Каталог `minigit/`: программа на C поверх ядра — весь объём первого
+потребителя: `init`, `hash-object`, `cat-file`, `check-ref-format`,
+`rev-parse`, `for-each-ref`, `rev-list`, `update-ref`, `pack-refs`, `log`,
+`merge-base`, `show`, `ls-tree`, `mktree`, `commit-tree`, `fast-import`,
+`count-objects`, `fsck`, `remote`, `bundle`, `fetch`, `push`; хранилище —
+формат сервера, системный git не нужен. Опция `-C <путь>` и настоящий `.git`
+целиком: чтение (ссылки — срез 20, свободные объекты — 22, паки и цепочки
+дельт — 23b) и запись тем же форматом, что у git (объекты, ссылки с лок-файлами
+и транзакционным `--stdin`, `pack-refs` байт в байт, пак для бандла; срезы
+29–32); транспорт — `remote`/`bundle` и `fetch`/`push` по локальному пути,
+`file://` и bundle-файлу с refspec-шаблонами «+», «*» и `FETCH_HEAD` (срез 33);
+сети ssh/http — осознанно вне рамок, отказ 129 с причиной. Обёртки ядра со
 структурным выходом — `minigit/kernel.h`; сокращённый SHA, даты raw/unix,
-разыменование annotated-тегов — ядро (docs/CONTRACT.md, п. 18). Формы, которые
-зовёт первый потребитель, закрыты целиком: `<rev>:<path>`, `<rev>^{commit}`,
-`cat-file -e/--batch-check/<тип> <объект>`, `rev-list --no-merges`,
-`%(contents:subject)`/`%(contents)`, `init -q/--bare`, запись ссылок
-(`update-ref` с CAS, `-d`, `--stdin` одной транзакцией) и упаковка ссылок
-(`pack-refs`, packed-refs байт в байт как у git). Стенд
-`make verify-minigit` — 4848 сверок против git; формы вызовов первого
+разыменование annotated-тегов — ядро (docs/CONTRACT.md, п. 18). Стенд
+`make verify-minigit` — 5079 сверок против git; формы вызовов первого
 потребителя разбирает `tools/gitsignals_usage.py`. Цели проекта и состояние —
 `docs/MINIGIT.md`; что не дословно и что ждёт ядра — docs/PROTOCOL.md, разделы
-39–67 (в том числе потеря скорости на тысячах ссылок — `tools/realrepo_check.py`).
+39–68 (в том числе потеря скорости на тысячах ссылок — `tools/realrepo_check.py`).
 
 ## Как проверять
 

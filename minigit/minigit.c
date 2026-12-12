@@ -164,6 +164,9 @@ static int backend = BACKEND_STORE;
 static int option_dir_given;    /* был -C: он отменяет MINIGIT_DIR */
 static char *git_dir;           /* каталог метаданных: HEAD, objects/, refs/ */
 static char *git_common;        /* общий каталог ссылок (commondir или git_dir) */
+/* Срез 33: каталог «чужого» хранилища при обмене (fetch/push); пока он
+ * задан, store_dir() отдаёт его — клиент работает в cwd, пир лежит рядом. */
+static char *repo_override_dir;
 
 /* Причины отказа на git-бэкенде: код 129 и единый вид сообщения. */
 #define GIT_READ_ONLY "writing into .git is disabled (slice 21)"
@@ -286,6 +289,8 @@ static void usage_main(void)
           "   fsck              Verifies the connectivity and validity of the objects in the database\n"
           "   remote            Manage set of tracked repositories\n"
           "   bundle            Create, unpack, and manipulate bundle files\n"
+          "   fetch             Download objects and refs from another repository\n"
+          "   push              Update remote refs along with associated objects\n"
           "\n"
           "with -C <path> the repository is searched from that directory, as git\n"
           "does; a real .git is read as well (references only, slice 20).\n",
@@ -2642,6 +2647,8 @@ static const char *store_dir(void)
 {
     const char *dir;
 
+    if (repo_override_dir != NULL)
+        return repo_override_dir;
     if (option_dir_given)
         return ".";
     dir = getenv("MINIGIT_DIR");
@@ -17269,6 +17276,2817 @@ static int cmd_bundle(int argc, char **argv)
     }
 }
 
+
+/* ================= срез 33: транспорт (2) — fetch и push =================
+ *
+ * gitsignals зовёт обмен ровно так (grep по ~/Projects/gitsignals/gitsignals.sh):
+ *   git -C "$REPO" fetch --quiet --no-tags "$spec" '+<шаблон>:refs/signals-sync/<…>' …
+ *   git -C "$REPO" push  --quiet "$spec" '<шаблон>:<шаблон>' …
+ * spec у него — realpath каталога репозитория либо (для fetch) файл-бандл.
+ * Правила git 2.53.0 сняты пробами build/minigit-22_probe_{a..m}.{sh,log}.
+ *
+ * Что делает git (пробы a..m):
+ *   * fetch по каталогу копирует в приёмник ОБЪЕКТЫ, достижимые от вершин
+ *     совпавших ссылок, и обновляет ссылки приёмника по refspec; префикс «+»
+ *     разрешает откат, без него откат — « ! [rejected] … (non-fast-forward)»
+ *     и код 1 (проба C4), --quiet глушит текст, но не код (C6);
+ *   * FETCH_HEAD пишется ВСЕГДА, даже когда ни одна ссылка не совпала
+ *     (пустой файл, проба E1). Формат строки — «<sha>\t\t<описание>», где
+ *     описание: «branch '<имя>' of <spec>», «tag '<имя>' of <spec>»,
+ *     «'<полное имя>' of <spec>»; у фетча без refspec — просто «<spec>»;
+ *     автоследование тегов добавляет «<sha>\tnot-for-merge\ttag '<имя>' of
+ *     <spec>» (B9, F5, F7);
+ *   * статусы fetch идут в STDERR после строки «From <spec>»:
+ *     « * [new ref]         <src> -> <dst>», «   <old7>..<new7>  <src> -> <dst>»,
+ *     « + <old7>...<new7> <src> -> <dst>  (forced update)»,
+ *     « ! [rejected]        <src> -> <dst>  (non-fast-forward)»,
+ *     « t [tag update]      t1         -> t1»; совпадающие ссылки не
+ *     печатаются вовсе (C2). Сводка выровнена в поле 17 (по 7 знаков
+ *     сокращения), имя источника — в поле max(10, самое длинное из
+ *     выводимых) + 1 (пробы I, J: «a          -> b», «a                    ->
+ *     aa» рядом с 20-значным именем);
+ *   * push копирует объекты, достижимые от отправляемых вершин, обновляет
+ *     ссылки ПРИЁМНИКА (лок-файлы и packed-refs — слой среза 30) и печатает
+ *     статусы в STDERR после «To <spec>»; «Everything up-to-date», когда
+ *     менять нечего. Не-fast-forward для refs/heads отклоняется (« ! [rejected]
+ *     old -> old (non-fast-forward)», код 1), для прочих ссылок откат
+ *     РАЗРЕШЁН (D7: приёмник принял откат refs/signals-sync/ver/v5). Удаление
+ *     «:<ref>» печатает « - [deleted]         <ref>»; в НЕ-голый приёмник пуш
+ *     в проверенную ветку отклоняется (E16). У push удалённое имя НЕ
+ *     выравнивается («a -> b», проба H);
+ *   * и fetch, и push по умолчанию тянут за собой ТЕГИ: fetch — те, чьи
+ *     объекты после обмена есть локально (и лёгкие тоже, F7), push — только
+ *     annotated и только достижимые от отправляемых вершин (F1, G8);
+ *   * fetch из БАНДЛА читает шапку и ПАК и ставит ВСЕ объекты пака (проба M:
+ *     запрошена одна ссылка — в приёмнике все объекты пака), шапка служит
+ *     источником имён; предпосылки, которых у приёмника нет, отвергают fetch
+ *     кодом 1 и текстом «error: Repository lacks these prerequisite commits:»
+ *     (E8);
+ *   * приёмник и источник — настоящий .git (рабочее дерево, голый,
+ *     упакованный) или своё хранилище; для fetch ещё и бандл. Сети: «://» и
+ *     scp-подобное «хост:путь» — отказ 129 с причиной.
+ *
+ * Как сделано. Сторона-пир открывается «контекстом репозитория»: снимок
+ * глобального состояния (.git-слой объектов и уровень ссылок, включая кэш
+ * абсолютного пути refs/) переключается на пира, работа идёт ТЕМИ ЖЕ
+ * функциями, что и со своим репозиторием, затем состояние возвращается.
+ * Объекты копируются СВОБОДНЫМИ (слой среза 29) — так же поступает git на
+ * объёмах gitsignals (проба A6: после fetch 6 свободных объектов); на
+ * объёмах выше своего порога git пакует, у нас всегда свободные — это
+ * расхождение названо в отчёте и проверяется по НАБОРУ объектов.
+ */
+
+/* Каталог хранилища «чужой» стороны обмена: пока он задан, store_dir()
+ * отдаёт его (клиент работает в cwd, пир лежит в другом каталоге). */
+static char *repo_override_dir;
+
+/* Снимок состояния репозитория. Всё, что зависит от того, ГДЕ лежит
+ * репозиторий, живёт в глобальных переменных (.git-слой среза 22–23c и
+ * уровень ссылок среза 30); снимок переносит их на пира и обратно. */
+struct repo_ctx {
+    int backend;
+    char *git_dir;
+    char *git_common;
+    char *override_dir;
+    char *refs_base;                /* кэш git_refs_abs */
+    /* .git-слой объектов: пути, переписи, паки и кэши разжатых тел */
+    char *objects_path;
+    unsigned char *keys;
+    size_t keys_count;
+    int keys_ready;
+    char cache_hex[41];
+    int cache_ready;
+    unsigned cache_type;
+    uint64_t cache_size;
+    unsigned char *cache_body;
+    struct git_pack *packs;
+    size_t packs_count;
+    size_t packs_cap;
+    int packs_ready;
+    uint64_t packed_objects;
+    struct git_pobj *slots[PACK_CACHE_SLOTS];
+    uint64_t pobj_bytes;
+    unsigned long long pobj_tick;
+    size_t bucket[PACK_CACHE_BUCKETS];
+    size_t next[PACK_CACHE_SLOTS];
+    struct git_meta metas[GIT_META_SLOTS];
+    int loose_seen;
+};
+
+/* Глобальное состояние — в пустое (свежий .git-слой, своего хранилища нет). */
+static void repo_ctx_clear(void)
+{
+    backend = BACKEND_STORE;
+    git_dir = NULL;
+    git_common = NULL;
+    repo_override_dir = NULL;
+    git_refs_base = NULL;
+    git_objects_path = NULL;
+    git_keys = NULL;
+    git_keys_count = 0;
+    git_keys_ready = 0;
+    git_cache_hex[0] = '\0';
+    git_cache_ready = 0;
+    git_cache_type = 0;
+    git_cache_size = 0;
+    git_cache_body = NULL;
+    git_packs = NULL;
+    git_packs_count = 0;
+    git_packs_cap = 0;
+    git_packs_ready = 0;
+    git_packed_objects = 0;
+    memset(git_pobj_slots, 0, sizeof(git_pobj_slots));
+    git_pobj_bytes = 0;
+    git_pobj_tick = 0;
+    memset(git_pobj_bucket, 0, sizeof(git_pobj_bucket));
+    memset(git_pobj_next, 0, sizeof(git_pobj_next));
+    memset(git_metas, 0, sizeof(git_metas));
+    git_loose_seen = -1;
+}
+
+/* Забрать текущее состояние в снимок (глобальное становится пустым). */
+static void repo_ctx_capture(struct repo_ctx *ctx)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->backend = backend;
+    ctx->git_dir = git_dir;
+    ctx->git_common = git_common;
+    ctx->override_dir = repo_override_dir;
+    ctx->refs_base = git_refs_base;
+    ctx->objects_path = git_objects_path;
+    ctx->keys = git_keys;
+    ctx->keys_count = git_keys_count;
+    ctx->keys_ready = git_keys_ready;
+    memcpy(ctx->cache_hex, git_cache_hex, sizeof(ctx->cache_hex));
+    ctx->cache_ready = git_cache_ready;
+    ctx->cache_type = git_cache_type;
+    ctx->cache_size = git_cache_size;
+    ctx->cache_body = git_cache_body;
+    ctx->packs = git_packs;
+    ctx->packs_count = git_packs_count;
+    ctx->packs_cap = git_packs_cap;
+    ctx->packs_ready = git_packs_ready;
+    ctx->packed_objects = git_packed_objects;
+    memcpy(ctx->slots, git_pobj_slots, sizeof(ctx->slots));
+    ctx->pobj_bytes = git_pobj_bytes;
+    ctx->pobj_tick = git_pobj_tick;
+    memcpy(ctx->bucket, git_pobj_bucket, sizeof(ctx->bucket));
+    memcpy(ctx->next, git_pobj_next, sizeof(ctx->next));
+    memcpy(ctx->metas, git_metas, sizeof(ctx->metas));
+    ctx->loose_seen = git_loose_seen;
+    repo_ctx_clear();
+}
+
+/* Поставить состояние из снимка (указатели переезжают, память не копируется). */
+static void repo_ctx_install(const struct repo_ctx *ctx)
+{
+    backend = ctx->backend;
+    git_dir = ctx->git_dir;
+    git_common = ctx->git_common;
+    repo_override_dir = ctx->override_dir;
+    git_refs_base = ctx->refs_base;
+    git_objects_path = ctx->objects_path;
+    git_keys = ctx->keys;
+    git_keys_count = ctx->keys_count;
+    git_keys_ready = ctx->keys_ready;
+    memcpy(git_cache_hex, ctx->cache_hex, sizeof(git_cache_hex));
+    git_cache_ready = ctx->cache_ready;
+    git_cache_type = ctx->cache_type;
+    git_cache_size = ctx->cache_size;
+    git_cache_body = ctx->cache_body;
+    git_packs = ctx->packs;
+    git_packs_count = ctx->packs_count;
+    git_packs_cap = ctx->packs_cap;
+    git_packs_ready = ctx->packs_ready;
+    git_packed_objects = ctx->packed_objects;
+    memcpy(git_pobj_slots, ctx->slots, sizeof(git_pobj_slots));
+    git_pobj_bytes = ctx->pobj_bytes;
+    git_pobj_tick = ctx->pobj_tick;
+    memcpy(git_pobj_bucket, ctx->bucket, sizeof(git_pobj_bucket));
+    memcpy(git_pobj_next, ctx->next, sizeof(git_pobj_next));
+    memcpy(git_metas, ctx->metas, sizeof(git_metas));
+    git_loose_seen = ctx->loose_seen;
+}
+
+
+/* ================================ пир ==================================
+ *
+ * Пир — сторона обмена: каталог настоящего .git (рабочее дерево, его .git,
+ * голый репозиторий), каталог своего хранилища либо бандл-файл. Ссылки пира
+ * читаются из его каталога напрямую (refs_load принимает каталог), объекты
+ * .git и своего хранилища — через контекст репозитория, объекты бандла — из
+ * разобранного пака.
+ */
+enum { PEER_NONE = 0, PEER_GIT, PEER_STORE, PEER_BUNDLE };
+
+struct peer {
+    int kind;
+    char *spec;                 /* как передано в командной строке */
+    char *path;                 /* абсолютный путь каталога или файла */
+    char *git_dir;              /* PEER_GIT: каталог метаданных */
+    char *common;               /* PEER_GIT: общий каталог ссылок */
+    char *refs_dir;             /* откуда читаются ссылки и HEAD */
+    struct store store;         /* PEER_STORE: открытое хранилище */
+    int store_opened;
+    struct refset set;          /* ссылки пира */
+    int refs_loaded;
+    int nonbare;                /* PEER_GIT: есть рабочее дерево */
+    /* бандл: шапка, предпосылки, содержимое файла и разобранные записи пака */
+    struct bundle_line *lines;
+    size_t line_count;
+    struct bundle_line *pre;
+    size_t pre_count;
+    unsigned char *file;
+    uint64_t file_len;
+    struct transport_entry *entries;
+    size_t entry_count;
+};
+
+/* Объект обмена: тело, тип и SHA. Список копится целиком в памяти: объём
+ * ограничен размером передаваемой истории, у gitsignals это единицы
+ * килобайт (узлы — коммиты с маленькими блобами). */
+struct transfer_obj {
+    char hex[41];
+    unsigned type;
+    unsigned char *body;
+    uint64_t len;
+};
+
+struct transfer {
+    struct transfer_obj *items;
+    size_t count;
+    size_t cap;
+    uint64_t bytes;
+};
+
+/* Запись пака бандла до разрешения дельт. */
+struct transport_entry {
+    uint64_t offset;            /* смещение записи в паке */
+    unsigned type;              /* 1..4 — недельтовая, 0 — дельта */
+    uint64_t size;              /* длина тела (у дельты — длина дельты) */
+    int delta;                  /* 0 нет, 1 OFS_DELTA, 2 REF_DELTA */
+    uint64_t base_offset;       /* OFS_DELTA */
+    char base_hex[41];          /* REF_DELTA */
+    uint64_t cursor;            /* АДРЕС первого байта zlib-потока */
+    unsigned char *body;        /* разжатое тело (у дельты — сама дельта) */
+    uint64_t body_len;
+    char hex[41];               /* SHA готового объекта */
+    int resolved;
+};
+
+static void transfer_free(struct transfer *list)
+{
+    size_t i;
+
+    for (i = 0; i < list->count; i++)
+        free(list->items[i].body);
+    free(list->items);
+    memset(list, 0, sizeof(*list));
+}
+
+/* Отказ «не репозиторий» — дословно как у git 2.53.0 (пробы B10, B11,
+ * D17, D20): две строки fatal, пустая строка и две строки совета. */
+static void MG_NORETURN transport_no_repo(const char *spec)
+{
+    fprintf(stderr, "fatal: '%s' does not appear to be a git repository\n"
+                    "fatal: Could not read from remote repository.\n"
+                    "\n"
+                    "Please make sure you have the correct access rights\n"
+                    "and the repository exists.\n", spec);
+    exit(128);
+}
+
+/* Имя источника в текстах fetch: git отбрасывает хвостовой «/» и хвостовой
+ * «.git» («xyz.git» -> «xyz», «src/.git» -> «src/», «src/» -> «src», проба
+ * build/minigit-22_probe_p.log). У push спец печатается как передан. */
+static char *transport_spec_name(const char *spec)
+{
+    char *out = xstrdup(spec);
+    size_t len = strlen(out);
+
+    while (len > 0 && out[len - 1] == '/')
+        out[--len] = '\0';
+    if (len >= 4 && strcmp(out + len - 4, ".git") == 0)
+        out[len - 4] = '\0';
+    return out;
+}
+
+/* Сеть? У git это «схема://…» либо scp-подобное «хост:путь». */
+static int transport_is_url(const char *spec)
+{
+    const char *p;
+
+    if (strstr(spec, "://") != NULL)
+        return 1;
+    for (p = spec; *p != '\0' && *p != '/'; p++) {
+        if (*p == ':')
+            return 1;           /* «git@host:path», «host:path» */
+    }
+    return 0;
+}
+
+/* Локальный путь из специ: file://<абс.путь> и file://localhost/<путь> —
+ * это локальный путь (git их принимает, проба q1); остальные «хост:…» —
+ * сеть. Возвращает NULL, если специ — локальный путь как есть. */
+static char *transport_file_url_path(const char *spec)
+{
+    const char *rest;
+
+    if (strncmp(spec, "file://", 7) != 0)
+        return NULL;
+    rest = spec + 7;
+    if (strncmp(rest, "localhost/", 10) == 0)
+        rest += 9;              /* оставляем ведущий «/» */
+    if (rest[0] != '/') {
+        char what[512];
+
+        snprintf(what, sizeof(what), "transport '%s'", spec);
+        unsupported(what, "only file:// with a local absolute path is "
+                          "supported; no network, ssh or http");
+    }
+    return xstrdup(rest);
+}
+
+static void peer_begin(struct peer *peer, const char *spec, int is_dst)
+{
+    struct stat st;
+    char *idx;
+    char *open_path;
+
+    memset(peer, 0, sizeof(*peer));
+    peer->store.idx_fd = -1;
+    peer->store.bin_fd = -1;
+    peer->spec = xstrdup(spec);
+    open_path = transport_file_url_path(spec);
+    if (open_path == NULL && transport_is_url(spec)) {
+        char what[512];
+
+        snprintf(what, sizeof(what), "transport '%s'", spec);
+        unsupported(what, "gitsignals exchanges only local directories and "
+                          "bundle files; no network, ssh or http");
+    }
+    if (open_path == NULL)
+        open_path = xstrdup(spec);
+    if (stat(open_path, &st) != 0) {
+        free(open_path);
+        transport_no_repo(spec);
+    }
+    if (S_ISDIR(st.st_mode)) {
+        struct stat ist;
+
+        peer->path = path_absolute(open_path);
+        idx = join_path(open_path, "objects.idx");
+        if (stat(idx, &ist) == 0) {
+            free(idx);
+            peer->kind = PEER_STORE;
+            store_open(&peer->store, open_path, is_dst);
+            peer->store_opened = 1;
+            peer->refs_dir = peer->path;
+            free(open_path);
+            return;
+        }
+        free(idx);
+        {
+            char *found = git_dir_at(open_path);
+
+            if (found != NULL) {
+                peer->kind = PEER_GIT;
+                peer->git_dir = path_absolute(found);
+                peer->common = path_absolute(common_dir_for(found));
+                peer->refs_dir = peer->common;
+                /* Рабочее дерево — каталог, отличный от каталога
+                 * метаданных: у голого репозитория каталог один. */
+                peer->nonbare = strcmp(peer->git_dir, peer->path) != 0;
+                free(found);
+                free(open_path);
+                return;
+            }
+        }
+        free(open_path);
+        transport_no_repo(spec);
+    }
+    if (S_ISREG(st.st_mode)) {
+        if (is_dst) {
+            char what[512];
+
+            snprintf(what, sizeof(what), "push into '%s'", spec);
+            unsupported(what, "gitsignals forbids sending into a bundle "
+                              "file; a bundle is created for fetch only");
+        }
+        peer->kind = PEER_BUNDLE;
+        peer->path = path_absolute(open_path);
+        peer->refs_dir = peer->path;
+        free(open_path);
+        return;
+    }
+    free(open_path);
+    transport_no_repo(spec);
+}
+
+static void peer_free(struct peer *peer)
+{
+    free(peer->spec);
+    free(peer->path);
+    free(peer->git_dir);
+    free(peer->common);
+    if (peer->store_opened) {
+        store_close(&peer->store);
+        free(peer->store.idx_path);
+        free(peer->store.bin_path);
+        free(peer->store.idx);
+        free(peer->store.table);
+        free(peer->store.sorted_keys);
+        peer->store_opened = 0;
+    }
+    memset(peer, 0, sizeof(*peer));
+}
+
+/* Ссылки пира: у .git и своего хранилища — refs_load по его каталогу, у
+ * бандла — строки шапки. */
+static void peer_refs_load(struct peer *peer)
+{
+    size_t i;
+
+    if (peer->refs_loaded)
+        return;
+    peer->refs_loaded = 1;
+    if (peer->kind == PEER_BUNDLE) {
+        for (i = 0; i < peer->line_count; i++) {
+            if (peer->lines[i].name == NULL)
+                continue;
+            refset_put(&peer->set, peer->lines[i].name,
+                       strlen(peer->lines[i].name), peer->lines[i].sha,
+                       NULL, 0, 0);
+        }
+        for (i = 0; i < peer->set.count; i++)
+            ref_resolve(&peer->set, &peer->set.items[i], 0);
+        if (peer->set.count > 1)
+            qsort(peer->set.items, peer->set.count,
+                  sizeof(*peer->set.items), ref_name_cmp);
+        refset_reindex(&peer->set);
+        return;
+    }
+    refs_load(&peer->set, peer->refs_dir);
+}
+
+/* ============================ refspec =================================
+ *
+ * «[+]<src>[:<dst>]», src и dst могут содержать ОДИН «*». Удаление — пустой
+ * src («:<dst>»), у fetch пустой src запрещён. Формы отказов как у git:
+ * мусор в refspec (второе двоеточие) — «fatal: invalid refspec '<arg>'» и
+ * 128 (проба C18), «*» без пары — тот же отказ (C17).
+ */
+struct refspec {
+    int force;
+    int wildcard;
+    char *src;                  /* NULL — удаление (у push) */
+    char *dst;                  /* NULL — двоеточия не было */
+};
+
+static void refspec_parse(const char *arg, struct refspec *spec)
+{
+    const char *colon;
+    const char *src;
+
+    memset(spec, 0, sizeof(*spec));
+    src = arg;
+    if (src[0] == '+') {
+        spec->force = 1;
+        src++;
+    }
+    colon = strchr(src, ':');
+    if (colon == NULL) {
+        spec->src = xstrdup(src);
+        spec->dst = NULL;
+    } else {
+        if (strchr(colon + 1, ':') != NULL) {
+            fprintf(stderr, "fatal: invalid refspec '%s'\n", arg);
+            exit(128);
+        }
+        spec->src = mg_text_copy(src, (size_t)(colon - src));
+        spec->dst = xstrdup(colon + 1);
+    }
+    if (spec->src[0] != '\0' && strchr(spec->src, '*') != NULL) {
+        spec->wildcard = 1;
+        if (spec->dst == NULL
+            || strchr(spec->dst, '*') == NULL
+            || strchr(spec->dst, '*') != strrchr(spec->dst, '*')
+            || strchr(spec->src, '*') != strrchr(spec->src, '*')) {
+            fprintf(stderr, "fatal: invalid refspec '%s'\n", arg);
+            exit(128);
+        }
+    }
+}
+
+static void refspec_free(struct refspec *spec)
+{
+    free(spec->src);
+    free(spec->dst);
+    memset(spec, 0, sizeof(*spec));
+}
+
+/* Совпадение шаблона «префикс*суффикс» с именем: 1 — совпало, середина — в
+ * *middle и *middle_len. Шаблон без «*» сравнивается целиком. */
+static int refspec_match(const char *pattern, const char *name,
+                         const char **middle, size_t *middle_len)
+{
+    const char *star = strchr(pattern, '*');
+    size_t prefix_len;
+    size_t suffix_len;
+    size_t name_len;
+
+    if (star == NULL)
+        return strcmp(pattern, name) == 0;
+    prefix_len = (size_t)(star - pattern);
+    suffix_len = strlen(star + 1);
+    name_len = strlen(name);
+    if (name_len < prefix_len + suffix_len)
+        return 0;
+    if (memcmp(name, pattern, prefix_len) != 0)
+        return 0;
+    if (memcmp(name + name_len - suffix_len, star + 1, suffix_len) != 0)
+        return 0;
+    *middle = name + prefix_len;
+    *middle_len = name_len - prefix_len - suffix_len;
+    return 1;
+}
+
+/* Имя приёмника из шаблона: «*» заменяется серединой совпавшего имени. */
+static char *refspec_target(const char *pattern, const char *middle,
+                            size_t middle_len)
+{
+    const char *star = strchr(pattern, '*');
+    size_t prefix_len;
+    char *out;
+
+    if (star == NULL)
+        return xstrdup(pattern);
+    prefix_len = (size_t)(star - pattern);
+    out = xmalloc(strlen(pattern) + middle_len + 1);
+    memcpy(out, pattern, prefix_len);
+    memcpy(out + prefix_len, middle, middle_len);
+    strcpy(out + prefix_len + middle_len, star + 1);
+    return out;
+}
+
+/* Записать ссылку у указанной стороны: у .git — лок-файл и rename (слой
+ * среза 30), у своего хранилища — свободный файл и строка refs.list. */
+static void transport_ref_put(int is_git, const char *dir, const char *name,
+                              const char hex[41])
+{
+    if (!is_git) {
+        ref_store_put(dir, name, hex);
+        return;
+    }
+    {
+        struct ref_lock lock;
+
+        if (ref_lock_take(dir, name, REF_CTX_PLAIN, name, &lock) != 0)
+            fatal("cannot lock ref '%s'", name);
+        ref_lock_write(&lock, hex);
+        ref_lock_drop(dir, name, &lock);
+    }
+}
+
+/* Удалить ссылку у указанной стороны (packed-refs вместе с peeled-строкой). */
+static void transport_ref_delete(int is_git, const char *dir,
+                                 const char *name)
+{
+    if (!is_git) {
+        ref_store_delete(dir, name, REF_CTX_PLAIN);
+        return;
+    }
+    {
+        struct ref_lock lock;
+
+        if (ref_lock_take(dir, name, REF_CTX_PLAIN, name, &lock) != 0)
+            fatal("cannot lock ref '%s'", name);
+        if (unlink(lock.ref_path) != 0 && errno != ENOENT)
+            fatal("cannot delete '%s': %s", lock.ref_path, strerror(errno));
+        packed_remove(dir, name, REF_CTX_PLAIN);
+        ref_lock_drop(dir, name, &lock);
+    }
+}
+
+/* Значение ссылки в наборе: 1 — 40 hex в out. */
+static int set_lookup(struct refset *set, const char *name, char out[41])
+{
+    struct ref_entry *entry = refset_find(set, name, strlen(name));
+
+    entry = ref_resolve(set, entry, 0);
+    if (entry != NULL && entry->resolved) {
+        memcpy(out, entry->sha, 41);
+        return 1;
+    }
+    return 0;
+}
+
+/* Стар — предок нового: 1 — да (в том числе когда они равны). */
+static int transport_is_ancestor(struct store *store, const char *old_hex,
+                                 const char *new_hex)
+{
+    unsigned char old_sha[20];
+    unsigned char new_sha[20];
+
+    if (strcmp(old_hex, new_hex) == 0)
+        return 1;
+    if (sha_hex_to_bin(old_hex, old_sha) != 1
+        || sha_hex_to_bin(new_hex, new_sha) != 1)
+        return 0;
+    return mb_reaches(store, old_sha, new_sha);
+}
+
+/* Есть ли объект в текущем репозитории (объект уже установлен). */
+static int transport_have_object(struct store *store, const char *hex)
+{
+    struct kernel_idx_entry entry;
+
+    store_lookup(store, hex, &entry);
+    return entry.found == 1;
+}
+
+/* Строка обмена: код, сводка (поле 17), удалённое имя (поле remote_width;
+ * 0 — без выравнивания), локальное имя и пояснение в скобках. Формы сняты
+ * пробами C, G, H, I, J. */
+static void transport_line_put(char code, const char *summary,
+                               const char *remote, const char *local,
+                               size_t remote_width, const char *note,
+                               int note_gap)
+{
+    fprintf(stderr, " %c %-*s ", code, 17, summary);
+    if (local == NULL) {
+        /* Удаление ссылки: пары «источник -> приёмник» нет (проба D13). */
+        fprintf(stderr, "%s", remote);
+    } else if (remote_width > 0) {
+        fprintf(stderr, "%-*s -> %s", (int)remote_width, remote, local);
+    } else {
+        fprintf(stderr, "%s -> %s", remote, local);
+    }
+    if (note != NULL)
+        fprintf(stderr, note_gap == 2 ? "  (%s)" : " (%s)", note);
+    fputc('\n', stderr);
+}
+
+/* Сводка обновления: сокращения old..new (у отката old...new). Длина
+ * сокращения — store_abbrev_length, то есть та же, что у rev-parse --short
+ * (в маленьких репозиториях 7 знаков, как у git). */
+static void fetch_summary(char *out, size_t cap, struct store *store,
+                          const char *old_hex, const char *new_hex,
+                          int forced)
+{
+    size_t old_len = store_abbrev_length(store, old_hex, 0);
+    size_t new_len = store_abbrev_length(store, new_hex, 0);
+
+    if (old_len < 7)
+        old_len = 7;
+    if (new_len < 7)
+        new_len = 7;
+    if (old_len > 40)
+        old_len = 40;
+    if (new_len > 40)
+        new_len = 40;
+    snprintf(out, cap, "%.*s%s%.*s", (int)old_len, old_hex,
+             forced ? "..." : "..", (int)new_len, new_hex);
+}
+
+/* Описание источника для FETCH_HEAD: «branch 'x' of <spec>», «tag 'x' of
+ * <spec>» либо «'refs/…' of <spec>» (пробы A5, B1, G7). */
+static char *fetch_head_desc(const char *refname, const char *spec)
+{
+    char *out = xmalloc(strlen(refname) + strlen(spec) + 32);
+
+    if (strncmp(refname, "refs/heads/", 11) == 0)
+        sprintf(out, "branch '%s' of %s", refname + 11, spec);
+    else if (strncmp(refname, "refs/tags/", 10) == 0)
+        sprintf(out, "tag '%s' of %s", refname + 10, spec);
+    else
+        sprintf(out, "'%s' of %s", refname, spec);
+    return out;
+}
+
+/* Одна строка обмена и действие к ней. */
+struct transport_op {
+    char code;                  /* '*', ' ', '+', '!', 't', '-' */
+    char summary[32];
+    char *remote;               /* как показывать источник */
+    char *local;                /* как показывать приёмник */
+    char *note;                 /* пояснение в скобках, NULL — нет */
+    int action;                 /* 0 — ничего, 1 — запись, 2 — удаление */
+    char *target;               /* имя ссылки, которая меняется */
+    char hex[41];               /* новое значение */
+    int status;                 /* 1 — строка в FETCH_HEAD */
+    int not_for_merge;          /* 1 — строка автоследования тега */
+    char fh_sha[41];
+    char *fh_desc;
+};
+
+struct transport_ops {
+    struct transport_op *items;
+    size_t count;
+    size_t cap;
+};
+
+static struct transport_op *ops_push(struct transport_ops *ops)
+{
+    if (ops->count == ops->cap) {
+        ops->cap = ops->cap > 0 ? ops->cap * 2 : 8;
+        ops->items = xrealloc(ops->items, ops->cap * sizeof(*ops->items));
+    }
+    memset(&ops->items[ops->count], 0, sizeof(ops->items[0]));
+    return &ops->items[ops->count++];
+}
+
+static void ops_free(struct transport_ops *ops)
+{
+    size_t i;
+
+    for (i = 0; i < ops->count; i++) {
+        free(ops->items[i].remote);
+        free(ops->items[i].local);
+        free(ops->items[i].note);
+        free(ops->items[i].target);
+        free(ops->items[i].fh_desc);
+    }
+    free(ops->items);
+    memset(ops, 0, sizeof(*ops));
+}
+
+/* Перебор ссылок пира в том порядке, в каком их обходит git: у каталога —
+ * по именам (refs_load сортирует), у БАНДЛА — ОБРАТНО шапке (проба T1/T2:
+ * шапка «main, todo__1, dct/a, z/zz» даёт строки в порядке
+ * «z/zz, dct/a, todo__1, main»: git набирает список вставкой в начало). */
+static size_t peer_ref_count(const struct peer *peer)
+{
+    return peer->kind == PEER_BUNDLE ? peer->line_count : peer->set.count;
+}
+
+static int peer_ref_at(struct peer *peer, size_t index, const char **name,
+                       char sha[41])
+{
+    if (peer->kind == PEER_BUNDLE) {
+        struct bundle_line *line =
+            &peer->lines[peer_ref_count(peer) - 1 - index];
+
+        if (line->name == NULL)
+            return 0;
+        *name = line->name;
+        memcpy(sha, line->sha, 41);
+        return 1;
+    }
+    if (index >= peer->set.count || !peer->set.items[index].resolved)
+        return 0;
+    *name = peer->set.items[index].name;
+    memcpy(sha, peer->set.items[index].sha, 41);
+    return 1;
+}
+
+/* Ссылка пира по ИМЕНИ, как её показывать: refs/heads/x и refs/tags/x — без
+ * приставки, прочие — полным именем (пробы C1, C7, H). */
+static const char *transport_pretty(const char *name)
+{
+    if (strncmp(name, "refs/heads/", 11) == 0)
+        return name + 11;
+    if (strncmp(name, "refs/tags/", 10) == 0)
+        return name + 10;
+    return name;
+}
+
+/* Выбросить состояние пира: кэши разжатых тел, паки, переписи. Память,
+ * занятая отображениями паков, отпускается ОС при выходе процесса — команда
+ * обмена живёт одним пиром и одним проходом. */
+static void repo_ctx_discard(void)
+{
+    repo_ctx_clear();
+}
+
+/* Войти в контекст пира: снимок локального репозитория — в *saved, глобальное
+ * состояние — свежее, с путями пира. Для .git это путь метаданных и общего
+ * каталога, для своего хранилища — подмена store_dir(). */
+static void peer_ctx_begin(struct peer *peer, struct repo_ctx *saved)
+{
+    repo_ctx_capture(saved);
+    if (peer->kind == PEER_GIT) {
+        backend = BACKEND_GIT;
+        git_dir = peer->git_dir;
+        git_common = peer->common;
+    } else {
+        backend = BACKEND_STORE;
+        repo_override_dir = peer->path;
+    }
+}
+
+/* Вернуться в свой репозиторий. */
+static void peer_ctx_end(struct repo_ctx *saved)
+{
+    repo_ctx_discard();
+    repo_ctx_install(saved);
+}
+
+/* ---- бандл: шапка и ПАК ---- */
+
+/* Найти запись пака бандла по SHA готового объекта (перебор: индекса в
+ * бандле нет, объектов у gitsignals десятки). */
+static struct transport_entry *bundle_entry_find(struct peer *peer,
+                                                 const char *hex)
+{
+    size_t i;
+
+    for (i = 0; i < peer->entry_count; i++) {
+        if (peer->entries[i].resolved
+            && strcmp(peer->entries[i].hex, hex) == 0)
+            return &peer->entries[i];
+    }
+    return NULL;
+}
+
+static void MG_NORETURN bundle_corrupt(const struct peer *peer,
+                                       const char *what)
+{
+    fprintf(stderr, "fatal: '%s': %s\n", peer->spec, what);
+    exit(128);
+}
+
+/* Применить дельту к телу базы; вместимость растёт до успеха (как у
+ * git_pack_apply). */
+static unsigned char *bundle_apply_delta(const struct peer *peer,
+                                         const struct transport_entry *base,
+                                         const struct transport_entry *delta,
+                                         uint64_t *out_len)
+{
+    uint64_t cap = base->body_len + delta->body_len + 64;
+    unsigned char *buf;
+    long got;
+
+    if (cap < 4096)
+        cap = 4096;
+    buf = xmalloc((size_t)cap + 1);
+    for (;;) {
+        got = delta_apply(base->body, base->body_len, delta->body,
+                          delta->body_len, buf, cap);
+        if (got >= 0)
+            break;
+        if (got != -2)
+            bundle_corrupt(peer, "delta does not apply to its base");
+        if (cap >= ((uint64_t)256 << 20))
+            bundle_corrupt(peer, "delta result is too large");
+        cap *= 2;
+        buf = xrealloc(buf, (size_t)cap + 1);
+    }
+    *out_len = (uint64_t)got;
+    buf[got] = '\0';
+    return buf;
+}
+
+/* Разрешить дельты пака: сначала недельтовые записи (SHA считается
+ * object_sha), затем проходы по дельтам, у которых база уже готова. OFS-база
+ * ищется по смещению, REF-база — по SHA готового объекта. */
+static void bundle_entries_resolve(struct peer *peer)
+{
+    size_t total = peer->entry_count;
+    size_t done = 0;
+    size_t i;
+    int progressed;
+
+    for (i = 0; i < total; i++) {
+        struct transport_entry *e = &peer->entries[i];
+
+        if (e->delta)
+            continue;
+        object_sha_hex((int)e->type, e->body, e->body_len, e->hex);
+        e->resolved = 1;
+        done++;
+    }
+    while (done < total) {
+        progressed = 0;
+        for (i = 0; i < total; i++) {
+            struct transport_entry *e = &peer->entries[i];
+            struct transport_entry *base = NULL;
+            unsigned char *body;
+            uint64_t body_len;
+            size_t k;
+
+            if (e->resolved)
+                continue;
+            if (e->delta == 1) {
+                for (k = 0; k < total; k++) {
+                    if (peer->entries[k].offset == e->base_offset) {
+                        base = &peer->entries[k];
+                        break;
+                    }
+                }
+            } else {
+                for (k = 0; k < total; k++) {
+                    if (peer->entries[k].resolved
+                        && strcmp(peer->entries[k].hex, e->base_hex) == 0) {
+                        base = &peer->entries[k];
+                        break;
+                    }
+                }
+            }
+            if (base == NULL || !base->resolved)
+                continue;
+            body = bundle_apply_delta(peer, base, e, &body_len);
+            free(e->body);
+            e->body = body;
+            e->body_len = body_len;
+            e->type = base->type;
+            e->delta = 0;
+            object_sha_hex((int)e->type, e->body, e->body_len, e->hex);
+            e->resolved = 1;
+            done++;
+            progressed++;
+        }
+        if (!progressed)
+            bundle_corrupt(peer, "the pack has an unresolvable delta chain");
+    }
+}
+
+/* Разбор бандла: шапка (ссылки и предпосылки) и ПАК ядром. Записи пака
+ * разбираются последовательно: pack_next_header_s даёт тип, размер и адрес
+ * тела, pack_read_ofs_s / pack_read_ref_delta_s — базу дельты,
+ * pack_inflate_entry_s разжимает тело, delta_apply применяет дельту. */
+static void peer_bundle_decode(struct peer *peer)
+{
+    unsigned char *content;
+    uint64_t len = 0;
+    size_t first;
+    size_t pos;
+    size_t pack_at = 0;
+    int have_pack = 0;
+    size_t line_cap = 0;
+    size_t pre_cap = 0;
+
+    content = read_file_if_exists(peer->path, &len);
+    if (content == NULL) {
+        fprintf(stderr, "error: could not open '%s'\n", peer->spec);
+        exit(128);
+    }
+    for (first = 0; first < (size_t)len && content[first] != '\n'; first++)
+        ;
+    if (!(first == 15 && memcmp(content, "# v2 git bundle", 15) == 0)
+        && !(first == 15 && memcmp(content, "# v3 git bundle", 15) == 0)) {
+        free(content);
+        transport_no_repo(peer->spec);
+    }
+    pos = first < (size_t)len ? first + 1 : (size_t)len;
+    while (pos < (size_t)len && content[pos] == '@') {
+        size_t end = pos;
+
+        while (end < (size_t)len && content[end] != '\n')
+            end++;
+        pos = end < (size_t)len ? end + 1 : (size_t)len;
+    }
+    while (pos < (size_t)len) {
+        size_t end = pos;
+        int prereq = 0;
+        char sha[41];
+        char *name = NULL;
+
+        while (end < (size_t)len && content[end] != '\n')
+            end++;
+        if (end >= (size_t)len)
+            break;              /* хвост без перевода строки не разбирается */
+        if (end == pos) {
+            pack_at = end + 1;
+            have_pack = 1;
+            break;
+        }
+        if (!bundle_parse_line(content + pos, end - pos, &prereq, sha,
+                               &name)) {
+            fprintf(stderr, "error: unrecognized header: %.*s (%d)\n",
+                    (int)(end - pos), (const char *)content + pos,
+                    (int)(end - pos));
+            free(name);
+            free(content);
+            exit(128);
+        }
+        if (prereq) {
+            free(name);
+            bundle_line_push(&peer->pre, &peer->pre_count, &pre_cap, sha,
+                             NULL);
+        } else {
+            bundle_line_push(&peer->lines, &peer->line_count, &line_cap, sha,
+                             name);
+        }
+        pos = end + 1;
+    }
+    peer->file = content;
+    peer->file_len = len;
+    if (!have_pack || (uint64_t)pack_at + 32 > len)
+        return;                 /* бандл без секции ПАК (пустой набор) */
+    {
+        unsigned char *pack = content + pack_at;
+        uint64_t pack_len = len - (uint64_t)pack_at;
+        uint64_t base = (uint64_t)(uintptr_t)pack;
+        uint64_t data_end = base + pack_len - 20;
+        uint64_t offset = 12;
+        pack_read_header_s_request header_request;
+        struct kernel_pack_header header;
+        unsigned long i;
+
+        memset(&header, 0, sizeof(header));
+        header_request.pack = base;
+        header_request.len = pack_len;
+        header_request.out = (uint64_t)(uintptr_t)&header;
+        if (pack_read_header_s(&header_request) != 0)
+            fatal("pack_read_header_s: bad request");
+        if (header.ok != 1)
+            bundle_corrupt(peer, "the bundle pack has a bad header");
+        peer->entry_count = (size_t)header.objects;
+        peer->entries = xmalloc((peer->entry_count > 0
+                                 ? peer->entry_count : 1)
+                                * sizeof(*peer->entries));
+        memset(peer->entries, 0,
+               (peer->entry_count > 0 ? peer->entry_count : 1)
+               * sizeof(*peer->entries));
+        for (i = 0; i < header.objects; i++) {
+            struct transport_entry *entry = &peer->entries[i];
+            struct kernel_pack_entry record;
+            pack_next_header_s_request next_request;
+            struct kernel_pack_inflate inflated;
+            pack_inflate_entry_s_request inflate_request;
+            unsigned char *buf;
+            uint64_t next_offset;
+
+            entry->offset = offset;
+            memset(&record, 0, sizeof(record));
+            next_request.pack = base;
+            next_request.end = data_end;
+            next_request.cursor = base + offset;
+            next_request.out = (uint64_t)(uintptr_t)&record;
+            if (pack_next_header_s(&next_request) != 0)
+                fatal("pack_next_header_s: bad request");
+            if (record.ok != 1)
+                bundle_corrupt(peer, "bad pack entry header in the bundle");
+            entry->size = record.size;
+            if (record.type == 6) {
+                pack_read_ofs_s_request ofs_request;
+                struct kernel_pack_ofs ofs;
+
+                memset(&ofs, 0, sizeof(ofs));
+                ofs_request.pack = base;
+                ofs_request.end = data_end;
+                ofs_request.cursor = record.cursor;
+                ofs_request.out = (uint64_t)(uintptr_t)&ofs;
+                if (pack_read_ofs_s(&ofs_request) != 0)
+                    fatal("pack_read_ofs_s: bad request");
+                if (ofs.ok != 1 || ofs.distance == 0
+                    || ofs.distance > offset)
+                    bundle_corrupt(peer, "bad OFS_DELTA base in the bundle");
+                entry->delta = 1;
+                entry->base_offset = offset - ofs.distance;
+                record.cursor = ofs.cursor;
+            } else if (record.type == 7) {
+                pack_read_ref_delta_s_request ref_request;
+                struct kernel_pack_ref ref;
+                char hex[41];
+
+                memset(&ref, 0, sizeof(ref));
+                ref_request.pack = base;
+                ref_request.end = data_end;
+                ref_request.cursor = record.cursor;
+                ref_request.out = (uint64_t)(uintptr_t)&ref;
+                if (pack_read_ref_delta_s(&ref_request) != 0)
+                    fatal("pack_read_ref_delta_s: bad request");
+                if (ref.ok != 1)
+                    bundle_corrupt(peer, "bad REF_DELTA base in the bundle");
+                if (sha_bin_to_hex((const void *)(uintptr_t)ref.sha, hex)
+                    != 1)
+                    bundle_corrupt(peer, "bad REF_DELTA base in the bundle");
+                hex[40] = '\0';
+                memcpy(entry->base_hex, hex, 41);
+                entry->delta = 2;
+                record.cursor = ref.cursor;
+            } else if (record.type >= 1 && record.type <= 4) {
+                entry->type = (unsigned)record.type;
+            } else {
+                bundle_corrupt(peer, "unknown pack entry type in the bundle");
+            }
+            buf = xmalloc((size_t)entry->size + 1);
+            memset(&inflated, 0, sizeof(inflated));
+            inflate_request.pack = base;
+            inflate_request.bound = data_end;
+            inflate_request.cursor = record.cursor;
+            inflate_request.buf = (uint64_t)(uintptr_t)buf;
+            inflate_request.cap = entry->size + 1;
+            inflate_request.out = (uint64_t)(uintptr_t)&inflated;
+            if (pack_inflate_entry_s(&inflate_request) != 0)
+                fatal("pack_inflate_entry_s: bad request");
+            if (inflated.code < 0)
+                bundle_corrupt(peer, "pack entry does not inflate");
+            if ((uint64_t)inflated.code != entry->size) {
+                free(buf);
+                bundle_corrupt(peer,
+                               "inflated size differs from the pack header");
+            }
+            buf[entry->size] = '\0';
+            entry->body = buf;
+            entry->body_len = entry->size;
+            next_offset = inflated.end - base;
+            if (next_offset <= offset || next_offset > pack_len)
+                bundle_corrupt(peer, "pack entry runs past the bundle");
+            offset = next_offset;
+        }
+    }
+    bundle_entries_resolve(peer);
+}
+
+/* Объект пира целиком: у бандла — из разобранного пака, у настоящего .git и
+ * своего хранилища — fsck_load (там backend и раскладка уже пира).
+ * *body — выделенный буфер (его освобождает вызывающий). */
+static int peer_object_load(struct peer *peer, const char *hex,
+                            unsigned *type, unsigned char **body,
+                            uint64_t *len)
+{
+    *body = NULL;
+    *len = 0;
+    *type = 0;
+    if (peer->kind == PEER_BUNDLE) {
+        struct transport_entry *entry = bundle_entry_find(peer, hex);
+        unsigned char *copy;
+
+        if (entry == NULL)
+            return 0;
+        copy = xmalloc((size_t)entry->body_len + 1);
+        memcpy(copy, entry->body, (size_t)entry->body_len);
+        copy[entry->body_len] = '\0';
+        *type = entry->type;
+        *body = copy;
+        *len = entry->body_len;
+        return 1;
+    }
+    {
+        struct kernel_idx_entry entry;
+        unsigned char *data = NULL;
+        int corrupt = 0;
+
+        if (!fsck_load(&peer->store, hex, &entry, &data, &corrupt)) {
+            free(data);
+            return 0;
+        }
+        *type = (unsigned)entry.type;
+        *body = data;
+        *len = entry.size;
+        return 1;
+    }
+}
+
+/* Цепочка annotated tag до итогового объекта: тела тегов (их надо передать)
+ * и итоговый SHA. 1 — цепочка разобрана. */
+struct tag_chain {
+    struct transfer_obj *items;
+    size_t count;
+    char target_sha[41];
+    unsigned target_type;
+};
+
+static void tag_chain_free(struct tag_chain *chain)
+{
+    size_t i;
+
+    for (i = 0; i < chain->count; i++)
+        free(chain->items[i].body);
+    free(chain->items);
+    memset(chain, 0, sizeof(*chain));
+}
+
+static int tag_chain_build(struct peer *peer, const char *tag_sha,
+                           struct tag_chain *chain)
+{
+    char current[41];
+    size_t steps;
+
+    memset(chain, 0, sizeof(*chain));
+    memcpy(current, tag_sha, 41);
+    for (steps = 0; steps < PEEL_STEPS; steps++) {
+        unsigned type = 0;
+        unsigned char *body = NULL;
+        uint64_t len = 0;
+        struct transfer_obj *item;
+
+        if (!peer_object_load(peer, current, &type, &body, &len)) {
+            free(body);
+            tag_chain_free(chain);
+            return 0;
+        }
+        if (type != OBJ_TAG) {
+            free(body);
+            memcpy(chain->target_sha, current, 41);
+            chain->target_type = type;
+            return 1;
+        }
+        chain->items = xrealloc(chain->items,
+                                (chain->count + 1) * sizeof(*chain->items));
+        item = &chain->items[chain->count++];
+        memcpy(item->hex, current, 41);
+        item->type = type;
+        item->body = body;
+        item->len = len;
+        {
+            tag_target_request request;
+            unsigned char target[20];
+            char hex[41];
+
+            memset(&request, 0, sizeof(request));
+            request.body = (uint64_t)(uintptr_t)body;
+            request.len = len;
+            request.sha = (uint64_t)(uintptr_t)target;
+            if (tag_target(&request) != 1
+                || sha_bin_to_hex(target, hex) != 1) {
+                tag_chain_free(chain);
+                return 0;
+            }
+            hex[40] = '\0';
+            memcpy(current, hex, 41);
+        }
+    }
+    tag_chain_free(chain);
+    return 0;
+}
+/* Цепочка annotated tag в СВОЁМ репозитории (push: теги берутся у себя;
+ * объекты читаются тем же путём, что и у пира, только база другая). */
+static int tag_chain_build_local(struct store *store, const char *tag_sha,
+                                 struct tag_chain *chain)
+{
+    char current[41];
+    size_t steps;
+
+    memset(chain, 0, sizeof(*chain));
+    memcpy(current, tag_sha, 41);
+    for (steps = 0; steps < PEEL_STEPS; steps++) {
+        unsigned type = 0;
+        unsigned char *body = NULL;
+        uint64_t len = 0;
+        struct transfer_obj *item;
+        tag_target_request request;
+        unsigned char target[20];
+        char hex[41];
+
+        if (!bundle_load(store, current, &type, &body, &len)) {
+            free(body);
+            tag_chain_free(chain);
+            return 0;
+        }
+        if (type != OBJ_TAG) {
+            free(body);
+            memcpy(chain->target_sha, current, 41);
+            chain->target_type = type;
+            return 1;
+        }
+        chain->items = xrealloc(chain->items,
+                                (chain->count + 1) * sizeof(*chain->items));
+        item = &chain->items[chain->count++];
+        memcpy(item->hex, current, 41);
+        item->type = type;
+        item->body = body;
+        item->len = len;
+        memset(&request, 0, sizeof(request));
+        request.body = (uint64_t)(uintptr_t)body;
+        request.len = len;
+        request.sha = (uint64_t)(uintptr_t)target;
+        if (tag_target(&request) != 1 || sha_bin_to_hex(target, hex) != 1) {
+            tag_chain_free(chain);
+            return 0;
+        }
+        hex[40] = '\0';
+        memcpy(current, hex, 41);
+    }
+    tag_chain_free(chain);
+    return 0;
+}
+
+/* Значение ключа из config ПРИЁМНИКА (секция без подсекции). Нужно для
+ * receive.denyCurrentBranch: по умолчанию refuse, ignore/warn разрешают
+ * (проба q2). 1 — ключ найден. */
+static int peer_config_get(struct peer *peer, const char *section,
+                           const char *key, char *out, size_t cap)
+{
+    const char *root = peer->common != NULL ? peer->common : peer->path;
+    char *path;
+    uint64_t len = 0;
+    unsigned char *content;
+    size_t pos = 0;
+    int in_section = 0;
+    int found = 0;
+
+    out[0] = '\0';
+    path = join_path(root, "config");
+    content = read_file_if_exists(path, &len);
+    free(path);
+    if (content == NULL)
+        return 0;
+    while (pos < (size_t)len) {
+        size_t start = pos;
+        size_t end;
+        size_t at;
+
+        while (pos < (size_t)len && content[pos] != '\n')
+            pos++;
+        end = pos;
+        if (pos < (size_t)len)
+            pos++;
+        if (end > start && content[end - 1] == '\r')
+            end--;
+        at = start;
+        while (at < end && (content[at] == ' ' || content[at] == '\t'))
+            at++;
+        if (at == end || content[at] == '#' || content[at] == ';')
+            continue;
+        if (content[at] == '[') {
+            size_t name_end = at + 1;
+            size_t name_start;
+            size_t name_len;
+
+            while (name_end < end && (content[name_end] == ' '
+                                      || content[name_end] == '\t'))
+                name_end++;
+            name_start = name_end;
+            while (name_end < end && content[name_end] != ' '
+                   && content[name_end] != '\t' && content[name_end] != ']'
+                   && content[name_end] != '.')
+                name_end++;
+            name_len = name_end - name_start;
+            /* «[receive]» — без подсекции: после имени только пробелы и «]». */
+            {
+                size_t k = name_end;
+
+                while (k < end && (content[k] == ' ' || content[k] == '\t'))
+                    k++;
+                in_section = mg_word_is((const char *)content + name_start,
+                                        name_len, section)
+                    && k < end && content[k] == ']';
+            }
+            continue;
+        }
+        if (!in_section)
+            continue;
+        {
+            size_t key_end = at;
+            size_t key_len;
+            size_t value_start;
+
+            while (key_end < end && content[key_end] != '='
+                   && content[key_end] != ' ' && content[key_end] != '\t')
+                key_end++;
+            key_len = key_end - at;
+            value_start = key_end;
+            while (value_start < end && content[value_start] != '=')
+                value_start++;
+            if (value_start >= end)
+                continue;       /* строка без «=» — не пара ключ=значение */
+            if (!mg_word_is((const char *)content + at, key_len, key))
+                continue;
+            {
+                size_t vstart = value_start + 1;
+                size_t vend = end;
+                size_t k;
+
+                while (vstart < vend && (content[vstart] == ' '
+                                         || content[vstart] == '\t'))
+                    vstart++;
+                if (vstart < vend && content[vstart] == '"') {
+                    vstart++;
+                    vend = vstart;
+                    while (vend < end && content[vend] != '"')
+                        vend++;
+                } else {
+                    for (k = vstart; k < end; k++) {
+                        if (content[k] == '#' || content[k] == ';') {
+                            vend = k;
+                            break;
+                        }
+                    }
+                    while (vend > vstart
+                           && (content[vend - 1] == ' '
+                               || content[vend - 1] == '\t'))
+                        vend--;
+                }
+                if (vend >= vstart && (size_t)(vend - vstart) < cap) {
+                    memcpy(out, content + vstart, vend - vstart);
+                    out[vend - vstart] = '\0';
+                    found = 1;
+                }
+            }
+        }
+    }
+    free(content);
+    return found;
+}
+
+/* Имя ветки, на которую смотрит HEAD пира («refs/heads/main»): нужен
+ * отказ пушу в проверенную ветку не-голого приёмника (проба E16). */
+static int peer_head_symref(struct peer *peer, char *out, size_t cap)
+{
+    char *path;
+    uint64_t len = 0;
+    unsigned char *content;
+    int ok = 0;
+
+    if (peer->git_dir == NULL)
+        return 0;
+    path = join_path(peer->git_dir, "HEAD");
+    content = read_file_if_exists(path, &len);
+    free(path);
+    if (content == NULL)
+        return 0;
+    trim_tail(content, &len);
+    if (len > 5 && memcmp(content, "ref: ", 5) == 0
+        && (size_t)(len - 5) < cap) {
+        memcpy(out, content + 5, (size_t)(len - 5));
+        out[len - 5] = '\0';
+        ok = 1;
+    }
+    free(content);
+    return ok;
+}
+
+/* Поиск ссылки пира с правилами git: 1 — есть, *full — ПОЛНОЕ имя (по нему
+ * считается описание FETCH_HEAD), out — 40 hex. */
+static int peer_lookup_full(struct peer *peer, const char *name, char **full,
+                            char out[41])
+{
+    static const char *const prefixes[] = {
+        "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/",
+    };
+    char buffer[1024];
+    size_t name_len = strlen(name);
+    size_t i;
+
+    peer_refs_load(peer);
+    for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        size_t prefix_len = strlen(prefixes[i]);
+        size_t full_len = prefix_len + name_len;
+
+        if (full_len >= sizeof(buffer))
+            continue;
+        memcpy(buffer, prefixes[i], prefix_len);
+        memcpy(buffer + prefix_len, name, name_len);
+        buffer[full_len] = '\0';
+        if (set_lookup(&peer->set, buffer, out)) {
+            *full = xstrdup(buffer);
+            return 1;
+        }
+    }
+    if (strcmp(name, "HEAD") == 0
+        && head_target(&peer->set, NULL, peer->refs_dir, out)) {
+        *full = xstrdup("HEAD");
+        return 1;
+    }
+    return 0;
+}
+
+static int transfer_has(const struct transfer *list, const char *hex)
+{
+    size_t i;
+
+    for (i = 0; i < list->count; i++) {
+        if (strcmp(list->items[i].hex, hex) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static void transfer_add(struct transfer *list, const char *hex, unsigned type,
+                         unsigned char *body, uint64_t len)
+{
+    if (list->count == list->cap) {
+        list->cap = list->cap > 0 ? list->cap * 2 : 64;
+        list->items = xrealloc(list->items,
+                               list->cap * sizeof(*list->items));
+    }
+    memcpy(list->items[list->count].hex, hex, 41);
+    list->items[list->count].type = type;
+    list->items[list->count].body = body;
+    list->items[list->count].len = len;
+    list->count++;
+    list->bytes += len;
+}
+
+/* ---- совпадения refspec у источника ---- */
+struct fetch_match {
+    char *src;                  /* ПОЛНОЕ имя ссылки источника */
+    char sha[41];
+    char *dst;                  /* NULL — двоеточия в refspec не было */
+    int force;
+};
+
+static void match_push(struct fetch_match **list, size_t *count,
+                       size_t *cap, const char *src, const char sha[41],
+                       const char *dst, int force)
+{
+    struct fetch_match *item;
+
+    if (*count == *cap) {
+        *cap = *cap > 0 ? *cap * 2 : 8;
+        *list = xrealloc(*list, *cap * sizeof(**list));
+    }
+    item = &(*list)[(*count)++];
+    item->src = xstrdup(src);
+    memcpy(item->sha, sha, 41);
+    item->dst = dst != NULL ? xstrdup(dst) : NULL;
+    item->force = force;
+}
+
+static void matches_free(struct fetch_match *list, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        free(list[i].src);
+        free(list[i].dst);
+    }
+    free(list);
+}
+
+/* Кандидат автоследования тега: имя, SHA самого тега и разобранная цепочка. */
+struct fetch_tag {
+    char *name;
+    char sha[41];
+    struct tag_chain chain;
+    int followed;
+};
+
+static void usage_fetch(void)
+{
+    fputs("usage: " PROGRAM " fetch [<options>] [<repository> [<refspec>...]]\n"
+          "\n"
+          "    -q, --[no-]quiet      do not show progress meter\n"
+          "    -f, --[no-]force      force overwrite of local branch\n"
+          "    --[no-]tags           fetch all tags and associated objects\n"
+          "\n", stderr);
+}
+
+/* fetch [--quiet] [--no-tags|--tags] [--force] <спец> [<refspec>...]
+ *
+ * Спец — каталог репозитория (настоящее .git: рабочее дерево, его .git,
+ * голый, упакованный; или своё хранилище) либо файл-бандл. Сети — 129.
+ * Без refspec тянется HEAD источника (как git, проба C8). */
+static int cmd_fetch(int argc, char **argv)
+{
+    int quiet = 0;
+    int no_tags = 0;
+    int all_tags = 0;
+    int force = 0;
+    const char *spec = NULL;
+    char **refargs;
+    size_t refarg_count = 0;
+    struct store store;
+    struct peer peer;
+    struct repo_ctx saved;
+    int switched = 0;
+    struct fetch_match *matches = NULL;
+    size_t match_count = 0;
+    size_t match_cap = 0;
+    struct fetch_tag *tags = NULL;
+    size_t tag_count = 0;
+    size_t tag_cap = 0;
+    struct bundle_objs objs;
+    struct transfer xfer;
+    struct refset local;
+    struct transport_ops ops;
+    int implicit_head = 0;
+    char *display_spec = NULL;
+    int is_local_git;
+    const char *local_refs;
+    int failed = 0;
+    int i;
+    size_t j;
+
+    refargs = xmalloc(sizeof(*refargs) * (size_t)(argc > 0 ? argc : 1));
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (arg[0] == '-' && arg[1] != '\0') {
+            if (strcmp(arg, "-q") == 0 || strcmp(arg, "--quiet") == 0) {
+                quiet = 1;
+                continue;
+            }
+            if (strcmp(arg, "--no-quiet") == 0) {
+                quiet = 0;
+                continue;
+            }
+            if (strcmp(arg, "--no-tags") == 0) {
+                no_tags = 1;
+                all_tags = 0;
+                continue;
+            }
+            if (strcmp(arg, "--tags") == 0) {
+                all_tags = 1;
+                no_tags = 0;
+                continue;
+            }
+            if (strcmp(arg, "-f") == 0 || strcmp(arg, "--force") == 0) {
+                force = 1;
+                continue;
+            }
+            if (strcmp(arg, "--no-force") == 0) {
+                force = 0;
+                continue;
+            }
+            if (strcmp(arg, "-v") == 0 || strcmp(arg, "--verbose") == 0
+                || strcmp(arg, "--progress") == 0
+                || strcmp(arg, "--no-progress") == 0)
+                continue;       /* на вывод не влияет: прогресса у нас нет */
+            {
+                char what[192];
+
+                if (strncmp(arg, "--depth", 7) == 0
+                    || strncmp(arg, "--deepen", 8) == 0
+                    || strncmp(arg, "--jobs", 6) == 0
+                    || strncmp(arg, "--upload-pack", 13) == 0
+                    || strncmp(arg, "--server-option", 15) == 0
+                    || strcmp(arg, "--depth") == 0 || strcmp(arg, "--deepen") == 0
+                    || strcmp(arg, "--shallow-since") == 0
+                    || strcmp(arg, "--shallow-exclude") == 0
+                    || strcmp(arg, "--unshallow") == 0
+                    || strcmp(arg, "--prune") == 0
+                    || strcmp(arg, "--prune-tags") == 0
+                    || strcmp(arg, "--all") == 0
+                    || strcmp(arg, "--multiple") == 0
+                    || strcmp(arg, "--dry-run") == 0
+                    || strcmp(arg, "--recurse-submodules") == 0
+                    || strcmp(arg, "--refetch") == 0
+                    || strcmp(arg, "--jobs") == 0
+                    || strcmp(arg, "--upload-pack") == 0
+                    || strcmp(arg, "--server-option") == 0) {
+                    snprintf(what, sizeof(what), "fetch option '%s'", arg);
+                    unsupported(what, "gitsignals passes --quiet, --no-tags, "
+                                      "--force and refspecs only");
+                }
+                unknown_flag(arg);
+                usage_fetch();
+                free(refargs);
+                return 129;
+            }
+        }
+        if (spec != NULL) {
+            refargs[refarg_count++] = (char *)arg;
+            continue;
+        }
+        spec = arg;
+    }
+    if (spec == NULL)
+        unsupported("fetch without a repository",
+                    "gitsignals always names a directory, a bundle or a "
+                    "remote explicitly");
+    memset(&xfer, 0, sizeof(xfer));
+    memset(&ops, 0, sizeof(ops));
+    bundle_objs_begin(&objs);
+    /* Свой репозиторий открывается НА ЗАПИСЬ: fetch кладёт в него объекты. */
+    store_open_writable(&store, store_dir());
+    display_spec = transport_spec_name(spec);
+    /* Разбор refspec — ДО создания FETCH_HEAD и ДО открытия пира: мусорный
+     * refspec у git отказывает раньше, чем появляется файл (проба P). */
+    for (j = 0; j < refarg_count; j++) {
+        struct refspec check;
+
+        refspec_parse(refargs[j], &check);
+        refspec_free(&check);
+    }
+    /* FETCH_HEAD git создаёт (и обнуляет) ПОСЛЕ разбора refspec, но ДО
+     * подключения к источнику: падение на «не репозиторий», «сеть» и
+     * «couldn't find remote ref» оставляет нулевой файл, а мусорный refspec —
+     * нет (пробы O, P, Q). Файл пишется в СВОЙ репозиторий, до переключения
+     * контекста на пира. */
+    {
+        char *path = join_path(head_root(refs_root()), "FETCH_HEAD");
+
+        write_atomic(head_root(refs_root()), path, "", 0);
+        free(path);
+    }
+    peer_begin(&peer, spec, 0);
+    if (peer.kind == PEER_BUNDLE)
+        peer_bundle_decode(&peer);
+    peer_refs_load(&peer);
+    if (peer.kind != PEER_BUNDLE) {
+        peer_ctx_begin(&peer, &saved);
+        switched = 1;
+    }
+    /* ---- совпадения refspec (в контексте пира: нужен HEAD) ---- */
+    if (refarg_count == 0) {
+        char sha[41];
+        char *full = NULL;
+
+        if (!peer_lookup_full(&peer, "HEAD", &full, sha)) {
+            fprintf(stderr, "fatal: couldn't find remote ref HEAD\n");
+            goto fail_128;
+        }
+        match_push(&matches, &match_count, &match_cap, "HEAD", sha, NULL, 0);
+        implicit_head = 1;
+        free(full);
+    }
+    for (j = 0; j < refarg_count; j++) {
+        struct refspec parsed;
+
+        refspec_parse(refargs[j], &parsed);
+        if (parsed.src[0] == '\0') {
+            fprintf(stderr, "fatal: invalid refspec '%s'\n", refargs[j]);
+            refspec_free(&parsed);
+            goto fail_128;
+        }
+        if (parsed.wildcard) {
+            size_t k;
+
+            for (k = 0; k < peer_ref_count(&peer); k++) {
+                const char *name = NULL;
+                const char *middle = NULL;
+                size_t middle_len = 0;
+                char sha[41];
+                char *dst;
+
+                if (!peer_ref_at(&peer, k, &name, sha))
+                    continue;
+                if (!refspec_match(parsed.src, name, &middle, &middle_len))
+                    continue;
+                dst = parsed.dst != NULL
+                    ? refspec_target(parsed.dst, middle, middle_len) : NULL;
+                match_push(&matches, &match_count, &match_cap, name, sha, dst,
+                           force || parsed.force);
+                free(dst);
+            }
+        } else {
+            char sha[41];
+            char *full = NULL;
+
+            if (!peer_lookup_full(&peer, parsed.src, &full, sha)) {
+                fprintf(stderr, "fatal: couldn't find remote ref %s\n",
+                        parsed.src);
+                refspec_free(&parsed);
+                goto fail_128;
+            }
+            match_push(&matches, &match_count, &match_cap, full, sha,
+                       parsed.dst, force || parsed.force);
+            free(full);
+        }
+        refspec_free(&parsed);
+    }
+    /* ---- объекты, достижимые от вершин, и тела ---- */
+    if (peer.kind == PEER_BUNDLE) {
+        /* Бандл ставится ЦЕЛИКОМ, как git (проба M: запрошена одна ссылка —
+         * в приёмнике все объекты пака). */
+        for (j = 0; j < peer.entry_count; j++) {
+            struct transport_entry *entry = &peer.entries[j];
+            unsigned char *body;
+
+            if (!entry->resolved)
+                continue;
+            body = xmalloc((size_t)entry->body_len + 1);
+            memcpy(body, entry->body, (size_t)entry->body_len);
+            body[entry->body_len] = '\0';
+            transfer_add(&xfer, entry->hex, entry->type, body,
+                         entry->body_len);
+        }
+    } else if (match_count > 0) {
+        char **roots = xmalloc(match_count * sizeof(*roots));
+
+        for (j = 0; j < match_count; j++)
+            roots[j] = matches[j].sha;
+        bundle_collect(&peer.store, &objs, roots, match_count);
+        free(roots);
+        for (j = 0; j < objs.count; j++) {
+            unsigned type = objs.items[j].type;
+            unsigned char *body = NULL;
+            uint64_t len = 0;
+
+            if (!bundle_load(&peer.store, objs.items[j].hex, &type, &body,
+                             &len)) {
+                fprintf(stderr, "error: object %s is not available in '%s'\n",
+                        objs.items[j].hex, spec);
+                free(body);
+                goto fail_128;
+            }
+            transfer_add(&xfer, objs.items[j].hex, type, body, len);
+        }
+    }
+    /* ---- кандидаты автоследования тегов ----
+     *
+     * Теги следуют ТОЛЬКО когда у refspec есть dst (проба Q3: fetch
+     * «refs/heads/main» без dst не тянет ни одного тега, а тот же fetch
+     * рядом с refspec С dst — тянет). */
+    {
+        size_t k;
+        int any_dst = 0;
+
+        for (k = 0; k < match_count; k++) {
+            if (matches[k].dst != NULL)
+                any_dst = 1;
+        }
+        if (!any_dst)
+            no_tags = 1;
+    }
+    if (!no_tags) {
+        for (j = 0; j < peer_ref_count(&peer); j++) {
+            const char *name = NULL;
+            size_t k;
+            int used = 0;
+            struct fetch_tag *tag;
+            char tag_sha[41];
+
+            if (!peer_ref_at(&peer, j, &name, tag_sha))
+                continue;
+            if (strncmp(name, "refs/tags/", 10) != 0)
+                continue;
+            for (k = 0; k < match_count; k++) {
+                if (strcmp(matches[k].src, name) == 0)
+                    used = 1;
+            }
+            if (used)
+                continue;
+            if (tag_count == tag_cap) {
+                tag_cap = tag_cap > 0 ? tag_cap * 2 : 8;
+                tags = xrealloc(tags, tag_cap * sizeof(*tags));
+            }
+            tag = &tags[tag_count];
+            memset(tag, 0, sizeof(*tag));
+            tag->name = xstrdup(name);
+            memcpy(tag->sha, tag_sha, 41);
+            if (!tag_chain_build(&peer, tag->sha, &tag->chain)) {
+                free(tag->name);
+                continue;       /* битая цепочка тега — тег не трогаем */
+            }
+            tag_count++;
+        }
+    }
+    if (switched)
+        peer_ctx_end(&saved);
+    /* ---- свой репозиторий: предпосылки, объекты, ссылки ---- */
+    if (peer.kind == PEER_BUNDLE && peer.pre_count > 0) {
+        size_t missing = 0;
+
+        for (j = 0; j < peer.pre_count; j++) {
+            if (!transport_have_object(&store, peer.pre[j].sha))
+                missing++;
+        }
+        if (missing > 0) {
+            fputs("error: Repository lacks these prerequisite commits:\n",
+                  stderr);
+            for (j = 0; j < peer.pre_count; j++) {
+                if (!transport_have_object(&store, peer.pre[j].sha))
+                    fprintf(stderr, "error: %s \n", peer.pre[j].sha);
+            }
+            goto fail_1;
+        }
+    }
+    {
+        size_t before = tag_count;
+
+        for (j = 0; j < before; j++) {
+            int present = all_tags
+                || transport_have_object(&store, tags[j].chain.target_sha)
+                || transfer_has(&xfer, tags[j].chain.target_sha);
+
+            if (!present)
+                continue;
+            tags[j].followed = 1;
+            {
+                size_t k;
+
+                for (k = 0; k < tags[j].chain.count; k++) {
+                    struct transfer_obj *item = &tags[j].chain.items[k];
+                    unsigned char *body = xmalloc((size_t)item->len + 1);
+
+                    memcpy(body, item->body, (size_t)item->len);
+                    body[item->len] = '\0';
+                    transfer_add(&xfer, item->hex, item->type, body,
+                                 item->len);
+                }
+            }
+        }
+    }
+    for (j = 0; j < xfer.count; j++) {
+        struct transfer_obj *item = &xfer.items[j];
+
+        if (transport_have_object(&store, item->hex))
+            continue;
+        object_write(&store, (int)item->type, item->body, item->len,
+                     item->hex);
+    }
+    is_local_git = backend == BACKEND_GIT;
+    local_refs = refs_root();
+    refs_load(&local, local_refs);
+    /* ---- строки обмена ---- */
+    for (j = 0; j < match_count; j++) {
+        struct fetch_match *match = &matches[j];
+        struct transport_op *op;
+        char old[41];
+
+        if (match->dst == NULL) {
+            op = ops_push(&ops);
+            op->code = '*';
+            /* Метка строки без dst — по ИСТОЧНИКУ: ссылка под refs/tags/ —
+             * «tag», всё прочее — «branch» (проба Q3). */
+            snprintf(op->summary, sizeof(op->summary), "%s",
+                     strncmp(match->src, "refs/tags/", 10) == 0 ? "tag"
+                                                                : "branch");
+            op->remote = xstrdup(transport_pretty(match->src));
+            op->local = xstrdup("FETCH_HEAD");
+            op->status = 1;
+            memcpy(op->fh_sha, match->sha, 41);
+            op->fh_desc = implicit_head ? xstrdup(display_spec)
+                                        : fetch_head_desc(match->src,
+                                                          display_spec);
+            continue;
+        }
+        if (!set_lookup(&local, match->dst, old)) {
+            op = ops_push(&ops);
+            op->code = '*';
+            /* Метка НОВОЙ ссылки у fetch — по ИСТОЧНИКУ, не по приёмнику
+             * (проба Q5: refs/heads/main -> refs/x/main — «[new branch]»,
+             * refs/signals/… -> refs/x/… — «[new ref]»). */
+            if (strncmp(match->src, "refs/heads/", 11) == 0)
+                snprintf(op->summary, sizeof(op->summary), "[new branch]");
+            else if (strncmp(match->src, "refs/tags/", 10) == 0)
+                snprintf(op->summary, sizeof(op->summary), "[new tag]");
+            else
+                snprintf(op->summary, sizeof(op->summary), "[new ref]");
+            op->remote = xstrdup(transport_pretty(match->src));
+            op->local = xstrdup(transport_pretty(match->dst));
+            op->action = 1;
+            op->target = xstrdup(match->dst);
+            memcpy(op->hex, match->sha, 41);
+            op->status = 1;
+            memcpy(op->fh_sha, match->sha, 41);
+            op->fh_desc = fetch_head_desc(match->src, display_spec);
+            continue;
+        }
+        if (strcmp(old, match->sha) == 0) {
+            /* Локальная ссылка уже на месте: строки вывода нет, но в
+             * FETCH_HEAD ссылка попадает (проба A7). */
+            op = ops_push(&ops);
+            op->code = '\0';
+            op->status = 1;
+            memcpy(op->fh_sha, match->sha, 41);
+            op->fh_desc = fetch_head_desc(match->src, display_spec);
+            continue;
+        }
+        if (strncmp(match->dst, "refs/tags/", 10) == 0 && !match->force) {
+            op = ops_push(&ops);
+            op->code = '!';
+            snprintf(op->summary, sizeof(op->summary), "[rejected]");
+            op->remote = xstrdup(transport_pretty(match->src));
+            op->local = xstrdup(transport_pretty(match->dst));
+            op->note = xstrdup("would clobber existing tag");
+            op->status = 1;
+            memcpy(op->fh_sha, match->sha, 41);
+            op->fh_desc = fetch_head_desc(match->src, display_spec);
+            failed = 1;
+            continue;
+        }
+        if (transport_is_ancestor(&store, old, match->sha)) {
+            op = ops_push(&ops);
+            op->code = ' ';
+            fetch_summary(op->summary, sizeof(op->summary), &store, old,
+                          match->sha, 0);
+            op->remote = xstrdup(transport_pretty(match->src));
+            op->local = xstrdup(transport_pretty(match->dst));
+            op->action = 1;
+            op->target = xstrdup(match->dst);
+            memcpy(op->hex, match->sha, 41);
+            op->status = 1;
+            memcpy(op->fh_sha, match->sha, 41);
+            op->fh_desc = fetch_head_desc(match->src, display_spec);
+            continue;
+        }
+        if (match->force) {
+            op = ops_push(&ops);
+            op->code = '+';
+            fetch_summary(op->summary, sizeof(op->summary), &store, old,
+                          match->sha, 1);
+            op->remote = xstrdup(transport_pretty(match->src));
+            op->local = xstrdup(transport_pretty(match->dst));
+            op->note = xstrdup("forced update");
+            op->action = 1;
+            op->target = xstrdup(match->dst);
+            memcpy(op->hex, match->sha, 41);
+            op->status = 1;
+            memcpy(op->fh_sha, match->sha, 41);
+            op->fh_desc = fetch_head_desc(match->src, display_spec);
+            continue;
+        }
+        op = ops_push(&ops);
+        op->code = '!';
+        snprintf(op->summary, sizeof(op->summary), "[rejected]");
+        op->remote = xstrdup(transport_pretty(match->src));
+        op->local = xstrdup(transport_pretty(match->dst));
+        op->note = xstrdup("non-fast-forward");
+        op->status = 1;
+        memcpy(op->fh_sha, match->sha, 41);
+        op->fh_desc = fetch_head_desc(match->src, display_spec);
+        failed = 1;
+    }
+    /* ---- строки автоследованных тегов ---- */
+    for (j = 0; j < tag_count; j++) {
+        struct fetch_tag *tag = &tags[j];
+        struct transport_op *op;
+        char old[41];
+
+        if (!tag->followed)
+            continue;
+        if (set_lookup(&local, tag->name, old)) {
+            if (strcmp(old, tag->sha) == 0)
+                continue;
+            if (!force) {
+                op = ops_push(&ops);
+                op->code = '!';
+                snprintf(op->summary, sizeof(op->summary), "[rejected]");
+                op->remote = xstrdup(transport_pretty(tag->name));
+                op->local = xstrdup(transport_pretty(tag->name));
+                op->note = xstrdup("would clobber existing tag");
+                op->status = 1;
+                memcpy(op->fh_sha, tag->sha, 41);
+                op->fh_desc = fetch_head_desc(tag->name, display_spec);
+                failed = 1;
+                continue;
+            }
+            op = ops_push(&ops);
+            op->code = 't';
+            snprintf(op->summary, sizeof(op->summary), "[tag update]");
+        } else {
+            op = ops_push(&ops);
+            op->code = '*';
+            snprintf(op->summary, sizeof(op->summary), "[new tag]");
+        }
+        op->remote = xstrdup(transport_pretty(tag->name));
+        op->local = xstrdup(transport_pretty(tag->name));
+        op->action = 1;
+        op->target = xstrdup(tag->name);
+        memcpy(op->hex, tag->sha, 41);
+        op->status = 1;
+        op->not_for_merge = 1;
+        memcpy(op->fh_sha, tag->sha, 41);
+        op->fh_desc = fetch_head_desc(tag->name, display_spec);
+    }
+    /* ---- вывод: «From <spec>», затем строки с выравниванием источника ---- */
+    if (!quiet) {
+        int any = 0;
+
+        for (j = 0; j < ops.count; j++) {
+            if (ops.items[j].code != '\0')
+                any = 1;
+        }
+        if (any) {
+            fprintf(stderr, "From %s\n", display_spec);
+            for (j = 0; j < ops.count; j++) {
+                struct transport_op *op = &ops.items[j];
+                size_t width = 10;
+
+                if (op->code == '\0')
+                    continue;
+                if (strlen(op->remote) > width)
+                    width = strlen(op->remote);
+                transport_line_put(op->code, op->summary, op->remote,
+                                   op->local, width, op->note, 2);
+            }
+        }
+    }
+    /* ---- применение ---- */
+    for (j = 0; j < ops.count; j++) {
+        struct transport_op *op = &ops.items[j];
+
+        if (op->action == 1)
+            transport_ref_put(is_local_git, local_refs, op->target, op->hex);
+        else if (op->action == 2)
+            transport_ref_delete(is_local_git, local_refs, op->target);
+    }
+    /* ---- FETCH_HEAD ---- */
+    {
+        char *path = join_path(head_root(local_refs), "FETCH_HEAD");
+        struct bytebuf out;
+
+        memset(&out, 0, sizeof(out));
+        for (j = 0; j < ops.count; j++) {
+            struct transport_op *op = &ops.items[j];
+            char line[1200];
+
+            if (!op->status)
+                continue;
+            /* Формат git: «<sha>\t\t<описание>» у обычной строки и
+             * «<sha>\tnot-for-merge\t<описание>» у автоследованного тега
+             * (пробы A5, B9, F5). */
+            snprintf(line, sizeof(line), "%s\t%s\t%s\n", op->fh_sha,
+                     op->not_for_merge ? "not-for-merge" : "",
+                     op->fh_desc != NULL ? op->fh_desc : "");
+            bytebuf_add(&out, line, strlen(line));
+        }
+        write_atomic(head_root(local_refs), path, out.data != NULL
+                     ? (const void *)out.data : "", out.len);
+        free(out.data);
+        free(path);
+    }
+    ops_free(&ops);
+    matches_free(matches, match_count);
+    for (j = 0; j < tag_count; j++) {
+        free(tags[j].name);
+        tag_chain_free(&tags[j].chain);
+    }
+    free(tags);
+    free(refargs);
+    bundle_objs_free(&objs);
+    transfer_free(&xfer);
+    free(local.items);
+    free(peer.set.items);
+    for (j = 0; j < peer.line_count; j++)
+        free(peer.lines[j].name);
+    free(peer.lines);
+    free(peer.pre);
+    for (j = 0; j < peer.entry_count; j++)
+        free(peer.entries[j].body);
+    free(peer.entries);
+    free(peer.file);
+    peer_free(&peer);
+    store_close(&store);
+    free(store.idx_path);
+    free(store.bin_path);
+    free(store.idx);
+    free(store.table);
+    free(store.sorted_keys);
+    return failed ? 1 : 0;
+
+fail_128:
+    if (switched)
+        peer_ctx_end(&saved);
+    exit(128);
+fail_1:
+    exit(1);
+}
+
+/* --------------------------------- push -------------------------------
+ *
+ * push [--quiet] [--force] [--no-follow-tags] <спец> <refspec>...
+ *
+ * Спец — каталог репозитория (приёмник): настоящее .git либо своё
+ * хранилище; сеть и бандл — отказ 129 (в бандл gitsignals отправлять
+ * запрещает сам).
+ */
+struct push_match {
+    char *src;                  /* ПОЛНОЕ имя у себя, NULL — удаление */
+    char sha[41];
+    int delete;
+    char *dst;
+    int force;
+};
+
+static int push_match_cmp(const void *left, const void *right)
+{
+    const struct push_match *a = (const struct push_match *)left;
+    const struct push_match *b = (const struct push_match *)right;
+
+    if (a->src == NULL || b->src == NULL)
+        return 0;
+    return strcmp(a->src, b->src);
+}
+
+static void push_match_free(struct push_match *list, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        free(list[i].src);
+        free(list[i].dst);
+    }
+    free(list);
+}
+
+/* Совпадение в наборе СВОИХ ссылок с правилами git; *full — полное имя. */
+static int local_lookup_full(struct refset *set, const char *dir,
+                             const char *name, char **full, char out[41])
+{
+    static const char *const prefixes[] = {
+        "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/",
+    };
+    char buffer[1024];
+    size_t name_len = strlen(name);
+    size_t i;
+
+    for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        size_t prefix_len = strlen(prefixes[i]);
+        size_t full_len = prefix_len + name_len;
+
+        if (full_len >= sizeof(buffer))
+            continue;
+        memcpy(buffer, prefixes[i], prefix_len);
+        memcpy(buffer + prefix_len, name, name_len);
+        buffer[full_len] = '\0';
+        if (set_lookup(set, buffer, out)) {
+            *full = xstrdup(buffer);
+            return 1;
+        }
+    }
+    if (strcmp(name, "HEAD") == 0 && head_target(set, NULL, dir, out)) {
+        *full = xstrdup("HEAD");
+        return 1;
+    }
+    return 0;
+}
+
+/* Символическая цель HEAD СВОЕГО репозитория («refs/heads/main»): по ней
+ * выбирается текст совета при отказе non-ff (проба R3/R4). */
+static int local_head_symref(char *out, size_t cap)
+{
+    char *path = join_path(head_root(refs_root()), "HEAD");
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    int ok = 0;
+
+    free(path);
+    if (content == NULL)
+        return 0;
+    trim_tail(content, &len);
+    if (len > 5 && memcmp(content, "ref: ", 5) == 0
+        && (size_t)(len - 5) < cap) {
+        memcpy(out, content + 5, (size_t)(len - 5));
+        out[len - 5] = '\0';
+        ok = 1;
+    }
+    free(content);
+    return ok;
+}
+
+/* Хвост отказа push: заголовок «failed to push some refs» и советы git
+ * (пробы D12, D15). Печатается один раз, после всех строк статуса. */
+static void push_failed(const char *spec, int fetch_first, int rejected,
+                        int current_branch)
+{
+    fprintf(stderr, "error: failed to push some refs to '%s'\n", spec);
+    if (!rejected)
+        return;                 /* «src refspec …» советов не даёт (проба D18) */
+    if (fetch_first)
+        /* Текст один и тот же при любом источнике (пробы D15, U2). */
+        fputs("hint: Updates were rejected because the remote contains work "
+              "that you do not\n"
+              "hint: have locally. This is usually caused by another "
+              "repository pushing to\n"
+              "hint: the same ref. If you want to integrate the remote "
+              "changes, use\n"
+              "hint: 'git pull' before pushing again.\n", stderr);
+    else if (current_branch)
+        /* Отправляемая ссылка — ТЕКУЩАЯ ветка отправителя (проба R3). */
+        fputs("hint: Updates were rejected because the tip of your current "
+              "branch is behind\n"
+              "hint: its remote counterpart. If you want to integrate the "
+              "remote changes,\n"
+              "hint: use 'git pull' before pushing again.\n", stderr);
+    else
+        /* Иная ссылка (проба R4/стенд 35: src = refs/signals/…). */
+        fputs("hint: Updates were rejected because a pushed branch tip is "
+              "behind its remote\n"
+              "hint: counterpart. If you want to integrate the remote "
+              "changes, use 'git pull'\n"
+              "hint: before pushing again.\n", stderr);
+    fputs("hint: See the 'Note about fast-forwards' in 'git push --help' for "
+          "details.\n", stderr);
+}
+
+/* Пуш в проверенную ветку не-голого приёмника: git отказывает блоком
+ * «remote: error: …» (проба E16). Блок повторён дословно; хвостовые пробелы
+ * sideband-передачи у нас не воспроизводятся — расхождение названо в отчёте. */
+static void push_denied_checked_out(const char *refname)
+{
+    /* Блок приёма git 2.53.0 дословно, вместе с хвостовыми пробелами
+     * sideband-передачи (8 у непустой строки, одна у пустой; проба R5). */
+    fprintf(stderr, "remote: error: refusing to update checked out branch: "
+            "%s        \n", refname);
+    fputs("remote: error: By default, updating the current branch in a "
+          "non-bare repository        \n"
+          "remote: is denied, because it will make the index and work tree "
+          "inconsistent        \n"
+          "remote: with what you pushed, and will require 'git reset --hard' "
+          "to match        \n"
+          "remote: the work tree to HEAD.        \n"
+          "remote: \n"
+          "remote: You can set the 'receive.denyCurrentBranch' configuration "
+          "variable        \n"
+          "remote: to 'ignore' or 'warn' in the remote repository to allow "
+          "pushing into        \n"
+          "remote: its current branch; however, this is not recommended "
+          "unless you        \n"
+          "remote: arranged to update its work tree to match what you pushed "
+          "in some        \n"
+          "remote: other way.        \n"
+          "remote: \n"
+          "remote: To squelch this message and still keep the default "
+          "behaviour, set        \n"
+          "remote: 'receive.denyCurrentBranch' configuration variable to "
+          "'refuse'.        \n", stderr);
+}
+
+static void usage_push(void)
+{
+    fputs("usage: " PROGRAM " push [<options>] <repository> <refspec>...\n"
+          "\n"
+          "    -q, --[no-]quiet      suppress all output\n"
+          "    -f, --[no-]force      force updates\n"
+          "    --[no-]follow-tags    push missing but relevant tags\n"
+          "\n", stderr);
+}
+
+static int cmd_push(int argc, char **argv)
+{
+    int quiet = 0;
+    int force = 0;
+    int follow_tags = 1;
+    const char *spec = NULL;
+    char **refargs;
+    size_t refarg_count = 0;
+    struct store store;
+    struct peer peer;
+    struct repo_ctx saved;
+    struct refset local;
+    const char *local_refs;
+    struct push_match *matches = NULL;
+    size_t match_count = 0;
+    size_t match_cap = 0;
+    struct bundle_objs objs;
+    struct transfer xfer;
+    struct transport_ops ops;
+    int failed = 0;
+    int rejected = 0;
+    int fetch_first = 0;
+    int any_wildcard = 0;
+    int warn_checked_out = 0;
+    int rejected_current = 0;
+    char sender_head[512];
+    int have_sender_head = 0;
+    int i;
+    size_t j;
+
+    refargs = xmalloc(sizeof(*refargs) * (size_t)(argc > 0 ? argc : 1));
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (arg[0] == '-' && arg[1] != '\0') {
+            if (strcmp(arg, "-q") == 0 || strcmp(arg, "--quiet") == 0) {
+                quiet = 1;
+                continue;
+            }
+            if (strcmp(arg, "--no-quiet") == 0) {
+                quiet = 0;
+                continue;
+            }
+            if (strcmp(arg, "-f") == 0 || strcmp(arg, "--force") == 0) {
+                force = 1;
+                continue;
+            }
+            if (strcmp(arg, "--no-force") == 0) {
+                force = 0;
+                continue;
+            }
+            if (strcmp(arg, "--follow-tags") == 0) {
+                follow_tags = 1;
+                continue;
+            }
+            if (strcmp(arg, "--no-follow-tags") == 0) {
+                follow_tags = 0;
+                continue;
+            }
+            if (strcmp(arg, "-v") == 0 || strcmp(arg, "--verbose") == 0
+                || strcmp(arg, "--progress") == 0
+                || strcmp(arg, "--no-progress") == 0)
+                continue;
+            {
+                char what[192];
+
+                if (strcmp(arg, "--all") == 0 || strcmp(arg, "--mirror") == 0
+                    || strcmp(arg, "--tags") == 0
+                    || strcmp(arg, "--delete") == 0
+                    || strcmp(arg, "--prune") == 0
+                    || strcmp(arg, "--atomic") == 0
+                    || strcmp(arg, "--porcelain") == 0
+                    || strcmp(arg, "--dry-run") == 0
+                    || strcmp(arg, "--set-upstream") == 0
+                    || strcmp(arg, "-u") == 0
+                    || strcmp(arg, "--force-with-lease") == 0
+                    || strcmp(arg, "--recurse-submodules") == 0
+                    || strcmp(arg, "--repo") == 0
+                    || strcmp(arg, "--thin") == 0
+                    || strcmp(arg, "--receive-pack") == 0
+                    || strcmp(arg, "--exec") == 0
+                    || strcmp(arg, "--push-option") == 0
+                    || strcmp(arg, "-o") == 0) {
+                    snprintf(what, sizeof(what), "push option '%s'", arg);
+                    unsupported(what, "gitsignals passes --quiet and "
+                                      "refspecs only");
+                }
+                unknown_flag(arg);
+                usage_push();
+                free(refargs);
+                return 129;
+            }
+        }
+        if (spec != NULL) {
+            refargs[refarg_count++] = (char *)arg;
+            continue;
+        }
+        spec = arg;
+    }
+    if (spec == NULL)
+        unsupported("push without a repository",
+                    "gitsignals always names the receiving directory");
+    if (refarg_count == 0)
+        unsupported("push without a refspec",
+                    "gitsignals always passes explicit <src>:<dst> refspecs; "
+                    "upstream configuration is not read");
+    memset(&xfer, 0, sizeof(xfer));
+    memset(&ops, 0, sizeof(ops));
+    bundle_objs_begin(&objs);
+    objects_open(&store, store_dir());
+    local_refs = refs_root();
+    refs_load(&local, local_refs);
+    peer_begin(&peer, spec, 1);
+    peer_refs_load(&peer);
+    /* ---- совпадения refspec у себя ---- */
+    for (j = 0; j < refarg_count; j++) {
+        struct refspec parsed;
+
+        refspec_parse(refargs[j], &parsed);
+        if (parsed.src[0] == '\0') {
+            struct push_match *item;
+
+            if (parsed.dst == NULL || parsed.dst[0] == '\0') {
+                fprintf(stderr, "fatal: invalid refspec '%s'\n", refargs[j]);
+                refspec_free(&parsed);
+                exit(128);
+            }
+            if (match_count == match_cap) {
+                match_cap = match_cap > 0 ? match_cap * 2 : 8;
+                matches = xrealloc(matches, match_cap * sizeof(*matches));
+            }
+            item = &matches[match_count++];
+            memset(item, 0, sizeof(*item));
+            item->src = NULL;
+            item->delete = 1;
+            item->dst = xstrdup(parsed.dst);
+            item->force = force || parsed.force;
+            refspec_free(&parsed);
+            continue;
+        }
+        if (parsed.wildcard) {
+            size_t k;
+
+            any_wildcard = 1;
+            for (k = 0; k < local.count; k++) {
+                const char *middle = NULL;
+                size_t middle_len = 0;
+                char *dst;
+                struct push_match *item;
+
+                if (!local.items[k].resolved)
+                    continue;
+                if (!refspec_match(parsed.src, local.items[k].name, &middle,
+                                   &middle_len))
+                    continue;
+                dst = parsed.dst != NULL
+                    ? refspec_target(parsed.dst, middle, middle_len) : NULL;
+                if (match_count == match_cap) {
+                    match_cap = match_cap > 0 ? match_cap * 2 : 8;
+                    matches = xrealloc(matches, match_cap * sizeof(*matches));
+                }
+                item = &matches[match_count++];
+                memset(item, 0, sizeof(*item));
+                item->src = xstrdup(local.items[k].name);
+                memcpy(item->sha, local.items[k].sha, 41);
+                item->dst = dst != NULL ? dst : xstrdup(item->src);
+                item->force = force || parsed.force;
+            }
+        } else {
+            char sha[41];
+            char *full = NULL;
+            struct push_match *item;
+
+            if (!local_lookup_full(&local, local_refs, parsed.src, &full,
+                                   sha)) {
+                fprintf(stderr, "error: src refspec %s does not match any\n",
+                        parsed.src);
+                failed = 1;
+                refspec_free(&parsed);
+                continue;
+            }
+            if (match_count == match_cap) {
+                match_cap = match_cap > 0 ? match_cap * 2 : 8;
+                matches = xrealloc(matches, match_cap * sizeof(*matches));
+            }
+            item = &matches[match_count++];
+            memset(item, 0, sizeof(*item));
+            item->src = full;
+            memcpy(item->sha, sha, 41);
+            item->dst = parsed.dst != NULL ? xstrdup(parsed.dst)
+                                           : xstrdup(full);
+            item->force = force || parsed.force;
+        }
+        refspec_free(&parsed);
+    }
+    if (any_wildcard && match_count > 1)
+        qsort(matches, match_count, sizeof(*matches), push_match_cmp);
+    /* ---- объекты, достижимые от отправляемых вершин ---- */
+    {
+        char **roots = xmalloc((match_count > 0 ? match_count : 1)
+                               * sizeof(*roots));
+        size_t root_count = 0;
+
+        for (j = 0; j < match_count; j++) {
+            if (matches[j].delete || matches[j].src == NULL)
+                continue;
+            roots[root_count++] = matches[j].sha;
+        }
+        if (root_count > 0) {
+            bundle_collect(&store, &objs, roots, root_count);
+            for (j = 0; j < objs.count; j++) {
+                unsigned type = objs.items[j].type;
+                unsigned char *body = NULL;
+                uint64_t len = 0;
+
+                if (!bundle_load(&store, objs.items[j].hex, &type, &body,
+                                 &len)) {
+                    fprintf(stderr,
+                            "error: object %s is not available locally\n",
+                            objs.items[j].hex);
+                    free(body);
+                    exit(128);
+                }
+                transfer_add(&xfer, objs.items[j].hex, type, body, len);
+            }
+        }
+        free(roots);
+    }
+    /* ---- статусы и решения (нужны объекты и ссылки обеих сторон) ---- */
+    have_sender_head = local_head_symref(sender_head, sizeof(sender_head));
+    {
+        char head_ref[512];
+        int have_head = 0;
+        char deny[64];
+        int deny_warn = 0;
+        int deny_allow = 0;
+
+        if (peer.kind == PEER_GIT && peer.nonbare)
+            have_head = peer_head_symref(&peer, head_ref, sizeof(head_ref));
+        /* receive.denyCurrentBranch приёмника: по умолчанию refuse; ignore и
+         * warn разрешают запись (warn — с предупреждением, проба q2 c/d). */
+        deny[0] = '\0';
+        if (peer.kind == PEER_GIT)
+            peer_config_get(&peer, "receive", "denycurrentbranch", deny,
+                            sizeof(deny));
+        deny_warn = strcmp(deny, "warn") == 0;
+        deny_allow = deny_warn || strcmp(deny, "ignore") == 0;
+        for (j = 0; j < match_count; j++) {
+            struct push_match *match = &matches[j];
+            struct transport_op *op;
+            char old[41];
+            int have_old = set_lookup(&peer.set, match->dst, old);
+
+            if (match->delete) {
+                op = ops_push(&ops);
+                op->code = '-';
+                snprintf(op->summary, sizeof(op->summary), "[deleted]");
+                op->remote = xstrdup(match->dst);
+                op->local = NULL;
+                op->action = 2;
+                op->target = xstrdup(match->dst);
+                continue;
+            }
+            /* Отказ пушу в ПРОВЕРЕННУЮ ветку (проба q2a/b): dst — цель
+             * символического HEAD приёмника, приёмник не голый. Проверка
+             * стоит ДО ветки «новая ссылка»: у приёмника с unborn HEAD
+             * ссылки ещё нет, а git отказывает и не создаёт её. */
+            if (have_head && strcmp(head_ref, match->dst) == 0
+                && (!have_old || strcmp(old, match->sha) != 0)) {
+                if (!deny_allow) {
+                    push_denied_checked_out(match->dst);
+                    op = ops_push(&ops);
+                    op->code = '!';
+                    snprintf(op->summary, sizeof(op->summary),
+                             "[remote rejected]");
+                    op->remote = xstrdup(transport_pretty(match->src));
+                    op->local = xstrdup(transport_pretty(match->dst));
+                    op->note = xstrdup("branch is currently checked out");
+                    failed = 1;
+                    continue;   /* советов git тут не печатает (проба R5) */
+                }
+                if (deny_warn)
+                    warn_checked_out = 1;
+            }
+            if (!have_old) {
+                op = ops_push(&ops);
+                op->code = '*';
+                if (strncmp(match->dst, "refs/heads/", 11) == 0)
+                    snprintf(op->summary, sizeof(op->summary),
+                             "[new branch]");
+                else if (strncmp(match->dst, "refs/tags/", 10) == 0)
+                    snprintf(op->summary, sizeof(op->summary), "[new tag]");
+                else
+                    snprintf(op->summary, sizeof(op->summary),
+                             "[new reference]");
+                op->remote = xstrdup(transport_pretty(match->src));
+                op->local = xstrdup(transport_pretty(match->dst));
+                op->action = 1;
+                op->target = xstrdup(match->dst);
+                memcpy(op->hex, match->sha, 41);
+                continue;
+            }
+            if (strcmp(old, match->sha) == 0) {
+                op = ops_push(&ops);
+                op->code = '\0';
+                continue;       /* уже на месте — строки нет */
+            }
+            if (!match->force) {
+                if (!transport_have_object(&store, old)) {
+                    op = ops_push(&ops);
+                    op->code = '!';
+                    snprintf(op->summary, sizeof(op->summary),
+                             "[rejected]");
+                    op->remote = xstrdup(transport_pretty(match->src));
+                    op->local = xstrdup(transport_pretty(match->dst));
+                    op->note = xstrdup("fetch first");
+                    failed = 1;
+                    rejected = 1;
+                    fetch_first = 1;
+                    if (have_sender_head && strcmp(sender_head, match->src)
+                        == 0)
+                        rejected_current = 1;
+                    continue;
+                }
+                if (!transport_is_ancestor(&store, old, match->sha)) {
+                    op = ops_push(&ops);
+                    op->code = '!';
+                    snprintf(op->summary, sizeof(op->summary),
+                             "[rejected]");
+                    op->remote = xstrdup(transport_pretty(match->src));
+                    op->local = xstrdup(transport_pretty(match->dst));
+                    op->note = xstrdup("non-fast-forward");
+                    failed = 1;
+                    rejected = 1;
+                    if (have_sender_head && strcmp(sender_head, match->src)
+                        == 0)
+                        rejected_current = 1;
+                    continue;
+                }
+            }
+            op = ops_push(&ops);
+            if (match->force) {
+                op->code = '+';
+                fetch_summary(op->summary, sizeof(op->summary), &store, old,
+                              match->sha, 1);
+                op->note = xstrdup("forced update");
+            } else {
+                op->code = ' ';
+                fetch_summary(op->summary, sizeof(op->summary), &store, old,
+                              match->sha, 0);
+            }
+            op->remote = xstrdup(transport_pretty(match->src));
+            op->local = xstrdup(transport_pretty(match->dst));
+            op->action = 1;
+            op->target = xstrdup(match->dst);
+            memcpy(op->hex, match->sha, 41);
+        }
+    }
+    /* ---- автоследование annotated тегов, достижимых от отправляемого ---- */
+    if (follow_tags) {
+        size_t k;
+
+        for (k = 0; k < local.count; k++) {
+            struct ref_entry *entry = &local.items[k];
+            struct tag_chain chain;
+            struct transport_op *op;
+            char old[41];
+            unsigned char *body = NULL;
+            uint64_t len = 0;
+            unsigned type = 0;
+
+            if (!entry->resolved)
+                continue;
+            if (strncmp(entry->name, "refs/tags/", 10) != 0)
+                continue;
+            if (!bundle_load(&store, entry->sha, &type, &body, &len)) {
+                free(body);
+                continue;
+            }
+            free(body);
+            if (type != OBJ_TAG)
+                continue;       /* у push следуют только annotated теги */
+            if (!tag_chain_build_local(&store, entry->sha, &chain))
+                continue;
+            if (!fsck_set_has(&objs.set, chain.target_sha)) {
+                tag_chain_free(&chain);
+                continue;
+            }
+            if (set_lookup(&peer.set, entry->name, old)) {
+                if (strcmp(old, entry->sha) == 0) {
+                    tag_chain_free(&chain);
+                    continue;
+                }
+                if (!force) {
+                    tag_chain_free(&chain);
+                    continue;   /* git в этом случае молчит (проба L) */
+                }
+            }
+            for (j = 0; j < chain.count; j++) {
+                struct transfer_obj *item = &chain.items[j];
+                unsigned char *copy = xmalloc((size_t)item->len + 1);
+
+                memcpy(copy, item->body, (size_t)item->len);
+                copy[item->len] = '\0';
+                transfer_add(&xfer, item->hex, item->type, copy, item->len);
+            }
+            op = ops_push(&ops);
+            op->code = '*';
+            snprintf(op->summary, sizeof(op->summary), "[new tag]");
+            op->remote = xstrdup(transport_pretty(entry->name));
+            op->local = xstrdup(transport_pretty(entry->name));
+            op->action = 1;
+            op->target = xstrdup(entry->name);
+            memcpy(op->hex, entry->sha, 41);
+            tag_chain_free(&chain);
+        }
+    }
+    /* ---- запись у приёмника ---- */
+    peer_ctx_begin(&peer, &saved);
+    for (j = 0; j < xfer.count; j++) {
+        struct transfer_obj *item = &xfer.items[j];
+
+        if (transport_have_object(&peer.store, item->hex))
+            continue;
+        object_write(&peer.store, (int)item->type, item->body, item->len,
+                     item->hex);
+    }
+    {
+        int peer_is_git = peer.kind == PEER_GIT;
+
+        for (j = 0; j < ops.count; j++) {
+            struct transport_op *op = &ops.items[j];
+
+            if (op->action == 1)
+                transport_ref_put(peer_is_git, peer.refs_dir, op->target,
+                                  op->hex);
+            else if (op->action == 2)
+                transport_ref_delete(peer_is_git, peer.refs_dir, op->target);
+        }
+    }
+    peer_ctx_end(&saved);
+    /* ---- вывод ----
+     *
+     * Пробы R1/R2, U3: сначала строки УСПЕШНЫХ ссылок (в их порядке), затем
+     * отклонённые. Проба V: --quiet глушит только УСПЕХ — при отказе git
+     * печатает и «To», и строки, и советы. */
+    {
+        int any = 0;
+
+        for (j = 0; j < ops.count; j++) {
+            if (ops.items[j].code != '\0')
+                any = 1;
+        }
+        if (quiet && !failed)
+            any = 0;            /* тишина при успехе: так у git (проба V) */
+        if (!any && !failed) {
+            if (!quiet)
+                fputs("Everything up-to-date\n", stderr);
+        } else if (any) {
+            int pass;
+
+            if (warn_checked_out)
+                fputs("remote: warning: updating the current branch        "
+                      "\n", stderr);
+            fprintf(stderr, "To %s\n", spec);
+            for (pass = 0; pass < 2; pass++) {
+                for (j = 0; j < ops.count; j++) {
+                    struct transport_op *op = &ops.items[j];
+
+                    if (op->code == '\0')
+                        continue;
+                    if ((op->code == '!') != (pass == 1))
+                        continue;
+                    transport_line_put(op->code, op->summary, op->remote,
+                                       op->local, 0, op->note, 1);
+                }
+            }
+        }
+    }
+    if (failed)
+        push_failed(spec, fetch_first, rejected, rejected_current);
+    ops_free(&ops);
+    push_match_free(matches, match_count);
+    free(refargs);
+    bundle_objs_free(&objs);
+    transfer_free(&xfer);
+    free(local.items);
+    for (j = 0; j < peer.set.count; j++)
+        free(peer.set.items[j].name);
+    free(peer.set.items);
+    for (j = 0; j < peer.line_count; j++)
+        free(peer.lines[j].name);
+    free(peer.lines);
+    free(peer.pre);
+    for (j = 0; j < peer.entry_count; j++)
+        free(peer.entries[j].body);
+    free(peer.entries);
+    free(peer.file);
+    peer_free(&peer);
+    store_close(&store);
+    free(store.idx_path);
+    free(store.bin_path);
+    free(store.idx);
+    free(store.table);
+    free(store.sorted_keys);
+    return failed ? 1 : 0;
+}
 int main(int argc, char **argv)
 {
     const char *command;
@@ -17349,6 +20167,10 @@ int main(int argc, char **argv)
         return cmd_remote(argc, argv);
     if (strcmp(command, "bundle") == 0)
         return cmd_bundle(argc, argv);
+    if (strcmp(command, "fetch") == 0)
+        return cmd_fetch(argc, argv);
+    if (strcmp(command, "push") == 0)
+        return cmd_push(argc, argv);
     fprintf(stderr, PROGRAM ": unknown command '%s'\n", command);
     usage_main();
     return 129;

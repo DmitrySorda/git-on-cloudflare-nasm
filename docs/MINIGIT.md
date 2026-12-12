@@ -23,30 +23,30 @@ build/scan_git_forms.py с учётом продолжений строк по �
 
 | подкоманда | вызовов | состояние в мини-гите |
 | --- | --- | --- |
-| cat-file | 33 | есть; нет -e, --batch-check, <тип> <объект>, <rev>:<path> |
-| for-each-ref | 27 | есть; нет %(contents:subject) |
+| cat-file | 33 | есть (срез 16: -e, --batch-check, <тип> <объект>, <rev>:<path>) |
+| for-each-ref | 27 | есть (срез 16: %(contents:subject)) |
 | rev-parse | 18 | есть |
-| update-ref | 13 | нет |
-| rev-list | 11 | есть; нет --no-merges |
-| log | 7 | нет |
-| merge-base | 7 | нет |
+| update-ref | 13 | есть (срез 18; в .git — срез 30) |
+| rev-list | 11 | есть (срез 16: --no-merges) |
+| log | 7 | есть (срез 27) |
+| merge-base | 7 | есть (срезы 27 и 28) |
 | hash-object | 5 | есть |
-| remote | 5 | нет |
-| mktree | 4 | нет |
-| init | 3 | есть; нет --bare |
-| bundle | 3 | нет |
-| commit-tree | 2 | нет |
-| count-objects | 2 | нет |
-| fast-import | 1 | нет |
-| pack-refs | 1 | нет |
-| gc | 1 | нет |
+| remote | 5 | есть (срез 32) |
+| mktree | 4 | есть (срез 29) |
+| init | 3 | есть (срез 16: --bare) |
+| bundle | 3 | есть (срез 32) |
+| commit-tree | 2 | есть (срез 29) |
+| count-objects | 2 | есть (срез 31) |
+| fast-import | 1 | есть (срез 31) |
+| pack-refs | 1 | есть (срез 19; в .git — срез 30) |
+| gc | 1 | нет (срез 34) |
 | check-ref-format | 1 | есть |
-| show | 1 | нет |
-| ls-tree | 1 | нет |
-| fetch | 1 | нет |
-| push | 1 | нет |
-| fsck | 1 | нет |
-| **итого** | **149** | 7 подкоманд, 98 вызовов |
+| show | 1 | есть (срез 28) |
+| ls-tree | 1 | есть (срез 28) |
+| fetch | 1 | есть (срез 33) |
+| push | 1 | есть (срез 33) |
+| fsck | 1 | есть (срез 31) |
+| **итого** | **149** | 22 подкоманды, 148 вызовов (остался gc) |
 
 Поля for-each-ref: %(refname) 24, %(objectname) 8, %(contents:subject) 2,
 %(committerdate:unix) 1, %(refname:short) 1, %(objectname:short) 1.
@@ -69,6 +69,11 @@ build/scan_git_forms.py с учётом продолжений строк по �
   rev-list --no-merges, %(contents:subject), init --bare; срез 17 — <rev>:<path>,
   <rev>^{commit}, init -q, %(contents); срез 18 — update-ref (13 вызовов);
   срез 19 — pack-refs (1). Остаются 14 подкоманд и 37 вызовов.
+- Обновление по итогам срезов 20–33: поддержаны 22 подкоманды из 23 —
+  148 вызовов из 149 (99,3 %); не поддержан один вызов gc (1) — срез 34.
+  Первый потребитель закрыт целиком: и чтение, и запись в настоящий .git,
+  и транспорт (fetch/push по локальному пути, file:// и бандл); сети
+  (ssh/http) — осознанно вне рамок (отказ 129 с причиной).
 - Разрыв с .git закрывается поэтапно: срез 20 дал опцию `-C` и ЧТЕНИЕ .git в
   режиме read-only — ссылки (рабочее дерево, голый репозиторий, worktree с
   файлом .git, commondir, packed-refs, отсоединённый HEAD, unborn); на .git
@@ -93,7 +98,7 @@ build/scan_git_forms.py с учётом продолжений строк по �
   refs.list) продолжает работать как раньше.
 - Платформа: ядро — NASM, -f elf64, System V AMD64 (5595 инструкций);
   драйвер — portable C без __asm__, ввод-вывод через pread/pwrite; сборка
-  make + nasm -f elf64; бинарник build/minigit — 350 648 байт, ELF x86-64,
+  make + nasm -f elf64; бинарник build/minigit — 394 040 байт, ELF x86-64,
   glibc. Целей под aarch64, Android, iOS, Windows, macOS нет ни одной.
 - Стенд и проверки: make verify-minigit — PASS 4848 сверок (стенды срезов
   16–32; стенд 27 держит пороги массовой выдачи); make test — 3224 точки, 0 F;
@@ -158,8 +163,12 @@ build/scan_git_forms.py с учётом продолжений строк по �
 6. Транспорт и обслуживание: `remote` (5) и `bundle` (3) — ВЫПОЛНЕНО срезом 32
    (раздел 67): config байт в байт, бандл — шапка как у git и ПАК ЯДРОМ, настоящий
    `git bundle verify` и `git clone` принимают наш файл, в том числе из своего
-   хранилища. count-objects (2) и fsck (1) — срез 31. Осталось: fetch (1), push (1)
-   по локальному пути; сети (ssh/http) — осознанно вне рамок (отказ 129); gc (1).
+   хранилища. count-objects (2) и fsck (1) — срез 31. fetch (1) и push (1) по локальному
+   пути (в т.ч. file:// и bundle-файл, refspec-шаблоны «+», «*», non-ff, FETCH_HEAD,
+   denyCurrentBranch приёмника) — ВЫПОЛНЕНО срезом 33 (раздел 68): настоящий git
+   принимает наши push/fetch (fsck --strict 0), наш fetch читает упакованный и
+   голый источник и бандл. Осталось: gc (1) — срез 34; сети (ssh/http) —
+   осознанно вне рамок (отказ 129).
 7. Кросс-платформа: порт ядра и цели сборки под aarch64, Android, iOS,
    Windows, macOS — без этого цель «кросс-платформенное» не выполнена.
 

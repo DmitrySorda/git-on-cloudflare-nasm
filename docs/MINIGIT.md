@@ -99,7 +99,9 @@ build/scan_git_forms.py с учётом продолжений строк по �
 - Платформа: ядро — NASM, -f elf64, System V AMD64 (5595 инструкций);
   драйвер — portable C без __asm__, ввод-вывод через pread/pwrite; сборка
   make + nasm -f elf64; бинарник build/minigit — 411 568 байт, ELF x86-64,
-  glibc. Целей под aarch64, Android, iOS, Windows, macOS нет ни одной.
+  glibc. Установка: `make install [PREFIX=/usr/local]` кладёт бинарь в
+  `$(PREFIX)/bin/minigit` (удаление — `make uninstall`). Целей под aarch64,
+  Android, iOS, Windows, macOS нет ни одной.
 - Стенд и проверки: make verify-minigit — PASS 5218 сверок (стенды срезов
   16–34; стенд 27 держит пороги массовой выдачи); make test — 3224 точки, 0 F;
   make check-c-call — 21/0; make fuzz —

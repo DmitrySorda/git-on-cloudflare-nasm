@@ -7,8 +7,9 @@ DIR     := $(BUILD)/.dir
 OBJS    := $(BUILD)/crc32.o $(BUILD)/adler32.o $(BUILD)/ofsdelta.o $(BUILD)/sha1.o $(BUILD)/sha256.o $(BUILD)/b64.o $(BUILD)/delta.o $(BUILD)/deflate.o $(BUILD)/huff.o $(BUILD)/pack.o $(BUILD)/inflate.o $(BUILD)/objmodel.o $(BUILD)/refs.o $(BUILD)/odb.o $(BUILD)/packread.o $(BUILD)/deltaapply.o $(BUILD)/odbio.o $(BUILD)/history.o $(BUILD)/idxhash.o $(BUILD)/capi.o
 BIN     := $(BUILD)/harness
 MINIGIT := $(BUILD)/minigit
+PREFIX  ?= /usr/local
 
-.PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate check-c-call minigit verify-minigit bench-minigit clean
+.PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate check-c-call minigit verify-minigit bench-minigit install uninstall clean
 
 all: build
 
@@ -184,6 +185,15 @@ verify-minigit: $(MINIGIT)
 # (точечные команды 2.0x, --batch-check 2.5x, --batch 3.5x); провал — код 1.
 bench-minigit: $(MINIGIT)
 	$(PYTHON) tools/bench_read.py --binary $(MINIGIT) --json $(BUILD)/bench_minigit.json
+
+# Установка в систему: make install [PREFIX=$HOME/.local] [DESTDIR=...]
+install: minigit
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m 755 $(MINIGIT) $(DESTDIR)$(PREFIX)/bin/minigit
+	@printf 'установлено: %s (%s байт)\n' '$(DESTDIR)$(PREFIX)/bin/minigit' "$$(wc -c < $(MINIGIT))"
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/minigit
 
 coverage: build
 	$(PYTHON) tools/coverage.py $(BIN)

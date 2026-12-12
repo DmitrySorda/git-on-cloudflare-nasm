@@ -106,6 +106,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -291,6 +292,7 @@ static void usage_main(void)
           "   bundle            Create, unpack, and manipulate bundle files\n"
           "   fetch             Download objects and refs from another repository\n"
           "   push              Update remote refs along with associated objects\n"
+          "   gc                Cleanup unnecessary files and optimize the local repository\n"
           "\n"
           "with -C <path> the repository is searched from that directory, as git\n"
           "does; a real .git is read as well (references only, slice 20).\n",
@@ -20087,6 +20089,1193 @@ static int cmd_push(int argc, char **argv)
     free(store.sorted_keys);
     return failed ? 1 : 0;
 }
+
+/* ==================== срез 34: gc (сборка мусора) ========================
+ *
+ * Форма gitsignals (gitsignals.sh, строка 3188):
+ *   git pack-refs --all; git gc --prune="$GS_GC_PRUNE" -q
+ * Правила сняты пробами настоящего git 2.53.0 (LC_ALL=C):
+ * build/minigit-23_probe_{a..k}.{sh,log}.
+ *
+ * Что делает gc у git (по пробам):
+ *   * корни достижимости — ссылки, HEAD, записи ИНДЕКСА (B6, D3: блоб только
+ *     из индекса с mtime 100 дней жив и упакован) и записи РЕФЛОГОВ (D1:
+ *     коммит удалённой ветки со свежей записью reflog жив; D2: после
+ *     reflog expire --expire-unreachable=now он удалён);
+ *   * всё достижимое пишется одним паком, свободные копии снимаются;
+ *     недостижимые СВОБОДНЫЕ объекты удаляются, если mtime строго меньше
+ *     порога --prune (умолчание 2.weeks.ago = now - 14 суток; месяц — 30
+ *     суток, год — 365: проба I), и остаются, если свежее;
+ *   * недостижимые УПАКОВАННЫЕ объекты git распаковывает в свободные, если
+ *     пак моложе порога (repack -A, проба H1), и выбрасывает вместе с паком,
+ *     если старше (H3, H4);
+ *   * свежие недостижимые при умолчаниях git 2.53 уходят в ОТДЕЛЬНЫЙ
+ *     cruft-пак с файлом .mtimes (C1), с -c gc.cruftPacks=false остаются
+ *     свободными (F4b) — мини-гит ведёт себя как --no-cruft;
+ *   * паки с pack-*.keep не сносятся (D11b, H5);
+ *   * pack-refs --all; objects/info/packs переписывается (F7);
+ *   * без -q при не-tty stderr gc МОЛЧИТ (A1, E1); «Nothing new to pack.» в
+ *     stdout печатается, когда паковывать нечего (E2, E3, G3); прогресс
+ *     Enumerating/Counting/Writing/Total идёт только в tty (C6).
+ *
+ * Чего мини-гит НЕ делает (названо в отчёте среза):
+ *   * cruft-паков и .mtimes, .rev-файлов, objects/info/commit-graph;
+ *   * gc.pid-блокировки, фонового --detach, --expire-to, --max-cruft-size;
+ *   * gc.pruneExpire из конфигурации (умолчание совпадает с git);
+ *   * reflog expire: в корни идут ВСЕ записи рефлогов, поэтому недостижимое
+ *     живёт дольше, чем у git.
+ */
+
+/* Ядро: SHA-1 буфера и CRC-32 потока — для .idx версии 2 и имени пака. В
+ * minigit/kernel.h этих объявлений нет (шапка ядра вне среза, как было у
+ * pack_header/pack_entry среза 32), поэтому прототипы здесь, дословно по
+ * docs/CONTRACT.md: весь результат в RAX, аргументы по System V AMD64. */
+extern long sha1(const void *data, uint64_t len, void *out);
+extern long crc32_update(unsigned int crc, const void *data, uint64_t start,
+                         uint64_t end);
+extern long crc32_finish(unsigned int crc);
+
+#define GC_PRUNE_NEVER (-1)         /* --prune=never, --no-prune */
+#define GC_DEFAULT_PRUNE_DAYS 14    /* 2.weeks.ago — умолчание git */
+
+/* ---- порог --prune ------------------------------------------------------ */
+
+/* Число из строки целиком (без знака и мусора). 1 — разобрано. */
+static int gc_number(const char *text, int64_t *value)
+{
+    int64_t result = 0;
+    const char *p = text;
+
+    if (*p == '\0')
+        return 0;
+    for (; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9')
+            return 0;
+        if (result > (INT64_MAX - 9) / 10)
+            return 0;           /* переполнение — не наша дата */
+        result = result * 10 + (*p - '0');
+    }
+    *value = result;
+    return 1;
+}
+
+/* Единица времени: seconds|minutes|hours|days|weeks|months|years (и число во
+ * множественном). Константы сняты пробой I: 13 дней живы при 2.weeks.ago,
+ * 15 удалены; 29 живы при 1.month.ago, 31 удалены; 364 живы при 1.year.ago,
+ * 366 удалены. */
+static int gc_unit(const char *text, size_t len, int64_t *seconds)
+{
+    static const struct {
+        const char *name;
+        int64_t seconds;
+    } units[] = {
+        {"second", 1},
+        {"minute", 60},
+        {"hour", 3600},
+        {"day", 86400},
+        {"week", 7 * 86400},
+        {"month", 30 * 86400},
+        {"year", 365 * 86400}
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(units) / sizeof(units[0]); i++) {
+        size_t name_len = strlen(units[i].name);
+
+        if (len == name_len && memcmp(text, units[i].name, len) == 0) {
+            *seconds = units[i].seconds;
+            return 1;
+        }
+        if (len == name_len + 1 && memcmp(text, units[i].name, name_len) == 0
+            && text[name_len] == 's') {
+            *seconds = units[i].seconds;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Порог --prune в секундах Unix; GC_PRUNE_NEVER — не истекает ничего.
+ * Принимаются формы (пробы C4, I, J): never|false (не трогать),
+ * now|all (истекает всё), <unixtime> и @<unixtime> (порог ровно этот),
+ * N.<единица>[.ago] (now - N*единица); «2.weeks» без .ago — то же.
+ * Прочие формы git (абсолютные даты «2020-01-01», «1.day 2.hours.ago» и
+ * approxidate-числа «0»/«1»/«-1», которые git читает как время суток) —
+ * отказ 128 с текстом git «failed to parse prune expiry value <значение>». */
+static int gc_prune_parse(const char *text, int64_t *out)
+{
+    const char *dot;
+    const char *end;
+    char head[32];
+    size_t head_len;
+    int64_t number = 0;
+    int64_t unit = 1;
+    int64_t now;
+
+    if (text == NULL)
+        return 0;
+    if (strcmp(text, "never") == 0 || strcmp(text, "false") == 0) {
+        *out = GC_PRUNE_NEVER;
+        return 1;
+    }
+    if (strcmp(text, "now") == 0 || strcmp(text, "all") == 0) {
+        *out = INT64_MAX;       /* mtime < INT64_MAX — истекает любой объект */
+        return 1;
+    }
+    if (text[0] == '@') {
+        if (!gc_number(text + 1, &number))
+            return 0;
+        *out = number;
+        return 1;
+    }
+    if (gc_number(text, &number)) {
+        *out = number;          /* unixtime — порог ровно этот */
+        return 1;
+    }
+    dot = strchr(text, '.');
+    if (dot == NULL)
+        return 0;
+    head_len = (size_t)(dot - text);
+    if (head_len == 0 || head_len >= sizeof(head))
+        return 0;
+    memcpy(head, text, head_len);
+    head[head_len] = '\0';
+    if (!gc_number(head, &number))
+        return 0;
+    end = strchr(dot + 1, '.');
+    if (end == NULL) {
+        if (!gc_unit(dot + 1, strlen(dot + 1), &unit))
+            return 0;
+    } else {
+        if (strcmp(end + 1, "ago") != 0)
+            return 0;
+        if (!gc_unit(dot + 1, (size_t)(end - (dot + 1)), &unit))
+            return 0;
+    }
+    if (number > INT64_MAX / unit)
+        return 0;
+    now = (int64_t)time(NULL);
+    *out = now - number * unit;
+    return 1;
+}
+
+/* ---- записи пака -------------------------------------------------------- */
+
+static uint32_t gc_get_be32(const unsigned char *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
+           | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void gc_put_be32(unsigned char *p, uint32_t value)
+{
+    p[0] = (unsigned char)(value >> 24);
+    p[1] = (unsigned char)(value >> 16);
+    p[2] = (unsigned char)(value >> 8);
+    p[3] = (unsigned char)value;
+}
+
+/* Запись пака: имя, смещение в .pack, конец записи и CRC-32 — то, что нужно
+ * .idx версии 2. */
+struct gc_item {
+    char hex[41];
+    uint64_t offset;
+    uint64_t end;
+    uint32_t crc;
+};
+
+/* Готовый пак в памяти: байты, записи по возрастанию SHA и имя пака (SHA-1
+ * содержимого, как у git — «pack-<hex>»). */
+struct gc_pack {
+    unsigned char *buf;
+    size_t len;
+    struct gc_item *items;
+    size_t count;
+    char hex[41];
+};
+
+/* Один пак из набора объектов: писатель пака среза 32 (pack_header,
+ * pack_entry, pack_trailer — тела сжимает deflate_dyn ядра), плюс границы и
+ * CRC-32 каждой записи. Порядок — по возрастанию SHA (bundle_pack среза 32
+ * поступает так же); дельт нет: байтового равенства пакету git не требуем. */
+static void gc_pack_build(struct store *store, struct bundle_objs *objs,
+                          struct gc_pack *out)
+{
+    size_t cap;
+    size_t written;
+    size_t i;
+
+    if (objs->count > 0xFFFFFFFFu)
+        fatal("too many objects for a pack");
+    if (objs->count > 1)
+        qsort(objs->items, objs->count, sizeof(*objs->items),
+              bundle_obj_cmp);
+    cap = 12 + 20 + objs->count * 64;
+    out->buf = xmalloc(cap);
+    out->items = xmalloc((objs->count > 0 ? objs->count : 1)
+                         * sizeof(*out->items));
+    out->count = objs->count;
+    if (pack_header((unsigned)objs->count, out->buf) != 12)
+        fatal("pack_header failed");
+    written = 12;
+    for (i = 0; i < objs->count; i++) {
+        unsigned type = 0;
+        unsigned char *body = NULL;
+        uint64_t len = 0;
+        uint64_t need;
+        long got;
+
+        if (!bundle_load(store, objs->items[i].hex, &type, &body, &len))
+            fatal("bad object %s", objs->items[i].hex);
+        if (len > 0xFFFFFFFFu) {
+            free(body);
+            fatal("object %s is too large for a pack", objs->items[i].hex);
+        }
+        /* Запас 2*len + 1024 + 32 — тот же, что у zlib_pack свободного
+         * объекта и у bundle_pack среза 32. */
+        need = (uint64_t)len * 2 + 1024 + 32;
+        if ((uint64_t)written + need + 20 > (uint64_t)cap) {
+            while ((uint64_t)written + need + 20 > (uint64_t)cap)
+                cap = cap > 0 ? cap * 2 : 1024;
+            out->buf = xrealloc(out->buf, cap);
+        }
+        memcpy(out->items[i].hex, objs->items[i].hex, 41);
+        out->items[i].offset = (uint64_t)written;
+        got = pack_entry(type, (unsigned)len, body, out->buf + written);
+        free(body);
+        if (got <= 0)
+            fatal("pack_entry failed for %s", objs->items[i].hex);
+        written += (size_t)got;
+        out->items[i].end = (uint64_t)written;
+        /* CRC-32 записи: накопление начинается со ВСЕХ единиц и
+         * завершается дополнением — как в tools/model_check.py
+         * (crc32_finish(crc32_update(0xFFFFFFFF, ...))). */
+        out->items[i].crc = (uint32_t)crc32_finish((unsigned)crc32_update(
+            0xFFFFFFFFu, out->buf, out->items[i].offset,
+            out->items[i].end));
+    }
+    if (pack_trailer(out->buf, (uint64_t)written, out->buf + written) != 20)
+        fatal("pack_trailer failed");
+    written += 20;
+    out->len = written;
+    if (sha_bin_to_hex(out->buf + written - 20, out->hex) != 1)
+        fatal("sha_bin_to_hex failed");
+    out->hex[40] = '\0';
+}
+
+/* .idx версии 2: шапка \377tOc и версия 2, fanout (256 счётчиков), имена по
+ * возрастанию, CRC-32 записей, смещения (крупные — через таблицу 64-битных),
+ * SHA-1 пака, SHA-1 самого индекса. Формат индекса — файл ДРАЙВЕРА: ядро его
+ * только читает (odb_gitidx_find_s). */
+static unsigned char *gc_idx_build(const struct gc_pack *pack, size_t *out_len)
+{
+    size_t count = pack->count;
+    size_t large_count = 0;
+    size_t len;
+    size_t pos;
+    unsigned char *buf;
+    unsigned char bin[20];
+    uint32_t fanout[256];
+    uint32_t total = 0;
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        if (sha_hex_to_bin(pack->items[i].hex, bin) != 1)
+            fatal("bad object name in pack: %s", pack->items[i].hex);
+        if (pack->items[i].offset >= 0x80000000u)
+            large_count++;
+    }
+    len = 8 + 256 * 4 + count * 20 + count * 4 + count * 4 + large_count * 8
+          + 20 + 20;
+    buf = xmalloc(len);
+    buf[0] = 0xFF;
+    buf[1] = 't';
+    buf[2] = 'O';
+    buf[3] = 'c';
+    gc_put_be32(buf + 4, 2u);
+    memset(fanout, 0, sizeof(fanout));
+    for (i = 0; i < count; i++) {
+        if (sha_hex_to_bin(pack->items[i].hex, bin) != 1)
+            fatal("bad object name in pack: %s", pack->items[i].hex);
+        fanout[bin[0]]++;
+    }
+    for (i = 0; i < 256; i++) {
+        total += fanout[i];
+        gc_put_be32(buf + 8 + i * 4, total);
+    }
+    pos = (size_t)(8 + 256 * 4);
+    for (i = 0; i < count; i++) {
+        if (sha_hex_to_bin(pack->items[i].hex, bin) != 1)
+            fatal("bad object name in pack: %s", pack->items[i].hex);
+        memcpy(buf + pos, bin, 20);
+        pos += 20;
+    }
+    for (i = 0; i < count; i++) {
+        gc_put_be32(buf + pos, pack->items[i].crc);
+        pos += 4;
+    }
+    {
+        uint32_t large = 0;
+
+        for (i = 0; i < count; i++) {
+            if (pack->items[i].offset >= 0x80000000u) {
+                gc_put_be32(buf + pos, 0x80000000u | large);
+                pos += 4;
+                large++;
+            } else {
+                gc_put_be32(buf + pos, (uint32_t)pack->items[i].offset);
+                pos += 4;
+            }
+        }
+    }
+    for (i = 0; i < count; i++) {
+        uint64_t offset = pack->items[i].offset;
+        int k;
+
+        if (offset < 0x80000000u)
+            continue;
+        for (k = 0; k < 8; k++)
+            buf[pos + (size_t)k] = (unsigned char)(offset >> (56 - 8 * k));
+        pos += 8;
+    }
+    memcpy(buf + pos, pack->buf + pack->len - 20, 20);
+    pos += 20;
+    sha1(buf, (uint64_t)pos, buf + pos);
+    pos += 20;
+    *out_len = pos;
+    return buf;
+}
+
+/* Файл драйвера: временный .mgtmp в каталоге и rename (как прочие записи). */
+static void gc_file_write(const char *dir, const char *name,
+                          const unsigned char *data, size_t len)
+{
+    char *path = join_path(dir, name);
+
+    write_atomic(dir, path, data, len);
+    free(path);
+}
+
+/* Пак и его .idx в objects/pack: сначала .pack, потом .idx — пак без индекса
+ * читатели пропускают, а .idx без пака мусор (git его сносит, проба D9). */
+static void gc_write_pack(const char *objects_root, struct gc_pack *pack)
+{
+    char *pack_dir = join_path(objects_root, "pack");
+    char name[64];
+    unsigned char *idx;
+    size_t idx_len = 0;
+
+    snprintf(name, sizeof(name), "pack-%s.pack", pack->hex);
+    gc_file_write(pack_dir, name, pack->buf, pack->len);
+    idx = gc_idx_build(pack, &idx_len);
+    snprintf(name, sizeof(name), "pack-%s.idx", pack->hex);
+    gc_file_write(pack_dir, name, idx, idx_len);
+    free(idx);
+    free(pack_dir);
+}
+
+/* Рефлоги — корни gc (проба D1: коммит удалённой ветки со свежей записью
+ * жив). Строка журнала: «<old> <new> <идентификация>» и сообщение после
+ * табуляции; корни — оба SHA. Сроки жизни записей (reflog expire) не
+ * считаются: берутся ВСЕ, поэтому недостижимое живёт дольше, чем у git
+ * (названо в отчёте). Объекта, которого уже нет, в корни не берём: он
+ * удалён раньше. */
+static void gc_reflog_file(const char *path, struct mg_list *roots)
+{
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    uint64_t pos = 0;
+
+    if (content == NULL)
+        return;
+    while (pos < len) {
+        uint64_t line_end = pos;
+        int field;
+
+        while (line_end < len && content[line_end] != '\n')
+            line_end++;
+        for (field = 0; field < 2; field++) {
+            uint64_t start = pos;
+            char hex[41];
+
+            while (pos < line_end && content[pos] != ' ')
+                pos++;
+            if (pos - start != 40)
+                break;
+            memcpy(hex, content + start, 40);
+            hex[40] = '\0';
+            if (git_hex_ok(hex, hex) && git_object_exists(hex))
+                mg_list_add(roots, hex);
+            while (pos < line_end && content[pos] == ' ')
+                pos++;
+        }
+        pos = line_end + 1;
+    }
+    free(content);
+}
+
+static void gc_reflog_dir(const char *path, struct mg_list *roots)
+{
+    DIR *dir = opendir(path);
+    struct dirent *item;
+
+    if (dir == NULL)
+        return;
+    while ((item = readdir(dir)) != NULL) {
+        char *child;
+        struct stat st;
+
+        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0)
+            continue;
+        child = join_path(path, item->d_name);
+        if (lstat(child, &st) == 0) {
+            if (S_ISDIR(st.st_mode))
+                gc_reflog_dir(child, roots);
+            else if (S_ISREG(st.st_mode))
+                gc_reflog_file(child, roots);
+        }
+        free(child);
+    }
+    closedir(dir);
+}
+
+/* Битый файл ссылки (ни 40 hex, ни строка ref:): у git это 128 «fatal: bad
+ * object <имя>» и «fatal: failed to run repack» (проба D6). Проверка идёт ДО
+ * сбора: иначе объект такой ссылки мог бы уйти в prune. */
+static int gc_refs_check(const char *path, const char *prefix)
+{
+    DIR *dir = opendir(path);
+    struct dirent *item;
+
+    if (dir == NULL)
+        return 0;
+    while ((item = readdir(dir)) != NULL) {
+        char *child;
+        char *name;
+        struct stat st;
+
+        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0)
+            continue;
+        child = join_path(path, item->d_name);
+        name = prefix[0] != '\0' ? join_path(prefix, item->d_name)
+                                 : xstrdup(item->d_name);
+        if (lstat(child, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                int bad = gc_refs_check(child, name);
+
+                free(child);
+                free(name);
+                if (bad) {
+                    closedir(dir);
+                    return 1;
+                }
+                continue;
+            }
+            if (S_ISREG(st.st_mode)) {
+                uint64_t len = 0;
+                unsigned char *content = read_file_if_exists(child, &len);
+                unsigned char bin[20];
+                const char *target = NULL;
+                size_t target_len = 0;
+
+                if (content != NULL
+                    && parse_loose_ref(content, len, bin, &target,
+                                       &target_len) == 0) {
+                    fprintf(stderr, "fatal: bad object %s\n", name);
+                    fputs("fatal: failed to run repack\n", stderr);
+                    free(content);
+                    free(child);
+                    free(name);
+                    closedir(dir);
+                    return 1;
+                }
+                free(content);
+            }
+        }
+        free(child);
+        free(name);
+    }
+    closedir(dir);
+    return 0;
+}
+
+
+/* ---- корни: индекс ----------------------------------------------------- */
+
+/* Записи индекса .git — корни gc (пробы B6, D3). Формат: DIRC, версия,
+ * число записей; запись — 62 байта полей с 20 байтами SHA по смещению 40,
+ * затем имя: у версий 2 и 3 с NUL и выравниванием ЗАПИСИ до 8 байт, у версии
+ * 4 — varint «сколько байт снять из предыдущего имени» и хвост с NUL (без
+ * выравнивания). Разбор проверен независимой реализацией (проба K: имена и
+ * SHA сошлись с git ls-files -s на обеих версиях). Расширения после записей
+ * пропускаются, но link (разделённый индекс) указывает на sharedindex-файл:
+ * его записи тоже корни. Битый индекс корней не даёт: prune от этого не
+ * расширяется — только не помогает. */
+static void gc_index_file(const char *dir, const char *path,
+                          struct mg_list *roots, int depth)
+{
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    uint32_t version;
+    uint32_t count;
+    uint64_t pos = 12;
+    uint64_t scan;
+    uint32_t i;
+
+    if (content == NULL)
+        return;
+    if (depth > 1 || len < 12 || memcmp(content, "DIRC", 4) != 0) {
+        free(content);
+        return;
+    }
+    version = gc_get_be32(content + 4);
+    count = gc_get_be32(content + 8);
+    if (version < 2 || version > 4) {
+        free(content);
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        uint64_t base;
+        char hex[41];
+
+        if (pos + 62 > len)
+            break;
+        if (sha_bin_to_hex(content + pos + 40, hex) != 1)
+            break;
+        hex[40] = '\0';
+        mg_list_add(roots, hex);
+        base = pos + 62 + ((content[pos + 60] & 0x40) != 0 ? 2 : 0);
+        if (version >= 4) {
+            uint64_t p = base;
+
+            while (p < len && (content[p] & 0x80) != 0)
+                p++;
+            if (p >= len)
+                break;
+            p++;                /* последний байт varint */
+            while (p < len && content[p] != 0)
+                p++;
+            if (p >= len)
+                break;
+            pos = p + 1;
+        } else {
+            uint64_t p = base;
+
+            while (p < len && content[p] != 0)
+                p++;
+            if (p >= len)
+                break;
+            /* Длина записи считается ОТ ЕЁ НАЧАЛА и округляется до 8:
+             * (62 + расширенные + длина имени + 8) & ~7 (проба K). */
+            pos += (62 + ((content[pos + 60] & 0x40) != 0 ? 2 : 0)
+                    + (p - base) + 8) & ~(uint64_t)7;
+        }
+    }
+    scan = pos;
+    while (scan + 8 <= len) {
+        uint64_t size = gc_get_be32(content + scan + 4);
+
+        if (size > len - scan - 8)
+            break;
+        if (depth == 0 && size >= 20
+            && memcmp(content + scan, "link", 4) == 0) {
+            char hex[41];
+            char name[64];
+            char *shared;
+
+            if (sha_bin_to_hex(content + scan + 8, hex) == 1) {
+                hex[40] = '\0';
+                snprintf(name, sizeof(name), "sharedindex.%s", hex);
+                shared = join_path(dir, name);
+                gc_index_file(dir, shared, roots, depth + 1);
+                free(shared);
+            }
+        }
+        scan += 8 + size;
+    }
+    free(content);
+}
+
+
+/* ---- паки: снос, распаковка недостижимого, keep ------------------------ */
+
+static int gc_list_has(const struct mg_list *list, const char *text)
+{
+    size_t i;
+
+    for (i = 0; i < list->count; i++)
+        if (strcmp(list->items[i], text) == 0)
+            return 1;
+    return 0;
+}
+
+/* Паки к сносу: все файлы pack-<40 hex>.pack каталога, кроме нового пака и
+ * паков с файлом pack-<40 hex>.keep (пробы D11b, H5). В списке — имя пака
+ * без расширения. */
+static void gc_doomed_packs(const char *pack_dir, const char *keep_hex,
+                            struct mg_list *doomed)
+{
+    DIR *dir = opendir(pack_dir);
+    struct dirent *item;
+
+    if (dir == NULL)
+        return;
+    while ((item = readdir(dir)) != NULL) {
+        char base[48];
+        char *keep;
+        char *pack;
+        struct stat st;
+        int orphan;
+
+        if ((strlen(item->d_name) != 50
+             || strcmp(item->d_name + 45, ".pack") != 0)
+            && (strlen(item->d_name) != 49
+                || strcmp(item->d_name + 45, ".idx") != 0))
+            continue;
+        if (strncmp(item->d_name, "pack-", 5) != 0)
+            continue;
+        memcpy(base, item->d_name, 45);
+        base[45] = '\0';
+        if (keep_hex != NULL && strcmp(base + 5, keep_hex) == 0)
+            continue;
+        if (gc_list_has(doomed, base))
+            continue;
+        keep = xmalloc(strlen(pack_dir) + 64);
+        sprintf(keep, "%s/%s.keep", pack_dir, base);
+        if (stat(keep, &st) == 0 && S_ISREG(st.st_mode)) {
+            free(keep);
+            continue;
+        }
+        free(keep);
+        /* .idx без своего .pack — мусор, git его сносит (проба D9);
+         * такой базы в списке по .pack не было. */
+        pack = xmalloc(strlen(pack_dir) + 64);
+        sprintf(pack, "%s/%s.pack", pack_dir, base);
+        orphan = stat(pack, &st) != 0 || !S_ISREG(st.st_mode);
+        free(pack);
+        if (orphan && item->d_name[45] != '.')
+            continue;
+        mg_list_add(doomed, base);
+    }
+    closedir(dir);
+}
+
+/* Снос пака целиком: сначала .idx, потом .pack, затем .rev и .mtimes —
+ * так у читателей не бывает .pack без .idx. */
+static void gc_delete_packs(const char *pack_dir, const struct mg_list *doomed)
+{
+    static const char *const suffixes[] = {".idx", ".pack", ".rev", ".mtimes"};
+    size_t i;
+    size_t k;
+
+    for (i = 0; i < doomed->count; i++) {
+        for (k = 0; k < sizeof(suffixes) / sizeof(suffixes[0]); k++) {
+            size_t need = strlen(pack_dir) + strlen(doomed->items[i])
+                          + strlen(suffixes[k]) + 2;
+            char *path = xmalloc(need);
+
+            sprintf(path, "%s/%s%s", pack_dir, doomed->items[i], suffixes[k]);
+            if (unlink(path) != 0 && errno != ENOENT)
+                fatal("cannot delete '%s': %s", path, strerror(errno));
+            free(path);
+        }
+    }
+}
+
+/* mtime свободного объекта: возраст наследуется от пака, иначе
+ * распакованный объект помолодел бы и пережил лишний gc. */
+static void gc_set_mtime(const char *hex, time_t when)
+{
+    char *path = git_object_path(hex);
+    struct timeval times[2];
+
+    times[0].tv_sec = when;
+    times[0].tv_usec = 0;
+    times[1] = times[0];
+    (void)utimes(path, times);   /* права или ФС: mtime не критичен */
+    free(path);
+}
+
+/* Объект лежит свободным файлом. */
+static int gc_loose_present(const char *hex)
+{
+    char *path = git_object_path(hex);
+    struct stat st;
+    int present = lstat(path, &st) == 0 && S_ISREG(st.st_mode);
+
+    free(path);
+    return present;
+}
+
+/* Недостижимые объекты сносимых паков: как repack -A у git (проба H1) —
+ * объект моложе порога распаковывается в свободный и получает mtime пака, а
+ * старше порога исчезает вместе с паком (H3, H4). Объекты паков с .keep не
+ * трогаются: такие паки не сносятся. */
+static void gc_loosen_packed(struct store *store, struct bundle_objs *objs,
+                             const struct mg_list *doomed, int64_t prune_at,
+                             uint64_t *loosened)
+{
+    size_t p;
+
+    git_packs_scan();
+    for (p = 0; p < git_packs_count; p++) {
+        const char *slash = strrchr(git_packs[p].idx_path, '/');
+        char base[48];
+        struct stat st;
+        uint64_t count;
+        uint64_t k;
+        time_t when;
+
+        if (slash == NULL)
+            continue;
+        slash++;
+        if (strlen(slash) != 49 || strcmp(slash + 45, ".idx") != 0)
+            continue;
+        memcpy(base, slash, 45);
+        base[45] = '\0';
+        if (!gc_list_has(doomed, base))
+            continue;
+        if (stat(git_packs[p].pack_path, &st) != 0)
+            continue;
+        when = st.st_mtime;
+        if (prune_at != GC_PRUNE_NEVER && (int64_t)when < prune_at)
+            continue;           /* старый пак: недостижимое просто исчезнет */
+        count = git_idx_names(&git_packs[p]);
+        for (k = 0; k < count; k++) {
+            const unsigned char *name = git_packs[p].idx + 8 + 1024 + 20 * k;
+            unsigned type = 0;
+            unsigned char *body = NULL;
+            uint64_t body_len = 0;
+            char hex[41];
+
+            if (git_packs[p].idx_len < 8 + 1024 + 20 * (k + 1))
+                break;
+            if (sha_bin_to_hex(name, hex) != 1)
+                break;
+            hex[40] = '\0';
+            if (fsck_set_has(&objs->set, hex))
+                continue;       /* достижимый: он в новом паке */
+            if (gc_loose_present(hex))
+                continue;       /* свободная копия уже есть */
+            if (!bundle_load(store, hex, &type, &body, &body_len))
+                continue;
+            git_loose_write((int)type, body, body_len, hex);
+            free(body);
+            gc_set_mtime(hex, when);
+            (*loosened)++;
+        }
+    }
+}
+
+/* Объекты паков с .keep в новый пак не переносятся: такие паки не сносятся,
+ * объекты в них уже есть, дублировать их незачем. Если паковывать стало
+ * нечего, gc печатает Nothing new to pack. — ровно как git с
+ * --keep-largest-pack (пробы F2, G8). */
+/* Набор объектов .keep-паков нужен и prune-у свободных: их свободные
+ * копии тоже лишние. */
+static void gc_skip_kept(struct bundle_objs *objs, const char *pack_dir,
+                         struct fsck_set *kept)
+{
+    struct bundle_objs out;
+    size_t p;
+    size_t i;
+
+    git_packs_scan();
+    for (p = 0; p < git_packs_count; p++) {
+        const char *slash = strrchr(git_packs[p].idx_path, '/');
+        char *keep;
+        struct stat st;
+        uint64_t count;
+        uint64_t k;
+
+        if (slash == NULL || strlen(slash + 1) != 49)
+            continue;
+        keep = xmalloc(strlen(pack_dir) + 64);
+        sprintf(keep, "%s/%.45s.keep", pack_dir, slash + 1);
+        if (stat(keep, &st) != 0 || !S_ISREG(st.st_mode)) {
+            free(keep);
+            continue;
+        }
+        free(keep);
+        count = git_idx_names(&git_packs[p]);
+        for (k = 0; k < count; k++) {
+            char hex[41];
+
+            if (git_packs[p].idx_len < 8 + 1024 + 20 * (k + 1))
+                break;
+            if (sha_bin_to_hex(git_packs[p].idx + 8 + 1024 + 20 * k,
+                               hex) != 1)
+                break;
+            hex[40] = '\0';
+            fsck_set_add(kept, hex);
+        }
+    }
+    if (kept->count == 0)
+        return;
+    bundle_objs_begin(&out);
+    for (i = 0; i < objs->count; i++)
+        if (!fsck_set_has(kept, objs->items[i].hex))
+            bundle_objs_add(&out, objs->items[i].hex, objs->items[i].type);
+    bundle_objs_free(objs);
+    *objs = out;
+}
+
+
+/* ---- свободные объекты и info/packs ------------------------------------ */
+
+/* Свободные объекты: упакованные снимаются (копия теперь в новом паке),
+ * недостижимые старше порога удаляются, свежие остаются (проба I). */
+static void gc_loose_prune(struct bundle_objs *objs,
+                           const struct fsck_set *kept, int64_t prune_at,
+                           uint64_t *packed_gone, uint64_t *pruned)
+{
+    size_t i;
+
+    git_objects_scan();
+    for (i = 0; i < git_keys_count; i++) {
+        char hex[41];
+        char *path;
+        struct stat st;
+
+        if (sha_bin_to_hex(git_keys + 20 * i, hex) != 1)
+            continue;
+        hex[40] = '\0';
+        path = git_object_path(hex);
+        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+            free(path);
+            continue;
+        }
+        if (fsck_set_has(&objs->set, hex)
+            || (kept != NULL && fsck_set_has(kept, hex))) {
+            if (unlink(path) != 0 && errno != ENOENT)
+                fatal("cannot delete '%s': %s", path, strerror(errno));
+            (*packed_gone)++;
+        } else if (prune_at != GC_PRUNE_NEVER
+                   && (int64_t)st.st_mtime < prune_at) {
+            if (unlink(path) != 0 && errno != ENOENT)
+                fatal("cannot delete '%s': %s", path, strerror(errno));
+            (*pruned)++;
+        }
+        free(path);
+    }
+}
+
+static int gc_name_cmp(const void *left, const void *right)
+{
+    return strcmp(*(const char *const *)left, *(const char *const *)right);
+}
+
+/* objects/info/packs: строка P <имя>.pack на пак и пустая строка в конце; у
+ * пустого репозитория файл — один перевод строки (пробы D10, F7, F8). */
+static void gc_info_packs(const char *objects_root)
+{
+    char *pack_dir = join_path(objects_root, "pack");
+    char *info_dir = join_path(objects_root, "info");
+    DIR *dir = opendir(pack_dir);
+    struct bytebuf body;
+    struct mg_list names;
+    size_t i;
+
+    memset(&body, 0, sizeof(body));
+    memset(&names, 0, sizeof(names));
+    if (dir != NULL) {
+        struct dirent *item;
+
+        while ((item = readdir(dir)) != NULL) {
+            char base[48];
+
+            if (strlen(item->d_name) != 50
+                || strncmp(item->d_name, "pack-", 5) != 0
+                || strcmp(item->d_name + 45, ".pack") != 0)
+                continue;
+            memcpy(base, item->d_name, 45);
+            base[45] = '\0';
+            mg_list_add(&names, base);
+        }
+        closedir(dir);
+    }
+    if (names.count > 1)
+        qsort(names.items, names.count, sizeof(*names.items), gc_name_cmp);
+    for (i = 0; i < names.count; i++) {
+        bytebuf_add(&body, "P ", 2);
+        bytebuf_add(&body, names.items[i], strlen(names.items[i]));
+        bytebuf_add(&body, ".pack\n", 6);
+    }
+    bytebuf_add(&body, "\n", 1);
+    gc_file_write(info_dir, "packs", body.data, body.len);
+    free(body.data);
+    mg_list_free(&names);
+    free(info_dir);
+    free(pack_dir);
+}
+
+/* Сброс кэшей объектов: после сноса паков и свободных файлов старые
+ * отображения и таблицы неверны. pack-refs в конце gc читает объекты
+ * заново — без сброса он видел бы снятые файлы и отверг бы живые ссылки. */
+static void gc_cache_drop(void)
+{
+    size_t i;
+
+    for (i = 0; i < git_packs_count; i++) {
+        if (git_packs[i].idx != NULL) {
+            if (git_packs[i].idx_mapped)
+                munmap(git_packs[i].idx, (size_t)git_packs[i].idx_len);
+            else
+                free(git_packs[i].idx);
+        }
+        if (git_packs[i].pack != NULL) {
+            if (git_packs[i].pack_mapped)
+                munmap(git_packs[i].pack, (size_t)git_packs[i].pack_len);
+            else
+                free(git_packs[i].pack);
+        }
+        free(git_packs[i].idx_path);
+        free(git_packs[i].pack_path);
+    }
+    free(git_packs);
+    git_packs = NULL;
+    git_packs_count = 0;
+    git_packs_cap = 0;
+    git_packs_ready = 0;
+    git_packed_objects = 0;
+    for (i = 0; i < PACK_CACHE_SLOTS; i++) {
+        if (git_pobj_slots[i] != NULL) {
+            git_pobj_dispose(git_pobj_slots[i]);
+            git_pobj_slots[i] = NULL;
+        }
+    }
+    git_pobj_bytes = 0;
+    git_pobj_tick = 0;
+    memset(git_pobj_bucket, 0, sizeof(git_pobj_bucket));
+    memset(git_pobj_next, 0, sizeof(git_pobj_next));
+    memset(git_metas, 0, sizeof(git_metas));
+    git_object_cache_reset();
+}
+
+static void usage_gc(void)
+{
+    fputs("usage: " PROGRAM " gc [<options>]\n"
+          "\n"
+          "    -q, --[no-]quiet      suppress progress reporting\n"
+          "    --[no-]prune[=<date>] prune unreferenced objects\n"
+          "    --[no-]aggressive     be more thorough (increased runtime)\n"
+          "    --[no-]auto           enable auto-gc mode\n"
+          "    --[no-]force          force running gc even if there may be "
+          "another gc running\n"
+          "    --[no-]keep-largest-pack\n"
+          "                          repack all other packs except the "
+          "largest pack\n"
+          "\n", stderr);
+}
+
+
+/* gc целиком. Порядок — как у git: новый пак со всем достижимым, затем
+ * pack-refs (пока живы старые паки и свободные файлы: pack-refs проверяет,
+ * что объект каждой ссылки существует), затем снос старых паков, свободных
+ * копий и мусора. При обрыве посередине репозиторий остаётся целым: объект в
+ * двух паках или в паке и свободном файле — не ошибка git. */
+static int cmd_gc(int argc, char **argv)
+{
+    int quiet = 0;
+    int prune_never = 0;
+    int end_opts = 0;
+    const char *prune_text = NULL;
+    int64_t prune_at;
+    struct mg_list roots;
+    struct refset set;
+    struct store store;
+    struct bundle_objs objs;
+    struct fsck_set kept_objects;
+    struct gc_pack pack;
+    char *pack_dir;
+    char *refs_path;
+    char *logs_path;
+    uint64_t packed_gone = 0;
+    uint64_t pruned = 0;
+    uint64_t loosened = 0;
+    size_t idx;
+    int i;
+
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "-q") == 0
+                          || strcmp(arg, "--quiet") == 0)) {
+            quiet = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-quiet") == 0) {
+            quiet = 0;
+            continue;
+        }
+        if (!end_opts && strncmp(arg, "--prune=", 8) == 0) {
+            prune_never = 0;
+            prune_text = arg + 8;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--prune") == 0) {
+            prune_never = 0;
+            prune_text = NULL;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-prune") == 0) {
+            prune_never = 1;
+            continue;
+        }
+        /* Флаги, принятые без изменения поведения: у мини-гита один пак,
+         * cruft-паков и автопорогов нет (названо в отчёте среза). */
+        if (!end_opts && (strcmp(arg, "--aggressive") == 0
+                          || strcmp(arg, "--no-aggressive") == 0
+                          || strcmp(arg, "--auto") == 0
+                          || strcmp(arg, "--no-auto") == 0
+                          || strcmp(arg, "--force") == 0
+                          || strcmp(arg, "--no-force") == 0
+                          || strcmp(arg, "--cruft") == 0
+                          || strcmp(arg, "--no-cruft") == 0
+                          || strcmp(arg, "--keep-largest-pack") == 0
+                          || strcmp(arg, "--no-keep-largest-pack") == 0))
+            continue;
+        if (!end_opts && strcmp(arg, "--detach") == 0)
+            unsupported("gc --detach", "gc runs in the foreground only");
+        if (!end_opts && (strcmp(arg, "--expire-to") == 0
+                          || strncmp(arg, "--expire-to=", 12) == 0))
+            unsupported("gc --expire-to",
+                        "pruned objects are not written to a separate pack");
+        if (!end_opts && (strcmp(arg, "--max-cruft-size") == 0
+                          || strncmp(arg, "--max-cruft-size=", 17) == 0))
+            unsupported("gc --max-cruft-size", "cruft packs are not written");
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "error: unknown option \x60%s'\n",
+                    skip_dashes(arg));
+            usage_gc();
+            return 129;
+        }
+        usage_gc();             /* лишний аргумент: у git usage и 129 */
+        return 129;
+    }
+    /* Вне репозитория — текст и код git (проба F3). */
+    if (backend != BACKEND_GIT && !mg_have_repository()) {
+        fputs("fatal: not a git repository (or any parent up to mount "
+              "point /)\n"
+              "Stopping at filesystem boundary "
+              "(GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n", stderr);
+        return 128;
+    }
+    /* Своё хранилище (objects.idx/objects.bin) паков не знает, а собрать
+     * там мусор значит переписать файлы — gitsignals на нём gc не зовёт. */
+    if (backend != BACKEND_GIT)
+        unsupported("gc", "the own storage (objects.idx/objects.bin) keeps "
+                          "no packs and is compacted by rewriting");
+    if (prune_never)
+        prune_at = GC_PRUNE_NEVER;
+    else if (prune_text == NULL)    /* gc [--prune] без значения — умолчание */
+        prune_at = (int64_t)time(NULL)
+                   - (int64_t)GC_DEFAULT_PRUNE_DAYS * 86400;
+    else if (!gc_prune_parse(prune_text, &prune_at)) {
+        fprintf(stderr, "fatal: failed to parse prune expiry value %s\n",
+                prune_text);
+        return 128;
+    }
+    memset(&roots, 0, sizeof(roots));
+    memset(&set, 0, sizeof(set));
+    refs_path = join_path(refs_root(), "refs");
+    if (gc_refs_check(refs_path, "refs")) {
+        free(refs_path);
+        return 128;
+    }
+    free(refs_path);
+    refs_load(&set, refs_root());
+    for (idx = 0; idx < set.count; idx++) {
+        struct ref_entry *entry = &set.items[idx];
+
+        if (!entry->resolved)
+            continue;           /* висячий символический: объекта нет */
+        if (!git_object_exists(entry->sha)) {
+            fprintf(stderr, "error: %s does not point to a valid object!\n",
+                    entry->name);
+            fprintf(stderr, "fatal: bad object %s\n", entry->name);
+            fputs("fatal: failed to run repack\n", stderr);
+            return 128;
+        }
+        mg_list_add(&roots, entry->sha);
+    }
+    {
+        char head[41];
+
+        if (head_target(&set, NULL, refs_root(), head)
+            && git_object_exists(head))
+            mg_list_add(&roots, head);
+    }
+    {
+        char *index_path = join_path(head_root(git_dir), "index");
+        char *index_dir = dir_part(index_path);
+
+        gc_index_file(index_dir, index_path, &roots, 0);
+        free(index_dir);
+        free(index_path);
+    }
+    logs_path = join_path(refs_root(), "logs");
+    gc_reflog_dir(logs_path, &roots);
+    free(logs_path);
+    objects_open(&store, store_dir());
+    bundle_objs_begin(&objs);
+    if (roots.count > 0)
+        bundle_collect(&store, &objs, roots.items, roots.count);
+    pack_dir = join_path(git_objects_root(), "pack");
+    /* Объекты паков с .keep в новый пак не переносятся: их паки не сносятся,
+     * а дубликат в двух паках сбил бы count-objects. */
+    fsck_set_init(&kept_objects);
+    gc_skip_kept(&objs, pack_dir, &kept_objects);
+    memset(&pack, 0, sizeof(pack));
+    if (objs.count > 0) {
+        gc_pack_build(&store, &objs, &pack);
+        gc_write_pack(git_objects_root(), &pack);
+    } else if (!quiet) {
+        fputs("Nothing new to pack.\n", stdout);
+    }
+    {
+        struct mg_list doomed;
+
+        memset(&doomed, 0, sizeof(doomed));
+        if (objs.count > 0) {
+            gc_doomed_packs(pack_dir, pack.hex, &doomed);
+            gc_loosen_packed(&store, &objs, &doomed, prune_at, &loosened);
+            gc_delete_packs(pack_dir, &doomed);
+        }
+        mg_list_free(&doomed);
+    }
+    gc_loose_prune(&objs, &kept_objects, prune_at, &packed_gone,
+                   &pruned);
+    fsck_set_free(&kept_objects);
+    gc_info_packs(git_objects_root());
+    gc_cache_drop();
+    {
+        char *refs_args[1];
+
+        refs_args[0] = (char *)"--all";
+        (void)cmd_pack_refs(1, refs_args);
+    }
+    (void)packed_gone;
+    (void)pruned;
+    (void)loosened;
+    mg_list_free(&roots);
+    bundle_objs_free(&objs);
+    free(pack.buf);
+    free(pack.items);
+    free(pack_dir);
+    store_close(&store);
+    free(store.idx_path);
+    free(store.bin_path);
+    free(store.idx);
+    free(store.table);
+    return 0;
+}
+
+
 int main(int argc, char **argv)
 {
     const char *command;
@@ -20171,6 +21360,8 @@ int main(int argc, char **argv)
         return cmd_fetch(argc, argv);
     if (strcmp(command, "push") == 0)
         return cmd_push(argc, argv);
+    if (strcmp(command, "gc") == 0)
+        return cmd_gc(argc, argv);
     fprintf(stderr, PROGRAM ": unknown command '%s'\n", command);
     usage_main();
     return 129;

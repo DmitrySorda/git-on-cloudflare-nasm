@@ -49,7 +49,7 @@
 потребителя: `init`, `hash-object`, `cat-file`, `check-ref-format`,
 `rev-parse`, `for-each-ref`, `rev-list`, `update-ref`, `pack-refs`, `log`,
 `merge-base`, `show`, `ls-tree`, `mktree`, `commit-tree`, `fast-import`,
-`count-objects`, `fsck`, `remote`, `bundle`, `fetch`, `push`; хранилище —
+`count-objects`, `fsck`, `remote`, `bundle`, `fetch`, `push`, `gc`; хранилище —
 формат сервера, системный git не нужен. Опция `-C <путь>` и настоящий `.git`
 целиком: чтение (ссылки — срез 20, свободные объекты — 22, паки и цепочки
 дельт — 23b) и запись тем же форматом, что у git (объекты, ссылки с лок-файлами
@@ -59,10 +59,10 @@
 сети ssh/http — осознанно вне рамок, отказ 129 с причиной. Обёртки ядра со
 структурным выходом — `minigit/kernel.h`; сокращённый SHA, даты raw/unix,
 разыменование annotated-тегов — ядро (docs/CONTRACT.md, п. 18). Стенд
-`make verify-minigit` — 5079 сверок против git; формы вызовов первого
+`make verify-minigit` — 5218 сверок против git; формы вызовов первого
 потребителя разбирает `tools/gitsignals_usage.py`. Цели проекта и состояние —
 `docs/MINIGIT.md`; что не дословно и что ждёт ядра — docs/PROTOCOL.md, разделы
-39–68 (в том числе потеря скорости на тысячах ссылок — `tools/realrepo_check.py`).
+39–69 (в том числе потеря скорости на тысячах ссылок — `tools/realrepo_check.py`).
 
 ## Как проверять
 

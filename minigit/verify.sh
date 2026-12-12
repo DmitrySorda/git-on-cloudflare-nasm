@@ -8441,6 +8441,541 @@ printf '        по именам; сверяются набор строк, с�
 printf '      * сети (http/ssh/scp) — 129 с причиной, у git 128;\n'
 printf '      * update-ref --no-deref, reflog и хуки приёмника не пишутся\n'
 printf '        (решение срезов 30/33).\n'
+
+# ============================================================================
+# Стенд 36 (срез 34): gc — сборка мусора для .git-бэкенда. Правила сняты
+# пробами build/minigit-23_probe_{a..k}.{sh,log}.
+#
+# Главная сверка — СОСТОЯНИЕ. Две одинаковые копии (в базе уже есть пак от
+# нашего gc; в копиях добавляются достижимый коммит, свободный СТАРЫЙ
+# недостижимый с mtime 40 дней и СВЕЖИЙ недостижимый): git gc против нашего
+# gc. Сверяются коды, git fsck --strict (0 ошибок у обеих), rev-list
+# --objects --all, git log --all, набор ссылок, БАЙТЫ packed-refs,
+# нормализованный objects/info/packs и сумма count+in-pack.
+# Вторая пара копий сверяется с git gc -c gc.cruftPacks=false: это ровно
+# поведение мини-гита (свежий недостижимый остаётся СВОБОДНЫМ, а не уезжает в
+# cruft-пак с .mtimes, как при умолчаниях git 2.53) — там совпадают и
+# count-objects, и набор файлов пака, и info/packs.
+#
+# Дальше: формы --prune (умолчание/2.weeks.ago/now/all/never/N.units.ago/
+# unixtime/мусор), коды и тексты отказов, пустой репозиторий («Nothing new to
+# pack.» в stdout), -q, корни (индекс v2 и v4, рефлоги), .keep-паки,
+# упакованные недостижимые (распаковка при свежем паке, снос при старом),
+# мусор в pack/, bare, worktree, повторный gc и приёмка настоящим git.
+section 'стенд 36: gc — сборка мусора (срез 34)'
+
+S36ROOT=$ROOT/s36
+mkdir -p "$S36ROOT" || exit 1
+S36G='git -c user.email=s36@example.invalid -c user.name=s36'
+
+s36_path() { # каталог sha - путь свободного файла
+    printf '%s/.git/objects/%s/%s' "$1" "$(printf %s "$2" | cut -c1-2)" \
+        "$(printf %s "$2" | cut -c3-40)"
+}
+s36_mk() { # каталог: история, ветка, annotated-тег, refs/signals
+    git init -q "$1" || exit 1
+    git -C "$1" config user.name s36
+    git -C "$1" config user.email s36@example.invalid
+    ( cd "$1" || exit 1
+      printf 's36-1\n' > a.txt; git add a.txt; $S36G commit -q -m 'один'
+      printf 's36-2\n' > b.txt; git add b.txt; $S36G commit -q -m 'два'
+      git tag -a v1 -m 'тег один'
+      git branch side
+      printf 's36-3\n' >> a.txt; git commit -qam 'три'
+      $S36G update-ref refs/signals/node/todo__x "$(git rev-parse HEAD~1)" )
+}
+s36_mgc() { # каталог аргументы... - код в stdout, потоки в m.out/m.err
+    local dir=$1
+    shift
+    ( cd "$dir" && "$BIN" gc "$@" ) > "$S36ROOT/m.out" 2> "$S36ROOT/m.err"
+    printf '%s' "$?"
+}
+s36_ggc() { # каталог аргументы... - код в stdout, потоки в g.out/g.err
+    local dir=$1
+    shift
+    git -C "$dir" gc "$@" > "$S36ROOT/g.out" 2> "$S36ROOT/g.err"
+    printf '%s' "$?"
+}
+s36_fsck() { # метка каталог
+    git -C "$2" fsck --strict > "$S36ROOT/fsck.out" 2>&1
+    local rc=$?
+    local errs
+    errs=$(grep -c '^error:' "$S36ROOT/fsck.out" 2>/dev/null || true)
+    if [ -z "$errs" ]; then
+        errs=0
+    fi
+    check_condition "$1" \
+        "$([ "$rc" = 0 ] && [ "$errs" = 0 ] && echo 0 || echo 1)"
+}
+s36_objects() { git -C "$1" rev-list --objects --all | sort; }
+s36_log() { git -C "$1" log --all --format='%H %an %s' | sort; }
+s36_refs() { git -C "$1" for-each-ref --format='%(objectname) %(refname)' | sort; }
+s36_field() { git -C "$1" count-objects -v | awk -v key="$2:" '$1 == key {print $2}'; }
+s36_total() { git -C "$1" count-objects -v \
+    | awk '/^count:/{c=$2} /^in-pack:/{p=$2} END{print c + p}'; }
+s36_pack_kinds() { ls "$1/.git/objects/pack" 2>/dev/null \
+    | sed 's/pack-[0-9a-f]*/pack-X/' | sort; }
+s36_info_packs() { sed 's/pack-[0-9a-f]*/pack-X/' \
+    "$1/.git/objects/info/packs" 2>/dev/null | grep -v '^$' | sort -u; }
+s36_state() { # каталог файл: всё, что должно совпасть при нормализации имён
+    { printf -- '--- objects\n'; s36_objects "$1"
+      printf -- '--- log\n'; s36_log "$1"
+      printf -- '--- refs\n'; s36_refs "$1"
+      printf -- '--- packed-refs\n'; cat "$1/.git/packed-refs" 2>/dev/null
+      printf -- '--- info/packs\n'; s36_info_packs "$1"
+    } > "$2"
+}
+
+# ---------------------------------------------------------------- пара gc
+S36BASE=$S36ROOT/base
+s36_mk "$S36BASE"
+S36RC=$(s36_mgc "$S36BASE" -q)
+check_rc 'стенд 36: gc на базе (пак из свободных) — код' "$S36RC" "0"
+same_str 'стенд 36: gc на базе: свободных не осталось' \
+    "$(s36_field "$S36BASE" count)" "0"
+same_str 'стенд 36: gc на базе: все объекты в паке' \
+    "$(s36_field "$S36BASE" in-pack)" "$(s36_total "$S36BASE")"
+same_str 'стенд 36: gc на базе: ровно один пак' \
+    "$(s36_field "$S36BASE" packs)" "1"
+same_str 'стенд 36: gc на базе: в objects/pack .idx и .pack' \
+    "$(s36_pack_kinds "$S36BASE")" "$(printf 'pack-X.idx\npack-X.pack')"
+s36_fsck 'стенд 36: gc на базе: git fsck --strict' "$S36BASE"
+
+rm -rf "$S36ROOT/g" "$S36ROOT/m"
+cp -a "$S36BASE" "$S36ROOT/g" || exit 1
+cp -a "$S36BASE" "$S36ROOT/m" || exit 1
+for d in g m; do
+    ( cd "$S36ROOT/$d" && printf 's36-4\n' >> a.txt && git commit -qam 'четыре' ) \
+        || exit 1
+done
+( cd "$S36ROOT/g" \
+  && og=$(printf 'старый-мусор\n' | git hash-object -w --stdin) \
+  && ng=$(printf 'свежий-мусор\n' | git hash-object -w --stdin) \
+  && touch -d '40 days ago' "$(s36_path . "$og")" \
+  && printf '%s %s\n' "$og" "$ng" > "$S36ROOT/g.sha" ) || exit 1
+( cd "$S36ROOT/m" \
+  && om=$(printf 'старый-мусор\n' | git hash-object -w --stdin) \
+  && nm=$(printf 'свежий-мусор\n' | git hash-object -w --stdin) \
+  && touch -d '40 days ago' "$(s36_path . "$om")" \
+  && printf '%s %s\n' "$om" "$nm" > "$S36ROOT/m.sha" ) || exit 1
+S36GOLD=$(cut -d' ' -f1 "$S36ROOT/g.sha")
+S36GNEW=$(cut -d' ' -f2 "$S36ROOT/g.sha")
+S36MOLD=$(cut -d' ' -f1 "$S36ROOT/m.sha")
+S36MNEW=$(cut -d' ' -f2 "$S36ROOT/m.sha")
+same_str 'стенд 36: одинаковые копии дают одинаковые SHA мусора' \
+    "$S36GOLD $S36GNEW" "$S36MOLD $S36MNEW"
+S36TOTALBEFORE=$(s36_total "$S36ROOT/g")
+S36COUNTBEFORE=$(s36_field "$S36ROOT/g" count)
+S36INPACKBEFORE=$(s36_field "$S36ROOT/g" in-pack)
+
+S36GRC=$(s36_ggc "$S36ROOT/g" -q)
+S36MRC=$(s36_mgc "$S36ROOT/m" -q)
+check_rc 'стенд 36: git gc — код' "$S36GRC" "0"
+check_rc 'стенд 36: наш gc — код' "$S36MRC" "0"
+check_rc 'стенд 36: коды gc совпали' "$S36MRC" "$S36GRC"
+same_file 'стенд 36: stdout gc совпал (оба молчат)' \
+    "$S36ROOT/g.out" "$S36ROOT/m.out"
+same_file 'стенд 36: stderr gc совпал (оба молчат)' \
+    "$S36ROOT/g.err" "$S36ROOT/m.err"
+s36_fsck 'стенд 36: приёмник мини-гита: git fsck --strict 0 ошибок' \
+    "$S36ROOT/m"
+s36_fsck 'стенд 36: копия git: fsck --strict 0 ошибок' "$S36ROOT/g"
+s36_state "$S36ROOT/g" "$S36ROOT/g.state"
+s36_state "$S36ROOT/m" "$S36ROOT/m.state"
+same_file 'стенд 36: состояние (объекты, журнал, ссылки, packed-refs, info/packs)' \
+    "$S36ROOT/g.state" "$S36ROOT/m.state"
+same_str 'стенд 36: packed-refs байт в байт' \
+    "$(cat "$S36ROOT/g/.git/packed-refs")" \
+    "$(cat "$S36ROOT/m/.git/packed-refs")"
+same_str 'стенд 36: шапка packed-refs - как у git' \
+    "$(head -1 "$S36ROOT/m/.git/packed-refs")" \
+    '# pack-refs with: peeled fully-peeled sorted '
+same_str 'стенд 36: ссылки на месте (for-each-ref)' \
+    "$(s36_refs "$S36ROOT/g")" "$(s36_refs "$S36ROOT/m")"
+same_str 'стенд 36: sum(count + in-pack) равна у обоих' \
+    "$(s36_total "$S36ROOT/g")" "$(s36_total "$S36ROOT/m")"
+same_str 'стенд 36: удалён ровно один объект (старый недостижимый)' \
+    "$(s36_total "$S36ROOT/g")" "$((S36TOTALBEFORE - 1))"
+check_condition 'стенд 36: count уменьшился (свободные упакованы)' \
+    "$([ "$(s36_field "$S36ROOT/m" count)" -lt "$S36COUNTBEFORE" ] \
+        && echo 0 || echo 1)"
+check_condition 'стенд 36: in-pack вырос' \
+    "$([ "$(s36_field "$S36ROOT/m" in-pack)" -gt "$S36INPACKBEFORE" ] \
+        && echo 0 || echo 1)"
+check_condition 'стенд 36: старый недостижимый удалён у git' \
+    "$(! git -C "$S36ROOT/g" cat-file -e "$S36GOLD" 2>/dev/null \
+        && echo 0 || echo 1)"
+check_condition 'стенд 36: старый недостижимый удалён и у нас' \
+    "$(! git -C "$S36ROOT/m" cat-file -e "$S36MOLD" 2>/dev/null \
+        && echo 0 || echo 1)"
+same_str 'стенд 36: свежий недостижимый на месте у обоих' \
+    "$(git -C "$S36ROOT/g" cat-file -t "$S36GNEW" 2>/dev/null)" \
+    "$(git -C "$S36ROOT/m" cat-file -t "$S36MNEW" 2>/dev/null)"
+same_str 'стенд 36: свежий недостижимый - блоб' \
+    "$(git -C "$S36ROOT/m" cat-file -t "$S36MNEW" 2>/dev/null)" "blob"
+same_str 'стенд 36: info/packs: «P <имя>.pack» и пустая строка' \
+    "$(tr '\n' '|' < "$S36ROOT/m/.git/objects/info/packs")" \
+    "P $(cd "$S36ROOT/m/.git/objects/pack" && ls *.pack | head -1)||"
+same_str 'стенд 36: у нас ровно один пак (.idx+.pack)' \
+    "$(s36_pack_kinds "$S36ROOT/m")" "$(printf 'pack-X.idx\npack-X.pack')"
+same_str 'стенд 36: git log --all в приёмнике мини-гита' \
+    "$(s36_log "$S36ROOT/g")" "$(s36_log "$S36ROOT/m")"
+S36IDX=$(ls "$S36ROOT/m/.git/objects/pack"/*.idx 2>/dev/null | head -1)
+S36PACK=$(printf '%s' "$S36IDX" | sed 's/\.idx$/.pack/')
+git verify-pack -v "$S36IDX" > "$S36ROOT/verify-pack.out" 2>&1
+check_condition 'стенд 36: git verify-pack принял наш пак' \
+    "$(grep -qF "$S36PACK: ok" "$S36ROOT/verify-pack.out" && echo 0 || echo 1)"
+
+# ------------------------------------------------- пара --no-cruft (наш режим)
+rm -rf "$S36ROOT/ncg" "$S36ROOT/ncm"
+cp -a "$S36BASE" "$S36ROOT/ncg" || exit 1
+cp -a "$S36BASE" "$S36ROOT/ncm" || exit 1
+for d in ncg ncm; do
+    ( cd "$S36ROOT/$d" && printf 's36-5\n' >> a.txt && git commit -qam 'пять' \
+      && printf 'свежий-2\n' | git hash-object -w --stdin > /dev/null ) || exit 1
+done
+git -C "$S36ROOT/ncg" -c gc.cruftPacks=false gc -q > /dev/null 2>&1
+S36NCRC=$(printf '%s' "$?")
+S36NMRC=$(s36_mgc "$S36ROOT/ncm" -q)
+check_rc 'стенд 36: git gc -c gc.cruftPacks=false — код' "$S36NCRC" "0"
+check_rc 'стенд 36: наш gc (вторая пара) — код' "$S36NMRC" "0"
+same_str 'стенд 36: count при --no-cruft совпал' \
+    "$(s36_field "$S36ROOT/ncg" count)" "$(s36_field "$S36ROOT/ncm" count)"
+same_str 'стенд 36: in-pack при --no-cruft совпал' \
+    "$(s36_field "$S36ROOT/ncg" in-pack)" "$(s36_field "$S36ROOT/ncm" in-pack)"
+same_str 'стенд 36: packs при --no-cruft совпал' \
+    "$(s36_field "$S36ROOT/ncg" packs)" "$(s36_field "$S36ROOT/ncm" packs)"
+same_str 'стенд 36: файлы пака при --no-cruft (у git ещё .rev)' \
+    "$(s36_pack_kinds "$S36ROOT/ncg" | grep -v '\.rev$')" \
+    "$(s36_pack_kinds "$S36ROOT/ncm")"
+same_str 'стенд 36: info/packs при --no-cruft' \
+    "$(s36_info_packs "$S36ROOT/ncg")" "$(s36_info_packs "$S36ROOT/ncm")"
+same_str 'стенд 36: объекты при --no-cruft' \
+    "$(s36_objects "$S36ROOT/ncg")" "$(s36_objects "$S36ROOT/ncm")"
+s36_fsck 'стенд 36: --no-cruft: наш приёмник прошёл fsck' "$S36ROOT/ncm"
+
+# ---------------------------------------------------------------- формы --prune
+s36_prune() { # метка значение(или пусто)
+    local label=$1
+    local value=$2
+    local dir=$S36ROOT/pr
+    local old new rc
+    rm -rf "$dir"
+    s36_mk "$dir"
+    old=$(printf 'пруним-старое\n' | git -C "$dir" hash-object -w --stdin)
+    new=$(printf 'пруним-новое\n' | git -C "$dir" hash-object -w --stdin)
+    touch -d '40 days ago' "$(s36_path "$dir" "$old")"
+    if [ -n "$value" ]; then
+        rc=$(s36_mgc "$dir" -q "--prune=$value")
+    else
+        rc=$(s36_mgc "$dir" -q)
+    fi
+    check_rc "стенд 36: --prune=$label: код" "$rc" "0"
+    printf '%s|%s|%s\n' "$label" \
+        "$(git -C "$dir" cat-file -t "$old" 2>/dev/null || echo нет)" \
+        "$(git -C "$dir" cat-file -t "$new" 2>/dev/null || echo нет)" \
+        >> "$S36ROOT/pr.all"
+    rm -rf "$dir"
+}
+: > "$S36ROOT/pr.all"
+s36_prune 'умолчание' ''
+s36_prune '2.weeks.ago' '2.weeks.ago'
+s36_prune 'now' 'now'
+s36_prune 'all' 'all'
+s36_prune 'never' 'never'
+s36_prune '1.day.ago' '1.day.ago'
+s36_prune '3.months.ago' '3.months.ago'
+s36_prune 'unixtime-прошлое' '1700000000'
+s36_prune 'unixtime-будущее' '9999999999'
+same_str 'стенд 36: --prune по умолчанию: старое удалено, свежее живо' \
+    "$(sed -n '1p' "$S36ROOT/pr.all")" 'умолчание|нет|blob'
+same_str 'стенд 36: --prune=2.weeks.ago (40 дней старше порога)' \
+    "$(sed -n '2p' "$S36ROOT/pr.all")" '2.weeks.ago|нет|blob'
+same_str 'стенд 36: --prune=now истёк и свежий' \
+    "$(sed -n '3p' "$S36ROOT/pr.all")" 'now|нет|нет'
+same_str 'стенд 36: --prune=all истёк и свежий' \
+    "$(sed -n '4p' "$S36ROOT/pr.all")" 'all|нет|нет'
+same_str 'стенд 36: --prune=never не трогает недостижимое' \
+    "$(sed -n '5p' "$S36ROOT/pr.all")" 'never|blob|blob'
+same_str 'стенд 36: --prune=1.day.ago (40 дней старше)' \
+    "$(sed -n '6p' "$S36ROOT/pr.all")" '1.day.ago|нет|blob'
+same_str 'стенд 36: --prune=3.months.ago (40 дней свежее)' \
+    "$(sed -n '7p' "$S36ROOT/pr.all")" '3.months.ago|blob|blob'
+same_str 'стенд 36: unixtime из прошлого ничего не удаляет' \
+    "$(sed -n '8p' "$S36ROOT/pr.all")" 'unixtime-прошлое|blob|blob'
+same_str 'стенд 36: unixtime из будущего удаляет всё недостижимое' \
+    "$(sed -n '9p' "$S36ROOT/pr.all")" 'unixtime-будущее|нет|нет'
+
+s36_mk "$S36ROOT/np"
+S36NPOLD=$(printf 'не-трогать\n' | git -C "$S36ROOT/np" hash-object -w --stdin)
+touch -d '100 days ago' "$(s36_path "$S36ROOT/np" "$S36NPOLD")"
+S36RC=$(s36_mgc "$S36ROOT/np" -q --no-prune)
+check_rc 'стенд 36: --no-prune — код' "$S36RC" "0"
+same_str 'стенд 36: --no-prune сохранил 100-дневный недостижимый' \
+    "$(git -C "$S36ROOT/np" cat-file -t "$S36NPOLD" 2>/dev/null)" "blob"
+S36RC=$(s36_mgc "$S36ROOT/np" -q --prune=now)
+check_rc 'стенд 36: --prune=now на той же копии — код' "$S36RC" "0"
+same_str 'стенд 36: --prune=now снёс сохранённый --no-prune объект' \
+    "$(git -C "$S36ROOT/np" cat-file -t "$S36NPOLD" 2>/dev/null || echo нет)" \
+    "нет"
+
+# ---------------------------------------------------------------- отказы
+S36RC=$(s36_mgc "$S36ROOT/np" --prune=bogus)
+check_rc 'стенд 36: --prune=bogus — 128 как у git' "$S36RC" "128"
+contains 'стенд 36: --prune=bogus: текст git' "$S36ROOT/m.err" \
+    'fatal: failed to parse prune expiry value bogus'
+S36RC=$(s36_mgc "$S36ROOT/np" '--prune=')
+check_rc 'стенд 36: --prune= (пусто) — 128' "$S36RC" "128"
+contains 'стенд 36: --prune= (пусто): текст git' "$S36ROOT/m.err" \
+    'fatal: failed to parse prune expiry value '
+S36RC=$(s36_mgc "$S36ROOT/np" --prune now)
+check_rc 'стенд 36: --prune пробелом — 129 usage' "$S36RC" "129"
+contains 'стенд 36: --prune пробелом: usage' "$S36ROOT/m.err" \
+    'usage: minigit gc'
+S36RC=$(s36_mgc "$S36ROOT/np" --prune=now лишний)
+check_rc 'стенд 36: лишний аргумент — 129 usage' "$S36RC" "129"
+S36RC=$(s36_mgc "$S36ROOT/np" --foo)
+check_rc 'стенд 36: незнакомый флаг — 129' "$S36RC" "129"
+contains 'стенд 36: незнакомый флаг: начало текста git' "$S36ROOT/m.err" \
+    'error: unknown option '
+contains 'стенд 36: незнакомый флаг: имя опции' "$S36ROOT/m.err" "foo'"
+S36RC=$(s36_mgc "$S36ROOT/np" --detach)
+check_rc 'стенд 36: --detach не поддержан — 129' "$S36RC" "129"
+contains 'стенд 36: --detach: причина' "$S36ROOT/m.err" \
+    'gc --detach is not supported by minigit'
+S36RC=$(s36_mgc "$S36ROOT/np" '--expire-to=/tmp/s36-expire')
+check_rc 'стенд 36: --expire-to не поддержан — 129' "$S36RC" "129"
+contains 'стенд 36: --expire-to: причина' "$S36ROOT/m.err" \
+    'gc --expire-to is not supported by minigit'
+S36RC=$(s36_mgc "$S36ROOT/np" '--max-cruft-size=1024')
+check_rc 'стенд 36: --max-cruft-size не поддержан — 129' "$S36RC" "129"
+contains 'стенд 36: --max-cruft-size: причина' "$S36ROOT/m.err" \
+    'gc --max-cruft-size is not supported by minigit'
+S36RC=$(s36_mgc "$S36ROOT/np" --aggressive --force --cruft --keep-largest-pack)
+check_rc 'стенд 36: --aggressive/--force/--cruft/--keep-largest-pack приняты' \
+    "$S36RC" "0"
+mkdir -p "$S36ROOT/empty"
+S36RC=$( cd "$S36ROOT/empty" && "$BIN" gc > "$S36ROOT/m.out" 2> "$S36ROOT/m.err"; \
+    printf '%s' "$?" )
+check_rc 'стенд 36: gc вне репозитория — 128 как у git' "$S36RC" "128"
+contains 'стенд 36: gc вне репозитория: текст git' "$S36ROOT/m.err" \
+    'fatal: not a git repository (or any parent up to mount point /)'
+contains 'стенд 36: gc вне репозитория: граница файловой системы' \
+    "$S36ROOT/m.err" 'Stopping at filesystem boundary'
+"$BIN" init "$S36ROOT/own" > /dev/null 2>&1
+S36RC=$( cd "$S36ROOT/own" && "$BIN" gc > "$S36ROOT/m.out" 2> "$S36ROOT/m.err"; \
+    printf '%s' "$?" )
+check_rc 'стенд 36: своё хранилище — 129 с причиной' "$S36RC" "129"
+contains 'стенд 36: своё хранилище: причина' "$S36ROOT/m.err" \
+    'gc is not supported by minigit: the own storage'
+S36RC=$(s36_mgc "$S36ROOT/np" --prune=bogus)
+check_rc 'стенд 36: после отказов копия цела: gc проходит' \
+    "$(s36_mgc "$S36ROOT/np" -q)" "0"
+
+# ------------------------------------- битые ссылки: отказ ДО сбора мусора
+s36_mk "$S36ROOT/broken"
+S36BRC=$(s36_field "$S36ROOT/broken" count)
+printf 'not-a-sha\n' > "$S36ROOT/broken/.git/refs/heads/bad"
+S36RC=$(s36_mgc "$S36ROOT/broken" -q)
+check_rc 'стенд 36: битый файл ссылки — 128 как у git' "$S36RC" "128"
+contains 'стенд 36: битый файл ссылки: текст git' "$S36ROOT/m.err" \
+    'fatal: bad object refs/heads/bad'
+contains 'стенд 36: битый файл ссылки: хвост git' "$S36ROOT/m.err" \
+    'fatal: failed to run repack'
+same_str 'стенд 36: битая ссылка: ни один объект не тронут' \
+    "$(s36_field "$S36ROOT/broken" count)" "$S36BRC"
+rm -f "$S36ROOT/broken/.git/refs/heads/bad"
+printf '%s\n' 1111111111111111111111111111111111111111 \
+    > "$S36ROOT/broken/.git/refs/heads/ghost"
+S36RC=$(s36_mgc "$S36ROOT/broken" -q)
+check_rc 'стенд 36: ссылка на несуществующий объект — 128' "$S36RC" "128"
+contains 'стенд 36: ссылка на несуществующий объект: error git' \
+    "$S36ROOT/m.err" 'error: refs/heads/ghost does not point to a valid object!'
+contains 'стенд 36: ссылка на несуществующий объект: fatal git' \
+    "$S36ROOT/m.err" 'fatal: bad object refs/heads/ghost'
+same_str 'стенд 36: ссылка на несуществующий объект: объекты целы' \
+    "$(s36_field "$S36ROOT/broken" count)" "$S36BRC"
+rm -f "$S36ROOT/broken/.git/refs/heads/ghost"
+S36RC=$(s36_mgc "$S36ROOT/broken" -q)
+check_rc 'стенд 36: после снятия битых ссылок gc проходит' "$S36RC" "0"
+# ---------------------------------------------------------------- пустой репозиторий
+git init -q "$S36ROOT/void"
+S36RC=$(s36_mgc "$S36ROOT/void")
+check_rc 'стенд 36: пустой репозиторий — код 0' "$S36RC" "0"
+same_str 'стенд 36: пустой репозиторий: «Nothing new to pack.» в stdout' \
+    "$(cat "$S36ROOT/m.out")" 'Nothing new to pack.'
+same_str 'стенд 36: пустой репозиторий: stderr пуст' \
+    "$(cat "$S36ROOT/m.err")" ''
+same_str 'стенд 36: пустой репозиторий: packed-refs — одна шапка' \
+    "$(cat "$S36ROOT/void/.git/packed-refs")" \
+    '# pack-refs with: peeled fully-peeled sorted '
+same_str 'стенд 36: пустой репозиторий: info/packs — пустая строка' \
+    "$(od -An -tx1 "$S36ROOT/void/.git/objects/info/packs" | tr -d ' \n')" "0a"
+s36_fsck 'стенд 36: пустой репозиторий: fsck' "$S36ROOT/void"
+S36RC=$(s36_mgc "$S36ROOT/void" -q)
+same_str 'стенд 36: пустой репозиторий с -q: тишина' \
+    "$(cat "$S36ROOT/m.out")$(cat "$S36ROOT/m.err")" ""
+check_rc 'стенд 36: пустой репозиторий с -q: код 0' "$S36RC" "0"
+
+# ---------------------------------------------------------------- корни: индекс
+s36_mk "$S36ROOT/ix2"
+S36ST2=$(printf 'индекс-в2\n' | git -C "$S36ROOT/ix2" hash-object -w --stdin)
+git -C "$S36ROOT/ix2" update-index --add --cacheinfo 100644,"$S36ST2",staged.txt
+touch -d '100 days ago' "$(s36_path "$S36ROOT/ix2" "$S36ST2")"
+S36RC=$(s36_mgc "$S36ROOT/ix2" -q)
+check_rc 'стенд 36: индекс v2 — код' "$S36RC" "0"
+same_str 'стенд 36: индекс v2: старый блоб из индекса жив' \
+    "$(git -C "$S36ROOT/ix2" cat-file -t "$S36ST2" 2>/dev/null)" "blob"
+check_condition 'стенд 36: индекс v2: блоб упакован, а не остался мусором' \
+    "$([ "$(s36_field "$S36ROOT/ix2" count)" = 0 ] && echo 0 || echo 1)"
+s36_fsck 'стенд 36: индекс v2: fsck' "$S36ROOT/ix2"
+
+s36_mk "$S36ROOT/ix4"
+git -C "$S36ROOT/ix4" update-index --index-version 4
+S36ST4=$(printf 'индекс-в4\n' | git -C "$S36ROOT/ix4" hash-object -w --stdin)
+git -C "$S36ROOT/ix4" update-index --add --cacheinfo 100644,"$S36ST4",v4.txt
+touch -d '100 days ago' "$(s36_path "$S36ROOT/ix4" "$S36ST4")"
+S36RC=$(s36_mgc "$S36ROOT/ix4" -q)
+check_rc 'стенд 36: индекс v4 — код' "$S36RC" "0"
+same_str 'стенд 36: индекс v4: старый блоб из индекса жив' \
+    "$(git -C "$S36ROOT/ix4" cat-file -t "$S36ST4" 2>/dev/null)" "blob"
+check_condition 'стенд 36: индекс v4: блоб упакован' \
+    "$([ "$(s36_field "$S36ROOT/ix4" count)" = 0 ] && echo 0 || echo 1)"
+s36_fsck 'стенд 36: индекс v4: fsck' "$S36ROOT/ix4"
+
+# ---------------------------------------------------------------- корни: рефлоги
+s36_mk "$S36ROOT/rl"
+( cd "$S36ROOT/rl" && git checkout -q -b tmp && printf 'rl\n' >> a.txt \
+  && git commit -qam 'ветка tmp' && git rev-parse HEAD > "$S36ROOT/rl.sha" \
+  && git checkout -q main 2>/dev/null || git checkout -q master \
+  && git branch -D -q tmp ) > /dev/null 2>&1
+S36RL=$(cat "$S36ROOT/rl.sha")
+touch -d '100 days ago' "$(s36_path "$S36ROOT/rl" "$S36RL")"
+S36RC=$(s36_mgc "$S36ROOT/rl" -q)
+check_rc 'стенд 36: рефлог — код' "$S36RC" "0"
+same_str 'стенд 36: рефлог держит коммит удалённой ветки' \
+    "$(git -C "$S36ROOT/rl" cat-file -t "$S36RL" 2>/dev/null)" "commit"
+git -C "$S36ROOT/rl" reflog expire --expire=now --expire-unreachable=now --all \
+    > /dev/null 2>&1
+touch -d '100 days ago' "$(s36_path "$S36ROOT/rl" "$S36RL")" 2>/dev/null
+S36RC=$(s36_mgc "$S36ROOT/rl" -q)
+check_rc 'стенд 36: после истечения рефлога — код' "$S36RC" "0"
+same_str 'стенд 36: после истечения рефлога коммит удалён' \
+    "$(git -C "$S36ROOT/rl" cat-file -t "$S36RL" 2>/dev/null || echo нет)" "нет"
+s36_fsck 'стенд 36: рефлоги: fsck' "$S36ROOT/rl"
+
+# ---------------------------------------------------------------- .keep-пак
+s36_mk "$S36ROOT/keep"
+( cd "$S36ROOT/keep" && git repack -q )
+S36KEEP=$(ls "$S36ROOT/keep/.git/objects/pack"/*.pack 2>/dev/null | head -1)
+: > "$(printf '%s' "$S36KEEP" | sed 's/\.pack$/.keep/')"
+( cd "$S36ROOT/keep" && printf 'keep\n' >> a.txt && git commit -qam 'плюс' ) \
+    || exit 1
+S36RC=$(s36_mgc "$S36ROOT/keep" -q)
+check_rc 'стенд 36: .keep-пак — код' "$S36RC" "0"
+check_condition 'стенд 36: .keep-пак не снесён' \
+    "$([ -f "$S36KEEP" ] && echo 0 || echo 1)"
+check_condition 'стенд 36: рядом появился наш пак' \
+    "$([ "$(s36_field "$S36ROOT/keep" packs)" = 2 ] && echo 0 || echo 1)"
+same_str 'стенд 36: .keep-пак: свободных копий не осталось' \
+    "$(s36_field "$S36ROOT/keep" count)" "0"
+s36_fsck 'стенд 36: .keep-пак: fsck' "$S36ROOT/keep"
+
+# ------------------------------------- упакованные недостижимые (распаковка)
+s36_mk "$S36ROOT/pu"
+S36PU=$(printf 'упакованный-мусор\n' | git -C "$S36ROOT/pu" hash-object -w --stdin)
+( cd "$S36ROOT/pu" && printf '%s\n' "$S36PU" | git pack-objects -q \
+    .git/objects/pack/pack > /dev/null )
+rm -f "$(s36_path "$S36ROOT/pu" "$S36PU")"
+S36RC=$(s36_mgc "$S36ROOT/pu" -q)
+check_rc 'стенд 36: упакованный недостижимый (свежий пак) — код' "$S36RC" "0"
+same_str 'стенд 36: свежий упакованный недостижимый распакован и жив' \
+    "$(git -C "$S36ROOT/pu" cat-file -t "$S36PU" 2>/dev/null)" "blob"
+s36_fsck 'стенд 36: распаковка недостижимого: fsck' "$S36ROOT/pu"
+
+s36_mk "$S36ROOT/pu2"
+S36PU2=$(printf 'старый-упакованный\n' | git -C "$S36ROOT/pu2" hash-object -w --stdin)
+( cd "$S36ROOT/pu2" && printf '%s\n' "$S36PU2" | git pack-objects -q \
+    .git/objects/pack/pack > /dev/null )
+rm -f "$(s36_path "$S36ROOT/pu2" "$S36PU2")"
+touch -d '100 days ago' "$S36ROOT/pu2/.git/objects/pack/"*.pack \
+    "$S36ROOT/pu2/.git/objects/pack/"*.idx
+S36RC=$(s36_mgc "$S36ROOT/pu2" -q)
+check_rc 'стенд 36: упакованный недостижимый (старый пак) — код' "$S36RC" "0"
+same_str 'стенд 36: старый упакованный недостижимый снесён вместе с паком' \
+    "$(git -C "$S36ROOT/pu2" cat-file -t "$S36PU2" 2>/dev/null || echo нет)" "нет"
+s36_fsck 'стенд 36: снос старого пака: fsck' "$S36ROOT/pu2"
+
+# ---------------------------------------------------------------- мусор в pack/
+s36_mk "$S36ROOT/junk"
+( cd "$S36ROOT/junk" && git repack -q )
+S36JIDX=$(ls "$S36ROOT/junk/.git/objects/pack"/*.idx 2>/dev/null | head -1)
+cp "$S36JIDX" "$S36ROOT/junk/.git/objects/pack/pack-deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.idx"
+: > "$S36ROOT/junk/.git/objects/pack/junk.txt"
+S36RC=$(s36_mgc "$S36ROOT/junk" -q)
+check_rc 'стенд 36: мусор в pack/ (.idx без .pack) — код' "$S36RC" "0"
+check_condition 'стенд 36: .idx без .pack снесён' \
+    "$([ ! -f "$S36ROOT/junk/.git/objects/pack/pack-deadbeefdeadbeefdeadbeefdeadbeefdeadbeef.idx" ] \
+        && echo 0 || echo 1)"
+check_condition 'стенд 36: посторонний файл в pack/ оставлен (как у git)' \
+    "$([ -f "$S36ROOT/junk/.git/objects/pack/junk.txt" ] && echo 0 || echo 1)"
+s36_fsck 'стенд 36: мусор в pack/: fsck' "$S36ROOT/junk"
+
+# ---------------------------------------------------------------- повтор и bare
+s36_mk "$S36ROOT/twice"
+s36_objects "$S36ROOT/twice" > "$S36ROOT/twice.objects"
+S36RC=$(s36_mgc "$S36ROOT/twice" -q)
+S36RC2=$(s36_mgc "$S36ROOT/twice" -q)
+check_rc 'стенд 36: повторный gc — код' "$S36RC2" "0"
+same_str 'стенд 36: повторный gc: набор объектов не изменился' \
+    "$(s36_objects "$S36ROOT/twice")" "$(cat "$S36ROOT/twice.objects")"
+s36_state "$S36ROOT/twice" "$S36ROOT/twice.a"
+S36RC=$(s36_mgc "$S36ROOT/twice" -q)
+s36_state "$S36ROOT/twice" "$S36ROOT/twice.b"
+same_file 'стенд 36: повторный gc идемпотентен (состояние)' \
+    "$S36ROOT/twice.a" "$S36ROOT/twice.b"
+same_str 'стенд 36: повторный gc оставляет один пак' \
+    "$(s36_field "$S36ROOT/twice" packs)" "1"
+
+git init -q --bare "$S36ROOT/bare.git"
+git -C "$S36ROOT/bare.git" fetch -q "$S36ROOT/twice" \
+    '+refs/heads/*:refs/heads/*' > /dev/null 2>&1
+S36RC=$(s36_mgc "$S36ROOT/bare.git" -q)
+check_rc 'стенд 36: bare-репозиторий — код' "$S36RC" "0"
+check_condition 'стенд 36: bare: свободных не осталось' \
+    "$([ "$(s36_field "$S36ROOT/bare.git" count)" = 0 ] && echo 0 || echo 1)"
+s36_fsck 'стенд 36: bare: fsck' "$S36ROOT/bare.git"
+
+s36_mk "$S36ROOT/wt"
+( cd "$S36ROOT/wt" && git worktree add -q "$S36ROOT/wt2" ) > /dev/null 2>&1
+( cd "$S36ROOT/wt2" && printf 'wt\n' > w.txt && git add w.txt \
+  && git commit -qam 'worktree' ) || exit 1
+S36RC=$(s36_mgc "$S36ROOT/wt2" -q)
+check_rc 'стенд 36: gc из worktree — код' "$S36RC" "0"
+check_condition 'стенд 36: worktree: объекты ушли в общий пак' \
+    "$([ "$(s36_field "$S36ROOT/wt" packs)" = 1 ] \
+        && [ "$(s36_field "$S36ROOT/wt" count)" = 0 ] && echo 0 || echo 1)"
+s36_fsck 'стенд 36: worktree: fsck' "$S36ROOT/wt"
+
+printf 'INFO: стенд 36: осознанные расхождения (названы в отчёте среза):\n'
+printf '      * cruft-паков нет: у git 2.53 свежие недостижимые уезжают в\n'
+printf '        отдельный пак с .mtimes (второй пак), у нас остаются\n'
+printf '        СВОБОДНЫМИ — это ровно git gc -c gc.cruftPacks=false, и\n'
+printf '        именно с ним сверяются count-objects и файлы пака;\n'
+printf '      * .rev-файлов и objects/info/commit-graph не пишем (git их\n'
+printf '        пишет; читателям они не нужны — fsck и rev-list сходятся);\n'
+printf '      * reflog expire не считаем: в корни идут ВСЕ записи рефлогов,\n'
+printf '        поэтому недостижимое живёт дольше, чем у git;\n'
+printf '      * --prune: принимаем never|false, now|all, N.<единица>[.ago],\n'
+printf '        <unixtime>, @<unixtime>; абсолютные даты git и его\n'
+printf '        approxidate-числа (0, 1, -1) — отказ 128 с текстом git;\n'
+printf '      * --detach, --expire-to, --max-cruft-size — 129 с причиной;\n'
+printf '      * gc.pruneExpire из конфигурации не читается (умолчание\n'
+printf '        2.weeks.ago совпадает с git);\n'
+printf '      * пак собирается без дельт и в порядке SHA, поэтому его имя\n'
+printf '        своё (байтового равенства пакету git не требуем).\n'
+
+
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

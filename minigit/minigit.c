@@ -192,6 +192,7 @@ static void cat_bad_name(struct store *store, const char *name) MG_NORETURN;
 static void object_write(struct store *store, int type,
                          const unsigned char *body, uint64_t len,
                          const char *hex);
+static void git_object_cache_reset(void);
 static void store_open_writable(struct store *store, const char *dir);
 static void store_close(struct store *store);
 
@@ -280,6 +281,9 @@ static void usage_main(void)
           "   commit-tree       Create a new commit object\n"
           "   update-ref        Update the object name stored in a ref safely\n"
           "   pack-refs         Pack heads and tags for efficient repository access\n"
+          "   fast-import       Backend for fast Git data importers\n"
+          "   count-objects     Count unpacked number of objects and their disk consumption\n"
+          "   fsck              Verifies the connectivity and validity of the objects in the database\n"
           "\n"
           "with -C <path> the repository is searched from that directory, as git\n"
           "does; a real .git is read as well (references only, slice 20).\n",
@@ -10387,8 +10391,10 @@ static void object_write(struct store *store, int type,
     struct kernel_idx_entry entry;
 
     if (backend == BACKEND_GIT) {
-        if (!git_object_exists(hex))
+        if (!git_object_exists(hex)) {
             git_loose_write(type, body, len, hex);
+            git_object_cache_reset();
+        }
         return;
     }
     store_lookup(store, hex, &entry);
@@ -12773,6 +12779,2413 @@ static int cmd_pack_refs(int argc, char **argv)
     return 0;
 }
 
+
+/* ============ срез 31: fast-import, count-objects, fsck ==================
+ *
+ * Три последние команды замера gitsignals. Подъязык потока взят из
+ * gitsignals.sh (fi_flush, store_save, ct_add, ver_record): только
+ *   commit <ref>
+ *   committer <имя> <адрес> <эпоха> <пояс>
+ *   data <len> + ровно len байт (+ необязательный перевод строки)
+ *   from <sha> | from <ref>^0        (строка может отсутствовать)
+ *   M 100644 inline <имя> + data <len>
+ * и флаг --quiet. Всё остальное — честный отказ (129) с причиной, кроме
+ * случаев, где git и сам отказывает: там повторён его текст и код 128.
+ *
+ * Поведение снято пробами настоящего git 2.53.0 (LC_ALL=C):
+ *   build/minigit-20_probe_a.log — базовый поток: автор по умолчанию равен
+ *     коммиттеру (имя, адрес и дата целиком), тело коммита — «tree»,
+ *     «parent», «author», «committer», пустая строка и сообщение КАК ЕСТЬ
+ *     (перевод строки после data потоком не считается — это разделитель);
+ *     объекты на потоке формы gitsignals у git СВОБОДНЫЕ (count-objects
+ *     6 objects, in-pack 0);
+ *   build/minigit-20_probe_b.log — нет committer: «expected committer but
+ *     didn't get one» (128); несуществующий from: «not a valid commit: <sha>»
+ *     (128) и НИ ОДНОГО объекта; битый data в середине потока (128) —
+ *     объекты УСПЕВШИХ коммитов остаются свободными, ссылки не меняются
+ *     (применяются только в конце потока); повторный импорт того же потока
+ *     идемпотентен (тот же SHA, код 0); без --quiet — блок статистики;
+ *     M <режим> <sha> <имя> (не inline) поддержан; «commit main» (имя без
+ *     refs/) git принимает и пишет .git/main;
+ *   build/minigit-20_probe_d.log — M inline a/b создаёт вложенные деревья,
+ *     from <ref>^0 разыменовывает, data 0 — пустое сообщение, два коммита в
+ *     один ref в одном потоке дают цепочку; git пишет reflog
+ *     (.git/logs/refs/…), мини-гит журнала не пишет (срез 30);
+ *   build/minigit-20_probe_e.log — порог «свободные/пак» у fast-import: до
+ *     100 объектов свободные, от 101 — пак (n=98 → 100 свободных, n=99 →
+ *     in-pack 101); --force снимает проверку «новая вершина содержит старую»;
+ *   build/minigit-20_probe_f.log — точные тексты отказов (имя ветки, ident,
+ *     M, from), count-objects -H и -v;
+ *   build/minigit-20_probe_g.log — точные байты «broken link from  tree …» /
+ *     «              to  blob …» (тип выровнен вправо в 6 знаков, между
+ *     «from» и типом два пробела), висячие commit/tag;
+ *   build/minigit-20_probe_h.log — нормализация ident (пустое имя даёт два
+ *     пробела подряд, лишние пробелы в дате — отказ), «blob not found» и
+ *     «corrupt mode» с ТЕКСТОМ ВСЕЙ строки потока.
+ *
+ * Расхождения, названные осознанно (в отчёте среза):
+ *   * git пишет .git/fast_import_crash_<pid> и reflog — мини-гит не пишет ни
+ *     того, ни другого (reflog — решение среза 30, crash-отчёт — нет такого
+ *     механизма);
+ *   * имя без refs/ и HEAD как цель commit — отказ 129 (у git пишется
+ *     .git/<имя>); 
+ *   * порядок строк «dangling» у git — обход его хеш-таблицы, у мини-гита —
+ *     по возрастанию SHA (на потоках gitsignals fsck зовётся с --no-dangling);
+ *   * крупный поток (больше 100 объектов) git пакует, мини-гит всегда пишет
+ *     свободные объекты: на потоках формы gitsignals расхождения нет.
+ */
+
+/* Перепись свободных объектов .git и кэш тела кэшируются на процесс
+ * (git_loose_possible, git_objects_scan, git_object_load). Запись объекта
+ * делает их неверными: на пустом репозитории кэш отвечает «свободных нет»,
+ * и только что записанный объект выглядел бы несуществующим (поймано
+ * стендом: цепочка коммитов теряла базу, update-ref — «nonexistent
+ * object»). Сброс — после записи объекта и после импорта. */
+static void git_object_cache_reset(void)
+{
+    git_loose_seen = -1;
+    git_cache_ready = 0;
+    free(git_keys);
+    git_keys = NULL;
+    git_keys_count = 0;
+    git_keys_ready = 0;
+}
+
+/* ---- деревья в памяти: база + правки M (с подкаталогами, как у git) ---- */
+
+struct fi_tree;
+
+struct fi_node {
+    char *name;
+    size_t name_len;
+    unsigned mode;
+    char hex[41];               /* SHA листа или дерева */
+    struct fi_tree *sub;        /* != NULL — каталог */
+};
+
+struct fi_tree {
+    struct fi_node *items;
+    size_t count;
+    size_t cap;
+};
+
+/* Порядок записей дерева — base_name_compare git: побайтовое сравнение
+ * имён, а при общем префиксе каталог считается именем с «/» на конце. */
+static int fi_node_cmp(const void *left, const void *right)
+{
+    const struct fi_node *a = (const struct fi_node *)left;
+    const struct fi_node *b = (const struct fi_node *)right;
+    size_t len = a->name_len < b->name_len ? a->name_len : b->name_len;
+    int cmp = memcmp(a->name, b->name, len);
+    unsigned char ca;
+    unsigned char cb;
+
+    if (cmp != 0)
+        return cmp;
+    ca = a->name_len > len ? (unsigned char)a->name[len]
+                           : (a->mode == 040000 ? (unsigned char)'/' : 0);
+    cb = b->name_len > len ? (unsigned char)b->name[len]
+                           : (b->mode == 040000 ? (unsigned char)'/' : 0);
+    return (int)ca - (int)cb;
+}
+
+static struct fi_node *fi_node_find(struct fi_tree *tree, const char *name,
+                                    size_t name_len)
+{
+    size_t i;
+
+    for (i = 0; i < tree->count; i++) {
+        if (tree->items[i].name_len == name_len
+            && memcmp(tree->items[i].name, name, name_len) == 0)
+            return &tree->items[i];
+    }
+    return NULL;
+}
+
+static struct fi_node *fi_node_add(struct fi_tree *tree, const char *name,
+                                   size_t name_len)
+{
+    struct fi_node *node;
+
+    if (tree->count == tree->cap) {
+        tree->cap = tree->cap > 0 ? tree->cap * 2 : 8;
+        tree->items = xrealloc(tree->items, tree->cap * sizeof(*tree->items));
+    }
+    node = &tree->items[tree->count++];
+    memset(node, 0, sizeof(*node));
+    node->name = xmalloc(name_len + 1);
+    memcpy(node->name, name, name_len);
+    node->name[name_len] = '\0';
+    node->name_len = name_len;
+    return node;
+}
+
+static void fi_tree_free(struct fi_tree *tree)
+{
+    size_t i;
+
+    for (i = 0; i < tree->count; i++) {
+        free(tree->items[i].name);
+        if (tree->items[i].sub != NULL) {
+            fi_tree_free(tree->items[i].sub);
+            free(tree->items[i].sub);
+        }
+    }
+    free(tree->items);
+    memset(tree, 0, sizeof(*tree));
+}
+
+/* Тело дерева из хранилища в узлы. Дерева нет — набор пуст. */
+static void fi_tree_load(struct store *store, const char *hex,
+                         struct fi_tree *tree)
+{
+    struct kernel_idx_entry entry;
+    unsigned char *buf = NULL;
+    size_t cap = 0;
+    uint64_t len;
+    uint64_t pos = 0;
+
+    memset(tree, 0, sizeof(*tree));
+    if (hex == NULL || hex[0] == '\0')
+        return;
+    store_lookup(store, hex, &entry);
+    if (entry.found != 1 || entry.type != OBJ_TREE)
+        return;
+    len = store_body(store, hex, entry.size, &buf, &cap);
+    while (pos < len) {
+        unsigned mode = 0;
+        int digits = 0;
+        uint64_t name_start;
+        uint64_t name_end;
+        char node_hex[41];
+        struct fi_node *node;
+
+        while (pos < len && buf[pos] >= '0' && buf[pos] <= '7') {
+            mode = mode * 8 + (unsigned)(buf[pos] - '0');
+            digits++;
+            pos++;
+        }
+        if (digits == 0 || pos >= len || buf[pos] != ' ')
+            break;
+        pos++;
+        name_start = pos;
+        while (pos < len && buf[pos] != '\0')
+            pos++;
+        if (pos + 21 > len)
+            break;
+        name_end = pos;
+        pos++;                  /* NUL после имени */
+        if (sha_bin_to_hex(buf + pos, node_hex) != 1)
+            break;
+        node_hex[40] = '\0';
+        pos += 20;
+        node = fi_node_add(tree, (const char *)(buf + name_start),
+                           (size_t)(name_end - name_start));
+        node->mode = mode;
+        memcpy(node->hex, node_hex, 41);
+    }
+    free(buf);
+}
+
+/* Вставить запись по пути: каталоги на пути создаются и грузятся из
+ * базового дерева лениво (у gitsignals пути плоские, но git принимает и
+ * «a/b» — проба D6). */
+static void fi_tree_put(struct store *store, struct fi_tree *tree,
+                        const char *path, size_t path_len, unsigned mode,
+                        const char *hex, const char *line_text)
+{
+    const char *slash = (const char *)memchr(path, '/', path_len);
+    struct fi_node *node;
+
+    if (slash == NULL) {
+        node = fi_node_find(tree, path, path_len);
+        if (node == NULL) {
+            node = fi_node_add(tree, path, path_len);
+        } else if (node->sub != NULL) {
+            fi_tree_free(node->sub);
+            free(node->sub);
+            node->sub = NULL;
+        }
+        node->mode = mode;
+        memcpy(node->hex, hex, 41);
+        return;
+    }
+    if ((size_t)(slash - path) == 0 || (size_t)(slash - path) + 1 >= path_len)
+        fatal("invalid path in filechange command: %s", line_text);
+    {
+        size_t head_len = (size_t)(slash - path);
+        struct fi_node *dir = fi_node_find(tree, path, head_len);
+
+        if (dir == NULL) {
+            dir = fi_node_add(tree, path, head_len);
+            dir->hex[0] = '\0';
+        } else if (dir->sub == NULL && dir->hex[0] != '\0'
+                   && (dir->mode & 040000) == 0) {
+            fatal("invalid path in filechange command: %s", line_text);
+        }
+        if (dir->sub == NULL) {
+            struct fi_tree *sub = xmalloc(sizeof(*sub));
+
+            fi_tree_load(store, dir->hex[0] != '\0' ? dir->hex : NULL, sub);
+            dir->sub = sub;
+        }
+        dir->mode = 040000;
+        fi_tree_put(store, dir->sub, slash + 1,
+                    path_len - head_len - 1, mode, hex, line_text);
+    }
+}
+
+/* Записать дерево в хранилище: поддеревья раньше (их SHA нужны записям),
+ * затем записи в порядке git. Возвращает SHA в out. */
+static void fi_tree_write(struct store *store, struct fi_tree *tree,
+                          char out[41], uint64_t *count)
+{
+    struct bytebuf buf;
+    size_t i;
+
+    memset(&buf, 0, sizeof(buf));
+    for (i = 0; i < tree->count; i++) {
+        if (tree->items[i].sub != NULL) {
+            char sub_hex[41];
+
+            fi_tree_write(store, tree->items[i].sub, sub_hex, count);
+            memcpy(tree->items[i].hex, sub_hex, 41);
+            tree->items[i].mode = 040000;
+        }
+    }
+    if (tree->count > 1)
+        qsort(tree->items, tree->count, sizeof(*tree->items), fi_node_cmp);
+    for (i = 0; i < tree->count; i++) {
+        unsigned char bin[20];
+        char head[32];
+        int head_len;
+
+        head_len = snprintf(head, sizeof(head), "%o ", tree->items[i].mode);
+        if (head_len <= 0 || (size_t)head_len >= sizeof(head))
+            fatal("tree entry header is too long");
+        bytebuf_add(&buf, head, (size_t)head_len);
+        bytebuf_add(&buf, tree->items[i].name, tree->items[i].name_len);
+        bytebuf_add(&buf, "", 1);
+        if (sha_hex_to_bin(tree->items[i].hex, bin) != 1)
+            fatal("cannot parse object name %s", tree->items[i].hex);
+        bytebuf_add(&buf, bin, sizeof(bin));
+    }
+    object_sha_hex(OBJ_TREE, buf.data, (uint64_t)buf.len, out);
+    object_write(store, OBJ_TREE, buf.data, (uint64_t)buf.len, out);
+    if (count != NULL)
+        (*count)++;
+    free(buf.data);
+}
+
+
+/* ---- разбор потока fast-import ---- */
+
+struct fi_stream {
+    const unsigned char *data;
+    uint64_t len;
+    uint64_t pos;
+};
+
+/* Строка до перевода строки; 1 — есть, 0 — поток кончился. */
+static int fi_next_line(struct fi_stream *s, const char **line,
+                        size_t *line_len)
+{
+    uint64_t start = s->pos;
+    uint64_t end;
+
+    if (start >= s->len)
+        return 0;
+    end = start;
+    while (end < s->len && s->data[end] != '\n')
+        end++;
+    *line = (const char *)(s->data + start);
+    *line_len = (size_t)(end - start);
+    s->pos = end < s->len ? end + 1 : end;
+    return 1;
+}
+
+/* Первое слово строки совпало с word и дальше пробел или конец. */
+static int fi_word_is(const char *line, size_t line_len, const char *word)
+{
+    size_t len = strlen(word);
+
+    if (line_len < len || memcmp(line, word, len) != 0)
+        return 0;
+    return line_len == len || line[len] == ' ';
+}
+
+/* Хвост строки после слова и одного пробела. */
+static void fi_rest(const char *line, size_t line_len, const char *word,
+                    const char **rest, size_t *rest_len)
+{
+    size_t len = strlen(word);
+
+    *rest = line + len;
+    *rest_len = line_len - len;
+    if (*rest_len > 0 && **rest == ' ') {
+        (*rest)++;
+        (*rest_len)--;
+    }
+}
+
+/* Копия строки потока с NUL — для текстов отказов. */
+static char *fi_text(const char *line, size_t line_len)
+{
+    char *text = xmalloc(line_len + 1);
+
+    memcpy(text, line, line_len);
+    text[line_len] = '\0';
+    return text;
+}
+
+/* «data <len>» + ровно len байт + необязательный перевод строки. */
+static void fi_data(struct fi_stream *s, const char *line, size_t line_len,
+                    const unsigned char **out, uint64_t *out_len)
+{
+    uint64_t n = 0;
+    size_t i;
+    int bad = 0;
+
+    if (line_len < 6 || memcmp(line, "data ", 5) != 0)
+        bad = 1;
+    for (i = 5; !bad && i < line_len; i++) {
+        if (line[i] < '0' || line[i] > '9') {
+            bad = 1;
+            break;
+        }
+        if (n > ((uint64_t)INT64_MAX - 9) / 10) {
+            bad = 1;
+            break;
+        }
+        n = n * 10 + (uint64_t)(line[i] - '0');
+    }
+    if (bad) {
+        char *text = fi_text(line, line_len);
+
+        fatal("expected 'data n' command, found: %s", text);
+    }
+    if (s->len - s->pos < n)
+        fatal("EOF in data (%" PRIuMAX " bytes remaining)",
+              (uintmax_t)(n - (s->len - s->pos)));
+    *out = s->data + s->pos;
+    *out_len = n;
+    s->pos += n;
+    if (s->pos < s->len && s->data[s->pos] == '\n')
+        s->pos++;               /* необязательный перевод строки после data */
+}
+
+/* Пояс «+ЧЧММ» / «-ЧЧММ» ровно из пяти знаков (1 — годен). */
+static int fi_tz_ok(const char *text)
+{
+    if (text[0] != '+' && text[0] != '-')
+        return 0;
+    if (text[1] < '0' || text[1] > '9' || text[2] < '0' || text[2] > '9'
+        || text[3] < '0' || text[3] > '9' || text[4] < '0' || text[4] > '9')
+        return 0;
+    return ((text[1] - '0') * 10 + (text[2] - '0')) <= 24;
+}
+
+/* Сырой ident fast-import: «<имя> <<адрес>> <эпоха> <пояс>» (дата — сырая,
+ * как в объекте). На выход — нормализованная строка «имя <адрес> эпоха пояс»;
+ * имя может быть пустым (git печатает тогда два пробела подряд, проба H1).
+ * Тексты отказов — git 2.53.0 дословно (пробы F2, H1). */
+static char *fi_parse_ident(const char *raw, size_t raw_len)
+{
+    char *text = fi_text(raw, raw_len);
+    size_t lt = raw_len;
+    size_t gt = raw_len;
+    size_t name_len;
+    size_t i;
+    size_t at;
+    int64_t when = 0;
+    char tz[6];
+    char *result;
+    size_t need;
+
+    for (i = 0; i < raw_len; i++) {
+        if (raw[i] == '<') {
+            lt = i;
+            break;
+        }
+    }
+    if (lt == raw_len) {
+        fprintf(stderr, "fatal: missing < in ident string: %s\n", text);
+        exit(128);
+    }
+    for (i = raw_len; i > lt; i--) {
+        if (raw[i - 1] == '>') {
+            gt = i - 1;
+            break;
+        }
+    }
+    if (gt == raw_len) {
+        fprintf(stderr, "fatal: missing > in ident string: %s\n", text);
+        exit(128);
+    }
+    name_len = lt;
+    if (name_len > 0 && raw[name_len - 1] == ' ')
+        name_len--;
+    at = gt + 1;
+    if (at < raw_len && raw[at] == ' ')
+        at++;
+    {
+        const char *tail = text + at;
+        size_t tail_len = raw_len - at;
+        size_t k = 0;
+        int overflow = 0;
+        int ok;
+
+        while (k < tail_len && tail[k] >= '0' && tail[k] <= '9') {
+            if (when > (INT64_MAX - 9) / 10) {
+                overflow = 1;
+                break;
+            }
+            when = when * 10 + (int64_t)(tail[k] - '0');
+            k++;
+        }
+        ok = !overflow && k > 0 && k < tail_len && tail[k] == ' '
+             && tail_len - k == 6 && fi_tz_ok(tail + k + 1);
+        if (!ok) {
+            fprintf(stderr, "fatal: invalid raw date \"%s\" in ident: %s\n",
+                    tail, text);
+            exit(128);
+        }
+        memcpy(tz, tail + k + 1, 5);
+        tz[5] = '\0';
+    }
+    need = name_len + (gt - lt + 1) + 48;
+    result = xmalloc(need);
+    snprintf(result, need, "%.*s %.*s %lld %s", (int)name_len, text,
+             (int)(gt - lt + 1), text + lt, (long long)when, tz);
+    free(text);
+    return result;
+}
+
+/* Режим записи, который принимает git fast-import (0100644, 0100755,
+ * 0120000, 0160000, 040000). Прочее — «corrupt mode». */
+static int fi_mode_ok(unsigned mode)
+{
+    return mode == 040000 || mode == 0100644 || mode == 0100755
+           || mode == 0120000 || mode == 0160000;
+}
+
+/* Слово типа для записи дерева по режиму — как печатает git в «<тип> not
+ * found» (проба H2: «blob not found: M 100644 <sha> f»). */
+static const char *fi_mode_type(unsigned mode)
+{
+    if (mode == 040000)
+        return "tree";
+    if (mode == 0160000)
+        return "commit";
+    return "blob";
+}
+
+/* ---- ветки потока ---- */
+
+struct fi_branch {
+    char *name;
+    char tip[41];
+    int has_tip;
+};
+
+static struct fi_branch *fi_branch_get(struct fi_branch **list,
+                                       size_t *count, size_t *cap,
+                                       const char *name, size_t name_len)
+{
+    size_t i;
+    struct fi_branch *entry;
+
+    for (i = 0; i < *count; i++) {
+        if (strlen((*list)[i].name) == name_len
+            && memcmp((*list)[i].name, name, name_len) == 0)
+            return &(*list)[i];
+    }
+    if (*count == *cap) {
+        *cap = *cap > 0 ? *cap * 2 : 8;
+        *list = xrealloc(*list, *cap * sizeof(**list));
+    }
+    entry = &(*list)[(*count)++];
+    memset(entry, 0, sizeof(*entry));
+    entry->name = xmalloc(name_len + 1);
+    memcpy(entry->name, name, name_len);
+    entry->name[name_len] = '\0';
+    return entry;
+}
+
+
+/* Дерево коммита по его SHA (для базы правок M); пустая строка — нет. */
+static void fi_base_tree(struct store *store, const char *commit_hex,
+                         char out[41])
+{
+    struct kernel_idx_entry entry;
+    unsigned char *buf = NULL;
+    size_t cap = 0;
+    uint64_t len;
+    unsigned char tree20[20];
+
+    out[0] = '\0';
+    store_lookup(store, commit_hex, &entry);
+    if (entry.found != 1)
+        return;
+    len = store_body(store, commit_hex, entry.size, &buf, &cap);
+    if (commit_tree_sha(buf, len, tree20) == 1 && sha_bin_to_hex(tree20, out) == 1)
+        out[40] = '\0';
+    else
+        out[0] = '\0';
+    free(buf);
+}
+
+
+/* Один блок commit: строки от «commit <ref>» до пустой строки или начала
+ * следующей команды. Порядок строк git: committer, data, [from], M… —
+ * разбор его принимает (from после data, проба A). */
+static void fi_commit(struct store *store, const char *dir,
+                      struct fi_stream *s, struct fi_branch *branch,
+                      uint64_t *n_blobs, uint64_t *n_trees,
+                      uint64_t *n_commits)
+{
+    const char *line;
+    size_t line_len;
+    const unsigned char *msg = NULL;
+    uint64_t msg_len = 0;
+    int has_msg = 0;
+    int has_committer = 0;
+    char *author = NULL;
+    char *committer = NULL;
+    char parent[41];
+    int has_parent = 0;
+    char base_tree[41];
+    struct fi_tree tree;
+    int tree_ready = 0;
+    int tree_dirty = 0;
+
+    memset(parent, 0, sizeof(parent));
+    memset(base_tree, 0, sizeof(base_tree));
+    memset(&tree, 0, sizeof(tree));
+    /* База второго коммита в тот же ref БЕЗ from — вершина, созданная ЭТИМ
+     * потоком (проба D9: цепочка, дерево накапливается). Вершину ссылки,
+     * лежавшую на диске до потока, git базой НЕ берёт (проба B6: корневой
+     * коммит и «not updating»). */
+    if (branch->has_tip) {
+        memcpy(parent, branch->tip, 41);
+        has_parent = 1;
+        fi_base_tree(store, parent, base_tree);
+        fi_tree_load(store, base_tree[0] != '\0' ? base_tree : NULL, &tree);
+        tree_ready = 1;
+    }
+
+    for (;;) {
+        uint64_t line_start = s->pos;
+        const char *rest;
+        size_t rest_len;
+
+        if (!fi_next_line(s, &line, &line_len))
+            break;
+        if (line_len == 0)
+            break;              /* пустая строка закрывает блок */
+        if (fi_word_is(line, line_len, "author")) {
+            fi_rest(line, line_len, "author", &rest, &rest_len);
+            free(author);
+            author = fi_parse_ident(rest, rest_len);
+            continue;
+        }
+        if (fi_word_is(line, line_len, "committer")) {
+            fi_rest(line, line_len, "committer", &rest, &rest_len);
+            free(committer);
+            committer = fi_parse_ident(rest, rest_len);
+            has_committer = 1;
+            continue;
+        }
+        if (fi_word_is(line, line_len, "data")) {
+            fi_data(s, line, line_len, &msg, &msg_len);
+            has_msg = 1;
+            continue;
+        }
+        if (fi_word_is(line, line_len, "from")) {
+            char text[4096];
+            char resolved[41];
+            struct kernel_idx_entry entry;
+
+            if (tree_dirty) {
+                free(fi_text(line, line_len));
+                unsupported("fast-import: 'from' after file changes",
+                            "gitsignals emits 'from' before M commands");
+            }
+            fi_rest(line, line_len, "from", &rest, &rest_len);
+            if (rest_len > 2 && memcmp(rest + rest_len - 2, "^0", 2) == 0)
+                rest_len -= 2;  /* from <ref>^0 — разыменование */
+            if (rest_len == 0 || rest_len >= sizeof(text))
+                fatal("invalid ref name or SHA1 expression: %.*s",
+                      (int)(rest_len < 200 ? rest_len : 200), rest);
+            memcpy(text, rest, rest_len);
+            text[rest_len] = '\0';
+            if (strlen(text) == 40 && normalize_hex(text, resolved)) {
+                store_lookup(store, resolved, &entry);
+                if (entry.found != 1 || entry.type != OBJ_COMMIT)
+                    fatal("not a valid commit: %s", text);
+            } else if (!ref_value_hex(store, dir, text, strlen(text),
+                                      resolved)) {
+                fprintf(stderr,
+                        "fatal: invalid ref name or SHA1 expression: %s\n",
+                        text);
+                exit(128);
+            } else {
+                store_lookup(store, resolved, &entry);
+                if (entry.found != 1 || entry.type != OBJ_COMMIT)
+                    fatal("not a valid commit: %s", resolved);
+            }
+            memcpy(parent, resolved, 41);
+            has_parent = 1;
+            if (!tree_ready) {
+                fi_base_tree(store, parent, base_tree);
+                fi_tree_load(store, base_tree[0] != '\0' ? base_tree : NULL,
+                             &tree);
+                tree_ready = 1;
+            }
+            continue;
+        }
+
+        if (fi_word_is(line, line_len, "M")) {
+            const char *p = line + 1;
+            size_t left = line_len - 1;
+            unsigned mode = 0;
+            int digits = 0;
+            size_t k = 0;
+            const char *dataref;
+            size_t dataref_len;
+            const char *path;
+            size_t path_len;
+            char sha_hex[41];
+            char *line_text;
+
+            /* Порядок проверок как у git: committer и сообщение обязаны быть
+             * ДО правок — иначе отказ случается раньше, чем пишется блоб
+             * (пробы N1, N2). */
+            if (!has_committer)
+                fatal("expected committer but didn't get one");
+            if (!has_msg)
+                fatal("expected 'data n' command, found: %s",
+                      fi_text(line, line_len));
+            if (left > 0 && *p == ' ') {
+                p++;
+                left--;
+            }
+            while (k < left && p[k] >= '0' && p[k] <= '7') {
+                mode = mode * 8 + (unsigned)(p[k] - '0');
+                digits++;
+                k++;
+            }
+            line_text = fi_text(line, line_len);
+            if (digits == 0 || k >= left || p[k] != ' ' || !fi_mode_ok(mode))
+                fatal("corrupt mode: %s", line_text);
+            k++;
+            dataref = p + k;
+            dataref_len = left - k;
+            {
+                size_t d = 0;
+
+                while (d < dataref_len && dataref[d] != ' ')
+                    d++;
+                if (d == dataref_len)
+                    fatal("corrupt mode: %s", line_text);
+                path = dataref + d + 1;
+                path_len = dataref_len - d - 1;
+                dataref_len = d;
+            }
+            if (path_len == 0)
+                fatal("invalid path in filechange command: %s", line_text);
+            if (dataref_len == 6 && memcmp(dataref, "inline", 6) == 0) {
+                const char *dline;
+                size_t dline_len;
+                const unsigned char *body;
+                uint64_t body_len;
+
+                if (!fi_next_line(s, &dline, &dline_len))
+                    fatal("expected 'data n' command, found: %s", "");
+                fi_data(s, dline, dline_len, &body, &body_len);
+                object_sha_hex(OBJ_BLOB, body, body_len, sha_hex);
+                object_write(store, OBJ_BLOB, body, body_len, sha_hex);
+                (*n_blobs)++;
+            } else if (dataref_len == 40) {
+                char ref_hex[41];
+                struct kernel_idx_entry entry;
+
+                memcpy(ref_hex, dataref, 40);
+                ref_hex[40] = '\0';
+                if (!normalize_hex(ref_hex, sha_hex))
+                    fatal("invalid dataref: %s", line_text);
+                store_lookup(store, sha_hex, &entry);
+                if (entry.found != 1)
+                    fatal("%s not found: %s", fi_mode_type(mode), line_text);
+            } else if (dataref_len > 0 && dataref[0] == ':') {
+                free(line_text);
+                unsupported("fast-import: mark reference in M",
+                            "gitsignals passes a 40-hex SHA or inline");
+            } else {
+                fatal("invalid dataref: %s", line_text);
+            }
+            if (!tree_ready) {
+                fi_tree_load(store, has_parent ? base_tree : NULL, &tree);
+                tree_ready = 1;
+            }
+            tree_dirty = 1;
+            fi_tree_put(store, &tree, path, path_len, mode, sha_hex,
+                        line_text);
+            free(line_text);
+            continue;
+        }
+        if (fi_word_is(line, line_len, "merge"))
+            unsupported("fast-import: 'merge'",
+                        "gitsignals emits a single parent through 'from'");
+        if (fi_word_is(line, line_len, "encoding"))
+            unsupported("fast-import: 'encoding'",
+                        "gitsignals does not set a commit encoding");
+        if (has_committer && !has_msg)
+            fatal("expected 'data n' command, found: %s",
+                  fi_text(line, line_len));
+        /* Строка не из блока — это следующая команда потока. */
+        s->pos = line_start;
+        break;
+    }
+    if (!has_committer)
+        fatal("expected committer but didn't get one");
+    if (!has_msg)
+        fatal("expected 'data n' command, found: %s", "");
+    if (!tree_ready)
+        fi_tree_load(store, NULL, &tree);
+    {
+        struct bytebuf body;
+        char tree_hex[41];
+        char hex[41];
+        const char *who = author != NULL ? author : committer;
+
+        memset(&body, 0, sizeof(body));
+        fi_tree_write(store, &tree, tree_hex, n_trees);
+        commit_add_hex(&body, "tree", tree_hex);
+        if (has_parent)
+            commit_add_hex(&body, "parent", parent);
+        bytebuf_add(&body, "author ", 7);
+        bytebuf_add(&body, who, strlen(who));
+        bytebuf_add(&body, "\n", 1);
+        bytebuf_add(&body, "committer ", 10);
+        bytebuf_add(&body, committer, strlen(committer));
+        bytebuf_add(&body, "\n", 1);
+        bytebuf_add(&body, "\n", 1);
+        if (msg_len > 0)
+            bytebuf_add(&body, msg, (size_t)msg_len);
+        object_sha_hex(OBJ_COMMIT, body.data, (uint64_t)body.len, hex);
+        object_write(store, OBJ_COMMIT, body.data, (uint64_t)body.len, hex);
+        free(body.data);
+        (*n_commits)++;
+        memcpy(branch->tip, hex, 41);
+        branch->has_tip = 1;
+    }
+    fi_tree_free(&tree);
+    free(author);
+    free(committer);
+}
+
+
+/* Достижим ли target из from_hex по родителям — проверка git «новая вершина
+ * содержит старую» (проба B6: иначе warning и код 1). Набор посещённых —
+ * ядром (hist_seen), своих правил обхода в C нет. */
+#define FI_SEEN_BITS 12u
+
+static int fi_reaches(struct store *store, const char *from_hex,
+                      const char *target)
+{
+    size_t slots = (size_t)1 << FI_SEEN_BITS;
+    unsigned char *table = xmalloc(slots * 24);
+    char **stack = NULL;
+    size_t sp = 0;
+    size_t scap = 0;
+    unsigned char *body = NULL;
+    size_t body_cap = 0;
+    int found = 0;
+
+    memset(table, 0, slots * 24);
+    scap = 8;
+    stack = xmalloc(scap * sizeof(*stack));
+    stack[sp++] = xstrdup(from_hex);
+    while (sp > 0) {
+        char *hex = stack[--sp];
+        struct kernel_idx_entry entry;
+        uint64_t len;
+        uint64_t cursor = 0;
+
+        if (strcmp(hex, target) == 0) {
+            found = 1;
+            free(hex);
+            break;
+        }
+        store_lookup(store, hex, &entry);
+        if (entry.found != 1 || entry.type != OBJ_COMMIT) {
+            free(hex);
+            continue;
+        }
+        len = store_body(store, hex, entry.size, &body, &body_cap);
+        for (;;) {
+            commit_next_parent_s_request request;
+            struct kernel_parent parent;
+            hist_seen_request seen;
+            unsigned char bin[20];
+            char child[41];
+
+            request.body = (uint64_t)(uintptr_t)body;
+            request.len = len;
+            request.cursor = (uint64_t)(uintptr_t)&cursor;
+            request.out = (uint64_t)(uintptr_t)&parent;
+            if (commit_next_parent_s(&request) != 1)
+                break;
+            memcpy(child, (const char *)(uintptr_t)parent.hex, 40);
+            child[40] = '\0';
+            if (sha_hex_to_bin(child, bin) != 1)
+                continue;
+            seen.table = (uint64_t)(uintptr_t)table;
+            seen.bits = FI_SEEN_BITS;
+            memcpy(seen.sha, bin, 20);
+            if (hist_seen(&seen) == 1)
+                continue;
+            if (sp == scap) {
+                scap = scap * 2;
+                stack = xrealloc(stack, scap * sizeof(*stack));
+            }
+            stack[sp++] = xstrdup(child);
+        }
+        free(hex);
+    }
+    while (sp > 0)
+        free(stack[--sp]);
+    free(stack);
+    free(body);
+    free(table);
+    return found;
+}
+
+/* Блок статистики (без --quiet). Метки и раскладка — git 2.53.0 дословно
+ * (проба B8); числа у мини-гита СВОИ: у git это его внутренние буферы и
+ * таблицы, повторить их нечем, поэтому «Alloc'd objects», «marks» и память
+ * печатаются нулём, а дубликаты считаются по факту. */
+static void fi_print_stats(uint64_t blobs, uint64_t trees, uint64_t commits,
+                           size_t branches, size_t loads, uint64_t input_len)
+{
+    uint64_t total = blobs + trees + commits;
+    uint64_t memory = (input_len + 1023) / 1024;
+
+    fprintf(stderr, "fast-import statistics:\n");
+    fprintf(stderr, "---------------------------------------------------------------------\n");
+    fprintf(stderr, "%-17s%10" PRIuMAX "\n", "Alloc'd objects:", (uintmax_t)0);
+    fprintf(stderr, "%-17s%10" PRIuMAX " (%10" PRIuMAX " duplicates%18s)\n",
+           "Total objects:", (uintmax_t)total, (uintmax_t)0, "");
+    fprintf(stderr, "%-17s%10" PRIuMAX " (%10" PRIuMAX " duplicates%11" PRIuMAX
+           " deltas of%11" PRIuMAX " attempts)\n", "      blobs  :",
+           (uintmax_t)blobs, (uintmax_t)0, (uintmax_t)0, (uintmax_t)0);
+    fprintf(stderr, "%-17s%10" PRIuMAX " (%10" PRIuMAX " duplicates%11" PRIuMAX
+           " deltas of%11" PRIuMAX " attempts)\n", "      trees  :",
+           (uintmax_t)trees, (uintmax_t)0, (uintmax_t)0, (uintmax_t)0);
+    fprintf(stderr, "%-17s%10" PRIuMAX " (%10" PRIuMAX " duplicates%11" PRIuMAX
+           " deltas of%11" PRIuMAX " attempts)\n", "      commits:",
+           (uintmax_t)commits, (uintmax_t)0, (uintmax_t)0, (uintmax_t)0);
+    fprintf(stderr, "%-17s%10" PRIuMAX " (%10" PRIuMAX " duplicates%11" PRIuMAX
+           " deltas of%11" PRIuMAX " attempts)\n", "      tags   :",
+           (uintmax_t)0, (uintmax_t)0, (uintmax_t)0, (uintmax_t)0);
+    fprintf(stderr, "%-17s%10" PRIuMAX " (%10" PRIuMAX " loads     )\n",
+           "Total branches:", (uintmax_t)branches, (uintmax_t)loads);
+    fprintf(stderr, "%-17s%10" PRIuMAX " (%10" PRIuMAX " unique    )\n",
+           "      marks:", (uintmax_t)0, (uintmax_t)0);
+    fprintf(stderr, "%-17s%10" PRIuMAX "\n", "      atoms:", (uintmax_t)branches);
+    fprintf(stderr, "%-17s%10" PRIuMAX " KiB\n", "Memory total:",
+           (uintmax_t)(memory + 1));
+    fprintf(stderr, "%-17s%10" PRIuMAX " KiB\n", "       pools:", (uintmax_t)memory);
+    fprintf(stderr, "%-17s%10" PRIuMAX " KiB\n", "     objects:", (uintmax_t)0);
+    fprintf(stderr, "---------------------------------------------------------------------\n");
+    fprintf(stderr, "pack_report: getpagesize()            = %10ld\n",
+           (long)sysconf(_SC_PAGESIZE));
+    fprintf(stderr, "pack_report: core.packedGitWindowSize = %10ld\n", (long)0);
+    fprintf(stderr, "pack_report: core.packedGitLimit      = %10" PRIuMAX "\n",
+           (uintmax_t)0);
+    fprintf(stderr, "pack_report: pack_used_ctr            = %10" PRIuMAX "\n",
+           (uintmax_t)0);
+    fprintf(stderr, "pack_report: pack_mmap_calls          = %10" PRIuMAX "\n",
+           (uintmax_t)0);
+    fprintf(stderr, "pack_report: pack_open_windows        = %10" PRIuMAX
+           " / %10" PRIuMAX "\n", (uintmax_t)0, (uintmax_t)0);
+    fprintf(stderr, "pack_report: pack_mapped              = %10" PRIuMAX
+           " / %10" PRIuMAX "\n", (uintmax_t)0, (uintmax_t)0);
+    fprintf(stderr, "---------------------------------------------------------------------\n");
+    fprintf(stderr, "\n");
+}
+
+/* Применить вершины веток к ссылкам: как git — в КОНЦЕ потока, с проверкой
+ * «новая вершина содержит старую» (warning и код 1, если не содержит и нет
+ * --force; проба B6) и записью через тот же слой ссылок, что update-ref
+ * (срез 30). Код 0/1/128 — как у git. */
+static int fi_apply_branches(struct store *store, struct lazy_refs *lazy,
+                             const char *dir, struct fi_branch *branches,
+                             size_t branch_count, int force)
+{
+    int rc = 0;
+    size_t i;
+
+    for (i = 0; i < branch_count; i++) {
+        struct fi_branch *branch = &branches[i];
+        char current[41];
+        int exists;
+        int code = 0;
+        struct ref_change change;
+
+        if (!branch->has_tip)
+            continue;
+        lazy_reset(lazy, dir);
+        exists = lazy_find(lazy, branch->name, strlen(branch->name), current);
+        if (exists && memcmp(current, branch->tip, 40) == 0)
+            continue;           /* та же вершина — писать нечего */
+        if (exists && !force && !fi_reaches(store, branch->tip, current)) {
+            fprintf(stderr, "warning: not updating %s (new tip %s does not "
+                            "contain %s)\n", branch->name, branch->tip,
+                    current);
+            if (rc == 0)
+                rc = 1;
+            continue;
+        }
+        memset(&change, 0, sizeof(change));
+        change.verb = REF_VERB_UPDATE;
+        change.name = xstrdup(branch->name);
+        change.target = ref_effective_name(dir, branch->name);
+        memcpy(change.new_hex, branch->tip, 41);
+        change.has_new = 1;
+        if (exists) {
+            memcpy(change.old_hex, current, 41);
+            change.has_old = 1;
+        }
+        if (backend == BACKEND_GIT) {
+            code = update_ref_apply_git(store, lazy, dir, &change, 1,
+                                        REF_CTX_UPDATE);
+        } else if (change_check(store, lazy, dir, &change, REF_CTX_UPDATE,
+                                &code) == 0) {
+            change_apply(dir, &change, REF_CTX_UPDATE);
+            code = 0;
+        }
+        free(change.name);
+        free(change.target);
+        if (code != 0 && rc == 0)
+            rc = code;
+    }
+    return rc;
+}
+
+static void usage_fast_import(void)
+{
+    fputs("usage: " PROGRAM " fast-import [--quiet] [--force]\n", stderr);
+}
+
+
+/* minigit fast-import [--quiet] [--force]
+ *
+ * Подъязык — ровно тот, что шлёт gitsignals.sh: commit/committer/data/from/M
+ * (inline и по SHA). --quiet подавляет блок статистики (у gitsignals он
+ * всегда: fi_flush зовёт «git fast-import --quiet»). Прочие опции — отказ
+ * 129 с причиной, прочие команды потока — тоже, кроме тех, что git и сам
+ * отвергает (deleteall, cat-blob): там его текст и код 128. */
+static int cmd_fast_import(int argc, char **argv)
+{
+    int quiet = 0;
+    int force = 0;
+    int stats = 0;
+    int end_opts = 0;
+    int i;
+    const char *dir = refs_root();
+    struct store store;
+    struct lazy_refs lazy;
+    unsigned char *input;
+    uint64_t input_len = 0;
+    struct fi_stream s;
+    struct fi_branch *branches = NULL;
+    size_t branch_count = 0;
+    size_t branch_cap = 0;
+    uint64_t n_blobs = 0;
+    uint64_t n_trees = 0;
+    uint64_t n_commits = 0;
+    int rc;
+
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "--quiet") == 0
+                          || strcmp(arg, "-q") == 0)) {
+            quiet = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--force") == 0) {
+            force = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--stats") == 0) {
+            stats = 1;
+            continue;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "error: unknown option `%s'\n",
+                    skip_dashes(arg));
+            usage_fast_import();
+            return 129;
+        }
+        usage_fast_import();
+        return 129;
+    }
+    input = read_fd_all(STDIN_FILENO, &input_len);
+    if (input == NULL)
+        fatal("cannot read standard input: %s", strerror(errno));
+    store_open_writable(&store, dir);
+    lazy_reset(&lazy, dir);
+    memset(&s, 0, sizeof(s));
+    s.data = input;
+    s.len = input_len;
+    for (;;) {
+        const char *line;
+        size_t line_len;
+
+        if (!fi_next_line(&s, &line, &line_len))
+            break;
+        if (line_len == 0)
+            continue;           /* пустые строки между командами */
+        if (fi_word_is(line, line_len, "commit")) {
+            const char *name;
+            size_t name_len;
+            char *refname;
+            struct fi_branch *branch;
+
+            fi_rest(line, line_len, "commit", &name, &name_len);
+            if (name_len == 0)
+                fatal("unsupported command: %s", fi_text(line, line_len));
+            refname = fi_text(name, name_len);
+            if (!ref_name_ok(refname, name_len)) {
+                fprintf(stderr, "fatal: branch name doesn't conform to Git "
+                                "standards: %s\n", refname);
+                exit(128);
+            }
+            if (!ref_name_under_refs(refname, name_len))
+                unsupported("fast-import: ref name outside refs/",
+                            "gitsignals writes full refs/... names; git would "
+                            "create a file in .git instead");
+            branch = fi_branch_get(&branches, &branch_count, &branch_cap,
+                                   refname, name_len);
+            fi_commit(&store, dir, &s, branch, &n_blobs, &n_trees,
+                      &n_commits);
+            free(refname);
+            continue;
+        }
+        if (fi_word_is(line, line_len, "deleteall")
+            || fi_word_is(line, line_len, "cat-blob")) {
+            char *text = fi_text(line, line_len);
+            char *word = xstrdup(text);
+            char *space = strchr(word, ' ');
+
+            if (space != NULL)
+                *space = '\0';
+            fatal("unsupported command: %s", word);
+        }
+        if (fi_word_is(line, line_len, "blob")
+            || fi_word_is(line, line_len, "tag")
+            || fi_word_is(line, line_len, "reset")
+            || fi_word_is(line, line_len, "checkpoint")
+            || fi_word_is(line, line_len, "feature")
+            || fi_word_is(line, line_len, "option")
+            || fi_word_is(line, line_len, "done")
+            || fi_word_is(line, line_len, "get-mark")
+            || fi_word_is(line, line_len, "ls")
+            || fi_word_is(line, line_len, "progress")
+            || fi_word_is(line, line_len, "alias")
+            || fi_word_is(line, line_len, "mark")) {
+            char *text = fi_text(line, line_len);
+            char *word = xstrdup(text);
+            char *space = strchr(word, ' ');
+            char what[64];
+
+            if (space != NULL)
+                *space = '\0';
+            snprintf(what, sizeof(what), "fast-import: command '%s'", word);
+            unsupported(what, "gitsignals emits only commit, committer, data, "
+                              "from and M");
+        }
+        fatal("unsupported command: %s", fi_text(line, line_len));
+    }
+    git_object_cache_reset();
+    rc = fi_apply_branches(&store, &lazy, dir, branches, branch_count, force);
+    if (!quiet || stats)
+        fi_print_stats(n_blobs, n_trees, n_commits, branch_count,
+                       branch_count, input_len);
+    lazy_release(&lazy);
+    store_close(&store);
+    for (i = 0; i < (int)branch_count; i++)
+        free(branches[i].name);
+    free(branches);
+    free(input);
+    return rc;
+}
+
+
+/* ---- срез 31: count-objects -------------------------------------------
+ *
+ * Форма gitsignals — "git count-objects | awk '{print $1}'" (первое число =
+ * число СВОБОДНЫХ объектов). Полный вывод снят пробой
+ * build/minigit-20_probe_c.log и -e.log:
+ *   "<count> objects, <size> kilobytes"
+ * где size — сумма st_blocks*512 (диск), а не сумма st_size: три крошечных
+ * объекта дают "3 objects, 12 kilobytes" при сумме файлов 195 байт;
+ *   -v — девять строк (count, size, in-pack, packs, size-pack,
+ *   prune-packable, garbage, size-garbage);
+ *   мусор — файлы в objects/<xx> с негодным именем: они печатают
+ *   "warning: garbage found: <путь>" на stderr, идут в garbage, а
+ *   size-garbage считается по st_size (проба E3: 3000+5000 → 7 KiB);
+ *   -H/--human-readable — размеры в виде "4.00 KiB" / "0 bytes" (проба F5).
+ * У СВОЕГО хранилища «свободные объекты» — строки objects.idx (у него нет ни
+ * каталогов objects/<xx>, ни паков), а size — objects.bin в килобайтах.
+ */
+
+/* Размер в вид «4.00 KiB» / «0 bytes» — правило strbuf_humanise_bytes git. */
+static void count_humanise(uint64_t bytes, char *out, size_t out_size)
+{
+    if (bytes > ((uint64_t)1 << 30)) {
+        snprintf(out, out_size, "%u.%2.2u GiB", (unsigned)(bytes >> 30),
+                 (unsigned)((bytes & (((uint64_t)1 << 30) - 1)) / 10737419));
+    } else if (bytes > ((uint64_t)1 << 20)) {
+        uint64_t x = bytes + 5243;
+
+        snprintf(out, out_size, "%u.%2.2u MiB", (unsigned)(x >> 20),
+                 (unsigned)(((x & (((uint64_t)1 << 20) - 1)) * 100) >> 20));
+    } else if (bytes > ((uint64_t)1 << 10)) {
+        uint64_t x = bytes + 5;
+
+        snprintf(out, out_size, "%u.%2.2u KiB", (unsigned)(x >> 10),
+                 (unsigned)(((x & (((uint64_t)1 << 10) - 1)) * 100) >> 10));
+    } else {
+        snprintf(out, out_size, "%u bytes", (unsigned)bytes);
+    }
+}
+
+/* Размер в поле вывода: либо «<килобайты>», либо «N.NN KiB» при -H. */
+static void count_size_field(int human, uint64_t bytes, char *out,
+                             size_t out_size)
+{
+    if (human)
+        count_humanise(bytes, out, out_size);
+    else
+        snprintf(out, out_size, "%" PRIuMAX, (uintmax_t)(bytes / 1024));
+}
+
+static void count_print(int verbose, int human, uint64_t count,
+                        uint64_t size_bytes, uint64_t in_pack,
+                        uint64_t packs, uint64_t size_pack,
+                        uint64_t prune_packable, uint64_t garbage,
+                        uint64_t size_garbage)
+{
+    char size_text[64];
+    char pack_text[64];
+    char garbage_text[64];
+
+    count_size_field(human, size_bytes, size_text, sizeof(size_text));
+    count_size_field(human, size_pack, pack_text, sizeof(pack_text));
+    count_size_field(human, size_garbage, garbage_text,
+                     sizeof(garbage_text));
+    if (!verbose) {
+        if (human) {
+            count_humanise(size_bytes, size_text, sizeof(size_text));
+            printf("%" PRIuMAX " objects, %s\n", (uintmax_t)count,
+                   size_text);
+        } else {
+            printf("%" PRIuMAX " objects, %" PRIuMAX " kilobytes\n",
+                   (uintmax_t)count, (uintmax_t)(size_bytes / 1024));
+        }
+        return;
+    }
+    printf("count: %" PRIuMAX "\n", (uintmax_t)count);
+    printf("size: %s\n", size_text);
+    printf("in-pack: %" PRIuMAX "\n", (uintmax_t)in_pack);
+    printf("packs: %" PRIuMAX "\n", (uintmax_t)packs);
+    printf("size-pack: %s\n", pack_text);
+    printf("prune-packable: %" PRIuMAX "\n", (uintmax_t)prune_packable);
+    printf("garbage: %" PRIuMAX "\n", (uintmax_t)garbage);
+    printf("size-garbage: %s\n", garbage_text);
+}
+
+/* Число объектов в .idx версии 2 (fanout[255]); 0 — .idx не той версии. */
+static uint64_t count_idx_objects(const unsigned char *idx, uint64_t len)
+{
+    const unsigned char *fan;
+
+    if (len < 8 + 1024)
+        return 0;
+    if (idx[0] != 0xFF || idx[1] != 't' || idx[2] != 'O' || idx[3] != 'c')
+        return 0;
+    if (idx[4] != 0 || idx[5] != 0 || idx[6] != 0 || idx[7] != 2)
+        return 0;
+    fan = idx + 8 + 255 * 4;
+    return ((uint64_t)fan[0] << 24) | ((uint64_t)fan[1] << 16)
+           | ((uint64_t)fan[2] << 8) | (uint64_t)fan[3];
+}
+
+/* Паки: packs, in-pack (fanout[255] каждого .idx) и size-pack (st_size .pack
+ * и .idx — так считает git). */
+static void count_packs(const char *root, uint64_t *in_pack, uint64_t *packs,
+                        uint64_t *size_pack)
+{
+    char *pack_dir = join_path(root, "pack");
+    DIR *dir = opendir(pack_dir);
+
+    if (dir != NULL) {
+        struct dirent *file;
+
+        while ((file = readdir(dir)) != NULL) {
+            size_t name_len = strlen(file->d_name);
+            char *idx_path;
+            char *pack_path;
+            struct stat idx_st;
+            struct stat pack_st;
+            unsigned char *idx_content;
+            uint64_t idx_len = 0;
+
+            if (name_len < 5
+                || strcmp(file->d_name + name_len - 4, ".idx") != 0)
+                continue;
+            idx_path = join_path(pack_dir, file->d_name);
+            if (lstat(idx_path, &idx_st) != 0 || !S_ISREG(idx_st.st_mode)) {
+                free(idx_path);
+                continue;
+            }
+            pack_path = xmalloc(strlen(pack_dir) + name_len + 8);
+            sprintf(pack_path, "%s/%.*s.pack", pack_dir, (int)(name_len - 4),
+                    file->d_name);
+            idx_content = read_path(idx_path, &idx_len);
+            if (idx_content != NULL) {
+                *in_pack += count_idx_objects(idx_content, idx_len);
+                free(idx_content);
+            }
+            *size_pack += (uint64_t)idx_st.st_size;
+            if (lstat(pack_path, &pack_st) == 0 && S_ISREG(pack_st.st_mode))
+                *size_pack += (uint64_t)pack_st.st_size;
+            (*packs)++;
+            free(pack_path);
+            free(idx_path);
+        }
+        closedir(dir);
+    }
+    free(pack_dir);
+}
+
+/* count-objects у .git: обход objects/<xx> (свободные + мусор) и objects/pack.
+ * prune-packable — свободные объекты, которые есть и в паке. */
+static void count_objects_git(int verbose, int human)
+{
+    const char *root = git_objects_root();
+    DIR *top;
+    struct dirent *sub;
+    uint64_t count = 0;
+    uint64_t size = 0;
+    uint64_t garbage = 0;
+    uint64_t size_garbage = 0;
+    uint64_t in_pack = 0;
+    uint64_t packs = 0;
+    uint64_t size_pack = 0;
+    uint64_t prune_packable = 0;
+
+    git_packs_scan();
+    count_packs(root, &in_pack, &packs, &size_pack);
+    top = opendir(root);
+    if (top != NULL) {
+        while ((sub = readdir(top)) != NULL) {
+            char prefix[3];
+            char *subpath;
+            DIR *dir;
+            struct dirent *file;
+
+            if (strlen(sub->d_name) != 2 || !git_hex2(sub->d_name, prefix))
+                continue;       /* info/, pack/ и прочие каталоги */
+            subpath = join_path(root, sub->d_name);
+            dir = opendir(subpath);
+            if (dir == NULL) {
+                free(subpath);
+                continue;
+            }
+            while ((file = readdir(dir)) != NULL) {
+                char hex[41];
+                char full[41];
+                char *path;
+                struct stat st;
+                int is_object;
+
+                if (strlen(file->d_name) == 38) {
+                    hex[0] = prefix[0];
+                    hex[1] = prefix[1];
+                    memcpy(hex + 2, file->d_name, 39);
+                    is_object = git_hex_ok(hex, full);
+                } else {
+                    is_object = 0;
+                }
+                path = join_path(subpath, file->d_name);
+                if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+                    free(path);
+                    continue;
+                }
+                if (is_object) {
+                    count++;
+                    size += (uint64_t)st.st_blocks * 512;
+                    if (packs > 0) {
+                        unsigned char key[20];
+                        size_t pack_index = 0;
+                        uint64_t offset = 0;
+
+                        if (sha_hex_to_bin(full, key) == 1
+                            && git_pack_find_index(key, &pack_index,
+                                                   &offset))
+                            prune_packable++;
+                    }
+                } else {
+                    garbage++;
+                    size_garbage += (uint64_t)st.st_size;
+                    if (verbose)
+                        fprintf(stderr, "warning: garbage found: %s\n",
+                                git_msg_path(path));
+                }
+                free(path);
+            }
+            closedir(dir);
+            free(subpath);
+        }
+        closedir(top);
+    }
+    count_print(verbose, human, count, size, in_pack, packs, size_pack,
+                prune_packable, garbage, size_garbage);
+}
+
+/* count-objects у СВОЕГО хранилища: строки objects.idx и размер objects.bin.
+ * Паков и мусора в этом формате не бывает. */
+static void count_objects_store(int verbose, int human)
+{
+    struct store store;
+    uint64_t count;
+    uint64_t bytes;
+
+    store_open(&store, store_dir(), 0);
+    count = (uint64_t)store.idx_lines;
+    bytes = store.bin_len;
+    close(store.idx_fd);
+    close(store.bin_fd);
+    free(store.idx);
+    free(store.table);
+    free(store.idx_path);
+    free(store.bin_path);
+    free(store.sorted_keys);
+    count_print(verbose, human, count, bytes, 0, 0, 0, 0, 0, 0);
+}
+
+static void usage_count_objects(void)
+{
+    fputs("usage: " PROGRAM " count-objects [-v] [-H | --human-readable]\n",
+          stderr);
+}
+
+/* minigit count-objects [-v] [-H|--human-readable] */
+static int cmd_count_objects(int argc, char **argv)
+{
+    int verbose = 0;
+    int human = 0;
+    int end_opts = 0;
+    int i;
+
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--verbose") == 0) {
+            verbose = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--human-readable") == 0) {
+            human = 1;
+            continue;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '-') {
+            /* Слитные короткие ключи git принимает: -vH, -Hv (проба F5). */
+            const char *c;
+
+            for (c = arg + 1; *c != '\0'; c++) {
+                if (*c == 'v') {
+                    verbose = 1;
+                } else if (*c == 'H') {
+                    human = 1;
+                } else if (*c == 'h') {
+                    usage_count_objects();
+                    return 129;
+                } else {
+                    usage_count_objects();
+                    return 129;
+                }
+            }
+            continue;
+        }
+        usage_count_objects();
+        return 129;
+    }
+    if (backend == BACKEND_GIT)
+        count_objects_git(verbose, human);
+    else
+        count_objects_store(verbose, human);
+    return 0;
+}
+
+
+
+/* ---- срез 31: fsck ----------------------------------------------------
+ *
+ * Форма gitsignals — "git fsck --no-dangling --no-progress" (вывод печатается
+ * как есть, код 1 при ошибках). ПОДМНОЖЕСТВО, снятое пробами
+ * (build/minigit-20_probe_{c,d,e,f,g}.log, build/minigit-20_fs.log):
+ *   * «broken link from  <тип> <sha>» / «              to  <тип> <sha>» и
+ *     «missing <тип> <sha>» печатаются на STDOUT (тип выровнен вправо в шесть
+ *     знаков, между «from» и типом два пробела), код 2 (пробы D4, G1, fsck9);
+ *   * битый zlib свободного объекта — три строки на STDERR: «error: inflate:
+ *     data stream error (...)», «error: unable to unpack header of <путь>»,
+ *     «error: <sha>: object corrupt or missing: <путь>», затем «missing
+ *     <тип> <sha>» на stdout, код 3 (проба E1);
+ *   * правильный zlib под чужим именем — «error: <sha>: hash-path mismatch,
+ *     found at: <путь>» на stderr, код 1 (проба D3);
+ *   * ссылка на несуществующий объект — «error: <имя>: invalid sha1 pointer
+ *     <sha>» на stderr, код 2 (D5);
+ *   * висячие объекты — «dangling <тип> <sha>» на stdout, --no-dangling их
+ *     снимает, --unreachable печатает «unreachable» (C3, E6, G2); объекты
+ *     паков тоже перечисляются (проба fsck11);
+ *   * «notice: No default references» на stderr, когда ни одна ссылка не
+ *     дала годного корня; печатается ПОСЛЕ проверки свободных объектов, как
+ *     у git (проба D3: сначала строка об ошибке, потом notice);
+ *   * код выхода — биты git: 1 — порча объекта, 2 — достижимость (D5 = 2,
+ *     D4 = 2, E1 = 3, D3 = 1).
+ * НЕ проверяется (названо в отчёте среза): reflog-записи (мини-гит журнала не
+ * пишет), целостность паков (объекты паков читаются обычным слоем, но битый
+ * .pack не диагностируется), commit-graph, подписи и encoding, порядок
+ * записей дерева, полные правила имён в деревьях.
+ */
+
+/* Набор SHA по 20 байт — открытая адресация по номерам слотов (структура
+ * данных драйвера, как индекс имён refset: ядро о наборе не знает). */
+struct fsck_set {
+    unsigned char *keys;    /* 20 байт * слотов */
+    unsigned char *used;    /* 1 — слот занят */
+    size_t slots;
+    size_t count;
+};
+
+static size_t fsck_set_slot(const unsigned char *key, size_t slots)
+{
+    uint64_t h = 1469598103934665603ull;
+    size_t i;
+
+    for (i = 0; i < 20; i++)
+        h = (h ^ key[i]) * 1099511628211ull;
+    return (size_t)(h & (uint64_t)(slots - 1));
+}
+
+static void fsck_set_init(struct fsck_set *set)
+{
+    set->slots = 64;
+    set->count = 0;
+    set->keys = xmalloc(set->slots * 20);
+    set->used = xmalloc(set->slots);
+    memset(set->used, 0, set->slots);
+}
+
+static void fsck_set_free(struct fsck_set *set)
+{
+    free(set->keys);
+    free(set->used);
+    set->keys = NULL;
+    set->used = NULL;
+    set->slots = 0;
+    set->count = 0;
+}
+
+static void fsck_set_grow(struct fsck_set *set);
+
+/* 1 — ключ уже был, 0 — вставлен. Негодный hex не вставляется (0). */
+static int fsck_set_add(struct fsck_set *set, const char *hex)
+{
+    unsigned char key[20];
+    size_t slot;
+
+    if (sha_hex_to_bin(hex, key) != 1)
+        return 0;
+    if (set->count * 2 >= set->slots)
+        fsck_set_grow(set);
+    slot = fsck_set_slot(key, set->slots);
+    while (set->used[slot]) {
+        if (memcmp(set->keys + slot * 20, key, 20) == 0)
+            return 1;
+        slot = (slot + 1) & (set->slots - 1);
+    }
+    memcpy(set->keys + slot * 20, key, 20);
+    set->used[slot] = 1;
+    set->count++;
+    return 0;
+}
+
+/* Только запрос: вставки нет (нужен проверкам «объект уже разобран»). */
+static int fsck_set_has(const struct fsck_set *set, const char *hex)
+{
+    unsigned char key[20];
+    size_t slot;
+
+    if (set->slots == 0 || sha_hex_to_bin(hex, key) != 1)
+        return 0;
+    slot = fsck_set_slot(key, set->slots);
+    while (set->used[slot]) {
+        if (memcmp(set->keys + slot * 20, key, 20) == 0)
+            return 1;
+        slot = (slot + 1) & (set->slots - 1);
+    }
+    return 0;
+}
+
+static void fsck_set_grow(struct fsck_set *set)
+{
+    struct fsck_set bigger;
+    size_t i;
+
+    bigger.slots = set->slots * 2;
+    bigger.count = 0;
+    bigger.keys = xmalloc(bigger.slots * 20);
+    bigger.used = xmalloc(bigger.slots);
+    memset(bigger.used, 0, bigger.slots);
+    for (i = 0; i < set->slots; i++) {
+        if (!set->used[i])
+            continue;
+        {
+            size_t slot = fsck_set_slot(set->keys + i * 20, bigger.slots);
+
+            while (bigger.used[slot])
+                slot = (slot + 1) & (bigger.slots - 1);
+            memcpy(bigger.keys + slot * 20, set->keys + i * 20, 20);
+            bigger.used[slot] = 1;
+            bigger.count++;
+        }
+    }
+    free(set->keys);
+    free(set->used);
+    *set = bigger;
+}
+
+struct fsck_ctx {
+    struct store *store;
+    struct fsck_set good;       /* объект есть и разобран (или в очереди) */
+    struct fsck_set bad;        /* объекта нет или он испорчен */
+    struct fsck_set missing;    /* строка «missing» уже напечатана */
+    char **queue;
+    size_t qcount;
+    size_t qcap;
+    int errors;
+};
+
+static void fsck_queue_add(struct fsck_ctx *ctx, const char *hex)
+{
+    if (ctx->qcount == ctx->qcap) {
+        ctx->qcap = ctx->qcap > 0 ? ctx->qcap * 2 : 64;
+        ctx->queue = xrealloc(ctx->queue, ctx->qcap * sizeof(*ctx->queue));
+    }
+    ctx->queue[ctx->qcount++] = xstrdup(hex);
+}
+/* Три строки о битом потоке — как у git fsck (проба E1). Сообщения zlib у
+ * ядра нет: «incorrect header check» повторён для негодного заголовка
+ * потока, прочие порчи печатают код inf_err. */
+static void fsck_inflate_error(const char *hex, const char *path,
+                               const char *detail)
+{
+    fprintf(stderr, "error: inflate: data stream error (%s)\n", detail);
+    fprintf(stderr, "error: unable to unpack header of %s\n",
+            git_msg_path(path));
+    fprintf(stderr, "error: %s: object corrupt or missing: %s\n", hex,
+            git_msg_path(path));
+}
+
+/* Свободный объект .git для fsck: 1 — цел (тип в entry, тело в *body);
+ * 0 — объекта нет (*corrupt = 0) или он испорчен (*corrupt = 1,
+ * диагностика уже напечатана). */
+static int fsck_loose_read(const char *hex, const char *path,
+                           struct kernel_idx_entry *entry,
+                           unsigned char **body, int *corrupt)
+{
+    unsigned char *file;
+    uint64_t file_len = 0;
+    unsigned char *out;
+    uint64_t capacity;
+    uint64_t total = 0;
+    uint64_t body_len;
+    obj_parse_header_s_request header_request;
+    struct kernel_obj_header header;
+    object_sha_request sha_request;
+    unsigned char digest[20];
+    char computed[41];
+
+    *corrupt = 0;
+    *body = NULL;
+    file = read_path(path, &file_len);
+    if (file == NULL)
+        return 0;
+    if (file_len == 0) {
+        fprintf(stderr, "error: object file %s is empty\n",
+                git_msg_path(path));
+        free(file);
+        *corrupt = 1;
+        return 0;
+    }
+    if (file_len < 2 || (file[0] & 0x0Fu) != 8u || (file[0] >> 4) > 7u
+        || ((((unsigned)file[0] << 8) | (unsigned)file[1]) % 31u) != 0) {
+        fsck_inflate_error(hex, path, "incorrect header check");
+        free(file);
+        *corrupt = 1;
+        return 0;
+    }
+    capacity = file_len * 4;
+    if (capacity < GIT_OBJ_MIN_CAP)
+        capacity = GIT_OBJ_MIN_CAP;
+    if (capacity > GIT_OBJ_CAP_MAX)
+        capacity = GIT_OBJ_CAP_MAX;
+    out = xmalloc((size_t)capacity + 1);
+    for (;;) {
+        inflate_lim_s_request request;
+        struct kernel_inflate_result result;
+
+        memset(&result, 0, sizeof(result));
+        request.stream = (uint64_t)(uintptr_t)file;
+        request.len = file_len;
+        request.out = (uint64_t)(uintptr_t)out;
+        request.cap = capacity;
+        request.result = (uint64_t)(uintptr_t)&result;
+        if (inflate_lim_s(&request) != 0)
+            fatal("inflate_lim_s: bad request");
+        if (result.code >= 0) {
+            total = (uint64_t)result.code;
+            break;
+        }
+        if (result.code == -1) {
+            char detail[64];
+
+            snprintf(detail, sizeof(detail), "inf_err = %ld",
+                     (long)result.inf_err);
+            fsck_inflate_error(hex, path, detail);
+            free(out);
+            free(file);
+            *corrupt = 1;
+            return 0;
+        }
+        if (capacity >= GIT_OBJ_CAP_MAX) {
+            fsck_inflate_error(hex, path, "inflated object is too large");
+            free(out);
+            free(file);
+            *corrupt = 1;
+            return 0;
+        }
+        capacity *= 2;
+        if (capacity > GIT_OBJ_CAP_MAX)
+            capacity = GIT_OBJ_CAP_MAX;
+        out = xrealloc(out, (size_t)capacity + 1);
+    }
+    free(file);
+    header_request.data = (uint64_t)(uintptr_t)out;
+    header_request.len = total;
+    header_request.out = (uint64_t)(uintptr_t)&header;
+    if (obj_parse_header_s(&header_request) != 0)
+        fatal("obj_parse_header_s: bad request");
+    if (header.type < 1 || header.type > 4 || header.offset > total) {
+        fprintf(stderr, "error: unable to unpack header of %s\n",
+                git_msg_path(path));
+        fprintf(stderr, "error: %s: object corrupt or missing: %s\n", hex,
+                git_msg_path(path));
+        free(out);
+        *corrupt = 1;
+        return 0;
+    }
+    body_len = total - header.offset;
+    sha_request.type = header.type;
+    sha_request.body = (uint64_t)(uintptr_t)(out + header.offset);
+    sha_request.len = body_len;
+    sha_request.out = (uint64_t)(uintptr_t)digest;
+    if (object_sha(&sha_request) != 1)
+        fatal("object_sha failed (type %" PRIu64 ")", header.type);
+    computed[40] = '\0';
+    if (sha_bin_to_hex(digest, computed) != 1)
+        fatal("sha_bin_to_hex failed");
+    if (memcmp(computed, hex, 40) != 0) {
+        fprintf(stderr, "error: %s: hash-path mismatch, found at: %s\n",
+                computed, git_msg_path(path));
+        free(out);
+        *corrupt = 1;
+        return 0;
+    }
+    memset(entry, 0, sizeof(*entry));
+    entry->found = 1;
+    entry->type = header.type;
+    entry->size = body_len;
+    *body = xmalloc((size_t)body_len + 1);
+    if (body_len > 0)
+        memcpy(*body, out + header.offset, (size_t)body_len);
+    (*body)[body_len] = '\0';
+    free(out);
+    return 1;
+}
+
+
+/* Объект для fsck: у .git свободный файл (полная проверка zlib и SHA-1) или
+ * пак (обычный слой чтения); у своего хранилища — строка индекса и сверка
+ * SHA-1 тела. 1 — цел, 0 — объекта нет или он испорчен. */
+static int fsck_load(struct store *store, const char *hex,
+                     struct kernel_idx_entry *entry,
+                     unsigned char **body, int *corrupt)
+{
+    *corrupt = 0;
+    *body = NULL;
+    if (backend == BACKEND_GIT) {
+        char name[41];
+        char *path;
+        struct stat st;
+
+        if (git_hex_ok(hex, name)) {
+            path = git_object_path(name);
+            if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+                int ok = fsck_loose_read(name, path, entry, body, corrupt);
+
+                free(path);
+                return ok;
+            }
+            free(path);
+        }
+        {
+            size_t cap = 0;
+            unsigned char *buf = NULL;
+
+            if (git_packed_load(hex, 1, entry, &buf, &cap)) {
+                *body = buf;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    {
+        size_t cap = 0;
+        unsigned char *buf = NULL;
+        uint64_t len;
+        object_sha_request sha_request;
+        unsigned char digest[20];
+        char computed[41];
+
+        store_lookup(store, hex, entry);
+        if (entry->found != 1)
+            return 0;
+        len = store_body(store, hex, entry->size, &buf, &cap);
+        sha_request.type = entry->type;
+        sha_request.body = (uint64_t)(uintptr_t)buf;
+        sha_request.len = len;
+        sha_request.out = (uint64_t)(uintptr_t)digest;
+        if (object_sha(&sha_request) != 1)
+            fatal("object_sha failed (type %" PRIu64 ")", entry->type);
+        computed[40] = '\0';
+        if (sha_bin_to_hex(digest, computed) != 1)
+            fatal("sha_bin_to_hex failed");
+        if (memcmp(computed, hex, 40) != 0) {
+            fprintf(stderr, "error: %s: hash mismatch in objects.bin "
+                    "(found %s)\n", hex, computed);
+            free(buf);
+            *corrupt = 1;
+            return 0;
+        }
+        entry->size = len;
+        *body = buf;
+        return 1;
+    }
+}
+
+
+/* Проверить объект, на который ссылаются (ref_name != NULL — тогда отказ
+ * печатается текстом ссылки; иначе — «broken link» от родителя). 1 — объект
+ * есть. «missing» и диагностика печатаются ОДИН раз на объект. */
+static int fsck_check(struct fsck_ctx *ctx, const char *ref_name,
+                      const char *parent_type, const char *parent_hex,
+                      const char *type_word, const char *hex)
+{
+    struct kernel_idx_entry entry;
+    unsigned char *body = NULL;
+    int corrupt = 0;
+
+    if (fsck_set_has(&ctx->bad, hex)) {
+        /* Объект уже признан отсутствующим или испорченным: диагностика
+         * была, «missing» добавляется один раз. */
+        if (!fsck_set_has(&ctx->missing, hex)) {
+            fsck_set_add(&ctx->missing, hex);
+            printf("missing %s %s\n", type_word, hex);
+            ctx->errors |= 3;
+        }
+        return 0;
+    }
+    if (fsck_set_has(&ctx->good, hex))
+        return 1;               /* уже разобран или в очереди */
+    if (fsck_load(ctx->store, hex, &entry, &body, &corrupt)) {
+        fsck_set_add(&ctx->good, hex);
+        free(body);
+        fsck_queue_add(ctx, hex);
+        return 1;
+    }
+    fsck_set_add(&ctx->bad, hex);
+    if (ref_name != NULL) {
+        if (corrupt) {
+            fsck_set_add(&ctx->missing, hex);
+            printf("missing %s %s\n", type_word, hex);
+            ctx->errors |= 3;
+        } else {
+            fprintf(stderr, "error: %s: invalid sha1 pointer %s\n", ref_name,
+                    hex);
+            ctx->errors |= 2;
+        }
+        return 0;
+    }
+    if (corrupt) {
+        fsck_set_add(&ctx->missing, hex);
+        printf("missing %s %s\n", type_word, hex);
+        ctx->errors |= 3;
+        return 0;
+    }
+    /* Строки «broken link» у git идут на STDOUT (проба fsck9). */
+    printf("broken link from  %6s %s\n", parent_type, parent_hex);
+    printf("              to  %6s %s\n", type_word, hex);
+    printf("missing %s %s\n", type_word, hex);
+    fsck_set_add(&ctx->missing, hex);
+    ctx->errors |= 2;
+    return 0;
+}
+
+/* Тип объекта по режиму записи дерева. */
+static const char *fsck_mode_type(unsigned mode)
+{
+    if (mode == 040000)
+        return "tree";
+    if (mode == 0160000)
+        return "commit";
+    return "blob";
+}
+
+/* Разбор одного объекта очереди: коммит — дерево и родители, дерево —
+ * записи, тег — цель; блоб — ничего (содержимое уже сверено SHA-1). */
+static void fsck_visit(struct fsck_ctx *ctx, const char *hex)
+{
+    struct kernel_idx_entry entry;
+    unsigned char *body = NULL;
+    int corrupt = 0;
+    uint64_t len;
+
+    if (!fsck_load(ctx->store, hex, &entry, &body, &corrupt)) {
+        free(body);
+        return;
+    }
+    len = entry.size;
+    if (entry.type == OBJ_COMMIT) {
+        unsigned char tree20[20];
+        char tree_hex[41];
+        uint64_t cursor = 0;
+
+        if (commit_tree_sha(body, len, tree20) == 1) {
+            if (sha_bin_to_hex(tree20, tree_hex) == 1) {
+                tree_hex[40] = '\0';
+                fsck_check(ctx, NULL, "commit", hex, "tree", tree_hex);
+            }
+        } else {
+            fprintf(stderr, "error: %s: invalid 'tree' line format\n", hex);
+            ctx->errors |= 1;
+        }
+        for (;;) {
+            commit_next_parent_s_request request;
+            struct kernel_parent parent;
+            char parent_hex[41];
+
+            request.body = (uint64_t)(uintptr_t)body;
+            request.len = len;
+            request.cursor = (uint64_t)(uintptr_t)&cursor;
+            request.out = (uint64_t)(uintptr_t)&parent;
+            if (commit_next_parent_s(&request) != 1)
+                break;
+            memcpy(parent_hex, (const char *)(uintptr_t)parent.hex, 40);
+            parent_hex[40] = '\0';
+            fsck_check(ctx, NULL, "commit", hex, "commit", parent_hex);
+        }
+    } else if (entry.type == OBJ_TREE) {
+        uint64_t pos = 0;
+
+        while (pos < len) {
+            unsigned mode = 0;
+            int digits = 0;
+            char child_hex[41];
+
+            while (pos < len && body[pos] >= '0' && body[pos] <= '7') {
+                mode = mode * 8 + (unsigned)(body[pos] - '0');
+                digits++;
+                pos++;
+            }
+            if (digits == 0 || pos >= len || body[pos] != ' ')
+                break;
+            pos++;
+            while (pos < len && body[pos] != '\0')
+                pos++;
+            if (pos + 21 > len)
+                break;
+            pos++;
+            if (sha_bin_to_hex(body + pos, child_hex) != 1)
+                break;
+            child_hex[40] = '\0';
+            pos += 20;
+            fsck_check(ctx, NULL, "tree", hex, fsck_mode_type(mode),
+                       child_hex);
+        }
+    } else if (entry.type == OBJ_TAG) {
+        tag_field_s_request request;
+        struct kernel_field field;
+        char child_hex[41];
+        char type_word[16];
+
+        snprintf(type_word, sizeof(type_word), "commit");
+        request.body = (uint64_t)(uintptr_t)body;
+        request.len = len;
+        request.keyword = (uint64_t)(uintptr_t)"object";
+        request.keyword_len = 6;
+        request.out = (uint64_t)(uintptr_t)&field;
+        if (tag_field_s(&request) == 1 && field.len >= 40) {
+            memcpy(child_hex, (const char *)(uintptr_t)field.value, 40);
+            child_hex[40] = '\0';
+            request.body = (uint64_t)(uintptr_t)body;
+            request.len = len;
+            request.keyword = (uint64_t)(uintptr_t)"type";
+            request.keyword_len = 4;
+            request.out = (uint64_t)(uintptr_t)&field;
+            if (tag_field_s(&request) == 1 && field.len > 0
+                && field.len < sizeof(type_word)) {
+                memcpy(type_word, (const char *)(uintptr_t)field.value,
+                       field.len);
+                type_word[field.len] = '\0';
+            }
+            fsck_check(ctx, NULL, "tag", hex, type_word, child_hex);
+        }
+    }
+    free(body);
+}
+
+
+
+struct fsck_dangle {
+    char hex[41];
+    unsigned type;
+};
+
+static int fsck_dangle_cmp(const void *left, const void *right)
+{
+    const struct fsck_dangle *a = (const struct fsck_dangle *)left;
+    const struct fsck_dangle *b = (const struct fsck_dangle *)right;
+
+    return memcmp(a->hex, b->hex, 40);
+}
+
+/* Для скана висячих: 1 — объект уже известен (достижим или испорчен),
+ * 0 — объект висячий (тип в *entry). */
+static int fsck_object_is_known(struct fsck_ctx *ctx, const char *hex,
+                                struct kernel_idx_entry *entry,
+                                unsigned char **body, int *corrupt)
+{
+    *body = NULL;
+    *corrupt = 0;
+    if (fsck_set_has(&ctx->good, hex) || fsck_set_has(&ctx->bad, hex))
+        return 1;
+    if (fsck_load(ctx->store, hex, entry, body, corrupt)) {
+        free(*body);
+        *body = NULL;
+        return 0;
+    }
+    if (*corrupt) {
+        fsck_set_add(&ctx->bad, hex);
+        ctx->errors |= 1;       /* порча вне ссылок — только бит объекта */
+        return 1;
+    }
+    return 1;
+}
+
+/* Отметить в наборе все объекты, на которые ссылается этот объект (дерево
+ * коммита, родители, записи дерева, цель тега). Нужно отсеву висячих: git
+ * печатает только объекты, на которые НИКТО не ссылается (проба
+ * build/minigit-20_dang.log: из цепочки C1->C0 с деревом и блобом — только
+ * C1, из тега на коммит — только тег). */
+static void fsck_mark_children(struct fsck_ctx *ctx, const char *hex,
+                               struct fsck_set *refs)
+{
+    struct kernel_idx_entry entry;
+    unsigned char *body = NULL;
+    int corrupt = 0;
+    uint64_t len;
+
+    if (!fsck_load(ctx->store, hex, &entry, &body, &corrupt)) {
+        free(body);
+        return;
+    }
+    len = entry.size;
+    if (entry.type == OBJ_COMMIT) {
+        unsigned char tree20[20];
+        char child[41];
+        uint64_t cursor = 0;
+
+        if (commit_tree_sha(body, len, tree20) == 1
+            && sha_bin_to_hex(tree20, child) == 1) {
+            child[40] = '\0';
+            fsck_set_add(refs, child);
+        }
+        for (;;) {
+            commit_next_parent_s_request request;
+            struct kernel_parent parent;
+
+            request.body = (uint64_t)(uintptr_t)body;
+            request.len = len;
+            request.cursor = (uint64_t)(uintptr_t)&cursor;
+            request.out = (uint64_t)(uintptr_t)&parent;
+            if (commit_next_parent_s(&request) != 1)
+                break;
+            memcpy(child, (const char *)(uintptr_t)parent.hex, 40);
+            child[40] = '\0';
+            fsck_set_add(refs, child);
+        }
+    } else if (entry.type == OBJ_TREE) {
+        uint64_t pos = 0;
+
+        while (pos < len) {
+            int digits = 0;
+            char child[41];
+
+            while (pos < len && body[pos] >= '0' && body[pos] <= '7') {
+                digits++;
+                pos++;
+            }
+            if (digits == 0 || pos >= len || body[pos] != ' ')
+                break;
+            pos++;
+            while (pos < len && body[pos] != '\0')
+                pos++;
+            if (pos + 21 > len)
+                break;
+            pos++;
+            if (sha_bin_to_hex(body + pos, child) != 1)
+                break;
+            child[40] = '\0';
+            pos += 20;
+            fsck_set_add(refs, child);
+        }
+    } else if (entry.type == OBJ_TAG) {
+        tag_field_s_request request;
+        struct kernel_field field;
+        char child[41];
+
+        request.body = (uint64_t)(uintptr_t)body;
+        request.len = len;
+        request.keyword = (uint64_t)(uintptr_t)"object";
+        request.keyword_len = 6;
+        request.out = (uint64_t)(uintptr_t)&field;
+        if (tag_field_s(&request) == 1 && field.len >= 40) {
+            memcpy(child, (const char *)(uintptr_t)field.value, 40);
+            child[40] = '\0';
+            fsck_set_add(refs, child);
+        }
+    }
+    free(body);
+}
+
+/* Висячие объекты: всё, до чего обход не дошёл. Перечисляются свободные
+ * объекты (.git: objects/<xx>; своё хранилище: строки objects.idx) и объекты
+ * паков (имена из .idx: смещение 8 + 1024 + 20 * номер). */
+static void fsck_dangling(struct fsck_ctx *ctx, int no_dangling)
+{
+    struct fsck_dangle *list = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    size_t i;
+    size_t total;
+    const unsigned char *keys;
+
+    if (backend == BACKEND_GIT)
+        git_objects_scan();
+    else
+        store_sorted_keys(ctx->store);
+    if (backend == BACKEND_GIT) {
+        total = git_keys_count;
+        keys = git_keys;
+    } else {
+        total = ctx->store->sorted_count;
+        keys = ctx->store->sorted_keys;
+    }
+    for (i = 0; i < total; i++) {
+        char hex[41];
+        struct kernel_idx_entry entry;
+        unsigned char *body = NULL;
+        int corrupt = 0;
+
+        if (sha_bin_to_hex(keys + i * 20, hex) != 1)
+            continue;
+        hex[40] = '\0';
+        if (fsck_object_is_known(ctx, hex, &entry, &body, &corrupt))
+            continue;
+        if (count == cap) {
+            cap = cap > 0 ? cap * 2 : 32;
+            list = xrealloc(list, cap * sizeof(*list));
+        }
+        memcpy(list[count].hex, hex, 41);
+        list[count].type = (unsigned)entry.type;
+        count++;
+    }
+    if (backend == BACKEND_GIT) {
+        size_t pack_index;
+
+        git_packs_scan();
+        for (pack_index = 0; pack_index < git_packs_count; pack_index++) {
+            uint64_t names = git_idx_names(&git_packs[pack_index]);
+            uint64_t n;
+
+            for (n = 0; n < names; n++) {
+                uint64_t at = 8 + 1024 + 20 * n;
+                char hex[41];
+                struct kernel_idx_entry entry;
+                unsigned char *body = NULL;
+                int corrupt = 0;
+
+                if (at + 20 > git_packs[pack_index].idx_len)
+                    break;
+                if (sha_bin_to_hex(git_packs[pack_index].idx + at, hex) != 1)
+                    continue;
+                hex[40] = '\0';
+                if (fsck_object_is_known(ctx, hex, &entry, &body, &corrupt))
+                    continue;
+                if (count == cap) {
+                    cap = cap > 0 ? cap * 2 : 32;
+                    list = xrealloc(list, cap * sizeof(*list));
+                }
+                memcpy(list[count].hex, hex, 41);
+                list[count].type = (unsigned)entry.type;
+                count++;
+            }
+        }
+    }
+    /* Отсев: git печатает только объекты, на которые никто не ссылается
+     * (вершины недостижимых компонент) — проба build/minigit-20_dang.log. */
+    if (count > 0) {
+        struct fsck_set refd;
+        size_t keep = 0;
+
+        fsck_set_init(&refd);
+        for (i = 0; i < count; i++)
+            fsck_mark_children(ctx, list[i].hex, &refd);
+        for (i = 0; i < count; i++) {
+            if (fsck_set_has(&refd, list[i].hex))
+                continue;
+            list[keep++] = list[i];
+        }
+        count = keep;
+        fsck_set_free(&refd);
+    }
+    if (no_dangling) {
+        free(list);
+        return;
+    }
+    if (count > 1)
+        qsort(list, count, sizeof(*list), fsck_dangle_cmp);
+    for (i = 0; i < count; i++)
+        printf("dangling %s %s\n", type_name(list[i].type), list[i].hex);
+    free(list);
+}
+
+
+static void usage_fsck(void)
+{
+    fputs("usage: " PROGRAM " fsck [--no-dangling] [--no-progress]"
+          " [--strict] [--unreachable]\n", stderr);
+}
+
+/* minigit fsck [--no-dangling] [--no-progress] [--strict] [--unreachable]
+ *
+ * Корни — значения ссылок (и HEAD у .git); обход — свободные объекты плюс
+ * паки через обычный слой чтения. Код выхода — биты git: 1 порча объекта,
+ * 2 недостижимость (нет объекта). Проверяется ПОДМНОЖЕСТВО, названное в
+ * шапке блока: без reflog, целостности паков, commit-graph, подписей и
+ * порядка записей дерева. */
+static int cmd_fsck(int argc, char **argv)
+{
+    int no_dangling = 0;
+    int strict = 0;
+    int end_opts = 0;
+    int i;
+    const char *dir = refs_root();
+    struct store store;
+    struct fsck_ctx ctx;
+    int valid_roots = 0;
+
+    memset(&ctx, 0, sizeof(ctx));
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-dangling") == 0) {
+            no_dangling = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "--no-progress") == 0
+                          || strcmp(arg, "--progress") == 0
+                          || strcmp(arg, "-v") == 0
+                          || strcmp(arg, "--verbose") == 0)) {
+            continue;           /* прогресса у мини-гита нет */
+        }
+        if (!end_opts && strcmp(arg, "--strict") == 0) {
+            strict = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "--unreachable") == 0
+                          || strcmp(arg, "--dangling") == 0)) {
+            /* Проба build/minigit-20_dang.log: git 2.53.0 при --unreachable
+             * печатает те же строки «dangling» — повторяем как есть. */
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "--root") == 0
+                          || strcmp(arg, "--tags") == 0
+                          || strcmp(arg, "--cache") == 0
+                          || strcmp(arg, "--no-reflogs") == 0
+                          || strcmp(arg, "--lost-found") == 0
+                          || strcmp(arg, "--connectivity-only") == 0)) {
+            char what[64];
+
+            snprintf(what, sizeof(what), "option '%s'", arg);
+            unsupported(what, "gitsignals calls fsck with --no-dangling "
+                              "--no-progress only");
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "error: unknown option `%s'\n",
+                    skip_dashes(arg));
+            usage_fsck();
+            return 129;
+        }
+        usage_fsck();
+        return 129;
+    }
+    (void)strict;               /* наши проверки уже строгие */
+    objects_open(&store, store_dir());
+    ctx.store = &store;
+    fsck_set_init(&ctx.good);
+    fsck_set_init(&ctx.bad);
+    fsck_set_init(&ctx.missing);
+    /* Проверка свободных объектов ДО корней: у git строки о порче идут раньше
+     * «notice» (проба D3). Годные объекты здесь не отмечаются — их разберёт
+     * обход, а порченая диагностика печатается ровно один раз. */
+    {
+        size_t total;
+        const unsigned char *keys;
+        size_t k;
+
+        if (backend == BACKEND_GIT) {
+            git_objects_scan();
+            total = git_keys_count;
+            keys = git_keys;
+        } else {
+            store_sorted_keys(&store);
+            total = store.sorted_count;
+            keys = store.sorted_keys;
+        }
+        for (k = 0; k < total; k++) {
+            char hex[41];
+            struct kernel_idx_entry entry;
+            unsigned char *body = NULL;
+            int corrupt = 0;
+
+            if (sha_bin_to_hex(keys + k * 20, hex) != 1)
+                continue;
+            hex[40] = '\0';
+            if (fsck_set_has(&ctx.good, hex) || fsck_set_has(&ctx.bad, hex))
+                continue;
+            if (!fsck_load(&store, hex, &entry, &body, &corrupt)) {
+                if (corrupt) {
+                    fsck_set_add(&ctx.bad, hex);
+                    ctx.errors |= 1;
+                }
+                continue;
+            }
+            free(body);
+        }
+    }
+    {
+        struct refset set;
+        size_t count = refs_load(&set, dir);
+        size_t k;
+
+        for (k = 0; k < count; k++) {
+            struct ref_entry *ref = &set.items[k];
+
+            if (!ref->resolved)
+                continue;
+            if (fsck_check(&ctx, ref->name, NULL, NULL, "commit", ref->sha))
+                valid_roots++;
+        }
+    }
+    if (backend == BACKEND_GIT) {
+        char *path = join_path(head_root(dir), "HEAD");
+        uint64_t len = 0;
+        unsigned char *content = read_file_if_exists(path, &len);
+
+        if (content != NULL) {
+            unsigned char bin[20];
+            const char *target = NULL;
+            size_t target_len = 0;
+            long kind = parse_loose_ref(content, len, bin, &target,
+                                        &target_len);
+
+            if (kind == 1) {
+                char hex[41];
+
+                hex[40] = '\0';
+                if (sha_bin_to_hex(bin, hex) == 1
+                    && fsck_check(&ctx, "HEAD", NULL, NULL, "commit", hex))
+                    valid_roots++;
+            }
+            free(content);
+        }
+        free(path);
+    }
+    while (ctx.qcount > 0) {
+        char *hex = ctx.queue[--ctx.qcount];
+
+        fsck_visit(&ctx, hex);
+        free(hex);
+    }
+    if (valid_roots == 0)
+        fprintf(stderr, "notice: No default references\n");
+    fsck_dangling(&ctx, no_dangling);
+    fsck_set_free(&ctx.good);
+    fsck_set_free(&ctx.bad);
+    fsck_set_free(&ctx.missing);
+    free(ctx.queue);
+    close(store.idx_fd);
+    close(store.bin_fd);
+    free(store.idx);
+    free(store.table);
+    free(store.idx_path);
+    free(store.bin_path);
+    free(store.sorted_keys);
+    return ctx.errors;
+}
+
+
 int main(int argc, char **argv)
 {
     const char *command;
@@ -12843,6 +15256,12 @@ int main(int argc, char **argv)
         return cmd_update_ref(argc, argv);
     if (strcmp(command, "pack-refs") == 0)
         return cmd_pack_refs(argc, argv);
+    if (strcmp(command, "fast-import") == 0)
+        return cmd_fast_import(argc, argv);
+    if (strcmp(command, "count-objects") == 0)
+        return cmd_count_objects(argc, argv);
+    if (strcmp(command, "fsck") == 0)
+        return cmd_fsck(argc, argv);
     fprintf(stderr, PROGRAM ": unknown command '%s'\n", command);
     usage_main();
     return 129;

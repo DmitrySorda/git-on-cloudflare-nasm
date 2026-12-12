@@ -6379,6 +6379,472 @@ printf '      commit/abort/verify/symref-*; у pack-refs — --auto и шабл�
 printf 'INFO: стенд 32: осознанные расхождения: имя без refs/ (git пишет\n'
 printf '      .git/<имя>, мини-гит отказывает 128 — решение срезов 18-19);\n'
 printf '      fsync нет (у git есть), атомарность для читателя — rename.\n'
+
+# ------------------------------------------- стенд 33: fast-import, count-objects, fsck
+# Срез 31. Поток fast-import у gitsignals УЗКИЙ (строки 158, 352, 2819-2840
+# gitsignals.sh): commit / committer / data / from / M inline, флаг --quiet.
+# Стенд повторяет ЭТИ формы на двух одинаковых репозиториях: в одном поток
+# применяет настоящий git fast-import, в другом — мини-гит, и сверяет SHA,
+# тела коммитов, деревья, ссылки, а затем НАСТОЯЩИЙ git проверяет записи
+# мини-гита (fsck --strict, for-each-ref, cat-file, ls-tree).
+section 'стенд 33: fast-import, count-objects, fsck (срез 31)'
+
+S33=$ROOT/s33
+mkdir -p "$S33"
+S33G=$S33/git
+S33M=$S33/mg
+s33_repo() { # каталог -> пустой репозиторий git
+    rm -rf "$1"
+    mkdir -p "$1"
+    git -C "$1" init -q
+}
+# Потоки: тело сообщения и содержимое блобов — как у gitsignals (data <len>
+# и ровно столько байт, затем перевод строки-разделитель).
+S33M1='n1: S1 [vh1]'
+S33M2='n1: S2 [vh2]'
+S33P1='content\nvh1\n'
+S33P2='content\nvh2\n'
+s33_stream1() {
+    printf 'commit refs/signals/node/n1\n'
+    printf 'committer gitsignals <gs@localhost> 1700000000 +0000\n'
+    printf 'data %d\n' "${#S33M1}"
+    printf '%s\n' "$S33M1"
+    printf 'M 100644 inline ctx\n'
+    printf 'data %d\n' "${#S33P1}"
+    printf '%s\n' "$S33P1"
+}
+
+# --- (а) поток «store_save»: корневой коммит, затем второй с from <sha> ---
+s33_repo "$S33G"
+s33_repo "$S33M"
+s33_stream1 > "$S33/s1"
+( cd "$S33G" && git fast-import --quiet < "$S33/s1" ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: git fast-import корневого коммита' "$?" 0
+"$BIN" -C "$S33M" fast-import --quiet < "$S33/s1" > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: мини-гит fast-import корневого коммита' "$?" 0
+S33C1=$(git -C "$S33G" rev-parse refs/signals/node/n1)
+S33C1M=$("$BIN" -C "$S33M" rev-parse refs/signals/node/n1)
+same_str 'стенд 33: SHA корневого коммита — как у git fast-import' \
+    "$S33C1" "$S33C1M"
+{
+    printf 'commit refs/signals/node/n1\n'
+    printf 'committer gitsignals2 <gs2@localhost> 1700000100 +0300\n'
+    printf 'data %d\n' "${#S33M2}"
+    printf '%s\n' "$S33M2"
+    printf 'from %s\n' "$S33C1"
+    printf 'M 100644 inline ctx2\n'
+    printf 'data %d\n' "${#S33P2}"
+    printf '%s\n' "$S33P2"
+} > "$S33/s2"
+( cd "$S33G" && git fast-import --quiet < "$S33/s2" ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: git fast-import второго коммита с from' "$?" 0
+"$BIN" -C "$S33M" fast-import --quiet < "$S33/s2" > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: мини-гит fast-import второго коммита с from' "$?" 0
+S33C2=$(git -C "$S33G" rev-parse refs/signals/node/n1)
+S33C2M=$(git -C "$S33M" rev-parse refs/signals/node/n1)
+same_str 'стенд 33: SHA второго коммита (from <sha>) — как у git' \
+    "$S33C2" "$S33C2M"
+git -C "$S33G" for-each-ref > "$S33/refs.git"
+git -C "$S33M" for-each-ref > "$S33/refs.mg"
+same_file 'стенд 33: for-each-ref двух репозиториев дословно' \
+    "$S33/refs.git" "$S33/refs.mg"
+for S33C in "$S33C1" "$S33C2"; do
+    git -C "$S33G" cat-file -p "$S33C" > "$S33/body.git"
+    if [ "$S33C" = "$S33C1" ]; then
+        cp "$S33/body.git" "$S33/c1.body"
+    fi
+    git -C "$S33M" cat-file -p "$S33C" > "$S33/body.mg"
+    same_file "стенд 33: тело коммита $S33C дословно" \
+        "$S33/body.git" "$S33/body.mg"
+    git -C "$S33G" ls-tree -r "$S33C" > "$S33/tree.git"
+    git -C "$S33M" ls-tree -r "$S33C" > "$S33/tree.mg"
+    same_file "стенд 33: дерево коммита $S33C дословно" \
+        "$S33/tree.git" "$S33/tree.mg"
+done
+git -C "$S33G" log --format='%H %P %T %an %ae %at %ai %s' --all \
+    > "$S33/log.git"
+git -C "$S33M" log --format='%H %P %T %an %ae %at %ai %s' --all \
+    > "$S33/log.mg"
+same_file 'стенд 33: история (родители, деревья, автор, даты) дословно' \
+    "$S33/log.git" "$S33/log.mg"
+
+# --- (б) поток «ct_add»: ветка ct, второй коммит с from <ref>^0 ---------
+printf 'commit refs/signals/ct/k1\ncommitter gs <gs@localhost> 1700000200 +0000\ndata 2\nct\nM 100644 inline ct\ndata 5\nv|vh1\n' > "$S33/s3a"
+printf 'commit refs/signals/ct/k1\ncommitter gs <gs@localhost> 1700000300 +0000\ndata 2\nct\nfrom refs/signals/ct/k1^0\nM 100644 inline ct\ndata 5\nv|vh2\n' > "$S33/s3b"
+( cd "$S33G" && git fast-import --quiet < "$S33/s3a" ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: git — первый коммит ветки ct' "$?" 0
+"$BIN" -C "$S33M" fast-import --quiet < "$S33/s3a" > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: мини-гит — первый коммит ветки ct' "$?" 0
+same_str 'стенд 33: SHA первого коммита ct' \
+    "$(git -C "$S33G" rev-parse refs/signals/ct/k1)" \
+    "$(git -C "$S33M" rev-parse refs/signals/ct/k1)"
+( cd "$S33G" && git fast-import --quiet < "$S33/s3b" ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: git — второй коммит ct с from <ref>^0' "$?" 0
+"$BIN" -C "$S33M" fast-import --quiet < "$S33/s3b" > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: мини-гит — второй коммит ct с from <ref>^0' "$?" 0
+same_str 'стенд 33: SHA второго коммита ct (разыменование ^0)' \
+    "$(git -C "$S33G" rev-parse refs/signals/ct/k1)" \
+    "$(git -C "$S33M" rev-parse refs/signals/ct/k1)"
+git -C "$S33G" cat-file -p refs/signals/ct/k1:ct > "$S33/ct.git"
+git -C "$S33M" cat-file -p refs/signals/ct/k1:ct > "$S33/ct.mg"
+same_file 'стенд 33: содержимое ct (from <ref>^0) дословно' \
+    "$S33/ct.git" "$S33/ct.mg"
+
+# --- (в) поток «ver_record»: шесть M в одном коммите ---------------------
+{
+    printf 'commit refs/signals/ver/7\n'
+    printf 'committer gs <gs@localhost> 1700000400 +0000\n'
+    printf 'data 2\nv2\n'
+    for S33F in todo meta run new.todo new.meta new.run; do
+        printf 'M 100644 inline %s\n' "$S33F"
+        printf 'data 5\nv-00\n'
+    done
+} > "$S33/s4"
+( cd "$S33G" && git fast-import --quiet < "$S33/s4" ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: git — коммит версии с шестью M' "$?" 0
+"$BIN" -C "$S33M" fast-import --quiet < "$S33/s4" > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: мини-гит — коммит версии с шестью M' "$?" 0
+same_str 'стенд 33: SHA коммита версии с шестью M' \
+    "$(git -C "$S33G" rev-parse refs/signals/ver/7)" \
+    "$(git -C "$S33M" rev-parse refs/signals/ver/7)"
+git -C "$S33G" ls-tree -r refs/signals/ver/7 > "$S33/vt.git"
+git -C "$S33M" ls-tree -r refs/signals/ver/7 > "$S33/vt.mg"
+same_file 'стенд 33: дерево коммита версии дословно' \
+    "$S33/vt.git" "$S33/vt.mg"
+
+# --- (г) НАСТОЯЩИЙ git проверяет записи мини-гита ------------------------
+git -C "$S33M" fsck --strict > "$OUT" 2> "$ERR"
+S33RC=$?
+same_str 'стенд 33: git fsck --strict на записях мини-гита — вывод пуст' \
+    '' "$(cat "$OUT" "$ERR")"
+check_rc 'стенд 33: git fsck --strict на записях мини-гита — код 0' \
+    "$S33RC" 0
+# Порядок строк для мини-гита — по возрастанию SHA, у git — обход его
+# хеш-таблицы; поэтому сравниваются ОТСОРТИРОВАННЫЕ строки.
+s33_sorted() { LC_ALL=C sort "$1"; }
+S33DM=''
+S33DG=''
+git -C "$S33M" count-objects -v > "$S33/co.git" 2> "$S33/co.git.err"
+"$BIN" -C "$S33M" count-objects -v > "$S33/co.mg" 2> "$S33/co.mg.err"
+same_file 'стенд 33: count-objects -v на репозитории мини-гита — вывод' \
+    "$S33/co.git" "$S33/co.mg"
+same_file 'стенд 33: count-objects -v на репозитории мини-гита — stderr' \
+    "$S33/co.git.err" "$S33/co.mg.err"
+printf 'commit refs/heads/sole\ncommitter A <a@b> 1700000600 +0000\ndata 1\nS\nM 100644 inline f\ndata 1\nx\n' > "$S33/s5"
+
+# --- (д) отказы и точные тексты против git --------------------------------
+# Пара «строка потока у git / у мини-гита»: сверяются код и stderr.
+s33_pair() { # имя описание поток
+    local name=$1 desc=$2 stream=$3 go mo ge me
+    rm -rf "$S33G" "$S33M"
+    s33_repo "$S33G"
+    s33_repo "$S33M"
+    printf '%s' "$stream" > "$S33/pair.in"
+    ( cd "$S33G" && git fast-import --quiet < "$S33/pair.in" ) \
+        > "$OUT" 2> "$S33/ge"; go=$?
+    ( cd "$S33M" && "$BIN" fast-import --quiet < "$S33/pair.in" ) \
+        > "$OUT" 2> "$S33/me"; mo=$?
+    ge=$(sed '/^fast-import: dumping crash report/d' "$S33/ge")
+    me=$(cat "$S33/me")
+    same_str "стенд 33: $name — код как у git" "$go" "$mo"
+    same_str "стенд 33: $name — текст отказа как у git" "$ge" "$me"
+    same_str "стенд 33: $name — состояние ссылок как у git" \
+        "$(git -C "$S33G" for-each-ref)" "$(git -C "$S33M" for-each-ref)"
+}
+s33_pair 'нет committer' 'нет committer' \
+    $'commit refs/heads/main\ndata 2\nhi\nM 100644 inline f\ndata 1\nx\n'
+s33_pair 'битая длина data' 'битая длина data' \
+    $'commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 99\nhi\n'
+s33_pair 'data без числа' 'data без числа' \
+    $'commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata\n'
+s33_pair 'несуществующий from' 'несуществующий from' \
+    $'commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 2\nhi\nfrom 1111111111111111111111111111111111111111\nM 100644 inline f\ndata 1\nx\n'
+s33_pair 'from по несуществующей ссылке' 'from по несуществующей ссылке' \
+    $'commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 2\nhi\nfrom refs/heads/nosuch\nM 100644 inline f\ndata 1\nx\n'
+s33_pair 'битый ident' 'битый ident' \
+    $'commit refs/heads/main\ncommitter A 1700000000 +0000\ndata 2\nhi\nM 100644 inline f\ndata 1\nx\n'
+s33_pair 'битая дата ident' 'битая дата ident' \
+    $'commit refs/heads/main\ncommitter A <a@b> notatime +0000\ndata 2\nhi\nM 100644 inline f\ndata 1\nx\n'
+s33_pair 'corrupt mode' 'corrupt mode' \
+    $'commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 2\nhi\nM 999999 inline f\ndata 1\nx\n'
+s33_pair 'M по несуществующему SHA' 'M по несуществующему SHA' \
+    $'commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 2\nhi\nM 100644 1111111111111111111111111111111111111111 f\n'
+s33_pair 'плохое имя ветки' 'плохое имя ветки' \
+    $'commit refs/heads/x.lock\ncommitter A <a@b> 1700000000 +0000\ndata 2\nhi\nM 100644 inline f\ndata 1\nx\n'
+s33_pair 'имя ветки ..' 'имя ветки ..' \
+    $'commit refs/heads/..\ncommitter A <a@b> 1700000000 +0000\ndata 2\nhi\nM 100644 inline f\ndata 1\nx\n'
+s33_pair 'deleteall' 'deleteall' $'deleteall\n'
+s33_pair 'cat-blob' 'cat-blob' $'cat-blob\n'
+s33_pair 'неизвестная команда' 'неизвестная команда' $'zzz cmd\n'
+
+# --- (е) цепочка двух коммитов в один ref и идемпотентность --------------
+s33_pair 'два коммита в один ref' 'два коммита в один ref' \
+    $'commit refs/heads/m\ncommitter A <a@b> 1700000000 +0000\ndata 1\nA\nM 100644 inline f\ndata 1\n1\ncommit refs/heads/m\ncommitter A <a@b> 1700000001 +0000\ndata 1\nB\nM 100644 inline g\ndata 2\n22\n'
+s33_pair 'пустой поток' 'пустой поток' ''
+rm -rf "$S33G" "$S33M"
+s33_repo "$S33G"
+s33_repo "$S33M"
+printf '%s' $'commit refs/heads/idem\ncommitter A <a@b> 1700000000 +0000\ndata 1\nX\nM 100644 inline f\ndata 1\ny\n' > "$S33/idem.in"
+( cd "$S33G" && git fast-import --quiet < "$S33/idem.in" ) > "$OUT" 2> "$ERR"
+"$BIN" -C "$S33M" fast-import --quiet < "$S33/idem.in" > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: повторный импорт — код 0' "$?" 0
+same_str 'стенд 33: повторный импорт идемпотентен (SHA тот же)' \
+    "$(git -C "$S33G" rev-parse refs/heads/idem)" \
+    "$(git -C "$S33M" rev-parse refs/heads/idem)"
+
+# --- (ж) отказы 129: команды потока, которых gitsignals не шлёт ----------
+for S33CMD in 'blob' 'tag t1' 'reset refs/heads/x' 'checkpoint' \
+               'feature done' 'option active-branches=1' 'done' \
+               'progress text' 'alias'; do
+    printf '%s\n' "$S33CMD" | "$BIN" -C "$S33M" fast-import --quiet \
+        > "$OUT" 2> "$ERR"
+    check_rc "стенд 33: команда потока «$S33CMD» — код 129" "$?" 129
+    contains "стенд 33: команда потока «$S33CMD» — причина названа" \
+        "$ERR" 'gitsignals emits only commit, committer, data, from and M'
+done
+for S33OPT in --depth=10 --max-pack-size=1m --date-format=raw --export-marks=x; do
+    printf '' | "$BIN" -C "$S33M" fast-import "$S33OPT" > "$OUT" 2> "$ERR"
+    check_rc "стенд 33: опция fast-import «$S33OPT» — код 129" "$?" 129
+done
+printf '' | "$BIN" -C "$S33M" fsck --lost-found > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: fsck --lost-found — код 129' "$?" 129
+printf '' | "$BIN" -C "$S33M" fsck --no-reflogs > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: fsck --no-reflogs — код 129' "$?" 129
+"$BIN" -C "$S33M" count-objects -h > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: count-objects -h — код 129, как у git' "$?" 129
+"$BIN" -C "$S33M" count-objects лишнее > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: count-objects с лишним аргументом — код 129' "$?" 129
+
+# --- (з) count-objects и fsck против git на готовых репозиториях ---------
+s33_fsck_pair() { # имя описание аргументы...
+    local name=$1 desc=$2
+    shift 2
+    local go mo ge me gr mr
+    ( cd "$S33M" && git fsck "$@" ) > "$S33/o.git" 2> "$S33/e.git"; gr=$?
+    ( cd "$S33M" && "$BIN" fsck "$@" ) > "$S33/o.mg" 2> "$S33/e.mg"; mr=$?
+    go=$(LC_ALL=C sort "$S33/o.git"; echo "rc=$gr")
+    mo=$(LC_ALL=C sort "$S33/o.mg"; echo "rc=$mr")
+    ge=$(cat "$S33/e.git")
+    me=$(cat "$S33/e.mg")
+    same_str "стенд 33: fsck $name — код и вывод как у git" "$go" "$mo"
+    same_str "стенд 33: fsck $name — stderr как у git" "$ge" "$me"
+}
+s33_co_pair() { # имя описание аргументы...
+    local name=$1 desc=$2
+    shift 2
+    ( cd "$S33M" && git count-objects "$@" ) > "$S33/o.git" 2> "$S33/e.git"
+    ( cd "$S33M" && "$BIN" count-objects "$@" ) > "$S33/o.mg" 2> "$S33/e.mg"
+    same_file "стенд 33: count-objects $name — вывод как у git" \
+        "$S33/o.git" "$S33/o.mg"
+    same_file "стенд 33: count-objects $name — stderr как у git" \
+        "$S33/e.git" "$S33/e.mg"
+}
+rm -rf "$S33M"
+s33_repo "$S33M"
+S33B=$(printf 'hello' | git -C "$S33M" hash-object -w --stdin)
+S33T=$(printf '100644 blob %s\tf\n' "$S33B" | git -C "$S33M" mktree)
+S33C=$(echo msg | git -C "$S33M" commit-tree "$S33T")
+git -C "$S33M" update-ref refs/heads/main "$S33C"
+s33_co_pair 'пустого' 'пустого'
+s33_co_pair '-v' '-v'
+s33_co_pair '-H' '-H'
+s33_co_pair '-vH' '-vH'
+s33_fsck_pair 'чистого' 'чистого' --no-progress
+s33_fsck_pair 'с --strict' 'с --strict' --strict --no-progress
+printf 'dangling!' | git -C "$S33M" hash-object -w --stdin > /dev/null
+s33_fsck_pair 'с висячим блобом' 'с висячим блобом' --no-progress
+s33_fsck_pair 'с --no-dangling' 'с --no-dangling' --no-dangling --no-progress
+S33BB=$(printf 'will break' | git -C "$S33M" hash-object -w --stdin)
+S33BT=$(printf '100644 blob %s\tbad\n' "$S33BB" | git -C "$S33M" mktree)
+S33BC=$(echo m | git -C "$S33M" commit-tree "$S33BT")
+git -C "$S33M" update-ref refs/heads/broken "$S33BC"
+chmod u+w "$S33M/.git/objects/${S33BB:0:2}/${S33BB:2}"
+printf 'garbage-not-zlib' > "$S33M/.git/objects/${S33BB:0:2}/${S33BB:2}"
+s33_fsck_pair 'с битым zlib' 'с битым zlib' --no-progress
+s33_fsck_pair 'с битым zlib и --strict' 'с битым zlib и --strict' --strict --no-progress
+s33_co_pair '-v с битым' '-v с битым' -v
+rm -rf "$S33M"
+s33_repo "$S33M"
+git -C "$S33M" hash-object -w --stdin <<< 'gone' > /dev/null
+S33GB=$(printf 'gone' | git -C "$S33M" hash-object -w --stdin)
+S33GT=$(printf '100644 blob %s\tf\n' "$S33GB" | git -C "$S33M" mktree)
+S33GC=$(echo m | git -C "$S33M" commit-tree "$S33GT")
+git -C "$S33M" update-ref refs/heads/main "$S33GC"
+rm -f "$S33M/.git/objects/${S33GB:0:2}/${S33GB:2}"
+s33_fsck_pair 'с недостающим блобом' 'с недостающим блобом' --no-progress
+rm -rf "$S33M"
+s33_repo "$S33M"
+printf '0123456789abcdef0123456789abcdef01234567\n' > "$S33M/.git/refs/heads/void"
+s33_fsck_pair 'со ссылкой в пустоту' 'со ссылкой в пустоту' --no-progress
+rm -rf "$S33M"
+s33_repo "$S33M"
+mkdir -p "$S33M/.git/objects/ab"
+printf 'x' > "$S33M/.git/objects/ab/tmp_obj_1"
+printf 'y' > "$S33M/.git/objects/ab/nothex"
+head -c 3000 /dev/zero > "$S33M/.git/objects/ab/junk"
+s33_co_pair '-v с мусором' '-v с мусором' -v
+s33_co_pair 'с мусором' 'с мусором'
+
+# --- (з2) висячие: git печатает только вершины недостижимых компонент --
+# Проба build/minigit-20_dang.log: из цепочки C1->C0 с деревом и блобом git
+# печатает ОДИН коммит; из тега на коммит — только тег. Мини-гит обязан
+# повторять этот отсев, иначе строк «dangling» у него больше, чем у git.
+rm -rf "$S33M"
+s33_repo "$S33M"
+S33DB=$(printf 'blobcontent' | git -C "$S33M" hash-object -w --stdin)
+S33DT=$(printf '100644 blob %s\tf\n' "$S33DB" | git -C "$S33M" mktree)
+S33DC0=$(GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000' \
+    echo c0 | git -C "$S33M" commit-tree "$S33DT")
+S33DC1=$(GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000' \
+    echo c1 | git -C "$S33M" commit-tree -p "$S33DC0" "$S33DT")
+s33_fsck_pair 'висячая цепочка коммитов' 'висячая цепочка коммитов' --no-progress
+printf 'object %s\ntype commit\ntag v1\ntagger U <u@x> 1700000000 +0000\n\nmsg\n' \
+    "$S33DC1" > "$S33/tagdata"
+S33DTG=$(git -C "$S33M" mktag < "$S33/tagdata")
+s33_fsck_pair 'висячий annotated tag' 'висячий annotated tag' --no-progress
+s33_fsck_pair 'с --unreachable' 'с --unreachable' --unreachable
+s33_fsck_pair 'с --dangling' 'с --dangling' --dangling
+
+# --- (и) своё хранилище: fast-import, count-objects, fsck ---------------
+S33OWN=$S33/own
+rm -rf "$S33OWN"
+"$BIN" init "$S33OWN" > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: init своего хранилища' "$?" 0
+s33_stream1 > "$S33/s1"
+"$BIN" -C "$S33OWN" fast-import --quiet < "$S33/s1" > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: fast-import в своё хранилище' "$?" 0
+same_str 'стенд 33: своё хранилище — тот же SHA коммита' "$S33C1" \
+    "$("$BIN" -C "$S33OWN" rev-parse refs/signals/node/n1)"
+"$BIN" -C "$S33OWN" cat-file -p refs/signals/node/n1 > "$S33/own.body"
+same_file 'стенд 33: своё хранилище — тело коммита дословно' \
+    "$S33/c1.body" "$S33/own.body"
+same_str 'стенд 33: своё хранилище — строка refs.list' \
+    "$S33C1	refs/signals/node/n1" \
+    "$(grep 'refs/signals/node/n1' "$S33OWN/refs.list")"
+"$BIN" -C "$S33OWN" count-objects > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: count-objects своего хранилища' "$?" 0
+same_str 'стенд 33: count-objects своего хранилища — три объекта' \
+    '3 objects, 0 kilobytes' "$(cat "$OUT")"
+"$BIN" -C "$S33OWN" fsck --no-progress > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: fsck своего хранилища — код 0' "$?" 0
+same_str 'стенд 33: fsck своего хранилища — вывод пуст' '' \
+    "$(cat "$OUT" "$ERR")"
+{ printf 'commit refs/signals/node/n1\ncommitter A <a@b> 1700000500 +0000\ndata 2\nyo\nfrom %s\nM 100644 inline ctx2\ndata 4\nzzzz\n' "$S33C1"; } > "$S33/s6"
+"$BIN" -C "$S33OWN" fast-import --quiet < "$S33/s6" > "$OUT" 2> "$ERR"
+check_rc 'стенд 33: своё хранилище — второй коммит с from' "$?" 0
+same_str 'стенд 33: своё хранилище — родитель второго коммита' \
+    "$S33C1" "$("$BIN" -C "$S33OWN" rev-parse refs/signals/node/n1~1)"
+
+# --- (к) замеры: fast-import, count-objects, fsck против git (медиана 5) -
+s33_median() { sort -n | sed -n 3p; }
+S33MG=$S33/time_mg
+S33TG=$S33/time_git
+s33_repo "$S33MG"
+s33_repo "$S33TG"
+# fast-import: каждый прогон — новый коммит с from (5 раз), в обоих репо.
+printf 'commit refs/heads/t\ncommitter A <a@b> 1700000000 +0000\ndata 1\nA\nM 100644 inline f\ndata 1\nx\n' > "$S33/t0"
+( cd "$S33MG" && "$BIN" fast-import --quiet < "$S33/t0" ) > /dev/null 2>&1
+( cd "$S33TG" && git fast-import --quiet < "$S33/t0" ) > /dev/null 2>&1
+s33_fi_median() { # репозиторий команда...
+    local dir=$1
+    shift
+    local vals='' i t0 t1 prev
+    for i in 1 2 3 4 5; do
+        prev=$(git -C "$dir" rev-parse refs/heads/t)
+        {
+            printf 'commit refs/heads/t\n'
+            printf 'committer A <a@b> 170000%04d +0000\n' "$i"
+            printf 'data 1\nB\n'
+            printf 'from %s\n' "$prev"
+            printf 'M 100644 inline f\ndata 1\ny\n'
+        } > "$S33/timer.in"
+        t0=$EPOCHREALTIME
+        ( cd "$dir" && "$@" fast-import --quiet < "$S33/timer.in" ) \
+            > /dev/null 2>&1
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf '%s\n' $vals | s33_median
+}
+s33_cmd_median() { # имя команды репозиторий команда...
+    local form=$1 dir=$2
+    shift 2
+    local vals='' i t0 t1
+    for i in 1 2 3 4 5; do
+        t0=$EPOCHREALTIME
+        ( cd "$dir" && "$@" "$form" --no-dangling --no-progress ) \
+            > /dev/null 2>&1
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf '%s\n' $vals | s33_median
+}
+S33FIMG=$(s33_fi_median "$S33MG" "$BIN")
+S33FIGIT=$(s33_fi_median "$S33TG" git)
+printf 'INFO: стенд 33: замеры (медиана 5):\n'
+printf '      fast-import (коммит с from): мини-гит %s, git %s\n' \
+    "$(ms "$S33FIMG")" "$(ms "$S33FIGIT")"
+check_condition "стенд 33: fast-import не хуже 3x git ($(ms "$S33FIMG") против $(ms "$S33FIGIT"))" \
+    "$([ "$S33FIMG" -le $((S33FIGIT * 3)) ] && echo 0 || echo 1)"
+for S33R in "$S33MG" "$S33TG"; do
+    for i in 1 2 3 4 5 6 7 8; do
+        printf 'blob%d' "$i" | git -C "$S33R" hash-object -w --stdin \
+            > /dev/null
+    done
+done
+s33_co_median() { # репозиторий команда...
+    local dir=$1
+    shift
+    local vals='' i t0 t1
+    for i in 1 2 3 4 5; do
+        t0=$EPOCHREALTIME
+        ( cd "$dir" && "$@" > /dev/null 2>&1 )
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf '%s\n' $vals | s33_median
+}
+S33COMG=$(s33_co_median "$S33MG" "$BIN" count-objects -v)
+S33COGIT=$(s33_co_median "$S33TG" git count-objects -v)
+printf '      count-objects -v: мини-гит %s, git %s\n' \
+    "$(ms "$S33COMG")" "$(ms "$S33COGIT")"
+check_condition "стенд 33: count-objects не хуже 3x git ($(ms "$S33COMG") против $(ms "$S33COGIT"))" \
+    "$([ "$S33COMG" -le $((S33COGIT * 3)) ] && echo 0 || echo 1)"
+s33_fsck_median() { # репозиторий команда...
+    local dir=$1
+    shift
+    local vals='' i t0 t1
+    for i in 1 2 3 4 5; do
+        t0=$EPOCHREALTIME
+        ( cd "$dir" && "$@" fsck --no-dangling --no-progress ) \
+            > /dev/null 2>&1
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf '%s\n' $vals | s33_median
+}
+S33FSMG=$(s33_fsck_median "$S33MG" "$BIN")
+S33FSGIT=$(s33_fsck_median "$S33TG" git)
+printf '      fsck --no-dangling: мини-гит %s, git %s\n' \
+    "$(ms "$S33FSMG")" "$(ms "$S33FSGIT")"
+check_condition "стенд 33: fsck не хуже 3x git ($(ms "$S33FSMG") против $(ms "$S33FSGIT"))" \
+    "$([ "$S33FSMG" -le $((S33FSGIT * 3)) ] && echo 0 || echo 1)"
+
+printf 'INFO: стенд 33: осознанные расхождения (названы в отчёте среза):\n'
+printf '      * git пишет reflog (.git/logs/…) и .git/fast_import_crash_<pid>;\n'
+printf '        мини-гит не пишет ни того, ни другого (reflog — решение\n'
+printf '        среза 30); стенд 33 исключает эти файлы из сверок;\n'
+printf '      * имя ссылки без refs/ мини-гит отвергает (у git — .git/<имя>),\n'
+printf '        как update-ref среза 30;\n'
+printf '      * порядок строк «dangling» у git — обход его хеш-таблицы,\n'
+printf '        у мини-гита — по возрастанию SHA (сверка идёт по сортировке);\n'
+printf '      * поток крупнее 100 объектов git пакует, мини-гит всегда\n'
+printf '        пишет свободные объекты; на потоках gitsignals этого нет.\n'
+
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

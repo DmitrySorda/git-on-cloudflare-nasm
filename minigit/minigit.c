@@ -284,6 +284,8 @@ static void usage_main(void)
           "   fast-import       Backend for fast Git data importers\n"
           "   count-objects     Count unpacked number of objects and their disk consumption\n"
           "   fsck              Verifies the connectivity and validity of the objects in the database\n"
+          "   remote            Manage set of tracked repositories\n"
+          "   bundle            Create, unpack, and manipulate bundle files\n"
           "\n"
           "with -C <path> the repository is searched from that directory, as git\n"
           "does; a real .git is read as well (references only, slice 20).\n",
@@ -15186,6 +15188,2087 @@ static int cmd_fsck(int argc, char **argv)
 }
 
 
+/* ==================== срез 32: транспорт (1) — remote и bundle ==============
+ *
+ * gitsignals зовёт транспорт так (grep по ~/Projects/gitsignals/gitsignals.sh):
+ *   git -C "$REPO" remote -v
+ *   git -C "$REPO" remote get-url "$spec"
+ *   git -C "$REPO" remote add origin "$url"
+ *   git -C "$REPO" bundle create "$out" "${refs[@]}"
+ *   git -C "$REPO" bundle create "$out" --glob='refs/signals/archive/…'
+ *   git -C "$REPO" bundle verify "$spec"
+ * Правила сняты пробами git 2.53.0: build/minigit-21_probe_remote_{a..j}.*,
+ * build/minigit-21_probe_bundle_{a..h}.*.
+ *
+ * Конфигурация. У .git это <общий каталог>/config, у своего хранилища —
+ * <корень>/config (файла конфигурации у него нет; формат тот же). Правила
+ * записи (пробы E, G): значение экранируется всегда (\" \\ \t \n), а
+ * кавычками обрамляется только если начинается или кончается ПРОБЕЛОМ,
+ * содержит CR, "#" или ";". Секция дописывается В КОНЕЦ файла (git
+ * сохраняет комментарии и формат чужих строк, проба E); перед ней — перевод
+ * строки, если файла нет или он не кончается им. Запись — через
+ * <config>.lock и rename (проба E: занятый лок — «could not lock config
+ * file», код 128).
+ */
+
+struct mg_list {
+    char **items;
+    size_t count;
+    size_t cap;
+};
+
+static void mg_list_add(struct mg_list *list, const char *text)
+{
+    if (list->count == list->cap) {
+        list->cap = list->cap > 0 ? list->cap * 2 : 4;
+        list->items = xrealloc(list->items,
+                               list->cap * sizeof(*list->items));
+    }
+    list->items[list->count++] = xstrdup(text);
+}
+
+static void mg_list_clear(struct mg_list *list)
+{
+    size_t i;
+
+    for (i = 0; i < list->count; i++)
+        free(list->items[i]);
+    list->count = 0;
+}
+
+static void mg_list_free(struct mg_list *list)
+{
+    mg_list_clear(list);
+    free(list->items);
+    memset(list, 0, sizeof(*list));
+}
+
+/* Секция remote конфигурации: имя подсекции и два списка значений. */
+struct mg_remote {
+    char *name;
+    struct mg_list urls;
+    struct mg_list pushurls;
+    int has_key;                /* в секции была хоть одна пара ключ=значение */
+};
+
+struct mg_config {
+    struct mg_remote *items;
+    size_t count;
+    size_t cap;
+};
+
+/* Путь файла конфигурации: у .git — общий каталог (worktree называет его в
+ * commondir), у своего хранилища — корень. */
+static char *mg_config_path(void)
+{
+    if (backend == BACKEND_GIT)
+        return join_path(git_common, "config");
+    return join_path(store_dir(), "config");
+}
+
+static char *mg_text_copy(const char *text, size_t len)
+{
+    char *out = xmalloc(len + 1);
+
+    if (len > 0)
+        memcpy(out, text, len);
+    out[len] = '\0';
+    return out;
+}
+
+static char *mg_lower_copy(const char *text, size_t len)
+{
+    char *out = mg_text_copy(text, len);
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        if (out[i] >= 'A' && out[i] <= 'Z')
+            out[i] = (char)(out[i] - 'A' + 'a');
+    }
+    return out;
+}
+
+static int mg_word_is(const char *text, size_t len, const char *word)
+{
+    size_t i;
+
+    if (strlen(word) != len)
+        return 0;
+    for (i = 0; i < len; i++) {
+        char a = text[i];
+        char b = word[i];
+
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = (char)(b - 'A' + 'a');
+        if (a != b)
+            return 0;
+    }
+    return 1;
+}
+
+/* Значение конфигурации в форме git: в кавычках — с раскрытием \" \\ \n \t
+ * \b, без кавычек — как есть, с обрезкой хвостовых пробелов, табов и CR. */
+static char *mg_config_value(const char *text, size_t len)
+{
+    char *out = xmalloc(len + 1);
+    size_t pos = 0;
+    size_t out_len = 0;
+
+    while (pos < len && (text[pos] == ' ' || text[pos] == '\t'))
+        pos++;
+    if (pos < len && text[pos] == '"') {
+        pos++;
+        while (pos < len && text[pos] != '"') {
+            if (text[pos] == '\\' && pos + 1 < len) {
+                pos++;
+                if (text[pos] == 'n')
+                    out[out_len++] = '\n';
+                else if (text[pos] == 't')
+                    out[out_len++] = '\t';
+                else if (text[pos] == 'b')
+                    out[out_len++] = '\b';
+                else
+                    out[out_len++] = text[pos];
+                pos++;
+            } else {
+                out[out_len++] = text[pos++];
+            }
+        }
+    } else {
+        size_t end = len;
+
+        while (end > pos && (text[end - 1] == ' ' || text[end - 1] == '\t'
+                             || text[end - 1] == '\r'))
+            end--;
+        if (end > pos) {
+            memcpy(out, text + pos, end - pos);
+            out_len = end - pos;
+        }
+    }
+    out[out_len] = '\0';
+    return out;
+}
+
+/* «[remote "имя"]» или «[remote.имя]»: 1 — секция remote, *name — имя. */
+static int mg_config_section(const char *text, size_t len, char **name)
+{
+    size_t pos = 1;             /* за '[' */
+    size_t start;
+    size_t end;
+
+    *name = NULL;
+    start = pos;
+    while (pos < len && text[pos] != ' ' && text[pos] != '\t'
+           && text[pos] != '.' && text[pos] != ']')
+        pos++;
+    end = pos;
+    if (!mg_word_is(text + start, end - start, "remote"))
+        return 0;
+    while (pos < len && (text[pos] == ' ' || text[pos] == '\t'))
+        pos++;
+    if (pos < len && text[pos] == '.') {
+        pos++;
+        start = pos;
+        while (pos < len && text[pos] != ']')
+            pos++;
+        *name = mg_text_copy(text + start, pos - start);
+        return 1;
+    }
+    if (pos < len && text[pos] == '"') {
+        *name = mg_config_value(text + pos, len - pos);
+        return 1;
+    }
+    return 0;               /* [remote] без подсекции — не про нас */
+}
+
+static struct mg_remote *mg_config_find(struct mg_config *conf,
+                                        const char *name)
+{
+    size_t i;
+
+    for (i = 0; i < conf->count; i++) {
+        if (strcmp(conf->items[i].name, name) == 0)
+            return &conf->items[i];
+    }
+    return NULL;
+}
+
+static struct mg_remote *mg_config_get(struct mg_config *conf,
+                                       const char *name)
+{
+    struct mg_remote *found = mg_config_find(conf, name);
+
+    if (found != NULL)
+        return found;
+    if (conf->count == conf->cap) {
+        conf->cap = conf->cap > 0 ? conf->cap * 2 : 4;
+        conf->items = xrealloc(conf->items,
+                               conf->cap * sizeof(*conf->items));
+    }
+    memset(&conf->items[conf->count], 0, sizeof(conf->items[0]));
+    conf->items[conf->count].name = xstrdup(name);
+    conf->count++;
+    return &conf->items[conf->count - 1];
+}
+
+/* Пустое значение ОЧИЩАЕТ список: проба J — «url = /a», «url = », «url = /b»
+ * даёт только /b (и в -v, и в get-url --all). */
+static void mg_config_url_add(struct mg_list *list, const char *value)
+{
+    if (value[0] == '\0') {
+        mg_list_clear(list);
+        return;
+    }
+    mg_list_add(list, value);
+}
+
+static void mg_config_parse(const unsigned char *content, uint64_t len,
+                            struct mg_config *conf)
+{
+    size_t total = (size_t)len;
+    size_t pos = 0;
+    struct mg_remote *current = NULL;
+
+    while (pos < total) {
+        size_t start = pos;
+        size_t end;
+        size_t at;
+
+        while (pos < total && content[pos] != '\n')
+            pos++;
+        end = pos;
+        if (pos < total)
+            pos++;
+        if (end > start && content[end - 1] == '\r')
+            end--;
+        at = start;
+        while (at < end && (content[at] == ' ' || content[at] == '\t'))
+            at++;
+        if (at == end)
+            continue;               /* пустая строка */
+        if (content[at] == '#' || content[at] == ';')
+            continue;               /* комментарий */
+        if (content[at] == '[') {
+            char *name = NULL;
+
+            current = NULL;
+            if (mg_config_section((const char *)content + at, end - at,
+                                  &name)
+                && name != NULL)
+                current = mg_config_get(conf, name);
+            free(name);
+            continue;
+        }
+        if (current == NULL)
+            continue;
+        {
+            size_t eq = at;
+
+            while (eq < end && content[eq] != '=')
+                eq++;
+            if (eq >= end)
+                continue;           /* строки без «=» git пропускает */
+            {
+                size_t key_end = eq;
+                char *key;
+                char *value;
+
+                while (key_end > at && (content[key_end - 1] == ' '
+                                         || content[key_end - 1] == '\t'))
+                    key_end--;
+                key = mg_lower_copy((const char *)content + at, key_end - at);
+                value = mg_config_value((const char *)content + eq + 1,
+                                        end - eq - 1);
+                current->has_key = 1;
+                if (strcmp(key, "url") == 0)
+                    mg_config_url_add(&current->urls, value);
+                else if (strcmp(key, "pushurl") == 0)
+                    mg_config_url_add(&current->pushurls, value);
+                free(key);
+                free(value);
+            }
+        }
+    }
+}
+
+static void mg_config_load(struct mg_config *conf)
+{
+    char *path = mg_config_path();
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+
+    memset(conf, 0, sizeof(*conf));
+    if (content != NULL) {
+        mg_config_parse(content, len, conf);
+        free(content);
+    }
+    free(path);
+}
+
+static void mg_config_free(struct mg_config *conf)
+{
+    size_t i;
+
+    for (i = 0; i < conf->count; i++) {
+        free(conf->items[i].name);
+        mg_list_free(&conf->items[i].urls);
+        mg_list_free(&conf->items[i].pushurls);
+    }
+    free(conf->items);
+    memset(conf, 0, sizeof(*conf));
+}
+/* Значение в форме git: экранирование ВСЕГДА, кавычки — по пробелам по краям,
+ * CR, «#» и «;» (пробы E, G: «a b» и «a=b» пишутся как есть, «//a#b» и
+ * « lead» — в кавычках, «a\tb» — как \ta без кавычек). */
+static void mg_value_write(struct bytebuf *out, const char *value, int quote);
+
+static void mg_value_write(struct bytebuf *out, const char *value, int quote)
+{
+    size_t len = strlen(value);
+    size_t i;
+
+    if (quote)
+        bytebuf_add(out, "\"", 1);
+    for (i = 0; i < len; i++) {
+        char ch = value[i];
+
+        if (ch == '"')
+            bytebuf_add(out, "\\\"", 2);
+        else if (ch == '\\')
+            bytebuf_add(out, "\\\\", 2);
+        else if (ch == '\t')
+            bytebuf_add(out, "\\t", 2);
+        else if (ch == '\n')
+            bytebuf_add(out, "\\n", 2);
+        else
+            bytebuf_add(out, &ch, 1);
+    }
+    if (quote)
+        bytebuf_add(out, "\"", 1);
+}
+
+/* Нужны ли кавычки: ведущий/хвостовой ПРОБЕЛ, CR, «#» или «;» (проба G:
+ * ведущий ТАБ экранируется в \t и кавычек не требует). */
+static int mg_value_quoted(const char *value)
+{
+    size_t len = strlen(value);
+    size_t i;
+
+    if (len > 0 && (value[0] == ' ' || value[len - 1] == ' '))
+        return 1;
+    for (i = 0; i < len; i++) {
+        if (value[i] == '#' || value[i] == ';' || value[i] == '\r')
+            return 1;
+    }
+    return 0;
+}
+
+/* Путь для сообщения об ошибке — как у git: относительно текущего каталога и
+ * без пустых сегментов и «.» (git ищет .git от каталога и печатает
+ * «.git/config», проба E). */
+static char *mg_path_display(const char *path)
+{
+    char cwd[PATH_MAX];
+    const char *tail = path;
+    char *copy;
+    char *out;
+    char *cursor;
+    size_t out_len = 0;
+    int absolute = 0;
+
+    if (path[0] == '/') {
+        absolute = 1;
+        if (getcwd(cwd, sizeof(cwd)) != NULL) {
+            size_t cwd_len = strlen(cwd);
+
+            if (strncmp(path, cwd, cwd_len) == 0 && path[cwd_len] == '/') {
+                tail = path + cwd_len + 1;
+                absolute = 0;
+            }
+        }
+    }
+    copy = xstrdup(tail);
+    out = xmalloc(strlen(copy) + 2);
+    if (absolute)
+        out[out_len++] = '/';
+    cursor = copy;
+    while (*cursor != '\0') {
+        char *start;
+
+        while (*cursor == '/')
+            cursor++;
+        if (*cursor == '\0')
+            break;
+        start = cursor;
+        while (*cursor != '\0' && *cursor != '/')
+            cursor++;
+        if (*cursor != '\0')
+            *cursor++ = '\0';
+        if (strcmp(start, ".") == 0)
+            continue;
+        if (out_len > 0 && !(absolute && out_len == 1))
+            out[out_len++] = '/';
+        memcpy(out + out_len, start, strlen(start));
+        out_len += strlen(start);
+    }
+    out[out_len] = '\0';
+    free(copy);
+    return out;
+}
+
+/* Дописать секцию [remote "<имя>"] в конец конфигурации (git правку
+ * существующего файла сводит к дописыванию — проба E). */
+static void mg_config_append(const char *name, const char *url)
+{
+    char *path = mg_config_path();
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    struct bytebuf out;
+    char *fetch;
+    char *lock;
+    size_t done = 0;
+    int fd;
+
+    memset(&out, 0, sizeof(out));
+    if (content != NULL) {
+        bytebuf_add(&out, content, (size_t)len);
+        free(content);
+        if (out.len > 0 && out.data[out.len - 1] != '\n')
+            bytebuf_add(&out, "\n", 1);
+    }
+    bytebuf_add(&out, "[remote \"", 9);
+    mg_value_write(&out, name, 0);   /* подсекция: только экранирование */
+    bytebuf_add(&out, "\"]\n\turl = ", 10);
+    mg_value_write(&out, url, mg_value_quoted(url));
+    fetch = xmalloc(strlen(name) + 64);
+    sprintf(fetch, "+refs/heads/*:refs/remotes/%s/*", name);
+    bytebuf_add(&out, "\n\tfetch = ", 10);
+    mg_value_write(&out, fetch, mg_value_quoted(fetch));
+    bytebuf_add(&out, "\n", 1);
+    free(fetch);
+    lock = xmalloc(strlen(path) + 6);
+    sprintf(lock, "%s.lock", path);
+    fd = open(lock, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0) {
+        char *shown = mg_path_display(path);
+
+        fprintf(stderr, "error: could not lock config file %s: %s\n", shown,
+                strerror(errno));
+        fprintf(stderr, "fatal: could not set 'remote.%s.url' to '%s'\n",
+                name, url);
+        free(shown);
+        exit(128);
+    }
+    while (done < out.len) {
+        ssize_t wrote = write(fd, out.data + done, out.len - done);
+
+        if (wrote < 0) {
+            int saved = errno;
+
+            if (saved == EINTR)
+                continue;
+            close(fd);
+            unlink(lock);
+            fatal("cannot write '%s': %s", lock, strerror(saved));
+        }
+        done += (size_t)wrote;
+    }
+    if (close(fd) != 0) {
+        int saved = errno;
+
+        unlink(lock);
+        fatal("cannot write '%s': %s", lock, strerror(saved));
+    }
+    if (rename(lock, path) != 0) {
+        int saved = errno;
+
+        unlink(lock);
+        fatal("cannot rename '%s': %s", path, strerror(saved));
+    }
+    free(lock);
+    free(path);
+    free(out.data);
+}
+
+/* Имя remote: компоненты как у refs/heads/<имя>, но БЕЗ запрета точки в
+ * конце компонента — git такой remote принимает (проба H: «a.», «a.b.»,
+ * «-x», «a/b» годятся; «.a», «a.lock», «a..b», «a b», «a~b», «a:b», «a*b»,
+ * «a[b», «a\\b», «a@{b», «a/.b», «a//b» — нет). */
+static int mg_remote_name_ok(const char *name)
+{
+    const char *pos = name;
+
+    if (name[0] == '\0')
+        return 0;
+    while (*pos != '\0') {
+        const char *start = pos;
+        size_t len;
+        size_t i;
+
+        while (*pos != '\0' && *pos != '/')
+            pos++;
+        len = (size_t)(pos - start);
+        if (len == 0)
+            return 0;           /* пустой компонент: //, /a, a/ */
+        if (start[0] == '.')
+            return 0;
+        if (len >= 5 && memcmp(pos - 5, ".lock", 5) == 0)
+            return 0;
+        for (i = 0; i < len; i++) {
+            unsigned char ch = (unsigned char)start[i];
+
+            if (ch <= 0x20 || ch == 0x7F)
+                return 0;
+            if (strchr("*:?[\\^~", (int)ch) != NULL)
+                return 0;
+        }
+        for (i = 0; i + 1 < len; i++) {
+            if (start[i] == '.' && start[i + 1] == '.')
+                return 0;
+            if (start[i] == '@' && start[i + 1] == '{')
+                return 0;
+        }
+        if (*pos == '/')
+            pos++;
+    }
+    return 1;
+}
+
+static int mg_remote_ptr_cmp(const void *left, const void *right)
+{
+    const struct mg_remote *const *a = (const struct mg_remote *const *)left;
+    const struct mg_remote *const *b = (const struct mg_remote *const *)right;
+
+    return strcmp((*a)->name, (*b)->name);
+}
+
+/* Все remotes по возрастанию имени (побайтовая сортировка, как у git). */
+static size_t mg_remote_all(struct mg_config *conf, struct mg_remote ***out)
+{
+    struct mg_remote **list;
+    size_t count = 0;
+    size_t i;
+
+    list = xmalloc((conf->count > 0 ? conf->count : 1) * sizeof(*list));
+    for (i = 0; i < conf->count; i++) {
+        if (conf->items[i].has_key)
+            list[count++] = &conf->items[i];
+    }
+    if (count > 1)
+        qsort(list, count, sizeof(*list), mg_remote_ptr_cmp);
+    *out = list;
+    return count;
+}
+
+static void mg_remote_show(struct mg_remote *remote, int verbose)
+{
+    struct mg_list *push;
+    size_t j;
+
+    if (!verbose) {
+        printf("%s\n", remote->name);
+        return;
+    }
+    /* Строка fetch одна: ПЕРВЫЙ url, суффикс — только у непустого
+     * (проба D: у remote без url строка — просто «имя<TAB>»). */
+    printf("%s\t", remote->name);
+    if (remote->urls.count > 0)
+        printf("%s (fetch)", remote->urls.items[0]);
+    printf("\n");
+    push = remote->pushurls.count > 0 ? &remote->pushurls : &remote->urls;
+    for (j = 0; j < push->count; j++)
+        printf("%s\t%s (push)\n", remote->name, push->items[j]);
+}
+
+static void usage_remote(void)
+{
+    fputs("usage: git remote [-v | --verbose]\n"
+          "   or: git remote add [-t <branch>] [-m <master>] [-f] [--tags | --no-tags] [--mirror=<fetch|push>] <name> <url>\n"
+          "   or: git remote rename [--[no-]progress] <old> <new>\n"
+          "   or: git remote remove <name>\n"
+          "   or: git remote set-head <name> (-a | --auto | -d | --delete | <branch>)\n"
+          "   or: git remote [-v | --verbose] show [-n] <name>\n"
+          "   or: git remote prune [-n | --dry-run] <name>\n"
+          "   or: git remote [-v | --verbose] update [-p | --prune] [(<group> | <remote>)...]\n"
+          "   or: git remote set-branches [--add] <name> <branch>...\n"
+          "   or: git remote get-url [--push] [--all] <name>\n"
+          "   or: git remote set-url [--push] <name> <newurl> [<oldurl>]\n"
+          "   or: git remote set-url --add <name> <newurl>\n"
+          "   or: git remote set-url --delete <name> <url>\n"
+          "\n"
+          "    -v, --[no-]verbose    be verbose; must be placed before a subcommand\n"
+          "\n", stderr);
+}
+
+static void usage_remote_add(void)
+{
+    fputs("usage: git remote add [<options>] <name> <url>\n"
+          "\n"
+          "    -f, --[no-]fetch      fetch the remote branches\n"
+          "    --[no-]tags           import all tags and associated objects when fetching\n"
+          "                          or do not fetch any tag at all (--no-tags)\n"
+          "    -t, --[no-]track <branch>\n"
+          "                          branch(es) to track\n"
+          "    -m, --[no-]master <branch>\n"
+          "                          master branch\n"
+          "    --[no-]mirror[=(push|fetch)]\n"
+          "                          set up remote as a mirror to push to or fetch from\n"
+          "\n", stderr);
+}
+
+static void usage_remote_get_url(void)
+{
+    fputs("usage: git remote get-url [--push] [--all] <name>\n"
+          "\n"
+          "    --[no-]push           query push URLs rather than fetch URLs\n"
+          "    --[no-]all            return all URLs\n"
+          "\n", stderr);
+}
+
+static int mg_remote_add(struct mg_config *conf, int argc, char **argv)
+{
+    const char *name = NULL;
+    const char *url = NULL;
+    struct mg_remote **list;
+    size_t count;
+    size_t j;
+    int end_opts = 0;
+    int found = 0;
+    int i;
+
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            char what[192];
+
+            snprintf(what, sizeof(what), "remote add option '%s'", arg);
+            unsupported(what, "gitsignals calls only 'remote add <name> <url>'");
+        }
+        if (name == NULL) {
+            name = arg;
+            continue;
+        }
+        if (url == NULL) {
+            url = arg;
+            continue;
+        }
+        usage_remote_add();
+        return 129;
+    }
+    if (name == NULL || url == NULL) {
+        usage_remote_add();
+        return 129;
+    }
+    count = mg_remote_all(conf, &list);
+    for (j = 0; j < count; j++) {
+        if (strcmp(list[j]->name, name) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    if (found) {
+        /* git 2.53.0: «error: remote X already exists.» и код 3. */
+        fprintf(stderr, "error: remote %s already exists.\n", name);
+        free(list);
+        return 3;
+    }
+    {
+        size_t name_len = strlen(name);
+
+        for (j = 0; j < count; j++) {
+            size_t len = strlen(list[j]->name);
+
+            if (len < name_len && name[len] == '/'
+                && strncmp(list[j]->name, name, len) == 0) {
+                fprintf(stderr,
+                        "fatal: remote name '%s' is a subset of existing "
+                        "remote '%s'\n", name, list[j]->name);
+                free(list);
+                return 128;
+            }
+        }
+    }
+    free(list);
+    if (!mg_remote_name_ok(name)) {
+        fprintf(stderr, "fatal: '%s' is not a valid remote name\n", name);
+        return 128;
+    }
+    mg_config_append(name, url);
+    return 0;
+}
+
+static int mg_remote_get_url(struct mg_config *conf, int argc, char **argv)
+{
+    const char *name = NULL;
+    struct mg_remote *remote;
+    struct mg_list *list;
+    size_t j;
+    int push = 0;
+    int all = 0;
+    int i;
+
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (strcmp(arg, "--push") == 0) {
+            push = 1;
+            continue;
+        }
+        if (strcmp(arg, "--no-push") == 0) {
+            push = 0;
+            continue;
+        }
+        if (strcmp(arg, "--all") == 0) {
+            all = 1;
+            continue;
+        }
+        if (strcmp(arg, "--no-all") == 0) {
+            all = 0;
+            continue;
+        }
+        if (arg[0] == '-' && arg[1] != '\0') {
+            usage_remote_get_url();
+            return 129;
+        }
+        if (name != NULL) {
+            usage_remote_get_url();
+            return 129;
+        }
+        name = arg;
+    }
+    if (name == NULL) {
+        usage_remote_get_url();
+        return 129;
+    }
+    remote = mg_config_find(conf, name);
+    if (remote == NULL || !remote->has_key) {
+        /* git 2.53.0: без двоеточия после «remote» и код 2. */
+        fprintf(stderr, "error: No such remote '%s'\n", name);
+        return 2;
+    }
+    list = (push && remote->pushurls.count > 0) ? &remote->pushurls
+                                                : &remote->urls;
+    if (list->count == 0) {
+        printf("%s\n", name);        /* url нет — git отдаёт само имя */
+        return 0;
+    }
+    if (all) {
+        for (j = 0; j < list->count; j++)
+            printf("%s\n", list->items[j]);
+        return 0;
+    }
+    printf("%s\n", list->items[0]);
+    return 0;
+}
+
+static int cmd_remote(int argc, char **argv)
+{
+    struct mg_config conf;
+    struct mg_remote **list;
+    size_t count;
+    size_t j;
+    int verbose = 0;
+    int i = 0;
+    int result;
+
+    mg_config_load(&conf);
+    if (i < argc && (strcmp(argv[i], "-v") == 0
+                     || strcmp(argv[i], "--verbose") == 0)) {
+        verbose = 1;
+        i++;
+    }
+    if (i >= argc) {
+        count = mg_remote_all(&conf, &list);
+        for (j = 0; j < count; j++)
+            mg_remote_show(list[j], verbose);
+        free(list);
+        mg_config_free(&conf);
+        return 0;
+    }
+    if (strcmp(argv[i], "add") == 0)
+        result = mg_remote_add(&conf, argc - i - 1, argv + i + 1);
+    else if (strcmp(argv[i], "get-url") == 0)
+        result = mg_remote_get_url(&conf, argc - i - 1, argv + i + 1);
+    else if (strcmp(argv[i], "remove") == 0
+             || strcmp(argv[i], "rename") == 0
+             || strcmp(argv[i], "set-url") == 0
+             || strcmp(argv[i], "set-head") == 0
+             || strcmp(argv[i], "set-branches") == 0
+             || strcmp(argv[i], "show") == 0
+             || strcmp(argv[i], "prune") == 0
+             || strcmp(argv[i], "update") == 0) {
+        char what[192];
+
+        snprintf(what, sizeof(what), "remote %s", argv[i]);
+        unsupported(what, "gitsignals calls remote -v, get-url and add only");
+        result = 129;             /* unreachable: unsupported не возвращает */
+    } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
+        usage_remote();
+        result = 129;
+    } else {
+        fprintf(stderr, "error: unknown subcommand: `%s'\n", argv[i]);
+        usage_remote();
+        result = 129;
+    }
+    mg_config_free(&conf);
+    return result;
+}
+/* Ядро: сборка ПАК-файла. В minigit/kernel.h этих объявлений нет (правка
+ * ядра и его шапки вне среза), поэтому прототипы — здесь, дословно по
+ * контракту docs/CONTRACT.md: аргументы в тех же регистрах System V AMD64. */
+extern long pack_header(unsigned objects, void *buf);
+extern long pack_obj_header(unsigned type, unsigned size, void *buf);
+extern long pack_entry(unsigned type, unsigned size, const void *data,
+                       void *buf);
+extern long pack_trailer(const void *pack, uint64_t len, void *out);
+
+/* Путь так, как его печатает git в отказе: абсолютный — как есть, иначе
+ * текущий каталог и аргумент через «/» БЕЗ нормализации (проба C:
+ * «/tmp/x/r/../nodir/x.bundle.lock»). */
+static char *mg_join_cwd(const char *path)
+{
+    char cwd[PATH_MAX];
+    char *out;
+
+    if (path[0] == '/')
+        return xstrdup(path);
+    if (getcwd(cwd, sizeof(cwd)) == NULL)
+        return xstrdup(path);
+    out = xmalloc(strlen(cwd) + strlen(path) + 2);
+    sprintf(out, "%s/%s", cwd, path);
+    return out;
+}
+
+/* Есть ли репозиторий: у .git он найден repo_detect, у своего хранилища —
+ * это objects.idx (как решает objects_open). */
+static int mg_have_repository(void)
+{
+    char *path;
+    struct stat st;
+    int ok;
+
+    if (backend == BACKEND_GIT)
+        return 1;
+    path = join_path(store_dir(), "objects.idx");
+    ok = stat(path, &st) == 0;
+    free(path);
+    return ok;
+}
+
+static void MG_NORETURN bundle_need_repository(int create);
+
+static void MG_NORETURN bundle_need_repository(int create)
+{
+    if (create)
+        fputs("fatal: Need a repository to create a bundle.\n", stderr);
+    else
+        fputs("error: need a repository to verify a bundle\n", stderr);
+    exit(create ? 128 : 1);
+}
+
+/* Объект целиком: 1 — есть, 0 — нет. */
+static int bundle_load(struct store *store, const char *hex, unsigned *type,
+                       unsigned char **body, uint64_t *len)
+{
+    struct kernel_idx_entry entry;
+    unsigned char *data = NULL;
+    int corrupt = 0;
+
+    *body = NULL;
+    *len = 0;
+    if (!fsck_load(store, hex, &entry, &data, &corrupt)) {
+        free(data);
+        return 0;
+    }
+    *type = (unsigned)entry.type;
+    *body = data;
+    *len = entry.size;
+    return 1;
+}
+
+/* Набор объектов бандла: SHA по 20 байт (ядро hist_seen через fsck_set) и
+ * типы рядом — порядок добавления сохраняется, для ПАКа набор сортируется. */
+struct bundle_obj {
+    char hex[41];
+    unsigned type;
+};
+
+struct bundle_objs {
+    struct fsck_set set;
+    struct bundle_obj *items;
+    size_t count;
+    size_t cap;
+};
+
+static void bundle_objs_begin(struct bundle_objs *objs)
+{
+    memset(objs, 0, sizeof(*objs));
+    fsck_set_init(&objs->set);
+}
+
+static void bundle_objs_free(struct bundle_objs *objs)
+{
+    free(objs->items);
+    fsck_set_free(&objs->set);
+    memset(objs, 0, sizeof(*objs));
+}
+
+/* 1 — объект новый и добавлен, 0 — уже был. */
+static int bundle_objs_add(struct bundle_objs *objs, const char *hex,
+                           unsigned type)
+{
+    if (fsck_set_add(&objs->set, hex) != 0)
+        return 0;
+    if (objs->count == objs->cap) {
+        objs->cap = objs->cap > 0 ? objs->cap * 2 : 64;
+        objs->items = xrealloc(objs->items,
+                               objs->cap * sizeof(*objs->items));
+    }
+    memcpy(objs->items[objs->count].hex, hex, 41);
+    objs->items[objs->count].type = type;
+    objs->count++;
+    return 1;
+}
+
+struct bundle_work {
+    char (*items)[41];
+    size_t count;
+    size_t cap;
+};
+
+static void bundle_work_push(struct bundle_work *work, const char *hex)
+{
+    if (work->count == work->cap) {
+        work->cap = work->cap > 0 ? work->cap * 2 : 64;
+        work->items = xrealloc(work->items,
+                               work->cap * sizeof(*work->items));
+    }
+    memcpy(work->items[work->count], hex, 41);
+    work->count++;
+}
+
+/* Все объекты, достижимые от корней: коммит — дерево и родители, дерево —
+ * записи (gitlink 160000 не разворачивается: это чужой репозиторий), тег —
+ * цель, блоб — ничего. Обход в ширину очередью: история бывает глубже стека. */
+static void bundle_collect(struct store *store, struct bundle_objs *objs,
+                           char **roots, size_t root_count)
+{
+    struct bundle_work work;
+    size_t i;
+
+    memset(&work, 0, sizeof(work));
+    for (i = 0; i < root_count; i++)
+        bundle_work_push(&work, roots[i]);
+    while (work.count > 0) {
+        char hex[41];
+        unsigned type = 0;
+        unsigned char *body = NULL;
+        uint64_t len = 0;
+
+        work.count--;
+        memcpy(hex, work.items[work.count], 41);
+        if (!bundle_load(store, hex, &type, &body, &len)) {
+            free(work.items);
+            fatal("bad object %s", hex);
+        }
+        if (!bundle_objs_add(objs, hex, type)) {
+            free(body);
+            continue;
+        }
+        if (type == OBJ_COMMIT) {
+            unsigned char tree[20];
+            uint64_t cursor = 0;
+
+            if (commit_tree_sha(body, len, tree) == 1) {
+                char tree_hex[41];
+
+                if (sha_bin_to_hex(tree, tree_hex) == 1) {
+                    tree_hex[40] = '\0';
+                    bundle_work_push(&work, tree_hex);
+                }
+            }
+            for (;;) {
+                commit_next_parent_s_request request;
+                struct kernel_parent parent;
+                char parent_hex[41];
+
+                memset(&request, 0, sizeof(request));
+                request.body = (uint64_t)(uintptr_t)body;
+                request.len = len;
+                request.cursor = (uint64_t)(uintptr_t)&cursor;
+                request.out = (uint64_t)(uintptr_t)&parent;
+                if (commit_next_parent_s(&request) != 1)
+                    break;
+                memcpy(parent_hex, (const char *)(uintptr_t)parent.hex, 40);
+                parent_hex[40] = '\0';
+                bundle_work_push(&work, parent_hex);
+            }
+        } else if (type == OBJ_TREE) {
+            uint64_t cursor = 0;
+
+            for (;;) {
+                tree_next_entry_s_request request;
+                struct kernel_tree_entry item;
+                char entry_hex[41];
+
+                memset(&request, 0, sizeof(request));
+                request.body = (uint64_t)(uintptr_t)body;
+                request.len = len;
+                request.cursor = (uint64_t)(uintptr_t)&cursor;
+                request.out = (uint64_t)(uintptr_t)&item;
+                if (tree_next_entry_s(&request) != 1)
+                    break;
+                if ((item.mode & 0170000) == 0160000)
+                    continue;       /* gitlink: объекта у нас нет */
+                if (sha_bin_to_hex((const void *)(uintptr_t)item.sha,
+                                  entry_hex) != 1)
+                    break;
+                entry_hex[40] = '\0';
+                bundle_work_push(&work, entry_hex);
+            }
+        } else if (type == OBJ_TAG) {
+            tag_target_request request;
+            unsigned char target[20];
+            char target_hex[41];
+
+            memset(&request, 0, sizeof(request));
+            request.body = (uint64_t)(uintptr_t)body;
+            request.len = len;
+            request.sha = (uint64_t)(uintptr_t)target;
+            if (tag_target(&request) == 1
+                && sha_bin_to_hex(target, target_hex) == 1) {
+                target_hex[40] = '\0';
+                bundle_work_push(&work, target_hex);
+            }
+        }
+        free(body);
+    }
+    free(work.items);
+}
+
+static int bundle_obj_cmp(const void *left, const void *right)
+{
+    const struct bundle_obj *a = (const struct bundle_obj *)left;
+    const struct bundle_obj *b = (const struct bundle_obj *)right;
+
+    return strcmp(a->hex, b->hex);
+}
+
+/* out = pos минус neg (как разность множеств у git: объект, достижимый от
+ * предпосылки, в пак не попадает, даже если достижим и от ссылки). */
+static void bundle_subtract(struct bundle_objs *out, struct bundle_objs *pos,
+                            struct bundle_objs *neg)
+{
+    size_t i;
+
+    for (i = 0; i < pos->count; i++) {
+        if (fsck_set_has(&neg->set, pos->items[i].hex))
+            continue;
+        bundle_objs_add(out, pos->items[i].hex, pos->items[i].type);
+    }
+}
+/* Ссылки, попавшие в шапку: имя КАК У GIT (полное имя ссылки или HEAD) и
+ * SHA её объекта. Повтор имени — одна строка (проба E: main main). */
+struct bundle_ref {
+    char *name;
+    char sha[41];
+};
+
+struct bundle_refs {
+    struct bundle_ref *items;
+    size_t count;
+    size_t cap;
+};
+
+static void bundle_ref_push(struct bundle_refs *refs, const char *name,
+                            const char *sha)
+{
+    size_t i;
+
+    for (i = 0; i < refs->count; i++) {
+        if (strcmp(refs->items[i].name, name) == 0)
+            return;
+    }
+    if (refs->count == refs->cap) {
+        refs->cap = refs->cap > 0 ? refs->cap * 2 : 8;
+        refs->items = xrealloc(refs->items,
+                               refs->cap * sizeof(*refs->items));
+    }
+    refs->items[refs->count].name = xstrdup(name);
+    memcpy(refs->items[refs->count].sha, sha, 41);
+    refs->count++;
+}
+
+static void bundle_refs_free(struct bundle_refs *refs)
+{
+    size_t i;
+
+    for (i = 0; i < refs->count; i++)
+        free(refs->items[i].name);
+    free(refs->items);
+    memset(refs, 0, sizeof(*refs));
+}
+
+/* Шаблон --glob: звезда совпадает и с «/» (проба D: шаблон refs/heads/ со
+ * звёздочкой находит refs/heads/a/b), а шаблон без звёзд — это имя целиком
+ * или каталог (refs/heads/a находит refs/heads/a/b). Префикс refs/
+ * добавляется, если шаблон с него не начинается (heads/ со звёздочкой
+ * находит refs/heads/...). */
+static int bundle_glob_match(const char *pattern, const char *name)
+{
+    if (strpbrk(pattern, "*?") == NULL) {
+        size_t len = strlen(pattern);
+
+        if (strcmp(pattern, name) == 0)
+            return 1;
+        if (len > 0 && pattern[len - 1] == '/')
+            return strncmp(pattern, name, len) == 0;
+        return strncmp(pattern, name, len) == 0 && name[len] == '/';
+    }
+    while (*pattern != '\0') {
+        if (*pattern == '*') {
+            pattern++;
+            for (;;) {
+                if (bundle_glob_match(pattern, name))
+                    return 1;
+                if (*name == '\0')
+                    return 0;
+                name++;
+            }
+        }
+        if (*name == '\0')
+            return 0;
+        if (*pattern == '?') {
+            pattern++;
+            name++;
+            continue;
+        }
+        if (*pattern != *name)
+            return 0;
+        pattern++;
+        name++;
+    }
+    return *name == '\0';
+}
+
+static void bundle_refs_load(struct refset *set, int *loaded)
+{
+    if (*loaded)
+        return;
+    refs_load(set, refs_root());
+    *loaded = 1;
+}
+
+/* --glob=<шаблон>: все ссылки по шаблону, в порядке for_each_ref (по имени). */
+static void bundle_add_glob(struct refset *set, const char *pattern,
+                            struct bundle_refs *refs)
+{
+    char *full;
+    size_t i;
+
+    if (strncmp(pattern, "refs/", 5) == 0) {
+        full = xstrdup(pattern);
+    } else {
+        full = xmalloc(strlen(pattern) + 6);
+        sprintf(full, "refs/%s", pattern);
+    }
+    for (i = 0; i < set->count; i++) {
+        struct ref_entry *entry = &set->items[i];
+
+        if (!entry->resolved)
+            continue;
+        if (!bundle_glob_match(full, entry->name))
+            continue;
+        bundle_ref_push(refs, entry->name, entry->sha);
+    }
+    free(full);
+}
+
+/* --all: все ссылки по возрастанию имени, затем HEAD (проба D: --all даёт
+ * refs/heads/..., refs/remotes/..., refs/signals/..., refs/tags/..., HEAD). */
+static void bundle_add_all(struct refset *set, struct bundle_refs *refs)
+{
+    char head[41];
+    size_t i;
+
+    for (i = 0; i < set->count; i++) {
+        if (!set->items[i].resolved)
+            continue;
+        bundle_ref_push(refs, set->items[i].name, set->items[i].sha);
+    }
+    if (head_target(set, NULL, refs_root(), head))
+        bundle_ref_push(refs, "HEAD", head);
+}
+
+/* Ссылка, объект которой ушёл в предпосылки, из шапки ВЫПАДАЕТ: у git она
+ * помечена «неинтересной» и строки не даёт (проба K: main side ^side — в
+ * шапке только main; main --not main — «Refusing to create empty bundle»). */
+static void bundle_refs_drop_excluded(struct bundle_refs *refs,
+                                      struct bundle_objs *neg)
+{
+    size_t i = 0;
+
+    while (i < refs->count) {
+        if (fsck_set_has(&neg->set, refs->items[i].sha)) {
+            free(refs->items[i].name);
+            memmove(&refs->items[i], &refs->items[i + 1],
+                    (refs->count - i - 1) * sizeof(*refs->items));
+            refs->count--;
+            continue;
+        }
+        i++;
+    }
+}
+
+/* Аргумент — имя ссылки? Тогда *name — ПОЛНОЕ имя (как в шапке бандла),
+ * out — SHA объекта ссылки. Правила rev-parse: "", refs/, refs/tags/,
+ * refs/heads/, refs/remotes/ и refs/remotes/<имя>/HEAD. Выражения вида
+ * main~1 и голые SHA сюда не попадают: у git такие аргументы строки в
+ * шапке не дают (проба D — «Refusing to create empty bundle»). */
+static int bundle_ref_by_name(struct refset *set, const char *arg,
+                              char **name, char out[41])
+{
+    static const char *const prefixes[] = {
+        "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/",
+    };
+    char buffer[4096];
+    size_t arg_len = strlen(arg);
+    size_t i;
+
+    for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        size_t prefix_len = strlen(prefixes[i]);
+        size_t full_len = prefix_len + arg_len;
+
+        if (full_len >= sizeof(buffer))
+            return 0;
+        memcpy(buffer, prefixes[i], prefix_len);
+        memcpy(buffer + prefix_len, arg, arg_len + 1);
+        if (lookup_ref(set, NULL, refs_root(), buffer, full_len, out)) {
+            *name = mg_text_copy(buffer, full_len);
+            return 1;
+        }
+        if (i + 1 == sizeof(prefixes) / sizeof(prefixes[0])
+            && full_len + 5 < sizeof(buffer)) {
+            memcpy(buffer + full_len, "/HEAD", 6);
+            if (lookup_ref(set, NULL, refs_root(), buffer, full_len + 5,
+                           out)) {
+                *name = mg_text_copy(buffer, full_len + 5);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Отрицательный аргумент: разыменовать цепочку тегов до коммита. */
+static int bundle_peel_commit(struct store *store, struct refset *set,
+                              int *loaded, const char *arg, char out[41])
+{
+    char hex[41];
+    int steps;
+
+    bundle_refs_load(set, loaded);
+    if (!resolve_rev(store, set, NULL, refs_root(), arg, hex))
+        return 0;
+    for (steps = 0; steps < 64; steps++) {
+        unsigned type = 0;
+        unsigned char *body = NULL;
+        uint64_t len = 0;
+
+        if (!bundle_load(store, hex, &type, &body, &len)) {
+            free(body);
+            return 0;
+        }
+        if (type == OBJ_COMMIT) {
+            free(body);
+            memcpy(out, hex, 41);
+            return 1;
+        }
+        if (type == OBJ_TAG) {
+            tag_target_request request;
+            unsigned char target[20];
+            int ok;
+
+            memset(&request, 0, sizeof(request));
+            request.body = (uint64_t)(uintptr_t)body;
+            request.len = len;
+            request.sha = (uint64_t)(uintptr_t)target;
+            ok = tag_target(&request) == 1
+                 && sha_bin_to_hex(target, hex) == 1;
+            free(body);
+            if (!ok)
+                return 0;
+            hex[40] = '\0';
+            continue;
+        }
+        free(body);
+        return 0;
+    }
+    return 0;
+}
+
+/* Первая строка сообщения коммита — комментарий предпосылки в шапке
+ * (проба E: «-6610ba63… two»; у git это subject). */
+static char *bundle_subject(struct store *store, const char *hex)
+{
+    unsigned type = 0;
+    unsigned char *body = NULL;
+    uint64_t len = 0;
+    size_t start = 0;
+    size_t end;
+    int found = 0;
+    char *out;
+
+    if (!bundle_load(store, hex, &type, &body, &len)
+        || type != OBJ_COMMIT) {
+        free(body);
+        return xstrdup("");
+    }
+    {
+        uint64_t i;
+
+        for (i = 0; i + 1 < len; i++) {
+            if (body[i] == '\n' && body[i + 1] == '\n') {
+                start = (size_t)i + 2;
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        free(body);
+        return xstrdup("");
+    }
+    end = start;
+    while (end < (size_t)len && body[end] != '\n')
+        end++;
+    out = mg_text_copy((const char *)body + start, end - start);
+    free(body);
+    return out;
+}
+
+struct bundle_pre {
+    char hex[41];
+    int64_t when;
+};
+
+static int bundle_pre_cmp(const void *left, const void *right)
+{
+    const struct bundle_pre *a = (const struct bundle_pre *)left;
+    const struct bundle_pre *b = (const struct bundle_pre *)right;
+
+    if (a->when > b->when)
+        return -1;
+    if (a->when < b->when)
+        return 1;
+    return strcmp(a->hex, b->hex);
+}
+
+/* Предпосылки — ГРАНИЦЫ обхода (rev-list --boundary): каждый коммит ВНЕ пака,
+ * который является родителем коммита В паке. Пробы K, L: main ^v1 даёт ДВЕ
+ * строки (оба вырезанных родителя), линейное main ^HEAD~N — одну (родитель
+ * включённого коммита), main ^orphan — ни одной. Порядок — по времени
+ * коммитера, как порядок выдачи rev-list. Никакого «отбрасывания предка»
+ * нет: проба L показала, что git пишет ОБА вырезанных родителя, даже когда
+ * один из них предок другого. */
+static void bundle_prereqs(struct store *store, struct bundle_objs *objs,
+                           struct mg_list *out)
+{
+    struct fsck_set seen;
+    struct bundle_pre *list = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    size_t i;
+
+    fsck_set_init(&seen);
+    for (i = 0; i < objs->count; i++) {
+        unsigned type = 0;
+        unsigned char *body = NULL;
+        uint64_t len = 0;
+        uint64_t cursor = 0;
+
+        if (objs->items[i].type != OBJ_COMMIT)
+            continue;
+        if (!bundle_load(store, objs->items[i].hex, &type, &body, &len))
+            continue;
+        for (;;) {
+            commit_next_parent_s_request request;
+            struct kernel_parent parent;
+            char parent_hex[41];
+
+            memset(&request, 0, sizeof(request));
+            request.body = (uint64_t)(uintptr_t)body;
+            request.len = len;
+            request.cursor = (uint64_t)(uintptr_t)&cursor;
+            request.out = (uint64_t)(uintptr_t)&parent;
+            if (commit_next_parent_s(&request) != 1)
+                break;
+            memcpy(parent_hex, (const char *)(uintptr_t)parent.hex, 40);
+            parent_hex[40] = '\0';
+            if (fsck_set_has(&objs->set, parent_hex))
+                continue;       /* родитель тоже в паке — не граница */
+            if (fsck_set_add(&seen, parent_hex) != 0)
+                continue;       /* уже кандидат */
+            {
+                unsigned ptype = 0;
+                unsigned char *pbody = NULL;
+                uint64_t plen = 0;
+                long when = -1;
+
+                if (bundle_load(store, parent_hex, &ptype, &pbody, &plen)
+                    && ptype == OBJ_COMMIT)
+                    when = commit_committer_time(pbody, plen);
+                free(pbody);
+                if (count == cap) {
+                    cap = cap > 0 ? cap * 2 : 8;
+                    list = xrealloc(list, cap * sizeof(*list));
+                }
+                memcpy(list[count].hex, parent_hex, 41);
+                list[count].when = when < 0 ? 0 : (int64_t)when;
+                count++;
+            }
+        }
+        free(body);
+    }
+    fsck_set_free(&seen);
+    if (count > 1)
+        qsort(list, count, sizeof(*list), bundle_pre_cmp);
+    for (i = 0; i < count; i++)
+        mg_list_add(out, list[i].hex);
+    free(list);
+}
+/* ПАК-файл бандла: заголовок ядра, по записи на объект (дельт нет — такой
+ * пак git принимает, приёмка среза это и проверяет), трейлер SHA-1 ядром. */
+static unsigned char *bundle_pack(struct store *store, struct bundle_objs *objs,
+                                  size_t *out_len)
+{
+    unsigned char *buf;
+    size_t cap;
+    size_t written;
+    size_t i;
+
+    if (objs->count > 0xFFFFFFFFu)
+        fatal("too many objects for a pack");
+    if (objs->count > 1)
+        qsort(objs->items, objs->count, sizeof(*objs->items),
+              bundle_obj_cmp);
+    cap = 12 + 20 + objs->count * 64;
+    buf = xmalloc(cap);
+    if (pack_header((unsigned)objs->count, buf) != 12)
+        fatal("pack_header failed");
+    written = 12;
+    for (i = 0; i < objs->count; i++) {
+        unsigned type = 0;
+        unsigned char *body = NULL;
+        uint64_t len = 0;
+        uint64_t need;
+        long got;
+
+        if (!bundle_load(store, objs->items[i].hex, &type, &body, &len))
+            fatal("bad object %s", objs->items[i].hex);
+        if (len > 0xFFFFFFFFu) {
+            free(body);
+            fatal("object %s is too large for a pack", objs->items[i].hex);
+        }
+        /* Тело сжимает deflate_dyn; запас 2*len + 1024 — тот же, что у
+         * zlib_pack свободного объекта. */
+        need = (uint64_t)len * 2 + 1024 + 32;
+        if ((uint64_t)written + need + 20 > (uint64_t)cap) {
+            while ((uint64_t)written + need + 20 > (uint64_t)cap)
+                cap = cap > 0 ? cap * 2 : 1024;
+            buf = xrealloc(buf, cap);
+        }
+        got = pack_entry(type, (unsigned)len, body, buf + written);
+        free(body);
+        if (got <= 0)
+            fatal("pack_entry failed for %s", objs->items[i].hex);
+        written += (size_t)got;
+    }
+    if (pack_trailer(buf, (uint64_t)written, buf + written) != 20)
+        fatal("pack_trailer failed");
+    written += 20;
+    *out_len = written;
+    return buf;
+}
+
+/* Запись бандла: <файл>.lock через O_CREAT|O_EXCL и rename, как git.
+ * Занятый путь к каталогу — дословно «fatal: Unable to create '<путь>.lock'». */
+static void bundle_write(const char *file, const unsigned char *data,
+                         size_t len)
+{
+    char *absolute = mg_join_cwd(file);
+    char *lock = xmalloc(strlen(absolute) + 6);
+    size_t done = 0;
+    int fd;
+
+    sprintf(lock, "%s.lock", absolute);
+    fd = open(lock, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0) {
+        fprintf(stderr, "fatal: Unable to create '%s': %s\n", lock,
+                strerror(errno));
+        exit(128);
+    }
+    while (done < len) {
+        ssize_t wrote = write(fd, data + done, len - done);
+
+        if (wrote < 0) {
+            int saved = errno;
+
+            if (saved == EINTR)
+                continue;
+            close(fd);
+            unlink(lock);
+            fatal("cannot write '%s': %s", lock, strerror(saved));
+        }
+        done += (size_t)wrote;
+    }
+    if (close(fd) != 0) {
+        int saved = errno;
+
+        unlink(lock);
+        fatal("cannot write '%s': %s", lock, strerror(saved));
+    }
+    if (rename(lock, absolute) != 0) {
+        int saved = errno;
+
+        unlink(lock);
+        fatal("cannot rename '%s': %s", absolute, strerror(saved));
+    }
+    free(lock);
+    free(absolute);
+}
+
+static void usage_bundle_main(void)
+{
+    fputs("usage: git bundle create [-q | --quiet | --progress]\n"
+          "                         [--version=<version>] <file> <git-rev-list-args>\n"
+          "   or: git bundle verify [-q | --quiet] <file>\n"
+          "   or: git bundle list-heads <file> [<refname>...]\n"
+          "   or: git bundle unbundle [--progress] <file> [<refname>...]\n"
+          "\n", stderr);
+}
+
+static void usage_bundle_create(void)
+{
+    fputs("usage: git bundle create [-q | --quiet | --progress]\n"
+          "                         [--version=<version>] <file> <git-rev-list-args>\n"
+          "\n"
+          "    -q, --[no-]quiet      do not show progress meter\n"
+          "    --[no-]progress       show progress meter\n"
+          "    --[no-]version <n>    specify bundle format version\n"
+          "\n", stderr);
+}
+
+static void usage_bundle_verify(void)
+{
+    fputs("usage: git bundle verify [-q | --quiet] <file>\n"
+          "\n"
+          "    -q, --[no-]quiet      do not show bundle details\n"
+          "\n", stderr);
+}
+
+/* bundle create <файл> [--glob=<шаблон>] [<ref>...] [^<ref>|--not <ref>...]
+ * Опции create стоят ДО файла: после файла аргументы уходят в rev-list
+ * (проба F: «--glob» после файла — «unknown option» и код 129). */
+static int cmd_bundle_create(struct store *store, int argc, char **argv)
+{
+    const char *file = NULL;
+    struct bundle_refs refs;
+    struct mg_list negs;
+    struct refset set;
+    int loaded = 0;
+    int sense = 1;
+    int i;
+
+    memset(&refs, 0, sizeof(refs));
+    memset(&negs, 0, sizeof(negs));
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (file == NULL) {
+            /* Опции create стоят ДО файла: parse_options git останавливается
+             * на первом не-опционном аргументе, а незнакомая опция здесь —
+             * «error: unknown option» и код 129 (проба J). */
+            if (strcmp(arg, "-q") == 0 || strcmp(arg, "--quiet") == 0
+                || strcmp(arg, "--no-quiet") == 0)
+                continue;
+            if (arg[0] == '-' && arg[1] != '\0') {
+                fprintf(stderr, "error: unknown option `%s'\n",
+                        skip_dashes(arg));
+                usage_bundle_create();
+                return 129;
+            }
+            file = arg;
+            continue;
+        }
+        /* Аргументы rev-list — после файла (он уже разобран): --glob, --all,
+         * --not, ^rev и ревизии. Незнакомое здесь — «error: unrecognized
+         * argument» и код 1 (проба J). */
+        if (strcmp(arg, "--quiet") == 0 || strcmp(arg, "--no-quiet") == 0)
+            continue;
+        if (strncmp(arg, "--glob=", 7) == 0) {
+            bundle_refs_load(&set, &loaded);
+            bundle_add_glob(&set, arg + 7, &refs);
+            continue;
+        }
+        if (strcmp(arg, "--glob") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "fatal: --glob requires a value\n");
+                return 128;
+            }
+            i++;
+            bundle_refs_load(&set, &loaded);
+            bundle_add_glob(&set, argv[i], &refs);
+            continue;
+        }
+        if (strcmp(arg, "--all") == 0) {
+            bundle_refs_load(&set, &loaded);
+            bundle_add_all(&set, &refs);
+            continue;
+        }
+        if (strcmp(arg, "--not") == 0) {
+            sense = !sense;
+            continue;
+        }
+        if (strcmp(arg, "--") == 0)
+            break;              /* дальше идут пути: у git пустой бандл */
+        if (arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "error: unrecognized argument: %s\n", arg);
+            return 1;
+        }
+        bundle_refs_load(&set, &loaded);
+        if (arg[0] == '^') {
+            char peeled[41];
+
+            if (!bundle_peel_commit(store, &set, &loaded, arg + 1, peeled)) {
+                fprintf(stderr, "fatal: bad revision '%s'\n", arg);
+                return 128;
+            }
+            mg_list_add(&negs, peeled);
+            continue;
+        }
+        if (!sense) {
+            char peeled[41];
+
+            if (!bundle_peel_commit(store, &set, &loaded, arg, peeled)) {
+                fprintf(stderr, "fatal: bad revision '%s'\n", arg);
+                return 128;
+            }
+            mg_list_add(&negs, peeled);
+            continue;
+        }
+        {
+            char *name = NULL;
+            char sha[41];
+
+            if (bundle_ref_by_name(&set, arg, &name, sha)) {
+                bundle_ref_push(&refs, name, sha);
+                free(name);
+                continue;
+            }
+            /* Не ссылка (sha, <rev>~1, ^{…}) — строки в шапке нет, как у git,
+             * но аргумент обязан РАЗРЕШАТЬСЯ: иначе «ambiguous argument». */
+            {
+                char probe[41];
+
+                if (!resolve_rev(store, &set, NULL, refs_root(), arg, probe))
+                    ambiguous_argument(arg);
+            }
+        }
+    }
+    if (file == NULL) {
+        fputs("fatal: need a <file> argument\n\n", stderr);
+        usage_bundle_create();
+        free(negs.items);
+        bundle_refs_free(&refs);
+        return 129;
+    }
+    if (refs.count == 0) {
+        fputs("fatal: Refusing to create empty bundle.\n", stderr);
+        mg_list_free(&negs);
+        bundle_refs_free(&refs);
+        return 128;
+    }
+    {
+        struct bundle_objs pos;
+        struct bundle_objs neg;
+        struct bundle_objs final;
+        struct mg_list prereqs;
+        char **roots;
+        size_t i2;
+
+        bundle_objs_begin(&pos);
+        bundle_objs_begin(&neg);
+        bundle_objs_begin(&final);
+        memset(&prereqs, 0, sizeof(prereqs));
+        roots = xmalloc(refs.count * sizeof(*roots));
+        for (i2 = 0; i2 < refs.count; i2++)
+            roots[i2] = refs.items[i2].sha;
+        bundle_collect(store, &pos, roots, refs.count);
+        free(roots);
+        if (negs.count > 0)
+            bundle_collect(store, &neg, negs.items, negs.count);
+        bundle_refs_drop_excluded(&refs, &neg);
+        if (refs.count == 0) {
+            fputs("fatal: Refusing to create empty bundle.\n", stderr);
+            bundle_objs_free(&pos);
+            bundle_objs_free(&neg);
+            bundle_objs_free(&final);
+            mg_list_free(&negs);
+            bundle_refs_free(&refs);
+            return 128;
+        }
+        bundle_subtract(&final, &pos, &neg);
+        bundle_prereqs(store, &final, &prereqs);
+        {
+            struct bytebuf out;
+            unsigned char *pack;
+            size_t pack_len = 0;
+
+            memset(&out, 0, sizeof(out));
+            bytebuf_add(&out, "# v2 git bundle\n", 16);
+            for (i2 = 0; i2 < prereqs.count; i2++) {
+                char *subject = bundle_subject(store, prereqs.items[i2]);
+
+                bytebuf_add(&out, "-", 1);
+                bytebuf_add(&out, prereqs.items[i2], 40);
+                bytebuf_add(&out, " ", 1);
+                bytebuf_add(&out, subject, strlen(subject));
+                bytebuf_add(&out, "\n", 1);
+                free(subject);
+            }
+            for (i2 = 0; i2 < refs.count; i2++) {
+                bytebuf_add(&out, refs.items[i2].sha, 40);
+                bytebuf_add(&out, " ", 1);
+                bytebuf_add(&out, refs.items[i2].name,
+                            strlen(refs.items[i2].name));
+                bytebuf_add(&out, "\n", 1);
+            }
+            bytebuf_add(&out, "\n", 1);
+            if (final.count > 0) {
+                pack = bundle_pack(store, &final, &pack_len);
+                bytebuf_add(&out, pack, pack_len);
+                free(pack);
+            }
+            bundle_write(file, out.data, out.len);
+            free(out.data);
+        }
+        mg_list_free(&prereqs);
+        bundle_objs_free(&pos);
+        bundle_objs_free(&neg);
+        bundle_objs_free(&final);
+    }
+    mg_list_free(&negs);
+    bundle_refs_free(&refs);
+    return 0;
+}
+/* Объект есть в хранилище (проверка предпосылок при verify). */
+static int bundle_object_exists(struct store *store, const char *hex)
+{
+    if (backend == BACKEND_GIT)
+        return git_object_exists(hex);
+    {
+        struct kernel_idx_entry entry;
+
+        store_lookup(store, hex, &entry);
+        return entry.found == 1;
+    }
+}
+
+struct bundle_line {
+    char sha[41];
+    char *name;             /* у предпосылок не нужно: free сразу */
+};
+
+/* Строка шапки: «[-]<40 hex> <имя>». 1 — разобрана, 0 — нет. */
+static int bundle_parse_line(const unsigned char *line, size_t len,
+                             int *prereq, char sha[41], char **name)
+{
+    size_t pos = 0;
+    size_t i;
+
+    *prereq = 0;
+    *name = NULL;
+    if (len > 0 && line[0] == '-') {
+        *prereq = 1;
+        pos = 1;
+    }
+    if (len < pos + 41)
+        return 0;
+    for (i = 0; i < 40; i++) {
+        unsigned char ch = line[pos + i];
+
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
+              || (ch >= 'A' && ch <= 'F')))
+            return 0;
+    }
+    if (line[pos + 40] != ' ')
+        return 0;
+    memcpy(sha, line + pos, 40);
+    sha[40] = '\0';
+    for (i = 0; i < 40; i++) {
+        if (sha[i] >= 'A' && sha[i] <= 'F')
+            sha[i] = (char)(sha[i] - 'A' + 'a');
+    }
+    *name = mg_text_copy((const char *)line + pos + 41, len - pos - 41);
+    return 1;
+}
+
+static void bundle_lines_free(struct bundle_line *list, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++)
+        free(list[i].name);
+    free(list);
+}
+
+static void bundle_line_push(struct bundle_line **list, size_t *count,
+                             size_t *cap, const char sha[41], char *name)
+{
+    if (*count == *cap) {
+        *cap = *cap > 0 ? *cap * 2 : 8;
+        *list = xrealloc(*list, *cap * sizeof(**list));
+    }
+    memcpy((*list)[*count].sha, sha, 41);
+    (*list)[*count].name = name;
+    (*count)++;
+}
+
+/* bundle verify <файл>: git проверяет ШАПКУ и наличие предпосылок в
+ * репозитории; сам ПАК не проверяется (пробы B: обрезанный файл, шапка без
+ * пака и пак с испорченным байтом дают «is okay» и код 0). */
+static int cmd_bundle_verify(struct store *store, int argc, char **argv)
+{
+    const char *file = NULL;
+    uint64_t len = 0;
+    unsigned char *content;
+    struct bundle_line *refs = NULL;
+    struct bundle_line *pre = NULL;
+    size_t ref_count = 0;
+    size_t ref_cap = 0;
+    size_t pre_count = 0;
+    size_t pre_cap = 0;
+    size_t pos;
+    int quiet = 0;
+    int i;
+
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (strcmp(arg, "-q") == 0 || strcmp(arg, "--quiet") == 0) {
+            quiet = 1;
+            continue;
+        }
+        if (strcmp(arg, "--no-quiet") == 0) {
+            quiet = 0;
+            continue;
+        }
+        if (arg[0] == '-' && arg[1] != '\0') {
+            fprintf(stderr, "error: unknown option `%s'\n", skip_dashes(arg));
+            usage_bundle_verify();
+            return 129;
+        }
+        if (file != NULL) {
+            usage_bundle_verify();
+            return 129;
+        }
+        file = arg;
+    }
+    if (file == NULL) {
+        fputs("fatal: need a <file> argument\n\n", stderr);
+        usage_bundle_verify();
+        return 129;
+    }
+    {
+        struct stat st;
+
+        if (lstat(file, &st) != 0) {
+            fprintf(stderr, "error: could not open '%s'\n", file);
+            return 1;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            fprintf(stderr, "error: '%s' does not look like a v2 or v3 "
+                    "bundle file\n", file);
+            return 1;
+        }
+    }
+    content = read_file_if_exists(file, &len);
+    if (content == NULL) {
+        fprintf(stderr, "error: could not open '%s'\n", file);
+        return 1;
+    }
+    {
+        size_t first = 0;
+
+        while (first < (size_t)len && content[first] != '\n')
+            first++;
+        if (!(first == 15 && memcmp(content, "# v2 git bundle", 15) == 0)
+            && !(first == 15
+                 && memcmp(content, "# v3 git bundle", 15) == 0)) {
+            fprintf(stderr, "error: '%s' does not look like a v2 or v3 "
+                    "bundle file\n", file);
+            free(content);
+            return 1;
+        }
+        pos = first < (size_t)len ? first + 1 : (size_t)len;
+    }
+    /* v3: строки «@ключ=значение»; формат объектов у нас только sha1. */
+    while (pos < (size_t)len && content[pos] == '@') {
+        size_t end = pos;
+
+        while (end < (size_t)len && content[end] != '\n')
+            end++;
+        if (end - pos > 15
+            && memcmp(content + pos, "@object-format=", 15) == 0
+            && !(end - pos == 19
+                 && memcmp(content + pos + 15, "sha1", 4) == 0)) {
+            char what[192];
+
+            snprintf(what, sizeof(what), "bundle object format '%.*s'",
+                     (int)(end - pos - 15), (const char *)content + pos + 15);
+            free(content);
+            unsupported(what, "only sha1 bundles are read");
+        }
+        pos = end < (size_t)len ? end + 1 : (size_t)len;
+    }
+    while (pos < (size_t)len) {
+        size_t end = pos;
+
+        while (end < (size_t)len && content[end] != '\n')
+            end++;
+        if (end >= (size_t)len) {
+            /* Хвост без перевода строки git не разбирает вовсе: у него
+             * strbuf_getwholeline_fd на EOF возвращает ошибку, и строка
+             * пропускается (проба C: обрезанный файл — «0 refs» и код 0). */
+            break;
+        }
+        if (end == pos) {
+            pos = end + 1;      /* пустая строка: дальше ПАК */
+            break;
+        }
+        {
+            int prereq = 0;
+            char sha[41];
+            char *name = NULL;
+
+            if (!bundle_parse_line(content + pos, end - pos, &prereq, sha,
+                                   &name)) {
+                fprintf(stderr,
+                        "error: unrecognized header: %.*s (%d)\n",
+                        (int)(end - pos), (const char *)content + pos,
+                        (int)(end - pos));
+                free(name);
+                free(content);
+                bundle_lines_free(refs, ref_count);
+                bundle_lines_free(pre, pre_count);
+                return 1;
+            }
+            if (prereq) {
+                free(name);
+                bundle_line_push(&pre, &pre_count, &pre_cap, sha, NULL);
+            } else {
+                bundle_line_push(&refs, &ref_count, &ref_cap, sha, name);
+            }
+        }
+        pos = end + 1;
+    }
+    free(content);
+    {
+        int *missing = NULL;
+        size_t miss = 0;
+        size_t k;
+
+        if (pre_count > 0) {
+            missing = xmalloc(pre_count * sizeof(*missing));
+            memset(missing, 0, pre_count * sizeof(*missing));
+            for (k = 0; k < pre_count; k++) {
+                if (!bundle_object_exists(store, pre[k].sha)) {
+                    missing[k] = 1;
+                    miss++;
+                }
+            }
+        }
+        if (miss > 0) {
+            fputs("error: Repository lacks these prerequisite commits:\n",
+                  stderr);
+            for (k = 0; k < pre_count; k++) {
+                if (missing[k])
+                    fprintf(stderr, "error: %s \n", pre[k].sha);
+            }
+            free(missing);
+            bundle_lines_free(refs, ref_count);
+            bundle_lines_free(pre, pre_count);
+            return 1;
+        }
+        free(missing);
+    }
+    if (!quiet) {
+        size_t k;
+
+        if (ref_count == 1)
+            printf("The bundle contains this ref:\n");
+        else
+            printf("The bundle contains these %lu refs:\n",
+                   (unsigned long)ref_count);
+        for (k = 0; k < ref_count; k++)
+            printf("%s %s\n", refs[k].sha, refs[k].name);
+        if (pre_count == 0) {
+            printf("The bundle records a complete history.\n");
+        } else {
+            if (pre_count == 1)
+                printf("The bundle requires this ref:\n");
+            else
+                printf("The bundle requires these %lu refs:\n",
+                       (unsigned long)pre_count);
+            /* git печатает «<sha> » — пустое имя предпосылки и пробел. */
+            for (k = 0; k < pre_count; k++)
+                printf("%s \n", pre[k].sha);
+        }
+        printf("The bundle uses this hash algorithm: sha1\n");
+    }
+    fprintf(stderr, "%s is okay\n", file);
+    bundle_lines_free(refs, ref_count);
+    bundle_lines_free(pre, pre_count);
+    return 0;
+}
+
+static int cmd_bundle(int argc, char **argv)
+{
+    struct store store;
+
+    if (argc == 0) {
+        fputs("error: need a subcommand\n", stderr);
+        usage_bundle_main();
+        return 0;               /* git 2.53.0 отвечает кодом 0 */
+    }
+    if (strcmp(argv[0], "create") == 0) {
+        if (!mg_have_repository())
+            bundle_need_repository(1);
+        objects_open(&store, store_dir());
+        return cmd_bundle_create(&store, argc - 1, argv + 1);
+    }
+    if (strcmp(argv[0], "verify") == 0) {
+        if (!mg_have_repository())
+            bundle_need_repository(0);
+        objects_open(&store, store_dir());
+        return cmd_bundle_verify(&store, argc - 1, argv + 1);
+    }
+    {
+        char what[192];
+
+        snprintf(what, sizeof(what), "bundle %s", argv[0]);
+        unsupported(what, "gitsignals calls bundle create and verify only");
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *command;
@@ -15262,6 +17345,10 @@ int main(int argc, char **argv)
         return cmd_count_objects(argc, argv);
     if (strcmp(command, "fsck") == 0)
         return cmd_fsck(argc, argv);
+    if (strcmp(command, "remote") == 0)
+        return cmd_remote(argc, argv);
+    if (strcmp(command, "bundle") == 0)
+        return cmd_bundle(argc, argv);
     fprintf(stderr, PROGRAM ": unknown command '%s'\n", command);
     usage_main();
     return 129;

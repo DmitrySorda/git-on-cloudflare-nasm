@@ -93,10 +93,10 @@ build/scan_git_forms.py с учётом продолжений строк по �
   refs.list) продолжает работать как раньше.
 - Платформа: ядро — NASM, -f elf64, System V AMD64 (5595 инструкций);
   драйвер — portable C без __asm__, ввод-вывод через pread/pwrite; сборка
-  make + nasm -f elf64; бинарник build/minigit — 315 256 байт, ELF x86-64,
+  make + nasm -f elf64; бинарник build/minigit — 350 648 байт, ELF x86-64,
   glibc. Целей под aarch64, Android, iOS, Windows, macOS нет ни одной.
-- Стенд и проверки: make verify-minigit — PASS 4588 сверок (стенды срезов
-  16–31; стенд 27 держит пороги массовой выдачи); make test — 3224 точки, 0 F;
+- Стенд и проверки: make verify-minigit — PASS 4848 сверок (стенды срезов
+  16–32; стенд 27 держит пороги массовой выдачи); make test — 3224 точки, 0 F;
   make check-c-call — 21/0; make fuzz —
   121 случай, 0 провалов; make gate по reports/coverage.md — 6596 из 6596
   инструкций, 123 функции, PASS.
@@ -122,7 +122,7 @@ build/scan_git_forms.py с учётом продолжений строк по �
   46fac19 (20), b55379b (21), 9490ad8 (22), 8089af3 (23a), 8bf516f (23b),
   2d8026e (23c–23d), 41f2224 (24a) и 6fc913f (24b); поверх — срез 25a (скорость
   inflate в ядре) и снимок показателя скорости (tools/bench_read.py);
-  документация — разделы 44–66 PROTOCOL.
+  документация — разделы 44–67 PROTOCOL.
 
 ## 4. Порядок закрытия разрыва
 
@@ -155,8 +155,11 @@ build/scan_git_forms.py с учётом продолжений строк по �
    (fsck --strict 0 ошибок), а fast-import даёт ТОТ ЖЕ SHA, что git на том же
    потоке. Осталось вне .git-цикла: транспорт (remote/bundle/fetch/push) и
    кросс-платформа.
-6. Транспорт и обслуживание: remote (5), bundle (3), fetch (1), push (1),
-   gc (1), count-objects (2), fsck (1).
+6. Транспорт и обслуживание: `remote` (5) и `bundle` (3) — ВЫПОЛНЕНО срезом 32
+   (раздел 67): config байт в байт, бандл — шапка как у git и ПАК ЯДРОМ, настоящий
+   `git bundle verify` и `git clone` принимают наш файл, в том числе из своего
+   хранилища. count-objects (2) и fsck (1) — срез 31. Осталось: fetch (1), push (1)
+   по локальному пути; сети (ssh/http) — осознанно вне рамок (отказ 129); gc (1).
 7. Кросс-платформа: порт ядра и цели сборки под aarch64, Android, iOS,
    Windows, macOS — без этого цель «кросс-платформенное» не выполнена.
 

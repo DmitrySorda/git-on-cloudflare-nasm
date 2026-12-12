@@ -6845,6 +6845,819 @@ printf '        у мини-гита — по возрастанию SHA (све
 printf '      * поток крупнее 100 объектов git пакует, мини-гит всегда\n'
 printf '        пишет свободные объекты; на потоках gitsignals этого нет.\n'
 
+
+# ==================== срез minigit-21: транспорт — remote и bundle ==========
+# Срез 32: gitsignals зовёт remote -v / get-url / add и bundle create / verify.
+# Правила сняты пробами git 2.53.0 (build/minigit-21_probe_{remote,bundle}_*) и
+# сверяются здесь дословно. Две группы:
+#   * remote — КАЖДАЯ форма в двух одинаковых репозиториях: в «g» её ведёт git,
+#     в «m» та же строка со словом git, заменённым мини-гитом. Сверяются код,
+#     stdout, stderr и .git/config БАЙТ В БАЙТ;
+#   * bundle — наш шар создания сравнивается с git по ШАПКЕ (v2, строки
+#     ссылок, предпосылки) и по НАБОРУ ОБЪЕКТОВ пака (git index-pack +
+#     verify-pack), а затем ПРИЁМКА НАСТОЯЩИМ git: bundle verify, list-heads,
+#     clone, fsck --strict на клоне.
+section 'стенд 34: remote и bundle (срез 32)'
+
+S34ROOT=$ROOT/s34
+S34PAIRS=0
+mkdir -p "$S34ROOT"
+S34CALLS=0
+S34MAIN=0000000000000000000000000000000000000000
+
+# Обёртка «мини-гит вместо git» со счётчиком: он доказывает, что в стенде
+# действительно работали ОБЕ стороны (барьер, как в стенде 32).
+# Счётчик — ФАЙЛОМ: s34_mgit зовётся внутри подоболочки (cd && eval), и
+# переменная оболочки там бы не сохранилась (грабля стенда 34: барьер «мини-гит
+# вызывался столько раз, сколько форм» сначала считал нули).
+s34_mgit() {
+    printf 'minigit\n' >> "$S34ROOT/calls.log"
+    "$BIN" "$@"
+}
+
+# --- фикстура ---------------------------------------------------------------
+# Одна и та же история в любом каталоге: три коммита с РАЗНЫМИ сообщениями,
+# вложенный каталог, пустой файл, исполняемый файл, символическая ссылка,
+# lightweight и annotated теги, ветка side, refs/signals/*, refs/remotes/*,
+# ветка с «/» в имени и СЛИЯНИЕ (два родителя — проверка границ-предпосылок).
+s34_fixture() { # каталог
+    rm -rf "$1"
+    mkdir -p "$1"
+    git init -q -b main "$1" || exit 1
+    (
+        cd "$1" || exit 1
+        export GIT_AUTHOR_NAME='A U Thor' GIT_AUTHOR_EMAIL='author@example.invalid'
+        export GIT_COMMITTER_NAME='C O Mitter' GIT_COMMITTER_EMAIL='committer@example.invalid'
+        export GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'
+        mkdir -p sub/deep
+        printf 'one\n' > a.txt
+        printf 'inner\n' > sub/inner.txt
+        printf 'deep\n' > sub/deep/x.txt
+        : > empty.txt
+        git add -A
+        git commit -qm 'first commit'
+        printf 'two\n' > b.txt
+        printf '#!/bin/sh\necho hi\n' > run.sh
+        chmod 0755 run.sh
+        git add -A
+        GIT_AUTHOR_DATE='1700100000 +0000' GIT_COMMITTER_DATE='1700100000 +0000' \
+            git commit -qm 'second commit'
+        git tag v1
+        git tag -a -m 'tag of second' atag
+        printf 'three\n' > c.txt
+        ln -s a.txt link.txt
+        git add -A
+        GIT_AUTHOR_DATE='1700200000 +0000' GIT_COMMITTER_DATE='1700200000 +0000' \
+            git commit -qm 'third commit'
+        git checkout -q -b side HEAD~2
+        printf 'side\n' > s.txt
+        git add -A
+        GIT_AUTHOR_DATE='1700300000 +0000' GIT_COMMITTER_DATE='1700300000 +0000' \
+            git commit -qm 'side commit'
+        git checkout -q main
+        GIT_AUTHOR_DATE='1700400000 +0000' GIT_COMMITTER_DATE='1700400000 +0000' \
+            git merge -q --no-ff -m 'merge side' side
+        git update-ref refs/signals/todo__1 "$(git rev-parse HEAD~1)"
+        git update-ref refs/signals/todo__2 "$(git rev-parse HEAD)"
+        git update-ref refs/remotes/origin/main "$(git rev-parse HEAD~2)"
+        git branch a/b HEAD~3
+    ) > "$S34ROOT/fixture.log" 2>&1 || {
+        printf 'FAIL: стенд 34: фикстура не собралась (журнал %s)\n' \
+            "$S34ROOT/fixture.log" >&2
+        exit 1
+    }
+}
+
+S34BASE=$S34ROOT/base
+s34_fixture "$S34BASE"
+check_condition 'стенд 34: фикстура собрана' $?
+S34MAIN=$(git -C "$S34BASE" rev-parse main)
+printf 'INFO: стенд 34: фикстура %s, коммитов %s\n' "$S34MAIN" \
+    "$(git -C "$S34BASE" rev-list --count --all)"
+
+# --- (а) remote: две одинаковые копии, git против мини-гита -----------------
+# s34_pair <метка> <подготовка> <команда>. Подготовка и команда исполняются
+# ВНУТРИ каталога репозитория; в команде слово «git » заменяется вызовом
+# s34_mgit. Сверяются код, stdout, stderr и .git/config байт в байт.
+s34_pair() { # метка, подготовка, команда
+    local label=$1 setup=$2 cmd=$3
+    local G=$S34ROOT/pg M=$S34ROOT/pm rc_g rc_m mg
+    rm -rf "$G" "$M"
+    cp -a "$S34BASE" "$G"
+    cp -a "$S34BASE" "$M"
+    ( cd "$G" && eval "$setup" ) > /dev/null 2>&1
+    ( cd "$M" && eval "$setup" ) > /dev/null 2>&1
+    ( cd "$G" && eval "$cmd" ) > "$S34ROOT/pg.out" 2> "$S34ROOT/pg.err"
+    rc_g=$?
+    mg=${cmd//"git "/"s34_mgit "}
+    ( cd "$M" && eval "$mg" ) > "$S34ROOT/pm.out" 2> "$S34ROOT/pm.err"
+    rc_m=$?
+    checks=$((checks + 1))
+    if [ "$rc_g" = "$rc_m" ] \
+        && cmp -s "$S34ROOT/pg.out" "$S34ROOT/pm.out" \
+        && cmp -s "$S34ROOT/pg.err" "$S34ROOT/pm.err" \
+        && cmp -s "$G/.git/config" "$M/.git/config"; then
+        return 0
+    fi
+    fails=$((fails + 1))
+    printf 'FAIL: стенд 34 (%s): код git=%s мини-гит=%s\n' \
+        "$label" "$rc_g" "$rc_m"
+    cmp -s "$S34ROOT/pg.out" "$S34ROOT/pm.out" || {
+        printf '  stdout git:     %s\n' "$(head -3 "$S34ROOT/pg.out")"
+        printf '  stdout minigit: %s\n' "$(head -3 "$S34ROOT/pm.out")"
+    }
+    cmp -s "$S34ROOT/pg.err" "$S34ROOT/pm.err" || {
+        printf '  stderr git:     %s\n' "$(head -4 "$S34ROOT/pg.err")"
+        printf '  stderr minigit: %s\n' "$(head -4 "$S34ROOT/pm.err")"
+    }
+    cmp -s "$G/.git/config" "$M/.git/config" || {
+        printf '  .git/config отличается:\n'
+        diff "$G/.git/config" "$M/.git/config" | head -12 | sed 's/^/    /'
+    }
+}
+
+# Барьер: подстановка обязана работать, иначе обе стороны прогоняли бы git.
+S34PROBE="git remote -v"
+check_condition 'стенд 34: подстановка git→мини-гит работает (барьер)' \
+    "$([ "${S34PROBE//"git "/"s34_mgit "}" = "s34_mgit remote -v" ] \
+       && echo 0 || echo 1)"
+
+s34_pair 'remote -v без remotes' '' 'git remote -v'
+s34_pair 'remote без remotes' '' 'git remote'
+s34_pair 'get-url несуществующего' '' 'git remote get-url origin'
+s34_pair 'add: первый remote' '' 'git remote add origin https://example.com/a.git'
+s34_pair 'add: повторный (код 3)' \
+    'git remote add origin /tmp/first.git' \
+    'git remote add origin /tmp/second.git'
+s34_pair 'add: несколько remotes' '' \
+    'git remote add origin /tmp/a.git; git remote add up /tmp/b.git'
+s34_pair 'add: URL с пробелом внутри' '' 'git remote add sp "/tmp/x y/z.git"'
+s34_pair 'add: URL с кавычкой' '' 'git remote add q "/tmp/q\"r.git"'
+s34_pair 'add: URL с решёткой и точкой с запятой' '' \
+    'git remote add h "/tmp/a#b;c.git"'
+s34_pair 'add: URL с ведущим пробелом' '' 'git remote add l " lead.git"'
+s34_pair 'add: URL с обратным слешем' '' 'git remote add b "/tmp/b\\c.git"'
+s34_pair 'add: пустой URL' '' 'git remote add e ""'
+s34_pair 'add: имя с точкой в конце' '' 'git remote add "a." /x.git'
+s34_pair 'add: имя @' '' 'git remote add "@" /x.git'
+s34_pair 'add: имя с / (вложенное)' '' 'git remote add a/b /x.git'
+s34_pair 'add: имя -x' '' 'git remote add -- -x /x.git'
+s34_pair 'add: имя .a (отказ)' '' 'git remote add .a /x.git'
+s34_pair 'add: имя a..b (отказ)' '' 'git remote add a..b /x.git'
+s34_pair 'add: имя a.lock (отказ)' '' 'git remote add a.lock /x.git'
+s34_pair 'add: имя с пробелом (отказ)' '' 'git remote add "a b" /x.git'
+s34_pair 'add: имя a~b (отказ)' '' 'git remote add a~b /x.git'
+s34_pair 'add: имя a:b (отказ)' '' 'git remote add a:b /x.git'
+s34_pair 'add: имя a*b (отказ)' '' 'git remote add "a*b" /x.git'
+s34_pair 'add: имя a[b (отказ)' '' 'git remote add "a[b" /x.git'
+s34_pair 'add: имя a@{b (отказ)' '' 'git remote add "a@{b" /x.git'
+s34_pair 'add: имя a//b (отказ)' '' 'git remote add "a//b" /x.git'
+s34_pair 'add: имя a/.b (отказ)' '' 'git remote add "a/.b" /x.git'
+s34_pair 'add: подмножество существующего' \
+    'git remote add a /tmp/a.git' 'git remote add a/b /tmp/b.git'
+s34_pair 'remote -v после add' '' \
+    'git remote add origin /tmp/a.git; git remote -v'
+s34_pair 'remote -v: два url и pushurl' \
+    'printf "[remote \"d\"]\n\turl = /a.git\n\turl = /b.git\n\tpushurl = /p.git\n" >> .git/config' \
+    'git remote -v'
+s34_pair 'remote -v: пустое значение url чистит список' \
+    'printf "[remote \"e\"]\n\turl = /a.git\n\turl = \n\turl = /b.git\n" >> .git/config' \
+    'git remote -v'
+s34_pair 'get-url: пустое значение — имя' \
+    'printf "[remote \"e\"]\n\turl = \n" >> .git/config' \
+    'git remote get-url e'
+s34_pair 'get-url --push' \
+    'printf "[remote \"p\"]\n\turl = /f.git\n\tpushurl = /p.git\n" >> .git/config' \
+    'git remote get-url --push p'
+s34_pair 'get-url --all' \
+    'printf "[remote \"d\"]\n\turl = /a.git\n\turl = /b.git\n" >> .git/config' \
+    'git remote get-url --all d'
+s34_pair 'чтение ЧУЖОГО config с комментариями' \
+    'printf "# комментарий\n; ещё\n[remote \"x\"]\nurl=/x.git\n\tfetch = +refs/heads/*:refs/remotes/x/*\n" >> .git/config' \
+    'git remote -v'
+s34_pair 'add в файл без перевода строки в конце' \
+    'printf "[core]\n\tbare = false" > .git/config' \
+    'git remote add origin /x.git'
+s34_pair 'add при занятом config.lock' \
+    ': > .git/config.lock' 'git remote add origin /x.git'
+
+
+# Формы, где мини-гит отвечает «не поддержано» (129) — вне парных сверок:
+# у git своя usage-строка, у мини-гита своя (как у всех прочих команд).
+( cd "$S34BASE" && "$BIN" remote remove origin ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 34: remote remove — отказ 129' "$?" 129
+( cd "$S34BASE" && "$BIN" remote rename a b ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 34: remote rename — отказ 129' "$?" 129
+( cd "$S34BASE" && "$BIN" remote set-url origin /x.git ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 34: remote set-url — отказ 129' "$?" 129
+( cd "$S34BASE" && "$BIN" remote show origin ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 34: remote show — отказ 129' "$?" 129
+( cd "$S34BASE" && "$BIN" remote add -f origin /x.git ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 34: remote add -f — отказ 129' "$?" 129
+( cd "$S34BASE" && "$BIN" remote add onlyname ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 34: remote add без URL — код 129' "$?" 129
+( cd "$S34BASE" && "$BIN" remote add --tags t /x.git ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 34: remote add --tags — отказ 129' "$?" 129
+
+# --- (б) bundle create: шапка и НАБОР ОБЪЕКТОВ пака ------------------------
+# s34_header <файл> — шапка бандла (до пустой строки).
+s34_header() {
+    awk 'NR==1{print;next} /^$/{exit} {print}' "$1" 2>/dev/null
+}
+
+# Объекты ПАКа бандла — глазами НАСТОЯЩЕГО git: вырезать ПАК, собрать по нему
+# индекс (git index-pack, он же проверяет SHA-1 пака и объектов) и перечислить
+# имена через git verify-pack. Так сверяется не только шапка, но и то, ЧТО
+# именно попало в пак.
+s34_objects() { # бандл, рабочий каталог
+    local bundle=$1 work=$2 pack idx
+
+    mkdir -p "$work"
+    pack=$work/pack.pack
+    idx=$work/pack.idx
+    rm -f "$pack" "$idx"
+    python3 - "$bundle" "$pack" <<'PY'
+import sys
+
+data = open(sys.argv[1], 'rb').read()
+pos = data.find(b'PACK')
+if pos < 0:
+    raise SystemExit(0)
+open(sys.argv[2], 'wb').write(data[pos:])
+PY
+    if [ ! -s "$pack" ]; then
+        printf '<без-пака>'
+        return 0
+    fi
+    if ! git index-pack -q "$pack" > /dev/null 2>&1; then
+        printf '<пак-битый>'
+        return 0
+    fi
+    git verify-pack -v "$idx" 2>/dev/null \
+        | awk '$2 == "commit" || $2 == "tree" || $2 == "blob" \
+               || $2 == "tag" {print $1}' | sort
+}
+
+# s34_bundle <метка> <команда, где %F — путь файла>: git против мини-гита
+# в ОДНОМ и том же репозитории; сверяются код, stderr, ШАПКА и набор объектов.
+s34_bundle() { # метка, команда
+    local label=$1 cmd=$2 rc_g rc_m mg gb mb
+
+    gb=$S34ROOT/out.git.bundle
+    mb=$S34ROOT/out.mg.bundle
+    rm -f "$gb" "$mb"
+    ( cd "$S34BASE" && eval "$(printf '%s' "$cmd" | sed "s#%F#$gb#g")" ) \
+        > "$S34ROOT/bg.out" 2> "$S34ROOT/bg.err"
+    rc_g=$?
+    mg=$(printf '%s' "$cmd" | sed "s#%F#$mb#g")
+    mg=${mg//"git "/"s34_mgit "}
+    ( cd "$S34BASE" && eval "$mg" ) > "$S34ROOT/bm.out" 2> "$S34ROOT/bm.err"
+    rc_m=$?
+    S34PAIRS=$((S34PAIRS + 1))
+    checks=$((checks + 1))
+    if [ "$rc_g" != "$rc_m" ]; then
+        fails=$((fails + 1))
+        printf 'FAIL: стенд 34 (%s): код git=%s мини-гит=%s\n' \
+            "$label" "$rc_g" "$rc_m"
+        printf '  stderr git:     %s\n' "$(head -2 "$S34ROOT/bg.err")"
+        printf '  stderr minigit: %s\n' "$(head -2 "$S34ROOT/bm.err")"
+        return 0
+    fi
+    sed "s#$(basename "$gb")#<FILE>#g" "$S34ROOT/bg.err" > "$S34ROOT/bg.err.n"
+    sed "s#$(basename "$mb")#<FILE>#g" "$S34ROOT/bm.err" > "$S34ROOT/bm.err.n"
+    check_condition "стенд 34 ($label): stderr совпал" \
+        "$(cmp -s "$S34ROOT/bg.err.n" "$S34ROOT/bm.err.n" && echo 0 || echo 1)"
+    if [ "$rc_g" != 0 ]; then
+        return 0
+    fi
+    checks=$((checks + 1))
+    if cmp -s <(s34_header "$gb") <(s34_header "$mb"); then
+        :
+    else
+        fails=$((fails + 1))
+        printf 'FAIL: стенд 34 (%s): шапка отличается\n' "$label"
+        printf '  git: %s\n' "$(s34_header "$gb" | tr '\n' '|')"
+        printf '  mg:  %s\n' "$(s34_header "$mb" | tr '\n' '|')"
+    fi
+    checks=$((checks + 1))
+    if [ "$(s34_objects "$gb" "$S34ROOT/i1")" \
+         = "$(s34_objects "$mb" "$S34ROOT/i2")" ]; then
+        :
+    else
+        fails=$((fails + 1))
+        printf 'FAIL: стенд 34 (%s): набор объектов пака отличается\n' \
+            "$label"
+        diff <(s34_objects "$gb" "$S34ROOT/i1") \
+             <(s34_objects "$mb" "$S34ROOT/i2") | head -12 | sed 's/^/    /'
+    fi
+}
+
+# Метки с %F: путь файла подставляется свой для каждой стороны.
+s34_bundle 'create main' 'git bundle create %F main'
+s34_bundle 'create main side' 'git bundle create %F main side'
+s34_bundle 'create полными именами' \
+    'git bundle create %F refs/heads/main refs/heads/side'
+s34_bundle 'create коротким именем heads/main' \
+    'git bundle create %F heads/main'
+s34_bundle 'create повтор аргумента' 'git bundle create %F main main'
+s34_bundle 'create --glob refs/heads' \
+    'git bundle create %F --glob="refs/heads/*"'
+s34_bundle 'create --glob refs' 'git bundle create %F --glob="refs/*"'
+s34_bundle 'create --glob refs/signals' \
+    'git bundle create %F --glob="refs/signals/*"'
+s34_bundle 'create --glob refs/tags' \
+    'git bundle create %F --glob="refs/tags/*"'
+s34_bundle 'create --glob без префикса refs/' \
+    'git bundle create %F --glob="heads/*"'
+s34_bundle 'create --glob каталогом' \
+    'git bundle create %F --glob="refs/heads/a"'
+s34_bundle 'create --all' 'git bundle create %F --all'
+s34_bundle 'create HEAD' 'git bundle create %F HEAD'
+s34_bundle 'create annotated tag' 'git bundle create %F atag'
+s34_bundle 'create lightweight tag' 'git bundle create %F v1'
+s34_bundle 'create ссылка refs/remotes' 'git bundle create %F origin/main'
+s34_bundle 'create ветка с / в имени' 'git bundle create %F a/b'
+s34_bundle 'create с предпосылкой ^v1' 'git bundle create %F main ^v1'
+s34_bundle 'create с предпосылкой ^HEAD~3' \
+    'git bundle create %F main ^HEAD~3'
+s34_bundle 'create --not' 'git bundle create %F main --not side'
+s34_bundle 'create две границы (merge)' \
+    'git bundle create %F main ^side ^main~1'
+s34_bundle 'create предпосылка не входит в историю' \
+    'git bundle create %F main --not main'
+
+# отказы create
+s34_bundle 'create пустой glob' \
+    'git bundle create %F --glob="refs/nonesuch/*"'
+s34_bundle 'create несуществующая ссылка' 'git bundle create %F nosuchref'
+s34_bundle 'create голый SHA' \
+    'git bundle create %F $(git rev-parse main)'
+s34_bundle 'create выражение main~1' 'git bundle create %F main~1'
+s34_bundle 'create без ревизий' 'git bundle create %F'
+s34_bundle 'create без аргументов' 'git bundle create'
+s34_bundle 'create незнакомая опция до файла' 'git bundle create --foo %F main'
+s34_bundle 'create незнакомая опция после файла' \
+    'git bundle create %F main --foo'
+s34_bundle 'create -q после файла' 'git bundle create %F main -q'
+s34_bundle 'create --glob и --all вместе' \
+    'git bundle create %F --all --glob="refs/heads/*"'
+
+# --- (в) приёмка настоящим git: verify, list-heads, clone, fsck -----------
+S34ACC=$S34ROOT/acc
+mkdir -p "$S34ACC"
+s34_accept() { # метка, аргументы rev-list (строка для eval)
+    local label=$1 args=$2 gb mb rc_g rc_m
+
+    gb=$S34ACC/g.bundle
+    mb=$S34ACC/m.bundle
+    rm -f "$gb" "$mb"
+    ( cd "$S34BASE" && eval "git bundle create \"$gb\" $args" ) > /dev/null 2>&1
+    ( cd "$S34BASE" && eval "\"$BIN\" bundle create \"$mb\" $args" ) > /dev/null 2>&1
+    if [ ! -s "$mb" ]; then
+        checks=$((checks + 1))
+        fails=$((fails + 1))
+        printf 'FAIL: стенд 34 (%s): наш бандл не создан\n' "$label"
+        return 0
+    fi
+    ( cd "$S34BASE" && git bundle verify "$mb" ) \
+        > "$S34ACC/verify.out" 2> "$S34ACC/verify.err"
+    local rc=$?
+    check_rc "стенд 34 ($label): git bundle verify нашего — код 0" "$rc" 0
+    same_str "стенд 34 ($label): git bundle verify нашего — stderr" \
+        "$mb is okay" "$(cat "$S34ACC/verify.err")"
+    same_str "стенд 34 ($label): вывод verify как у git-ова бандла" \
+        "$(cd "$S34BASE" && git bundle verify "$gb" 2>/dev/null)" \
+        "$(cat "$S34ACC/verify.out")"
+    same_str "стенд 34 ($label): list-heads нашего = у git" \
+        "$(git bundle list-heads "$gb" 2>&1)" \
+        "$(git bundle list-heads "$mb" 2>&1)"
+    rm -rf "$S34ACC/cg" "$S34ACC/cm"
+    ( git clone -q "$gb" "$S34ACC/cg" ) > "$S34ACC/clg.out" 2> "$S34ACC/clg.err"
+    rc_g=$?
+    ( git clone -q "$mb" "$S34ACC/cm" ) > "$S34ACC/clm.out" 2> "$S34ACC/clm.err"
+    rc_m=$?
+    check_rc "стенд 34 ($label): код clone из нашего совпал с git" \
+        "$rc_m" "$rc_g"
+    if [ "$rc_g" = 0 ] && [ "$rc_m" = 0 ]; then
+        same_str "стенд 34 ($label): коммиты клона" \
+            "$(git -C "$S34ACC/cg" log --format='%H %T %s' --all)" \
+            "$(git -C "$S34ACC/cm" log --format='%H %T %s' --all)"
+        same_str "стенд 34 ($label): объекты клона" \
+            "$(git -C "$S34ACC/cg" rev-list --objects --all | sort)" \
+            "$(git -C "$S34ACC/cm" rev-list --objects --all | sort)"
+        same_str "стенд 34 ($label): ссылки клона" \
+            "$(git -C "$S34ACC/cg" for-each-ref --format='%(refname) %(objectname)')" \
+            "$(git -C "$S34ACC/cm" for-each-ref --format='%(refname) %(objectname)')"
+        ( git -C "$S34ACC/cm" fsck --strict ) \
+            > "$S34ACC/fsck.out" 2> "$S34ACC/fsck.err"
+        check_rc "стенд 34 ($label): git fsck --strict на клоне из нашего — 0" \
+            "$?" 0
+        same_str "стенд 34 ($label): fsck на клоне молчит" "" \
+            "$(cat "$S34ACC/fsck.out" "$S34ACC/fsck.err")"
+    fi
+}
+
+s34_accept 'create main' 'main'
+s34_accept 'create --glob refs/heads' '--glob="refs/heads/*"'
+s34_accept 'create --all' '--all'
+s34_accept 'create annotated tag' 'atag'
+s34_accept 'create с предпосылкой' 'main ^v1'
+
+# --- (г) bundle verify: тот же файл, git против мини-гита -------------------
+s34_verify_pair() { # метка, файл, [доп. ключ]
+    local label=$1 file=$2 extra=${3:-} rc_g rc_m
+
+    ( cd "$S34BASE" && git bundle verify $extra "$file" ) \
+        > "$S34ROOT/vg.out" 2> "$S34ROOT/vg.err"
+    rc_g=$?
+    ( cd "$S34BASE" && "$BIN" bundle verify $extra "$file" ) \
+        > "$S34ROOT/vm.out" 2> "$S34ROOT/vm.err"
+    rc_m=$?
+    checks=$((checks + 1))
+    if [ "$rc_g" = "$rc_m" ] \
+        && cmp -s "$S34ROOT/vg.out" "$S34ROOT/vm.out" \
+        && cmp -s "$S34ROOT/vg.err" "$S34ROOT/vm.err"; then
+        return 0
+    fi
+    fails=$((fails + 1))
+    printf 'FAIL: стенд 34 (%s): verify git=%s мини-гит=%s\n' \
+        "$label" "$rc_g" "$rc_m"
+    cmp -s "$S34ROOT/vg.out" "$S34ROOT/vm.out" || {
+        printf '  stdout git:     %s\n' "$(head -3 "$S34ROOT/vg.out" | tr '\n' '|')"
+        printf '  stdout minigit: %s\n' "$(head -3 "$S34ROOT/vm.out" | tr '\n' '|')"
+    }
+    cmp -s "$S34ROOT/vg.err" "$S34ROOT/vm.err" || {
+        printf '  stderr git:     %s\n' "$(head -3 "$S34ROOT/vg.err" | tr '\n' '|')"
+        printf '  stderr minigit: %s\n' "$(head -3 "$S34ROOT/vm.err" | tr '\n' '|')"
+    }
+}
+
+# Бандлы для сверок verify: наш, git-ов и ручные файлы.
+S34V=$S34ROOT/vfy
+mkdir -p "$S34V"
+( cd "$S34BASE" && git bundle create "$S34V/git.bundle" --all ) > /dev/null 2>&1
+( cd "$S34BASE" && "$BIN" bundle create "$S34V/mg.bundle" --all ) > /dev/null 2>&1
+( cd "$S34BASE" && git bundle create "$S34V/git.pre.bundle" main ^v1 ) > /dev/null 2>&1
+( cd "$S34BASE" && "$BIN" bundle create "$S34V/mg.pre.bundle" main ^v1 ) > /dev/null 2>&1
+printf '# v2 git bundle\n\nPACK\0\0\0\2\0\0\0\0' > "$S34V/empty-pack.bundle"
+printf '# v2 git bundle\n' > "$S34V/head-only.bundle"
+printf 'garbage\n' > "$S34V/bad.bundle"
+head -c 40 "$S34V/git.bundle" > "$S34V/truncated.bundle"
+printf '# v2 git bundle\nnot-a-sha refs/heads/x\n\n' > "$S34V/badline.bundle"
+printf '# v3 git bundle\n@object-format=sha1\n' > "$S34V/v3.bundle"
+printf '# v2 git bundle\n0000000000000000000000000000000000000000 refs/heads/zero\n\n' \
+    > "$S34V/zero.bundle"
+
+s34_verify_pair 'verify нашего --all' "$S34V/mg.bundle"
+s34_verify_pair 'verify git-ова --all' "$S34V/git.bundle"
+s34_verify_pair 'verify нашего с предпосылкой' "$S34V/mg.pre.bundle"
+s34_verify_pair 'verify -q нашего' "$S34V/mg.bundle" '-q'
+s34_verify_pair 'verify шапки без ссылок' "$S34V/head-only.bundle"
+s34_verify_pair 'verify v3 с нулём ссылок' "$S34V/v3.bundle"
+s34_verify_pair 'verify нулевого SHA' "$S34V/zero.bundle"
+s34_verify_pair 'verify без пака' "$S34V/empty-pack.bundle"
+s34_verify_pair 'verify обрезанного' "$S34V/truncated.bundle"
+s34_verify_pair 'verify мусора' "$S34V/bad.bundle"
+s34_verify_pair 'verify битой строки шапки' "$S34V/badline.bundle"
+s34_verify_pair 'verify каталога' "$S34V"
+s34_verify_pair 'verify несуществующего' "$S34V/nosuch.bundle"
+s34_verify_pair 'verify чужой опции' "$S34V/mg.bundle" '--foo'
+
+# Предпосылки, которых в репозитории НЕТ: оба обязаны сказать одно и то же.
+S34EMPTY=$S34ROOT/nopre
+rm -rf "$S34EMPTY"
+git init -q -b main "$S34EMPTY"
+( cd "$S34EMPTY" && git config user.email stand@example.invalid \
+    && git config user.name 'стенд 34' && echo x > x.txt && git add x.txt \
+    && git commit -qm 'чужой коммит' ) > /dev/null 2>&1
+( cd "$S34EMPTY" && git bundle verify "$S34V/git.pre.bundle" ) \
+    > "$S34ROOT/vg.out" 2> "$S34ROOT/vg.err"
+rc_g=$?
+( cd "$S34EMPTY" && "$BIN" bundle verify "$S34V/mg.pre.bundle" ) \
+    > "$S34ROOT/vm.out" 2> "$S34ROOT/vm.err"
+rc_m=$?
+check_rc 'стенд 34: verify без предпосылок — код 1 у git' "$rc_g" 1
+check_rc 'стенд 34: verify без предпосылок — код 1 у мини-гита' "$rc_m" 1
+sed "s#$S34V/git.pre.bundle#<FILE>#g" "$S34ROOT/vg.err" > "$S34ROOT/vg.err.n"
+sed "s#$S34V/mg.pre.bundle#<FILE>#g" "$S34ROOT/vm.err" > "$S34ROOT/vm.err.n"
+same_str 'стенд 34: verify без предпосылок — stderr совпал' \
+    "$(cat "$S34ROOT/vg.err.n")" "$(cat "$S34ROOT/vm.err.n")"
+
+# Вне репозитория оба отказывают одинаково.
+S34PLAIN=$S34ROOT/plain
+rm -rf "$S34PLAIN"
+mkdir -p "$S34PLAIN"
+( cd "$S34PLAIN" && git bundle verify "$S34V/git.bundle" ) \
+    > "$S34ROOT/vg.out" 2> "$S34ROOT/vg.err"
+rc_g=$?
+( cd "$S34PLAIN" && "$BIN" bundle verify "$S34V/git.bundle" ) \
+    > "$S34ROOT/vm.out" 2> "$S34ROOT/vm.err"
+rc_m=$?
+check_rc 'стенд 34: verify вне репозитория — код совпал' "$rc_m" "$rc_g"
+same_str 'стенд 34: verify вне репозитория — stderr совпал' \
+    "$(cat "$S34ROOT/vg.err")" "$(cat "$S34ROOT/vm.err")"
+( cd "$S34PLAIN" && git bundle create "$S34PLAIN/x.bundle" x ) \
+    > "$S34ROOT/vg.out" 2> "$S34ROOT/vg.err"
+rc_g=$?
+( cd "$S34PLAIN" && "$BIN" bundle create "$S34PLAIN/y.bundle" x ) \
+    > "$S34ROOT/vm.out" 2> "$S34ROOT/vm.err"
+rc_m=$?
+check_rc 'стенд 34: create вне репозитория — код совпал' "$rc_m" "$rc_g"
+same_str 'стенд 34: create вне репозитория — stderr совпал' \
+    "$(cat "$S34ROOT/vg.err")" "$(cat "$S34ROOT/vm.err")"
+
+# --- (д) своё хранилище: bundle и remote на objects.idx ----------------------
+# У своего хранилища .git нет: конфигурация лежит в <корень>/config (это
+# расширение мини-гита, названное в отчёте среза), объекты — objects.idx.
+S34STORE=$S34ROOT/store
+if [ -f "$MAKE_STORE" ]; then
+    python3 "$MAKE_STORE" "$S34BASE" "$S34STORE" > "$S34ROOT/make_store.log" 2>&1
+    check_condition 'стенд 34: своё хранилище собрано' $?
+    # make_store.py кладёт ТОЛЬКО objects.idx и objects.bin — списка ссылок в
+    # нём нет, поэтому ссылки пишем своим же update-ref (он работает с
+    # хранилищем сервера с среза 18).
+    git -C "$S34BASE" for-each-ref --format='%(objectname) %(refname)' \
+        > "$S34ROOT/store.refs"
+    while read -r ref_sha ref_name; do
+        ( cd "$S34BASE" && MINIGIT_DIR="$S34STORE" "$BIN" update-ref \
+            "$ref_name" "$ref_sha" ) > /dev/null 2>&1
+    done < "$S34ROOT/store.refs"
+    check_condition 'стенд 34: update-ref в своём хранилище написал ссылки' $?
+    rm -f "$S34ROOT/store.bundle"
+    ( cd "$S34BASE" && MINIGIT_DIR="$S34STORE" "$BIN" bundle create \
+        "$S34ROOT/store.bundle" refs/heads/main ) > "$OUT" 2> "$ERR"
+    check_rc 'стенд 34: bundle create в своём хранилище — код 0' "$?" 0
+    ( cd "$S34BASE" && git bundle create "$S34ROOT/ref.bundle" main ) \
+        > /dev/null 2>&1
+    same_str 'стенд 34: шапка бандла своего хранилища как у git' \
+        "$(s34_header "$S34ROOT/ref.bundle")" \
+        "$(s34_header "$S34ROOT/store.bundle")"
+    ( git bundle verify "$S34ROOT/store.bundle" ) \
+        > "$OUT" 2> "$ERR"
+    check_rc 'стенд 34: git bundle verify бандла своего хранилища — 0' "$?" 0
+    same_str 'стенд 34: git bundle verify своего хранилища — stderr' \
+        "$S34ROOT/store.bundle is okay" "$(cat "$ERR")"
+    rm -rf "$S34ROOT/cstore"
+    ( git clone -q "$S34ROOT/store.bundle" "$S34ROOT/cstore" ) > /dev/null 2>&1
+    check_condition 'стенд 34: git clone бандла своего хранилища' $?
+    same_str 'стенд 34: коммиты клона своего хранилища' \
+        "$(git -C "$S34BASE" rev-list --objects main | sort)" \
+        "$(git -C "$S34ROOT/cstore" rev-list --objects --all | sort)"
+    ( cd "$S34BASE" && MINIGIT_DIR="$S34STORE" "$BIN" remote add origin /w.git ) \
+        > "$OUT" 2> "$ERR"
+    check_rc 'стенд 34: remote add в своём хранилище — код 0' "$?" 0
+    ( cd "$S34BASE" && MINIGIT_DIR="$S34STORE" "$BIN" remote -v ) \
+        > "$S34ROOT/store.rv" 2>&1
+    same_str 'стенд 34: remote -v своего хранилища' \
+        "$(printf 'origin\t/w.git (fetch)\norigin\t/w.git (push)')" \
+        "$(cat "$S34ROOT/store.rv")"
+    ( cd "$S34BASE" && git remote add origin /w.git ) > /dev/null 2>&1
+    sed -n '/^\[remote "origin"\]/,$p' "$S34BASE/.git/config" \
+        > "$S34ROOT/config.ref"
+    same_file 'стенд 34: конфигурация своего хранилища как у git' \
+        "$S34ROOT/config.ref" "$S34STORE/config"
+    ( cd "$S34BASE" && git remote remove origin ) > /dev/null 2>&1
+    ( cd "$S34BASE" && MINIGIT_DIR="$S34STORE" "$BIN" remote get-url origin ) \
+        > "$S34ROOT/store.gu" 2>&1
+    same_str 'стенд 34: get-url своего хранилища' '/w.git' \
+        "$(cat "$S34ROOT/store.gu")"
+else
+    check_condition "стенд 34: нет $MAKE_STORE" 1
+fi
+
+
+# --- (д2) голый репозиторий и worktree -------------------------------------
+# В голом репозитории конфигурация — <голый>/config, в worktree — общая
+# (.git/config основного репозитория, не приватный каталог worktree).
+s34_bare_pair() { # метка, команда
+    local label=$1 cmd=$2 G M rc_g rc_m mg
+
+    G=$S34ROOT/bare.g
+    M=$S34ROOT/bare.m
+    rm -rf "$G" "$M"
+    git clone -q --bare "$S34BASE" "$G" > /dev/null 2>&1
+    git clone -q --bare "$S34BASE" "$M" > /dev/null 2>&1
+    ( cd "$G" && eval "$cmd" ) > "$S34ROOT/bg2.out" 2> "$S34ROOT/bg2.err"
+    rc_g=$?
+    mg=${cmd//"git "/"s34_mgit "}
+    ( cd "$M" && eval "$mg" ) > "$S34ROOT/bm2.out" 2> "$S34ROOT/bm2.err"
+    rc_m=$?
+    S34PAIRS=$((S34PAIRS + 1))
+    checks=$((checks + 1))
+    if [ "$rc_g" = "$rc_m" ] \
+        && cmp -s "$S34ROOT/bg2.out" "$S34ROOT/bm2.out" \
+        && cmp -s "$S34ROOT/bg2.err" "$S34ROOT/bm2.err" \
+        && cmp -s "$G/config" "$M/config"; then
+        return 0
+    fi
+    fails=$((fails + 1))
+    printf 'FAIL: стенд 34 (%s): голый репозиторий — код git=%s мини-гит=%s\n' \
+        "$label" "$rc_g" "$rc_m"
+    cmp -s "$S34ROOT/bg2.out" "$S34ROOT/bm2.out" || {
+        printf '  stdout git:     %s\n' "$(head -3 "$S34ROOT/bg2.out")"
+        printf '  stdout minigit: %s\n' "$(head -3 "$S34ROOT/bm2.out")"
+    }
+    cmp -s "$G/config" "$M/config" || {
+        printf '  config отличается:\n'
+        diff "$G/config" "$M/config" | head -10 | sed 's/^/    /'
+    }
+}
+
+s34_bare_pair 'голый: add и -v' 'git remote add origin /x.git; git remote -v'
+s34_bare_pair 'голый: get-url' 'git remote add up /y.git; git remote get-url up'
+s34_bare_pair 'голый: повторный add (код 3)' \
+    'git remote add origin /x.git; git remote add origin /z.git'
+
+# bundle create в голом репозитории.
+( cd "$S34ROOT/bare.g" && git bundle create "$S34ROOT/bare.g.bundle" --all ) \
+    > /dev/null 2>&1
+( cd "$S34ROOT/bare.m" && "$BIN" bundle create "$S34ROOT/bare.m.bundle" --all ) \
+    > /dev/null 2>&1
+same_str 'стенд 34: шапка бандла голого репозитория как у git' \
+    "$(s34_header "$S34ROOT/bare.g.bundle")" \
+    "$(s34_header "$S34ROOT/bare.m.bundle")"
+( git bundle verify "$S34ROOT/bare.m.bundle" ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 34: git bundle verify бандла голого репозитория — 0' "$?" 0
+same_str 'стенд 34: verify бандла голого — stderr' \
+    "$S34ROOT/bare.m.bundle is okay" "$(cat "$ERR")"
+
+# worktree: конфигурация пишется в ОБЩИЙ .git основного репозитория.
+rm -rf "$S34ROOT/wtm" "$S34ROOT/wtl"
+cp -a "$S34BASE" "$S34ROOT/wtm"
+( cd "$S34ROOT/wtm" && git worktree add -q "$S34ROOT/wtl" -b wtb main ) \
+    > /dev/null 2>&1
+check_condition 'стенд 34: worktree создан' $?
+( cd "$S34ROOT/wtl" && "$BIN" remote add origin /wt.git ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 34: remote add в worktree — код 0' "$?" 0
+same_str 'стенд 34: remote add в worktree пишет ОБЩИЙ конфиг' \
+    "$(printf '[remote "origin"]\n\turl = /wt.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*')" \
+    "$(sed -n '/^\[remote "origin"\]/,$p' "$S34ROOT/wtm/.git/config")"
+( cd "$S34ROOT/wtl" && "$BIN" remote -v ) > "$OUT" 2> "$ERR"
+same_str 'стенд 34: remote -v в worktree' \
+    "$(printf 'origin\t/wt.git (fetch)\norigin\t/wt.git (push)')" \
+    "$(cat "$OUT")"
+( cd "$S34ROOT/wtl" && git bundle create "$S34ROOT/wt.git.bundle" main ) \
+    > /dev/null 2>&1
+( cd "$S34ROOT/wtl" && "$BIN" bundle create "$S34ROOT/wt.mg.bundle" main ) \
+    > /dev/null 2>&1
+same_str 'стенд 34: шапка бандла из worktree как у git' \
+    "$(s34_header "$S34ROOT/wt.git.bundle")" \
+    "$(s34_header "$S34ROOT/wt.mg.bundle")"
+rm -rf "$S34ROOT/wtclone"
+( git clone -q "$S34ROOT/wt.mg.bundle" "$S34ROOT/wtclone" ) > /dev/null 2>&1
+check_condition 'стенд 34: git clone бандла из worktree' $?
+same_str 'стенд 34: коммиты клона бандла из worktree' \
+    "$(git -C "$S34ROOT/wtl" rev-list --objects main | sort)" \
+    "$(git -C "$S34ROOT/wtclone" rev-list --objects --all | sort)"
+
+
+# --- (д3) упакованные объекты: gitsignals перед bundle зовёт gc -------------
+# После gc все объекты лежат в ПАКе и .idx, свободных нет: bundle create обязан
+# читать их слоем паков (срез 23), а не только свободные файлы.
+S34PACKED=$S34ROOT/packed
+rm -rf "$S34PACKED"
+cp -a "$S34BASE" "$S34PACKED"
+( cd "$S34PACKED" && git gc --quiet ) > "$S34ROOT/gc.log" 2>&1
+check_condition 'стенд 34: git gc прошёл' $?
+same_str 'стенд 34: после gc свободных объектов нет' \
+    "0 objects" \
+    "$(git -C "$S34PACKED" count-objects -v | sed -n 's/^count: \(.*\)/\1 objects/p')"
+( cd "$S34PACKED" && git bundle create "$S34ROOT/pk.git.bundle" --all ) \
+    > /dev/null 2>&1
+( cd "$S34PACKED" && "$BIN" bundle create "$S34ROOT/pk.mg.bundle" --all ) \
+    > "$OUT" 2> "$ERR"
+check_rc 'стенд 34: bundle create из упакованного — код 0' "$?" 0
+same_str 'стенд 34: шапка бандла из упакованного как у git' \
+    "$(s34_header "$S34ROOT/pk.git.bundle")" \
+    "$(s34_header "$S34ROOT/pk.mg.bundle")"
+same_str 'стенд 34: объекты бандла из упакованного как у git' \
+    "$(s34_objects "$S34ROOT/pk.git.bundle" "$S34ROOT/i3")" \
+    "$(s34_objects "$S34ROOT/pk.mg.bundle" "$S34ROOT/i4")"
+( cd "$S34PACKED" && git bundle verify "$S34ROOT/pk.mg.bundle" ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 34: git bundle verify бандла из упакованного — 0' "$?" 0
+rm -rf "$S34ROOT/pkclone"
+( git clone -q "$S34ROOT/pk.mg.bundle" "$S34ROOT/pkclone" ) > /dev/null 2>&1
+check_condition 'стенд 34: git clone бандла из упакованного' $?
+same_str 'стенд 34: коммиты клона упакованного' \
+    "$(git -C "$S34BASE" log --format='%H %T %s' --all)" \
+    "$(git -C "$S34ROOT/pkclone" log --format='%H %T %s' --all)"
+( cd "$S34PACKED" && "$BIN" remote add origin /pk.git ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 34: remote add в упакованном — код 0' "$?" 0
+same_str 'стенд 34: remote -v в упакованном' \
+    "$(cd "$S34PACKED" && git remote -v)" \
+    "$(cd "$S34PACKED" && "$BIN" remote -v)"
+
+# --- (е) замеры против git (медиана 5) ------------------------------------
+s34_median() { # каталог, команда...
+    local dir=$1
+    shift
+    local vals='' i t0 t1
+
+    for i in 1 2 3 4 5; do
+        t0=$EPOCHREALTIME
+        ( cd "$dir" && "$@" ) > /dev/null 2>&1
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf '%s\n' $vals | sort -n | awk 'NR==3{print}'
+}
+
+# Репозиторий с тремя remotes — один и тот же для обеих сторон.
+S34RV=$S34ROOT/rv
+rm -rf "$S34RV"
+cp -a "$S34BASE" "$S34RV"
+( cd "$S34RV" && git remote add origin /a.git && git remote add up /b.git \
+    && git remote add zz /c.git ) > /dev/null 2>&1
+S34RVMG=$S34ROOT/rvmg
+rm -rf "$S34RVMG"
+cp -a "$S34RV" "$S34RVMG"
+S34RVG=$(s34_median "$S34RV" git remote -v)
+S34RVM=$(s34_median "$S34RVMG" "$BIN" remote -v)
+printf 'INFO: стенд 34: замеры (медиана 5):\n'
+printf '      remote -v:      мини-гит %s, git %s\n' \
+    "$(ms "$S34RVM")" "$(ms "$S34RVG")"
+check_condition "стенд 34: remote -v не хуже 3x git ($(ms "$S34RVM") против $(ms "$S34RVG"))" \
+    "$([ "$S34RVM" -le $((S34RVG * 3)) ] && echo 0 || echo 1)"
+
+s34_add_median() { # сторона (git|mg)
+    local side=$1 vals='' i t0 t1 dir
+
+    for i in 1 2 3 4 5; do
+        dir=$S34ROOT/ab.$side.$i
+        rm -rf "$dir"
+        cp -a "$S34BASE" "$dir"
+        t0=$EPOCHREALTIME
+        if [ "$side" = git ]; then
+            ( cd "$dir" && git remote add bench /x.git ) > /dev/null 2>&1
+        else
+            ( cd "$dir" && "$BIN" remote add bench /x.git ) > /dev/null 2>&1
+        fi
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf '%s\n' $vals | sort -n | awk 'NR==3{print}'
+}
+S34ADDG=$(s34_add_median git)
+S34ADDM=$(s34_add_median mg)
+printf '      remote add:     мини-гит %s, git %s\n' \
+    "$(ms "$S34ADDM")" "$(ms "$S34ADDG")"
+check_condition "стенд 34: remote add не хуже 3x git ($(ms "$S34ADDM") против $(ms "$S34ADDG"))" \
+    "$([ "$S34ADDM" -le $((S34ADDG * 3)) ] && echo 0 || echo 1)"
+
+s34_bundle_median() { # сторона (git|mg)
+    local side=$1 vals='' i t0 t1 file
+
+    for i in 1 2 3 4 5; do
+        file=$S34ROOT/bc.$side.$i.bundle
+        rm -f "$file"
+        t0=$EPOCHREALTIME
+        if [ "$side" = git ]; then
+            ( cd "$S34BASE" && git bundle create "$file" --all --quiet ) \
+                > /dev/null 2>&1
+        else
+            ( cd "$S34BASE" && "$BIN" bundle create "$file" --all --quiet ) \
+                > /dev/null 2>&1
+        fi
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf '%s\n' $vals | sort -n | awk 'NR==3{print}'
+}
+S34BCG=$(s34_bundle_median git)
+S34BCM=$(s34_bundle_median mg)
+printf '      bundle create:  мини-гит %s, git %s\n' \
+    "$(ms "$S34BCM")" "$(ms "$S34BCG")"
+check_condition "стенд 34: bundle create не хуже 3x git ($(ms "$S34BCM") против $(ms "$S34BCG"))" \
+    "$([ "$S34BCM" -le $((S34BCG * 3)) ] && echo 0 || echo 1)"
+
+S34BVG=$(s34_median "$S34BASE" git bundle verify "$S34V/git.bundle")
+S34BVM=$(s34_median "$S34BASE" "$BIN" bundle verify "$S34V/git.bundle")
+printf '      bundle verify:  мини-гит %s, git %s\n' \
+    "$(ms "$S34BVM")" "$(ms "$S34BVG")"
+check_condition "стенд 34: bundle verify не хуже 3x git ($(ms "$S34BVM") против $(ms "$S34BVG"))" \
+    "$([ "$S34BVM" -le $((S34BVG * 3)) ] && echo 0 || echo 1)"
+
+S34CALLS=$(grep -c 'minigit' "$S34ROOT/calls.log" 2>/dev/null || echo 0)
+printf 'INFO: стенд 34: сверок форм — %s, вызовов мини-гита в парах — %s\n' \
+    "$S34PAIRS" "$S34CALLS"
+check_condition 'стенд 34: мини-гит вызывался в парах (барьер счётчика)' \
+    "$([ "$S34CALLS" -ge "$S34PAIRS" ] && echo 0 || echo 1)"
+
+printf 'INFO: стенд 34: осознанные расхождения (названы в отчёте среза):\n'
+printf '      * прогресса «Enumerating/Counting objects» нет: git печатает его\n'
+printf '        только когда stderr — терминал (стенд и gitsignals вывод\n'
+printf '        перенаправляют, и git тоже молчит);\n'
+printf '      * у своего хранилища нет .git, поэтому конфигурация remote лежит\n'
+printf '        в <корень>/config (расширение мини-гита, в отчёте названо);\n'
+printf '      * порядок ПРЕДПОСЫЛОК при двух и более границах — по времени\n'
+printf '        коммитера (как rev-list); на всех сверках порядок совпал, при\n'
+printf '        равных временах возможен другой порядок — расхождение названо;\n'
+printf '      * remote remove/rename/set-url/show/prune/update, bundle\n'
+printf '        list-heads/unbundle — отказ 129 (gitsignals их не зовёт).\n'
+
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

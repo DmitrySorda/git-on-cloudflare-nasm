@@ -204,6 +204,20 @@ g=$(git -C "$REPO" hash-object --stdin < "$REPO/text.txt")
 m=$("$BIN" hash-object - < "$REPO/text.txt")
 same_str 'hash-object - (stdin) == git hash-object --stdin' "$g" "$m"
 
+# Срез 35: --stdin — форма, которой gitsignals подаёт тело объекта
+# («printf %s "$map" | git -C "$REPO" hash-object -w --stdin»). Тело
+# хешируется ПЕРВЫМ, затем идут позиционные файлы — как у git (проба H4).
+g=$(git -C "$REPO" hash-object --stdin < "$REPO/text.txt")
+m=$("$BIN" hash-object --stdin < "$REPO/text.txt")
+same_str 'hash-object --stdin == git' "$g" "$m"
+g=$(git -C "$REPO" hash-object --stdin < /dev/null)
+m=$("$BIN" hash-object --stdin < /dev/null)
+same_str 'hash-object --stdin пустого ввода == git' "$g" "$m"
+g=$(printf 'zz' | git -C "$REPO" hash-object --stdin "$REPO/one.bin")
+m=$(printf 'zz' | "$BIN" hash-object --stdin "$REPO/one.bin")
+same_str 'hash-object --stdin + файл == git (ввод первым)' "$g" "$m"
+
+
 # Тела настоящих объектов: tree/commit/tag считаются теми же object_sha.
 git -C "$REPO" add -A
 if ! git -C "$REPO" -c "$IDENTITY" -c "$IDENTITY_NAME" commit -q -m 'fixture commit'; then
@@ -251,7 +265,7 @@ printf 'INFO: git 2.53.0 трактует "-" как имя файла (код %
 section 'стенд 2: init, hash-object -w, cat-file в хранилище minigit'
 
 STORE=$ROOT/store
-"$BIN" init "$STORE" > "$OUT" 2> "$ERR"
+"$BIN" init --server "$STORE" > "$OUT" 2> "$ERR"
 check_rc 'init: код 0' "$?" 0
 [ -f "$STORE/objects.idx" ]; check_condition 'init: objects.idx создан' $?
 [ -f "$STORE/objects.bin" ]; check_condition 'init: objects.bin создан' $?
@@ -261,8 +275,10 @@ check_rc 'init: код 0' "$?" 0
 [ -z "$(ls -A "$STORE/refs")" ]; check_condition 'init: каталог refs/ пуст' $?
 [ -f "$STORE/refs.list" ]; check_condition 'init: refs.list' $?
 [ ! -s "$STORE/refs.list" ]; check_condition 'init: refs.list пуст' $?
-printf 'ref: refs/heads/main\n' > "$ROOT/head.expected"
-same_file 'init: HEAD == "ref: refs/heads/main\n"' "$ROOT/head.expected" "$STORE/HEAD"
+# Срез 35: встроенное имя ветки у git (и у своего хранилища --server) —
+# master; сверено с git 2.53.0 с пустым HOME (проба P23).
+printf 'ref: refs/heads/master\n' > "$ROOT/head.expected"
+same_file 'init: HEAD == "ref: refs/heads/master\n"' "$ROOT/head.expected" "$STORE/HEAD"
 
 WRITTEN=''
 for f in empty.bin text.txt big.bin bound64.bin; do
@@ -280,6 +296,14 @@ same_str 'каждая строка objects.idx по формату' '0' "$nbad"
 MINIGIT_DIR="$STORE" "$BIN" hash-object -w "$REPO/text.txt" > /dev/null
 nlines2=$(wc -l < "$STORE/objects.idx" | tr -d " ")
 same_str 'повторный hash-object -w не добавляет строку' "$nlines2" "$nlines"
+
+# Срез 35: тело объекта с ввода — форма gitsignals
+# («printf %s "$map" | git -C "$REPO" hash-object -w --stdin»).
+g=$(git -C "$REPO" hash-object -w --stdin < "$REPO/sub/inner.txt")
+m=$(MINIGIT_DIR="$STORE" "$BIN" hash-object -w --stdin < "$REPO/sub/inner.txt")
+same_str 'hash-object -w --stdin == git' "$g" "$m"
+grep -q "^$g " "$STORE/objects.idx"
+check_condition 'hash-object -w --stdin: строка в objects.idx есть' $?
 
 for sha in $WRITTEN; do
     g=$(git -C "$REPO" cat-file -t "$sha")
@@ -379,7 +403,7 @@ section 'стенд 4: отказы и коды выхода'
 
 cp "$STORE/objects.idx" "$ROOT/idx.before"
 cp "$STORE/HEAD" "$ROOT/head.before"
-"$BIN" init "$STORE" > "$OUT" 2> "$ERR"
+"$BIN" init --server "$STORE" > "$OUT" 2> "$ERR"
 check_rc 'init поверх непустого хранилища: код 1' "$?" 1
 [ -s "$ERR" ]; check_condition 'init поверх непустого: сообщение на stderr' $?
 same_file 'init поверх непустого: objects.idx не тронут' \
@@ -414,8 +438,14 @@ check_rc 'cat-file -t без объекта: код 129' "$?" 129
 check_rc 'cat-file -t -s: код 129' "$?" 129
 "$BIN" hash-object > "$OUT" 2> "$ERR"
 check_rc 'hash-object без файла: код 129' "$?" 129
-"$BIN" init > "$OUT" 2> "$ERR"
-check_rc 'init без каталога: код 129' "$?" 129
+# Срез 35: init без каталога — это «здесь» (у git — текущий каталог, проба
+# P31; у мини-гита роль текущего играет store_dir(): -C, MINIGIT_DIR или «.»).
+# Проверяем в ПУСТОМ каталоге, чтобы не создать .git в рабочем дереве проекта.
+S4INIT=$ROOT/s4init
+mkdir -p "$S4INIT"
+( cd "$S4INIT" && MINIGIT_DIR= "$BIN" init -q ) > "$OUT" 2> "$ERR"
+check_rc 'init без каталога в пустом каталоге: код 0' "$?" 0
+[ -f "$S4INIT/.git/HEAD" ]; check_condition 'init без каталога создал .git/HEAD' $?
 "$BIN" hash-object "$ROOT/nosuchfile" > "$OUT" 2> "$ERR"
 check_rc 'hash-object несуществующего файла: код 128' "$?" 128
 contains 'hash-object несуществующего файла: could not open' "$ERR" 'could not open'
@@ -502,7 +532,7 @@ section 'стенд 6: повтор hash-object -w — одна строка и�
 # зовётся вовсе. В objects.idx остаётся одна строка и одно тело, cat-file
 # видит один и тот же объект.
 REPEAT=$ROOT/repeat_store
-"$BIN" init "$REPEAT" > "$OUT" 2> "$ERR"
+"$BIN" init --server "$REPEAT" > "$OUT" 2> "$ERR"
 check_rc 'повтор: init: код 0' "$?" 0
 sha_one=$(MINIGIT_DIR="$REPEAT" "$BIN" hash-object -w "$REPO/text.txt")
 sha_two=$(MINIGIT_DIR="$REPEAT" "$BIN" hash-object -w "$REPO/text.txt")
@@ -1107,7 +1137,7 @@ PY
 check_condition 'python3: пара объектов с общим префиксом' $?
 
 AMB=$ROOT/store_amb
-"$BIN" init "$AMB" > /dev/null
+"$BIN" init --server "$AMB" > /dev/null
 check_rc 'init хранилища с неоднозначным префиксом: код 0' "$?" 0
 MINIGIT_DIR="$AMB" "$BIN" hash-object -w "$ROOT/pair4.a" > /dev/null
 check_rc 'hash-object -w первого объекта пары: код 0' "$?" 0
@@ -1140,7 +1170,7 @@ same_cmd 'неоднозначный префикс в rev-list' "$AMB" "$GIT_AM
 # (е) хранилище с коллизией 7 hex: сокращение растёт до LCP+1 — 8 символов
 #     (LCP ровно 7) и 9 символов (LCP 8).
 COL=$ROOT/store_coll7
-"$BIN" init "$COL" > /dev/null
+"$BIN" init --server "$COL" > /dev/null
 GIT_COL=$ROOT/coll7.git
 git init -q -b main "$GIT_COL"
 mkdir -p "$COL/refs/tags" "$GIT_COL/.git/refs/tags"
@@ -1817,15 +1847,15 @@ same_cmd 'стенд 20: cat-file -e <rev>^{commit} (срез 17)' "$FORM_STORE"
 
 # (ж) init --bare -----------------------------------------------------------
 BARESTORE=$ROOT/store_bare
-"$BIN" init --bare "$BARESTORE" > "$OUT" 2> "$ERR"
-check_rc 'стенд 20: init --bare: код 0' "$?" 0
-contains 'стенд 20: init --bare: сообщение' "$OUT" 'Initialized empty minigit'
+"$BIN" init --server --bare "$BARESTORE" > "$OUT" 2> "$ERR"
+check_rc 'стенд 20: init --server --bare: код 0' "$?" 0
+contains 'стенд 20: init --server --bare: сообщение' "$OUT" 'Initialized empty minigit'
 for f in objects.idx objects.bin HEAD refs.list; do
     [ -f "$BARESTORE/$f" ]
-    check_condition "стенд 20: init --bare создал $f" $?
+    check_condition "стенд 20: init --server --bare создал $f" $?
 done
 [ -d "$BARESTORE/refs" ]
-check_condition 'стенд 20: init --bare создал refs/' $?
+check_condition 'стенд 20: init --server --bare создал refs/' $?
 gb=$(git -C "$REPO" hash-object "$REPO/text.txt")
 mb=$(MINIGIT_DIR="$BARESTORE" "$BIN" hash-object -w "$REPO/text.txt")
 same_str 'стенд 20: hash-object -w в bare-хранилище == git' "$gb" "$mb"
@@ -1833,15 +1863,16 @@ git -C "$REPO" cat-file -p "$gb" > "$ROOT/git.p"
 MINIGIT_DIR="$BARESTORE" "$BIN" cat-file -p "$gb" > "$ROOT/minigit.p" 2> "$ERR"
 check_rc 'стенд 20: cat-file -p в bare-хранилище: код 0' "$?" 0
 same_file 'стенд 20: cat-file -p в bare-хранилище == git' "$ROOT/git.p" "$ROOT/minigit.p"
-"$BIN" init --bare "$BARESTORE" > "$OUT" 2> "$ERR"
-check_rc 'стенд 20: init --bare поверх непустого хранилища: код 1' "$?" 1
+"$BIN" init --server --bare "$BARESTORE" > "$OUT" 2> "$ERR"
+check_rc 'стенд 20: init --server --bare поверх непустого хранилища: код 1' "$?" 1
 git init --bare "$ROOT/git_bare_ref" > "$ROOT/git_bare.out" 2>&1
 check_rc 'стенд 20: git init --bare (эталон): код 0' "$?" 0
 printf 'INFO: git init --bare создаёт HEAD, config (bare = true), description,\n'
-printf '      hooks/*.sample, info/exclude, objects/{info,pack}, refs/{heads,tags}\n'
-printf '      и печатает абсолютный путь; мини-гит создаёт objects.idx,\n'
-printf '      objects.bin, HEAD, refs/, refs.list и печатает путь как дали —\n'
-printf '      рабочего каталога у него нет, снимать слой .git не с чего.\n'
+printf '      hooks/<имя>.sample, info/exclude, objects/{info,pack},\n'
+printf '      refs/{heads,tags} и печатает абсолютный путь. Срез 35 создаёт то же\n'
+printf '      самое и `minigit init --bare` (сверка — стенд 37); здесь проверяется\n'
+printf '      СВОЁ хранилище по явному флагу --server: objects.idx, objects.bin,\n'
+printf '      HEAD, refs/, refs.list — у --server флаг --bare ничего не меняет.\n'
 
 
 # ==================== срез 17: <rev>:<path>, ^{…}, init -q, %(contents) =====
@@ -1967,8 +1998,8 @@ same_cmd 'стенд 21: -t <обломанный тег>^{} (missing object)' "
 same_cmd 'стенд 21: -e <отсутствующий 40 hex>^{commit}' "$S17" "$R17" cat-file -e "$MISS^{commit}"
 
 # (в) init -q --------------------------------------------------------------
-# У git и мини-гита различаются только печатаемые пути, а с -q не печатается
-# ничего: сверяются код, stdout и stderr (оба пустых).
+# Срез 35 сделал init раскладкой git, поэтому сверяются код, stdout и stderr
+# (с -q оба молчат), а полная сверка дерева, HEAD и config — в стенде 37.
 init_quiet() { # label миникаталог gitкаталог [флаги...]
     local label="$1" mdir="$2" gdir="$3" mrc grc
     shift 3
@@ -1984,21 +2015,29 @@ init_quiet 'стенд 21: init -q нового каталога' "$ROOT/q17m1" 
 init_quiet 'стенд 21: init -q --bare' "$ROOT/q17m2" "$ROOT/q17g2" --bare
 init_quiet 'стенд 21: init --quiet (длинная форма)' "$ROOT/q17m3" "$ROOT/q17g3"
 Q17=$ROOT/q17m1
-for f in objects.idx objects.bin HEAD refs.list; do
-    [ -f "$Q17/$f" ]
-    check_condition "стенд 21: init -q создал $f" $?
+for f in HEAD config description info/exclude objects/info objects/pack \
+        refs/heads refs/tags; do
+    [ -e "$Q17/.git/$f" ]
+    check_condition "стенд 21: init -q создал .git/$f" $?
 done
+[ ! -e "$Q17/.git/objects.idx" ]
+check_condition 'стенд 21: init -q НЕ создаёт своё хранилище (objects.idx)' $?
+# Повторный init -q на нашей раскладке: код 0 и тишина, как у git (P35).
+( cd "$Q17" && MINIGIT_DIR= "$BIN" init -q ) > "$OUT" 2> "$ERR"
+check_rc 'стенд 21: повторный init -q на нашей раскладке: код 0' "$?" 0
+[ ! -s "$OUT" ] && [ ! -s "$ERR" ]
+check_condition 'стенд 21: повторный init -q молчит' $?
 # Без -q печать остаётся — флаг только молчит. (Якорь отрицательного контроля
 # tools/minigit_negctl.sh ищет в стенде строку о созданном хранилище ровно
 # один раз, поэтому здесь проверяется только хвост сообщения.)
 Q17LOUD=$ROOT/q17m4
-"$BIN" init "$Q17LOUD" > "$OUT" 2> "$ERR"
-printf "INFO: повторный init -q поверх НЕПУСТОГО своего хранилища у мини-гита —\n"
-printf "      отказ (код 1, «already exists and is not empty»), у git — код 0:\n"
+"$BIN" init --server "$Q17LOUD" > "$OUT" 2> "$ERR"
+printf "INFO: своё хранилище (--server) поверх НЕПУСТОГО мини-гита по-прежнему\n"
+printf "      отказывает (код 1, «already exists and is not empty»), у git — код 0:\n"
 printf 'x\n' > "$ROOT/q17.txt"
-MINIGIT_DIR="$Q17" "$BIN" hash-object -w "$ROOT/q17.txt" > /dev/null
-"$BIN" init -q "$Q17" > "$OUT" 2> "$ERR"
-check_rc 'стенд 21: init -q поверх непустого хранилища — код 1 (своё правило)' "$?" 1
+MINIGIT_DIR="$Q17LOUD" "$BIN" hash-object -w "$ROOT/q17.txt" > /dev/null
+"$BIN" init --server -q "$Q17LOUD" > "$OUT" 2> "$ERR"
+check_rc 'стенд 21: init --server -q поверх непустого хранилища — код 1 (своё правило)' "$?" 1
 same_cmd 'стенд 21: %(contents) по всем ссылкам' "$S17" "$R17" for-each-ref --format='%(refname)|%(contents)|'
 same_cmd 'стенд 21: только %(contents)' "$S17" "$R17" for-each-ref --format='%(contents)'
 same_cmd 'стенд 21: %(contents) по тегам' "$S17" "$R17" for-each-ref --format='%(refname)|%(contents)' refs/tags/
@@ -2570,7 +2609,7 @@ same_refs 'стенд 23: состояние ссылок после --prune' "$
 P23E_REPO=$ROOT/p23e_repo
 git init -q "$P23E_REPO" || exit 1
 P23E_STORE=$ROOT/p23estore
-MINIGIT_DIR="$P23E_STORE" "$BIN" init "$P23E_STORE" > /dev/null 2>&1
+MINIGIT_DIR="$P23E_STORE" "$BIN" init --server "$P23E_STORE" > /dev/null 2>&1
 check_rc 'стенд 23: пустое хранилище мини-гита создано' $? 0
 same_cmd 'стенд 23: pack-refs --all на пустом хранилище' "$P23E_STORE" \
     "$P23E_REPO" pack-refs --all
@@ -3134,14 +3173,27 @@ git_c 'стенд 24: for-each-ref --sort=committerdate' "$S24W" for-each-ref \
 git_c 'стенд 24: rev-list' "$S24W" rev-list HEAD
 git_c 'стенд 24: rev-list --count' "$S24W" rev-list --count HEAD
 
-# --- отказы, которые остались: init поверх готового репозитория (129) ---
+# --- повторный init на готовом репозитории (срез 35) ----------------------
 # Срез 29 снял отказ с ЗАПИСИ ОБЪЕКТОВ (hash-object -w), срез 30 — с записи
-# ССЫЛОК (update-ref, pack-refs). Обе проверки стоят НИЖЕ слепков: до них .git
-# не тронут ни одной командой, и слепки это доказывают.
-git_no 'стенд 24: init поверх рабочего дерева' "$S24W" init
-git_no 'стенд 24: init поверх голого' "$S24BARE" init --bare
-# Отказы не оставили следов: лок-файлов и временных файлов нет.
-same_str 'стенд 24: после отказов лок-файлов нет' '0' \
+# ССЫЛОК (update-ref, pack-refs), срез 35 — с самого init: он теперь пишет
+# раскладку git, а повторный init — это «Reinitialized existing Git
+# repository» и код 0, ровно как у git 2.53.0 (проба build/minigit-24_probe_a.log,
+# случаи 12-reinit и 15-reinit-bare). Проверки стоят ДО слепков: файлы .git
+# не меняются, и слепки ниже это доказывают.
+"$BIN" -C "$S24W" init > "$OUT" 2> "$ERR"
+check_rc 'стенд 24: init поверх рабочего дерева: код 0 (Reinitialized)' "$?" 0
+contains 'стенд 24: init поверх рабочего дерева: сообщение' "$OUT" \
+    'Reinitialized existing Git repository in'
+[ ! -s "$ERR" ]
+check_condition 'стенд 24: init поверх рабочего дерева: stderr пуст' $?
+"$BIN" -C "$S24BARE" init --bare > "$OUT" 2> "$ERR"
+check_rc 'стенд 24: init --bare поверх голого: код 0 (Reinitialized)' "$?" 0
+contains 'стенд 24: init --bare поверх голого: сообщение' "$OUT" \
+    'Reinitialized existing Git repository in'
+[ ! -s "$ERR" ]
+check_condition 'стенд 24: init --bare поверх голого: stderr пуст' $?
+# Ни временных файлов, ни лок-файлов эти команды не оставляют.
+same_str 'стенд 24: после повторного init лок-файлов нет' '0' \
     "$(find "$S24W/.git" -name '*.lock' | wc -l | tr -d ' ')"
 
 # --- «.git не тронут»: слепки mtime/размеров/путей совпадают ---
@@ -5738,7 +5790,7 @@ same_str 'стенд 31 (worktree): git cat-file -p читает наш объе
 S31CALC=$ROOT/s31calc
 git init -q "$S31CALC" || exit 1
 mkdir -p "$S31STORE"
-"$BIN" init -q "$S31STORE" || exit 1
+"$BIN" init --server -q "$S31STORE" || exit 1
 printf 'store payload\n' > "$ROOT/s31store.txt"
 S31SB=$("$BIN" -C "$S31STORE" hash-object -w "$ROOT/s31store.txt")
 same_str 'стенд 31 (своё): hash-object -w == git hash-object' \
@@ -5880,8 +5932,10 @@ printf '      mktree:          мини-гит %s мс, git %s мс\n' \
 printf '      commit-tree:     мини-гит %s мс, git %s мс\n' \
     "$(ms "$S31CM")" "$(ms "$S31CG")"
 printf 'INFO: стенд 31: не поддержано и осознанные расхождения:\n'
-printf '      * hash-object --stdin: у нас stdin — это файл «-» (прежнее решение\n'
-printf '        срезов 28-29); --batch у mktree — отказ 129 с причиной;\n'
+printf '      * hash-object --stdin поддержан с среза 35 (тело с ввода, затем\n'
+printf '        позиционные файлы, как у git); --stdin-paths и --batch у\n'
+printf '        mktree — отказ 129 с причиной; автор и коммитер берутся из\n'
+printf '        GIT_*/EMAIL, затем из -c user.name/user.email (срез 35);\n'
 printf '      * git 2.53 перед записью объекта гоняет fsck и битое дерево,\n'
 printf '        коммит или тег НЕ пишет («refusing to create malformed\n'
 printf '        object»), мини-гит пишет: проверка такая же по объёму, как\n'
@@ -6249,7 +6303,7 @@ same_str 'стенд 32 (worktree): HEAD рабочего дерева не тр
 S32ST=$S32ROOT/store
 rm -rf "$S32ST"
 mkdir -p "$S32ST"
-"$BIN" init -q "$S32ST" || exit 1
+"$BIN" init --server -q "$S32ST" || exit 1
 printf 'своё\n' > "$S32ROOT/store.txt"
 S32SB=$("$BIN" -C "$S32ST" hash-object -w "$S32ROOT/store.txt")
 "$BIN" -C "$S32ST" update-ref refs/heads/own "$S32SB" || exit 1
@@ -6708,7 +6762,7 @@ s33_fsck_pair 'с --dangling' 'с --dangling' --dangling
 # --- (и) своё хранилище: fast-import, count-objects, fsck ---------------
 S33OWN=$S33/own
 rm -rf "$S33OWN"
-"$BIN" init "$S33OWN" > "$OUT" 2> "$ERR"
+"$BIN" init --server "$S33OWN" > "$OUT" 2> "$ERR"
 check_rc 'стенд 33: init своего хранилища' "$?" 0
 s33_stream1 > "$S33/s1"
 "$BIN" -C "$S33OWN" fast-import --quiet < "$S33/s1" > "$OUT" 2> "$ERR"
@@ -8126,7 +8180,7 @@ contains 'стенд 35: push в бандл: причина' "$S35ROOT/m.err" \
 # --- (в) своё хранилище как приёмник и как источник ------------------------
 rm -rf "$S35ROOT/store"
 mkdir -p "$S35ROOT/store"
-( cd "$S35ROOT/store" && "$BIN" init -q . ) > /dev/null 2>&1
+( cd "$S35ROOT/store" && "$BIN" init --server -q . ) > /dev/null 2>&1
 check_condition 'стенд 35: своё хранилище-приёмник создано' $?
 S35CALLS=$((S35CALLS + 1))
 ( cd "$S35ROOT/store" && "$BIN" fetch --quiet --no-tags "$S35SRC" $S35RS ) \
@@ -8165,7 +8219,7 @@ S35PAIRS=$((S35PAIRS + 1))
 # push из git в своё хранилище и обратно
 rm -rf "$S35ROOT/pstore"
 mkdir -p "$S35ROOT/pstore"
-( cd "$S35ROOT/pstore" && "$BIN" init -q . ) > /dev/null 2>&1
+( cd "$S35ROOT/pstore" && "$BIN" init --server -q . ) > /dev/null 2>&1
 S35CALLS=$((S35CALLS + 1))
 ( cd "$S35SRC" && "$BIN" push --quiet "$S35ROOT/pstore" \
     'refs/signals/node/todo__a:refs/signals-sync/node/todo__a' ) \
@@ -8762,7 +8816,7 @@ contains 'стенд 36: gc вне репозитория: текст git' "$S36
     'fatal: not a git repository (or any parent up to mount point /)'
 contains 'стенд 36: gc вне репозитория: граница файловой системы' \
     "$S36ROOT/m.err" 'Stopping at filesystem boundary'
-"$BIN" init "$S36ROOT/own" > /dev/null 2>&1
+"$BIN" init --server "$S36ROOT/own" > /dev/null 2>&1
 S36RC=$( cd "$S36ROOT/own" && "$BIN" gc > "$S36ROOT/m.out" 2> "$S36ROOT/m.err"; \
     printf '%s' "$?" )
 check_rc 'стенд 36: своё хранилище — 129 с причиной' "$S36RC" "129"
@@ -8974,6 +9028,285 @@ printf '      * gc.pruneExpire из конфигурации не читаетс
 printf '        2.weeks.ago совпадает с git);\n'
 printf '      * пак собирается без дельт и в порядке SHA, поэтому его имя\n'
 printf '        своё (байтового равенства пакету git не требуем).\n'
+
+
+# ============ срез 35: init в РАСКЛАДКЕ GIT и глобальная опция -c =====
+#
+# Задача tasks/minigit-24.md. gitsignals проверяет «-d $REPO/.git», берёт
+# $REPO/.git/signals-slot и $REPO/.git/signals-statcache, а перед командами
+# ставит глобальные опции: «git -C $REPO -c init.defaultBranch=main init -q»
+# и «git -C $REPO -c user.name=gitsignals -c user.email=gs@localhost
+# commit-tree …». Срез 35 сделал init раскладкой git и научил драйвер -c.
+#
+# Правила сняты пробами настоящего git 2.53.0 (build/minigit-24_probe_a.sh
+# и его журнал build/minigit-24_probe_a.log) и ниже закреплены сверками
+# «git против мини-гита» на ОДИНАКОВЫХ каталогах: код выхода, stdout,
+# stderr, список путей с правами и байты HEAD/config/description/
+# info/exclude. Содержимое примеров хуков не сравнивается — git кладёт туда
+# свои скрипты, мини-гит короткую заглушку, имена и права те же.
+#
+# git запускается с ПУСТЫМ HOME и GIT_CONFIG_NOSYSTEM=1: иначе глобальный
+# init.defaultbranch=main этой машины подменяет встроенное имя ветки master.
+section 'стенд 37: init в раскладке git и глобальная -c (срез 35)'
+
+S37HOME=$ROOT/s37home
+S37GIT=$ROOT/s37git
+S37MG=$ROOT/s37mg
+mkdir -p "$S37HOME" "$S37GIT" "$S37MG"
+# Окружение этой оболочки не должно влиять на пробы: имена автора и коммитера
+# задаются ТОЛЬКО пробами (S37DATES, S37CTENV). Стенд 37 — последний, поэтому
+# unset ниже ни на что дальше не влияет.
+unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+unset EMAIL GIT_CONFIG_HOME GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+s37git() { env HOME="$S37HOME" GIT_CONFIG_NOSYSTEM=1 git "$@"; }
+s37_either() {
+    if [ "${S37PROG:-g}" = "g" ]; then s37git -C "${g:?}" "$@";
+    else "${BIN:?}" -C "${m:?}" "$@"; fi
+}
+S37PREP=""
+
+# Пара «git и мини-гит в одинаковых каталогах». $1 — метка, дальше argv после
+# «-C <каталог>». Абсолютные пути в выводе приводятся к ROOT.
+s37_pair() { # метка argv...
+    local label=$1; shift
+    local g=$S37GIT/$label m=$S37MG/$label grc mrc f
+
+    mkdir -p "$g" "$m"
+    if [ -n "$S37PREP" ]; then
+        ( cd "$g" && S37PROG=g && eval "$S37PREP" ) > /dev/null 2>&1
+        ( cd "$m" && S37PROG=m && eval "$S37PREP" ) > /dev/null 2>&1
+    fi
+    s37git -C "$g" "$@" > "$ROOT/s37g.out" 2> "$ROOT/s37g.err"; grc=$?
+    "$BIN" -C "$m" "$@" > "$ROOT/s37m.out" 2> "$ROOT/s37m.err"; mrc=$?
+    sed -e "s|$S37GIT|ROOT|g" -e "s|$S37MG|ROOT|g" \
+        "$ROOT/s37g.out" > "$ROOT/s37g.out.n"
+    sed -e "s|$S37GIT|ROOT|g" -e "s|$S37MG|ROOT|g" \
+        "$ROOT/s37m.out" > "$ROOT/s37m.out.n"
+    sed -e "s|$S37GIT|ROOT|g" -e "s|$S37MG|ROOT|g" \
+        "$ROOT/s37g.err" > "$ROOT/s37g.err.n"
+    sed -e "s|$S37GIT|ROOT|g" -e "s|$S37MG|ROOT|g" \
+        "$ROOT/s37m.err" > "$ROOT/s37m.err.n"
+    check_rc "стенд 37: $label: код" "$mrc" "$grc"
+    same_file "стенд 37: $label: stdout" "$ROOT/s37g.out.n" \
+        "$ROOT/s37m.out.n"
+    same_file "стенд 37: $label: stderr" "$ROOT/s37g.err.n" \
+        "$ROOT/s37m.err.n"
+    ( cd "$g" && find . -mindepth 1 -printf '%m %y %p\n' | sort ) \
+        > "$ROOT/s37g.tree"
+    ( cd "$m" && find . -mindepth 1 -printf '%m %y %p\n' | sort ) \
+        > "$ROOT/s37m.tree"
+    same_file "стенд 37: $label: дерево путей и прав" "$ROOT/s37g.tree" \
+        "$ROOT/s37m.tree"
+    # Байты шаблона. У пробы с ЗАРАНЕЕ положенным .git/config байты config
+    # не сверяются: git ДОПИСЫВАЕТ недостающие ключи в существующий файл,
+    # мини-гит существующий не трогает (расхождение названо ниже).
+    for f in HEAD config description info/exclude; do
+        if [ "$f" = config ] && [ -n "${S37NO_CONFIG:-}" ]; then continue; fi
+        if [ -f "$g/.git/$f" ]; then
+            same_file "стенд 37: $label: байты .git/$f" \
+                "$g/.git/$f" "$m/.git/$f"
+        elif [ -f "$g/$f" ]; then
+            same_file "стенд 37: $label: байты $f" "$g/$f" "$m/$f"
+        fi
+    done
+}
+
+echo "  — init: код, вывод, дерево, байты"
+s37_pair 01-fresh init
+s37_pair 02-quiet init -q
+s37_pair 03-b-main init -b main
+s37_pair 04-b-trunk init -b trunk
+s37_pair 05-long-branch init --initial-branch=dev
+s37_pair 06-c-branch -c init.defaultBranch=trunk init
+s37_pair 07-c-branch-quiet -c init.defaultBranch=main init -q
+s37_pair 08-bare init --bare
+s37_pair 09-bare-branch init --bare -b trunk
+s37_pair 10-bare-c -c init.defaultBranch=hub init --bare
+s37_pair 11-bare-quiet init --bare -q
+
+echo "  — повторный init, каталоги с содержимым"
+S37PREP="s37_either init -q"; s37_pair 12-reinit init
+S37PREP="s37_either init -q"; s37_pair 13-reinit-b init -b other
+S37PREP="s37_either init -q"; s37_pair 14-reinit-q init -q
+S37PREP="s37_either init -q --bare"; s37_pair 15-reinit-bare init --bare
+S37PREP="s37_either init -q"; s37_pair 16-head-only init
+S37PREP="printf 'hi\n' > f.txt"; s37_pair 17-dir-with-file init
+s37_pair 18-nested init a/b/c
+S37PREP="printf x > blocked"; s37_pair 19-path-is-file init blocked
+S37PREP="mkdir -p .git"; s37_pair 20-empty-dotgit init
+S37NO_CONFIG=1; S37PREP="mkdir -p .git && printf '[core]\n\tbare = false\n' > .git/config"
+    s37_pair 21-config-only init
+S37NO_CONFIG=
+S37PREP=
+
+echo "  — отказы init и разбор -c"
+s37_pair 22-b-invalid init -b "a b"
+s37_pair 23-c-empty -c init.defaultBranch= init
+s37_pair 24-c-dot -c init.defaultBranch=. init
+s37_pair 25-b-no-value init -b
+s37_pair 26-c-twice -c init.defaultBranch=one -c init.defaultBranch=two init
+s37_pair 27-c-case -c init.defaultbranch=low init
+s37_pair 28-c-unknown-key -c nosuch.section.key=1 init -q
+s37_pair 29-c-author-keys -c author.name=a init -b vg
+
+# Тексты usage у git и мини-гита разные (у git — полный список опций init),
+# поэтому в этих пробах сверяются код и ПЕРВАЯ строка отказа.
+s37_code_first() { # метка argv...
+    local label=$1; shift
+    local g=$S37GIT/$label m=$S37MG/$label grc mrc
+
+    mkdir -p "$g" "$m"
+    s37git -C "$g" "$@" > "$ROOT/s37g.out" 2> "$ROOT/s37g.err"; grc=$?
+    "$BIN" -C "$m" "$@" > "$ROOT/s37m.out" 2> "$ROOT/s37m.err"; mrc=$?
+    check_rc "стенд 37: $label: код" "$mrc" "$grc"
+    same_str "стенд 37: $label: первая строка отказа" \
+        "$(head -1 "$ROOT/s37g.err")" "$(head -1 "$ROOT/s37m.err")"
+}
+
+# Проба, где у вывода расходятся ТОЛЬКО тексты usage (у «init a b» нет строки
+# отказа, а первая строка stderr — это и есть usage): сверяется только код.
+s37_code_only() { # метка argv...
+    local label=$1; shift
+    local g=$S37GIT/$label m=$S37MG/$label grc mrc
+
+    mkdir -p "$g" "$m"
+    s37git -C "$g" "$@" > "$ROOT/s37g.out" 2> "$ROOT/s37g.err"; grc=$?
+    "$BIN" -C "$m" "$@" > "$ROOT/s37m.out" 2> "$ROOT/s37m.err"; mrc=$?
+    check_rc "стенд 37: $label: код" "$mrc" "$grc"
+}
+s37_code_first 30-unknown-opt init -Q
+s37_code_only 31-two-dirs init a b
+s37_code_first 32-c-at-end -c
+s37_code_first 33-c-attached -cinit.defaultBranch=att init
+s37_code_first 34-c-empty-key -c "" init
+s37_code_first 35-c-no-section -c foo init
+s37_code_first 36-c-bad-key -c " a.b " init
+
+echo "  — commit-tree: -c как фолбэк после GIT_* "
+S37TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+S37DATES=("GIT_AUTHOR_DATE=2020-01-01T00:00:00 +0000"
+    "GIT_COMMITTER_DATE=2020-01-01T00:00:00 +0000")
+S37CTENV=()
+s37_ct() { # метка argv...
+    local label=$1; shift
+    local g=$S37GIT/$label m=$S37MG/$label grc mrc sha
+
+    mkdir -p "$g" "$m"
+    s37git -C "$g" init -q > /dev/null 2>&1
+    "$BIN" -C "$m" init -q > /dev/null 2>&1
+    # Пустое дерево кладём в ОБА хранилища: у git оно встроено, мини-гит
+    # требует объект, как при любой другой ссылке на дерево.
+    s37git -C "$g" mktree < /dev/null > /dev/null 2>&1
+    "$BIN" -C "$m" mktree < /dev/null > /dev/null 2>&1
+    ( cd "$g" && export "${S37DATES[@]}"; if [ ${#S37CTENV[@]} -gt 0 ];
+        then export "${S37CTENV[@]}"; fi; s37git "$@" ) \
+        > "$ROOT/s37g.out" 2> "$ROOT/s37g.err"; grc=$?
+    ( cd "$m" && export "${S37DATES[@]}"; if [ ${#S37CTENV[@]} -gt 0 ];
+        then export "${S37CTENV[@]}"; fi; "$BIN" "$@" ) \
+        > "$ROOT/s37m.out" 2> "$ROOT/s37m.err"; mrc=$?
+    check_rc "стенд 37: $label: код" "$mrc" "$grc"
+    same_file "стенд 37: $label: SHA и stdout" "$ROOT/s37g.out" \
+        "$ROOT/s37m.out"
+    same_file "стенд 37: $label: stderr" "$ROOT/s37g.err" \
+        "$ROOT/s37m.err"
+    if [ "$mrc" = 0 ]; then
+        sha=$(head -1 "$ROOT/s37m.out")
+        s37git -C "$m" fsck --strict > "$ROOT/s37f.out" 2> "$ROOT/s37f.err"
+        check_rc "стенд 37: $label: git fsck нашего коммита" "$?" 0
+        s37git -C "$g" cat-file -p "$sha" > "$ROOT/s37b1" 2>&1
+        s37git -C "$m" cat-file -p "$sha" > "$ROOT/s37b2" 2>&1
+        same_file "стенд 37: $label: git читает тело коммита" \
+            "$ROOT/s37b1" "$ROOT/s37b2"
+    fi
+}
+s37_ct 40-c-ident -c user.name=cfgu -c user.email=cfg@e commit-tree -m body "$S37TREE"
+S37CTENV=("GIT_AUTHOR_NAME=gn" "GIT_AUTHOR_EMAIL=ge@e" "GIT_COMMITTER_NAME=cn"
+    "GIT_COMMITTER_EMAIL=ce@e")
+s37_ct 41-env-wins -c user.name=cfgu -c user.email=cfg@e commit-tree -m body "$S37TREE"
+S37CTENV=()
+s37_ct 42-c-email-only -c user.email=only@e commit-tree -m body "$S37TREE"
+s37_ct 43-c-name-only -c user.name=onlyname commit-tree -m body "$S37TREE"
+s37_ct 44-c-empty-name -c user.name= -c user.email=e@e commit-tree -m body "$S37TREE"
+s37_ct 45-c-author -c author.name=an -c author.email=an@e \
+    -c committer.name=cn2 -c committer.email=cn2@e commit-tree -m body "$S37TREE"
+s37_ct 46-no-ident commit-tree -m body "$S37TREE"
+
+echo "  — настоящий git на нашей раскладке"
+# Проверка «как настоящий пользователь»: то, что создал мини-гит, читает git.
+s37_realgit() { # метка
+    local label=$1 g=$S37GIT/$1 m=$S37MG/$1 grc mrc
+
+    s37git -C "$g" rev-parse --git-dir > "$ROOT/s37g.out" 2> "$ROOT/s37g.err";
+    grc=$?
+    s37git -C "$m" rev-parse --git-dir > "$ROOT/s37m.out" 2> "$ROOT/s37m.err";
+    mrc=$?
+    check_rc "стенд 37: $label: git rev-parse --git-dir: код" "$mrc" "$grc"
+    same_file "стенд 37: $label: git rev-parse --git-dir" \
+        "$ROOT/s37g.out" "$ROOT/s37m.out"
+    s37git -C "$g" rev-parse --is-bare-repository > "$ROOT/s37g.out" 2>&1
+    grc=$?
+    s37git -C "$m" rev-parse --is-bare-repository > "$ROOT/s37m.out" 2>&1
+    mrc=$?
+    check_rc "стенд 37: $label: --is-bare-repository: код" "$mrc" "$grc"
+    same_file "стенд 37: $label: --is-bare-repository" \
+        "$ROOT/s37g.out" "$ROOT/s37m.out"
+    s37git -C "$g" fsck --strict > "$ROOT/s37g.out" 2> "$ROOT/s37g.err"; grc=$?
+    s37git -C "$m" fsck --strict > "$ROOT/s37m.out" 2> "$ROOT/s37m.err"; mrc=$?
+    check_rc "стенд 37: $label: git fsck --strict: код" "$mrc" "$grc"
+    same_file "стенд 37: $label: git fsck --strict: stdout" \
+        "$ROOT/s37g.out" "$ROOT/s37m.out"
+    same_file "стенд 37: $label: git fsck --strict: stderr" \
+        "$ROOT/s37g.err" "$ROOT/s37m.err"
+    s37git -C "$g" status --porcelain=v1 -b > "$ROOT/s37g.out" 2>&1; grc=$?
+    s37git -C "$m" status --porcelain=v1 -b > "$ROOT/s37m.out" 2>&1; mrc=$?
+    check_rc "стенд 37: $label: git status: код" "$mrc" "$grc"
+    same_file "стенд 37: $label: git status" "$ROOT/s37g.out" \
+        "$ROOT/s37m.out"
+}
+s37_realgit 01-fresh
+s37_realgit 04-b-trunk
+s37_realgit 08-bare
+
+# Своё хранилище — только по явному флагу --server (его и проверяем).
+S37SERVER=$ROOT/s37server
+"$BIN" init --server "$S37SERVER" > "$OUT" 2> "$ERR"
+check_rc 'стенд 37: init --server: код' "$?" 0
+# Сам текст сообщения своего хранилища сверяется в стенде 20 (это якорь
+# отрицательного контроля tools/minigit_negctl.sh, он должен встречаться
+# РОВНО один раз); здесь — форма и путь.
+grep -qE '^(Initialized|Reinitialized) ' "$OUT"
+check_condition 'стенд 37: init --server: сообщение в стиле git' $?
+contains 'стенд 37: init --server: путь в сообщении' "$OUT" "$S37SERVER/"
+for f in objects.idx objects.bin HEAD refs.list; do
+    [ -f "$S37SERVER/$f" ]
+    check_condition "стенд 37: init --server создал $f" $?
+done
+[ -d "$S37SERVER/refs" ]
+check_condition 'стенд 37: init --server создал refs/' $?
+[ ! -e "$S37SERVER/.git" ]
+check_condition 'стенд 37: init --server НЕ создаёт .git' $?
+printf 'ref: refs/heads/master\n' > "$ROOT/s37head.expected"
+same_file 'стенд 37: init --server: HEAD по умолчанию master' \
+    "$ROOT/s37head.expected" "$S37SERVER/HEAD"
+"$BIN" init --server -b trunk "$ROOT/s37server2" > /dev/null 2>&1
+printf 'ref: refs/heads/trunk\n' > "$ROOT/s37head2.expected"
+same_file 'стенд 37: init --server -b trunk: HEAD' \
+    "$ROOT/s37head2.expected" "$ROOT/s37server2/HEAD"
+
+printf 'INFO: стенд 37: осознанные расхождения (названы в отчёте среза):\n'
+printf '      * текст usage у мини-гита свой (у git — полный список опций init),\n'
+printf '        поэтому в пробах «чужой флаг», «два каталога», «-c без значения»\n'
+printf '        и «-cимя=значение» сверяются код и первая строка отказа;\n'
+printf '      * содержимое hooks/<имя>.sample — короткая заглушка (git кладёт\n'
+printf '        примеры на 24 КБ); имена, права 0775 и каталоги совпадают;\n'
+printf '      * существующий .git/config мини-гит не трогает, git ДОПИСЫВАЕТ\n'
+printf '        в него недостающие ключи (проба 21-config-only);\n'
+printf '      * повторный init с --bare не переписывает core.bare в готовом\n'
+printf '        config (у git переписывает, проба Z8);\n'
+printf '      * filemode = true пишется всегда: пробу файловой системы на\n'
+printf '        исполняемый бит мини-гит не делает;\n'
+printf '      * символические ссылки в пути в сообщении не разворачиваются\n'
+printf '        (realpath в этой сборке недоступен, путь нормализуется лексически).\n'
 
 
 # ---------------------------------------------------------------- итог

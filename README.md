@@ -46,7 +46,8 @@
 ## Мини-git (C поверх ядра)
 
 Каталог `minigit/`: программа на C поверх ядра — весь объём первого
-потребителя: `init`, `hash-object`, `cat-file`, `check-ref-format`,
+потребителя: `init` (раскладка `.git` как у git; своё хранилище — `init --server`), `hash-object`,
+`cat-file`, `check-ref-format`,
 `rev-parse`, `for-each-ref`, `rev-list`, `update-ref`, `pack-refs`, `log`,
 `merge-base`, `show`, `ls-tree`, `mktree`, `commit-tree`, `fast-import`,
 `count-objects`, `fsck`, `remote`, `bundle`, `fetch`, `push`, `gc`; хранилище —
@@ -59,10 +60,10 @@
 сети ssh/http — осознанно вне рамок, отказ 129 с причиной. Обёртки ядра со
 структурным выходом — `minigit/kernel.h`; сокращённый SHA, даты raw/unix,
 разыменование annotated-тегов — ядро (docs/CONTRACT.md, п. 18). Стенд
-`make verify-minigit` — 5218 сверок против git; формы вызовов первого
+`make verify-minigit` — 5527 сверок против git; формы вызовов первого
 потребителя разбирает `tools/gitsignals_usage.py`. Цели проекта и состояние —
 `docs/MINIGIT.md`; что не дословно и что ждёт ядра — docs/PROTOCOL.md, разделы
-39–69 (в том числе потеря скорости на тысячах ссылок — `tools/realrepo_check.py`).
+39–70 (в том числе потеря скорости на тысячах ссылок — `tools/realrepo_check.py`).
 
 ## Как проверять
 
@@ -89,8 +90,8 @@
 - Векторы: `make test` — 3224 точки (эталоны zlib/hashlib/binascii и настоящий
   git для объектной модели, ссылок и деревьев — нужна установленная команда git; харнесс
   с guard-страницами против чтений за границей).
-- Мини-git: `make verify-minigit` — 5218 сверок против git (разделы
-  37–69 PROTOCOL); набор ссылок ищется за O(1) (раздел 42), сокращение SHA — по
+- Мини-git: `make verify-minigit` — 5527 сверок против git (разделы
+  37–70 PROTOCOL); набор ссылок ищется за O(1) (раздел 42), сокращение SHA — по
   отсортированному представлению (раздел 43), точечные команды читают ссылки
   лениво (раздел 45), формы gitsignals в готовых командах — разделы 46–47,
   запись ссылок (update-ref) — раздел 48, упаковка ссылок (pack-refs) — раздел 49,

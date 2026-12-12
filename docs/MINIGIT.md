@@ -56,7 +56,8 @@ build/scan_git_forms.py с учётом продолжений строк по �
 
 ## 3. Состояние на 2026-12-10
 
-- Команды: init (-q, --bare), hash-object (-t, -w), cat-file (-t|-s|-p|-e|
+- Команды: init (-q, --bare, -b/--initial-branch; по умолчанию раскладка .git как
+  у git, своё хранилище — по --server), hash-object (-t, -w, --stdin), cat-file (-t|-s|-p|-e|
   --batch|--batch-check|<тип> <объект>, <rev>:<path>, ^{…}), check-ref-format,
   rev-parse (--verify, -q, --short, ^{tree}/^{commit}, сокращённый SHA,
   <rev>:<path>), for-each-ref (--format с %(contents)/%(contents:body)/
@@ -69,11 +70,14 @@ build/scan_git_forms.py с учётом продолжений строк по �
   rev-list --no-merges, %(contents:subject), init --bare; срез 17 — <rev>:<path>,
   <rev>^{commit}, init -q, %(contents); срез 18 — update-ref (13 вызовов);
   срез 19 — pack-refs (1). Остаются 14 подкоманд и 37 вызовов.
-- Обновление по итогам срезов 20–34: поддержаны ВСЕ 23 подкоманды и 149
-  вызовов (100 %). Первый потребитель закрыт целиком: чтение, запись в
-  настоящий .git, транспорт (fetch/push по локальному пути, file:// и бандл)
-  и обслуживание (gc); сети (ssh/http) — осознанно вне рамок (отказ 129 с
-  причиной).
+- Обновление по итогам срезов 20–35: поддержаны ВСЕ подкоманды и вызовы
+  (100 %). Срез 35 исправил измеритель (подкоманда — первое неопционное слово,
+  поэтому глобальная `-c` больше не теряется) и закрыл три вещи, которые
+  прогон настоящего gitsignals упёр бы в отказ: `-c name=value`, init в
+  git-раскладке `<dir>/.git` (и `-b`), `hash-object --stdin`. Дроп-ин
+  подтверждён прогоном gitsignals с шимом `git` → minigit: fsck --strict
+  настоящим git — 0 ошибок, ссылки и авторы совпали. Сети (ssh/http) —
+  осознанно вне рамок (отказ 129 с причиной).
 - Разрыв с .git закрывается поэтапно: срез 20 дал опцию `-C` и ЧТЕНИЕ .git в
   режиме read-only — ссылки (рабочее дерево, голый репозиторий, worktree с
   файлом .git, commondir, packed-refs, отсоединённый HEAD, unborn); на .git
@@ -98,12 +102,12 @@ build/scan_git_forms.py с учётом продолжений строк по �
   refs.list) продолжает работать как раньше.
 - Платформа: ядро — NASM, -f elf64, System V AMD64 (5595 инструкций);
   драйвер — portable C без __asm__, ввод-вывод через pread/pwrite; сборка
-  make + nasm -f elf64; бинарник build/minigit — 411 568 байт, ELF x86-64,
+  make + nasm -f elf64; бинарник build/minigit — 420 736 байт, ELF x86-64,
   glibc. Установка: `make install [PREFIX=/usr/local]` кладёт бинарь в
   `$(PREFIX)/bin/minigit` (удаление — `make uninstall`). Целей под aarch64,
   Android, iOS, Windows, macOS нет ни одной.
-- Стенд и проверки: make verify-minigit — PASS 5218 сверок (стенды срезов
-  16–34; стенд 27 держит пороги массовой выдачи); make test — 3224 точки, 0 F;
+- Стенд и проверки: make verify-minigit — PASS 5527 сверок (стенды срезов
+  16–35; стенд 27 держит пороги массовой выдачи); make test — 3224 точки, 0 F;
   make check-c-call — 21/0; make fuzz —
   121 случай, 0 провалов; make gate по reports/coverage.md — 6596 из 6596
   инструкций, 123 функции, PASS.
@@ -133,8 +137,8 @@ build/scan_git_forms.py с учётом продолжений строк по �
   46fac19 (20), b55379b (21), 9490ad8 (22), 8089af3 (23a), 8bf516f (23b),
   2d8026e (23c–23d), 41f2224 (24a) и 6fc913f (24b); поверх — срез 25a (скорость
   inflate в ядре) и снимок показателя скорости (tools/bench_read.py); затем
-  срез 27, план, срезы 28–31, срез 32 (1e6bc17), срез 33 (3941ade) и срез 34;
-  документация — разделы 44–69 PROTOCOL.
+  срез 27, план, срезы 28–31, срез 32 (1e6bc17), срез 33 (3941ade), срез 34
+  и срез 35 (дроп-ин `git` для gitsignals); документация — разделы 44–70 PROTOCOL.
 
 ## 4. Порядок закрытия разрыва
 

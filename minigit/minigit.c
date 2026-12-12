@@ -2,7 +2,14 @@
  *
  * Девять команд над хранилищем формата сервера (objects.idx + objects.bin,
  * а не .git):
- *   minigit init [-q|--quiet] [--bare] <каталог>      — пустое хранилище;
+ *   minigit init [-q|--quiet] [--bare] [-b <ветка>] [--server] [<каталог>]
+ *            — НАСТОЯЩАЯ раскладка git в <каталог>/.git (HEAD, config,
+ *            description, hooks/<имя>.sample, info/exclude,
+ *            objects/{info,pack}, refs/{heads,tags}), --bare — та же
+ *            раскладка прямо в <каталоге>, -b/--initial-branch и
+ *            -c init.defaultBranch меняют имя начальной ветки, повторный
+ *            init — «Reinitialized existing …» (срез 35); --server —
+ *            прежнее СВОЁ хранилище (objects.idx + objects.bin + refs.list);
  *   minigit hash-object [-t <тип>] [-w] <файл>...     — SHA-1 объекта git;
  *   minigit cat-file (-t|-s|-p|-e) <объект>...        — чтение объекта;
  *   minigit cat-file (--batch | --batch-check)        — потоковый опрос;
@@ -30,7 +37,9 @@
  *            пишется в хранилище, печатается SHA (срез 29);
  *   minigit commit-tree [-p <родитель>]... [-m <текст>]... [-F <файл>]... <дерево>
  *            — объект коммита: автор и коммитер из GIT_AUTHOR_… и GIT_COMMITTER_…,
- *            даты из GIT_*_DATE, сообщение из -m/-F или stdin (срез 29);
+ *            даты из GIT_*_DATE, сообщение из -m/-F или stdin; если
+ *            переменных нет — из -c user.name/user.email (и <роль>.name/.email),
+ *            как у git (срезы 29 и 35);
  *   minigit update-ref <ref> <new> [<old>] | -d <ref> [<old>] | --stdin
  *            — запись ссылок: свободный файл, refs.list, packed-refs; --stdin
  *            со строками update/create/delete — одна транзакция (срез 18).
@@ -39,7 +48,12 @@
  *            (байт в байт как у git) и сносятся; HEAD и символические
  *            ссылки остаются (срез 19).
  *   minigit -C <путь> <команда>                      — как у git: команда
- *            выполняется в другом каталоге (chdir, несколько -C подряд).
+ *            выполняется в другом каталоге (chdir, несколько -C подряд);
+ *   minigit -c <имя>=<значение> <команда>            — подмена конфигурации
+ *            на один вызов: повторяема, побеждает последнее значение,
+ *            читают её init (init.defaultBranch) и commit-tree
+ *            (user.*, author.*, committer.*), прочие ключи принимаются и
+ *            игнорируются — как у git (срез 35).
  *   minigit -C <путь> <любая команда чтения> на НАСТОЯЩЕМ .git
  *            — чтение ссылок из git-каталога: .git каталогом или файлом
  *            «gitdir: …», голый репозиторий, сам .git, связанный worktree
@@ -169,14 +183,44 @@ static char *git_common;        /* общий каталог ссылок (commo
  * задан, store_dir() отдаёт его — клиент работает в cwd, пир лежит рядом. */
 static char *repo_override_dir;
 
-/* Причины отказа на git-бэкенде: код 129 и единый вид сообщения. */
-#define GIT_READ_ONLY "writing into .git is disabled (slice 21)"
+/* ------------------------------------- глобальная опция -c (срез 35) ----
+ *
+ * У git перед командой можно повторить «-c <имя>=<значение>»: это подмена
+ * конфигурации на время одного вызова. Формы сняты пробами
+ * build/minigit-24_probe_c.log (K1-K9, P19-P22, Z1-Z2):
+ *   * повторы допустимы, побеждает ПОСЛЕДНЕЕ значение (P19, K8);
+ *   * «-c <имя>» без «=» — то же, что «-c <имя>=true» (P20);
+ *   * пустое имя — «error: empty config key» и 128 (P22, K3);
+ *   * имя без точки — «error: key does not contain a section: <имя>» и 128
+ *     (K1, K2), с пробелами — «error: invalid key: <имя>» и 128 (K6);
+ *   * «-c» в конце строки — «-c expects a configuration string» и 129 (Z2);
+ *   * слипшаяся форма «-cимя=значение» у git НЕ работает: «unknown option:
+ *     -cимя=значение», 129 (Z1) — у нас так же;
+ *   * ключи сравниваются без учёта регистра (Z11: init.defaultbranch=low
+ *     меняет HEAD), неизвестные ключи принимаются молча (P21);
+ *   * порядок с -C не важен: подмены применяются к тому каталогу, в котором
+ *     команда оказалась после всех -C (Z9).
+ * Чтение ФАЙЛОВ конфигурации мини-гиту по-прежнему недоступно (срез 29):
+ * карта подмен — единственный источник «конфигурации», и она живёт только
+ * внутри одного вызова. */
+struct cfg_override {
+    char *name;
+    char *value;
+};
+
+static struct cfg_override *cfg_overrides;
+static size_t cfg_override_count;
+static size_t cfg_override_cap;
+
+/* Разбор «-c <строка>»; отказ печатает текст git и выходит с кодом 128. */
+static void cfg_override_add(const char *arg);
+/* Последнее значение ключа (регистр не важен) или NULL. */
+static const char *cfg_get(const char *name);
 
 static void repo_detect(const char *base);
 static char *git_dir_at(const char *level);
 static const char *refs_root(void);
 static const char *head_root(const char *dir);
-static void git_refuse(const char *what, const char *why) MG_NORETURN;
 
 /* Формы cat-file, которые открывают ссылки (объявлены до своего описания:
  * cmd_cat_file разбирает аргументы раньше, чем описаны resolve_rev и ленивое
@@ -249,8 +293,8 @@ static char *xstrdup(const char *s)
 
 static void usage_hash_object(void)
 {
-    fputs("usage: " PROGRAM " hash-object [-t <type>] [-w] [--] <file>...\n",
-          stderr);
+    fputs("usage: " PROGRAM " hash-object [-t <type>] [-w] [--stdin]"
+          " [--] <file>...\n", stderr);
 }
 
 static void usage_cat_file(void)
@@ -262,12 +306,13 @@ static void usage_cat_file(void)
 
 static void usage_init(void)
 {
-    fputs("usage: " PROGRAM " init [-q|--quiet] [--bare] <directory>\n", stderr);
+    fputs("usage: " PROGRAM " init [-q|--quiet] [--bare] [-b <branch>]"
+          " [--server] [<directory>]\n", stderr);
 }
 
 static void usage_main(void)
 {
-    fputs("usage: " PROGRAM " [-C <path>] <command> [<args>]\n"
+    fputs("usage: " PROGRAM " [-C <path>] [-c <name>=<value>] <command> [<args>]\n"
           "\n"
           "commands:\n"
           "   init              Create an empty object store\n"
@@ -295,7 +340,12 @@ static void usage_main(void)
           "   gc                Cleanup unnecessary files and optimize the local repository\n"
           "\n"
           "with -C <path> the repository is searched from that directory, as git\n"
-          "does; a real .git is read as well (references only, slice 20).\n",
+          "does; a real .git is read and written (slices 20-35).  -c <name>=<value>\n"
+          "overrides configuration for one run, as git does: only init.defaultBranch\n"
+          "(init) and user.*/author.*/committer.* (commit-tree) are looked at;\n"
+          "other keys are accepted and ignored, as git ignores unknown ones.\n"
+          "init writes a real git layout (<dir>/.git) by default; --server creates\n"
+          "minigit's own store (objects.idx + objects.bin + refs.list).\n",
           stderr);
 }
 
@@ -2918,34 +2968,562 @@ static void create_with(const char *path, const char *data, size_t len)
     close(fd);
 }
 
-/* minigit init [--bare] <каталог>
+/* ---------------------------------------------- карта подмен -c (срез 35)--- */
+
+/* Ключи конфигурации у git регистронезависимы: «-c init.defaultbranch=low»
+ * меняет HEAD так же, как init.defaultBranch (проба Z11). */
+static int cfg_same(const char *a, const char *b)
+{
+    while (*a != '\0' && *b != '\0') {
+        unsigned char ca = (unsigned char)*a;
+        unsigned char cb = (unsigned char)*b;
+
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb)
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+/* Символы имени ключа: буквы, цифры, «.», «-», «_» (проба K6: пробел внутри
+ * ключа git не принимает). */
+static int cfg_key_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+           || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+}
+
+/* Разбор строки глобальной опции «-c <имя>=<значение>»: отказы — текстами
+ * git 2.53.0 (K1-K3, K6) и кодом 128. */
+static void cfg_override_add(const char *arg)
+{
+    const char *eq = strchr(arg, '=');
+    size_t key_len = eq != NULL ? (size_t)(eq - arg) : strlen(arg);
+    const char *value = eq != NULL ? eq + 1 : "true";
+    char *key = xmalloc(key_len + 1);
+    int problem = 0;
+    size_t i;
+
+    memcpy(key, arg, key_len);
+    key[key_len] = '\0';
+    if (key_len == 0) {
+        fputs("error: empty config key\n", stderr);
+        problem = 1;
+    }
+    for (i = 0; problem == 0 && i < key_len; i++) {
+        if (!cfg_key_char(key[i])) {
+            fprintf(stderr, "error: invalid key: %s\n", key);
+            problem = 1;
+        }
+    }
+    if (problem == 0 && strchr(key, '.') == NULL) {
+        fprintf(stderr, "error: key does not contain a section: %s\n", key);
+        problem = 1;
+    }
+    if (problem != 0) {
+        fputs("fatal: unable to parse command-line config\n", stderr);
+        exit(128);
+    }
+    if (cfg_override_count == cfg_override_cap) {
+        cfg_override_cap = cfg_override_cap > 0 ? cfg_override_cap * 2 : 8;
+        cfg_overrides = xrealloc(cfg_overrides,
+                                cfg_override_cap * sizeof(*cfg_overrides));
+    }
+    cfg_overrides[cfg_override_count].name = key;
+    cfg_overrides[cfg_override_count].value = xstrdup(value);
+    cfg_override_count++;
+}
+
+/* Последнее значение ключа: повторы побеждают в порядке появления (P19). */
+static const char *cfg_get(const char *name)
+{
+    size_t i;
+
+    for (i = cfg_override_count; i > 0; i--) {
+        if (cfg_same(cfg_overrides[i - 1].name, name))
+            return cfg_overrides[i - 1].value;
+    }
+    return NULL;
+}
+
+/* ----------------------------------------------------------- init ---
  *
- * Флаг -q/--quiet (срез 17) подавляет печать «Initialized empty …», код и
- * файлы не меняются — как у git, где -q тоже только молчит.
+ * Срез 35: init создаёт НАСТОЯЩУЮ раскладку git — <dir>/.git с HEAD,
+ * config, description, hooks/<имя>.sample, info/exclude, objects/{info,pack} и
+ * refs/{heads,tags} (байты config и HEAD сверены с git 2.53.0 побайтово),
+ * а голый репозиторий — ту же раскладку прямо в <dir>. Своё хранилище
+ * (objects.idx + objects.bin + refs.list) остаётся, но только по ЯВНОМУ
+ * флагу --server: gitsignals проверяет «-d $REPO/.git» и пишет свои файлы
+ * внутрь .git, поэтому дроп-ин требует раскладки git, а не нашей.
  *
- * Флаг --bare принимается, но хранилище от него не меняется: у мини-гита нет
- * рабочего каталога, objects.idx/objects.bin лежат прямо в каталоге, снимать
- * слой .git не с чего. У git --bare создаёт голый репозиторий (config с
- * bare = true, objects/, refs/, hooks/, info/), у мини-гита — те же файлы,
- * что и у обычного init. Флаг нужен, чтобы вызов "git init --bare <каталог>"
- * из gitsignals работал как есть.
+ * Правила git 2.53.0, снятые пробами build/minigit-24_probe_{a,b,c}.log
+ * (LC_ALL=C, пустой HOME и GIT_CONFIG_NOSYSTEM=1 — иначе глобальный
+ * init.defaultbranch=main этой машины подменяет встроенное имя):
+ *   * встроенное имя начальной ветки — master (P23), HEAD — файл
+ *     «ref: refs/heads/master\n» (P1); init.defaultBranch из -c его
+ *     заменяет (P5b), -b/--initial-branch тоже (P4, P40, Z9);
+ *   * без -b и без init.defaultBranch git печатает на stderr СОВЕТ из
+ *     тринадцати строк (P23); -q глушит и совет, и «Initialized» (P3);
+ *   * сообщение — абсолютный путь: «Initialized empty Git repository in
+ *     /abs/dir/.git/\n» для рабочего каталога и «…/dir/\n» для голого
+ *     (P1, P7b, P32, Z4); относительный путь и «..» приводятся к
+ *     абсолютному виду;
+ *   * повторный init — по наличию <gitdir>/HEAD: «Reinitialized existing
+ *     Git repository in …» (P2, S2, S5), HEAD и config не переписываются
+ *     (P35, R3), «-b» на существующем репозитории — предупреждение
+ *     «warning: re-init: ignored --initial-branch=<имя>» и код 0 (P36);
+ *     каталог .git с одним config (без HEAD) — это НОВЫЙ репозиторий (S3);
+ *   * config рабочего каталога — пять строк (92 байта), голого — три
+ *     (66 байт, без logallrefupdates); HEAD/config/description/exclude —
+ *     0666 & ~umask, каталоги и хуки — 0777 & ~umask (P28);
+ *   * имя каталога, занятое файлом, — «fatal: cannot mkdir <путь>:
+ *     File exists» и 128 (P11);
+ *   * «-c init.defaultBranch=» (пусто) и недопустимое имя — «fatal: invalid
+ *     branch name: init.defaultBranch = <значение>», 128 (P38, P39);
+ *     «init -b "a b"» — «fatal: invalid initial branch name: 'a b'», 128
+ *     (P15); «-b» без значения — «error: switch `b' requires a value», 129
+ *     (P41);
+ *   * init без каталога — текущий каталог (P31, Z12), у мини-гита это
+ *     store_dir(): -C, иначе MINIGIT_DIR, иначе «.»;
+ *   * «-c core.bare=true» на config не влияет (P6b): init пишет свой
+ *     config заново.
+ *
+ * Названные расхождения (перечислены и в стенде 35): содержимое
+ * hooks/<имя>.sample — короткая заглушка (git кладёт туда примеры на 24 КБ,
+ * имена и права те же); config не читается, поэтому init.defaultBranch
+ * берётся только из -c; повторный init с --bare не переписывает
+ * «bare = …» в существующем config (у git переписывает, проба Z8);
+ * filemode = true пишется всегда (git пробует файловую систему).
+ */
+
+/* Каталоги раскладки git init — в порядке создания (родители раньше).
+ * Разделены так же, как у git: шаблон (refs/, info/, hooks/) ставится ДО
+ * проверки имени ветки, objects/ — ПОСЛЕ (проба build/minigit-24_probe_a,
+ * случай 22-b-invalid: при недопустимом имени git успевает создать .git,
+ * config, description, hooks/, info/exclude и refs/{heads,tags}, а objects/
+ * и HEAD — уже нет). */
+static const char *const init_dirs_template[] = {
+    "refs", "refs/heads", "refs/tags", "info", "hooks", NULL
+};
+
+static const char *const init_dirs_objects[] = {
+    "objects", "objects/info", "objects/pack", NULL
+};
+
+/* Четырнадцать примеров хуков git 2.53.0 (P26): имена и права те же,
+ * содержимое — короткая заглушка вместо примеров git (см. шапку выше). */
+static const char *const init_hooks[] = {
+    "applypatch-msg.sample", "commit-msg.sample", "fsmonitor-watchman.sample",
+    "post-update.sample", "pre-applypatch.sample", "pre-commit.sample",
+    "pre-merge-commit.sample", "pre-push.sample", "pre-rebase.sample",
+    "pre-receive.sample", "prepare-commit-msg.sample",
+    "push-to-checkout.sample", "sendemail-validate.sample", "update.sample",
+    NULL
+};
+
+static const char init_hook_stub[] =
+    "#!/bin/sh\n"
+    "#\n"
+    "# Sample hook created by minigit init.  git ships a full example script\n"
+    "# under this name; minigit creates the same name (and the same 0775\n"
+    "# permissions) with this short stub.\n"
+    "#\n"
+    "# To enable this hook, rename this file so that it does not end in\n"
+    "# \".sample\".\n"
+    "exit 0\n";
+
+static const char init_description[] =
+    "Unnamed repository; edit this file 'description' to name the repository.\n";
+
+static const char init_exclude[] =
+    "# git ls-files --others --exclude-from=.git/info/exclude\n"
+    "# Lines that start with '#' are comments.\n"
+    "# For a project mostly in C, the following would be a good set of\n"
+    "# exclude patterns (uncomment them if you want to use them):\n"
+    "# *.[oa]\n"
+    "# *~\n";
+
+/* 92 байта: config рабочего каталога (проба P1). */
+static const char init_config_worktree[] =
+    "[core]\n"
+    "\trepositoryformatversion = 0\n"
+    "\tfilemode = true\n"
+    "\tbare = false\n"
+    "\tlogallrefupdates = true\n";
+
+/* 66 байт: config голого репозитория — без logallrefupdates (проба P7b). */
+static const char init_config_bare[] =
+    "[core]\n"
+    "\trepositoryformatversion = 0\n"
+    "\tfilemode = true\n"
+    "\tbare = true\n";
+
+/* Совет про имя начальной ветки — 586 байт, тринадцать строк (P23). */
+static const char init_hint[] =
+    "hint: Using 'master' as the name for the initial branch. This default branch name\n"
+    "hint: will change to \"main\" in Git 3.0. To configure the initial branch name\n"
+    "hint: to use in all of your new repositories, which will suppress this warning,\n"
+    "hint: call:\n"
+    "hint:\n"
+    "hint: \tgit config --global init.defaultBranch <name>\n"
+    "hint:\n"
+    "hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and\n"
+    "hint: 'development'. The just-created branch can be renamed via this command:\n"
+    "hint:\n"
+    "hint: \tgit branch -m <name>\n"
+    "hint:\n"
+    "hint: Disable this message with \"git config set advice.defaultBranchName false\"\n";
+
+/* Абсолютный путь для сообщения git: относительный путь и «.»/«..»
+ * приводятся к абсолютному виду (пробы P32, Z4, Z12: git печатает
+ * «Initialized empty Git repository in /abs/dir/.git/»). Символические
+ * ссылки в пути НЕ разворачиваются — realpath в этой сборке недоступен;
+ * расхождение возможно только когда каталог репозитория лежит под
+ * символической ссылкой, и названо в стенде 35. */
+static char *init_abs_path(const char *path)
+{
+    char cwd[PATH_MAX];
+    char *full;
+    char **parts = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    char *cursor;
+    char *out;
+    size_t len = 1;
+    size_t pos = 0;
+    size_t i;
+
+    if (path[0] == '/') {
+        full = xstrdup(path);
+    } else {
+        size_t cwd_len;
+        size_t path_len = strlen(path);
+
+        if (getcwd(cwd, sizeof(cwd)) == NULL)
+            return xstrdup(path);
+        cwd_len = strlen(cwd);
+        full = xmalloc(cwd_len + path_len + 2);
+        memcpy(full, cwd, cwd_len);
+        full[cwd_len] = '/';
+        memcpy(full + cwd_len + 1, path, path_len + 1);
+    }
+    cursor = full;
+    while (*cursor != '\0') {
+        char *start;
+
+        while (*cursor == '/')
+            cursor++;
+        if (*cursor == '\0')
+            break;
+        start = cursor;
+        while (*cursor != '\0' && *cursor != '/')
+            cursor++;
+        if (*cursor == '/')
+            *cursor++ = '\0';
+        if (strcmp(start, ".") == 0)
+            continue;
+        if (strcmp(start, "..") == 0) {
+            if (count > 0)
+                count--;
+            continue;
+        }
+        if (count == cap) {
+            cap = cap > 0 ? cap * 2 : 16;
+            parts = xrealloc(parts, cap * sizeof(*parts));
+        }
+        parts[count++] = start;
+    }
+    for (i = 0; i < count; i++)
+        len += strlen(parts[i]) + 1;
+    out = xmalloc(len + 1);
+    out[0] = '\0';
+    for (i = 0; i < count; i++) {
+        size_t plen = strlen(parts[i]);
+
+        out[pos++] = '/';
+        memcpy(out + pos, parts[i], plen);
+        pos += plen;
+        out[pos] = '\0';
+    }
+    if (pos == 0) {
+        out[pos++] = '/';
+        out[pos] = '\0';
+    }
+    free(parts);
+    free(full);
+    return out;
+}
+
+/* Имя начальной ветки по правилам git: refs/heads/<имя> проходит
+ * ref_name_valid (правила check_refname_format без флагов), плюс git не
+ * принимает одиночный «@» и пустое имя (пробы P15, P38-P40). */
+static int init_branch_valid(const char *name)
+{
+    static const char prefix[] = "refs/heads/";
+    size_t len = strlen(name);
+    char *full;
+    int ok;
+
+    if (len == 0 || strcmp(name, "@") == 0)
+        return 0;
+    full = xmalloc(sizeof(prefix) + len);
+    memcpy(full, prefix, sizeof(prefix) - 1);
+    memcpy(full + sizeof(prefix) - 1, name, len + 1);
+    ok = ref_name_valid(full, strlen(full)) == 1;
+    free(full);
+    return ok;
+}
+
+/* Файл с содержимым и правами; существующий не трогаем (у git init
+ * переписывает только отсутствующее). */
+static void create_with_mode(const char *path, const char *data, size_t len,
+                             mode_t mode)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, mode);
+    size_t done = 0;
+
+    if (fd < 0) {
+        if (errno == EEXIST)
+            return;
+        fatal("cannot create '%s': %s", path, strerror(errno));
+    }
+    while (done < len) {
+        ssize_t n = write(fd, data + done, len - done);
+
+        if (n < 0) {
+            int saved = errno;
+
+            if (saved == EINTR)
+                continue;
+            close(fd);
+            fatal("cannot write '%s': %s", path, strerror(saved));
+        }
+        done += (size_t)n;
+    }
+    close(fd);
+}
+
+/* Строка «ref: refs/heads/<ветка>\n» в свежий буфер. */
+static char *init_head_text(const char *branch, size_t *len)
+{
+    static const char prefix[] = "ref: refs/heads/";
+    size_t plen = sizeof(prefix) - 1;
+    size_t blen = strlen(branch);
+    char *text = xmalloc(plen + blen + 2);
+
+    memcpy(text, prefix, plen);
+    memcpy(text + plen, branch, blen);
+    text[plen + blen] = '\n';
+    text[plen + blen + 1] = '\0';
+    *len = plen + blen + 1;
+    return text;
+}
+
+/* Раскладка git: <dir>/.git (или сам <dir> у голого репозитория). */
+static int init_git_layout(const char *dir, const char *branch_arg,
+                           const char *cfg_branch, int bare, int quiet)
+{
+    struct stat st;
+    char *gitdir = bare ? xstrdup(dir) : join_path(dir, ".git");
+    char *head_path;
+    char *config_path;
+    char *path;
+    char *hook_dir;
+    char *head_text;
+    const char *branch;
+    size_t head_len = 0;
+    int reinit = 0;
+    int show_hint = 0;
+    size_t i;
+
+    /* Каталог занят файлом: у git «fatal: cannot mkdir <путь>: File exists»
+     * и код 128 (проба P11). */
+    if (stat(dir, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "fatal: cannot mkdir %s: File exists\n", dir);
+        free(gitdir);
+        return 128;
+    }
+    mkdir_p(gitdir);
+    head_path = join_path(gitdir, "HEAD");
+    if (stat(head_path, &st) == 0)
+        reinit = 1;
+    /* Шаблон (refs/, info/, hooks/) — как у git, ДО проверки имени ветки. */
+    for (i = 0; init_dirs_template[i] != NULL; i++) {
+        path = join_path(gitdir, init_dirs_template[i]);
+        if (mkdir(path, 0777) != 0 && errno != EEXIST)
+            fatal("cannot mkdir '%s': %s", path, strerror(errno));
+        free(path);
+    }
+    config_path = join_path(gitdir, "config");
+    if (bare)
+        create_with(config_path, init_config_bare,
+                    sizeof(init_config_bare) - 1);
+    else
+        create_with(config_path, init_config_worktree,
+                    sizeof(init_config_worktree) - 1);
+    path = join_path(gitdir, "description");
+    create_with(path, init_description, sizeof(init_description) - 1);
+    free(path);
+    path = join_path(gitdir, "info/exclude");
+    create_with(path, init_exclude, sizeof(init_exclude) - 1);
+    free(path);
+    /* Примеры хуков — права 0777 & ~umask, как у git (P26, P28). */
+    hook_dir = join_path(gitdir, "hooks");
+    for (i = 0; init_hooks[i] != NULL; i++) {
+        path = join_path(hook_dir, init_hooks[i]);
+        create_with_mode(path, init_hook_stub, sizeof(init_hook_stub) - 1,
+                         0777);
+        free(path);
+    }
+    /* Имя ветки проверяется ПОСЛЕ шаблона и config, но ДО objects/ и HEAD —
+     * так же, как у git (проба 22-b-invalid: часть раскладки уже на диске).
+     * На готовом репозитории не проверяется вовсе: «-b» там игнорируется с
+     * предупреждением (P36), а init.defaultBranch молчит (пробы 24, 25). */
+    if (reinit) {
+        if (branch_arg != NULL)
+            fprintf(stderr, "warning: re-init: ignored --initial-branch=%s\n",
+                    branch_arg);
+        branch = "master";      /* HEAD уже есть: значение не используется */
+    } else if (branch_arg != NULL) {
+        if (!init_branch_valid(branch_arg)) {
+            fprintf(stderr, "fatal: invalid initial branch name: '%s'\n",
+                    branch_arg);
+            free(hook_dir);
+            free(config_path);
+            free(head_path);
+            free(gitdir);
+            return 128;
+        }
+        branch = branch_arg;
+    } else if (cfg_branch != NULL) {
+        if (!init_branch_valid(cfg_branch)) {
+            fprintf(stderr,
+                    "fatal: invalid branch name: init.defaultBranch = %s\n",
+                    cfg_branch);
+            free(hook_dir);
+            free(config_path);
+            free(head_path);
+            free(gitdir);
+            return 128;
+        }
+        branch = cfg_branch;
+    } else {
+        branch = "master";
+        show_hint = 1;
+    }
+    for (i = 0; init_dirs_objects[i] != NULL; i++) {
+        path = join_path(gitdir, init_dirs_objects[i]);
+        if (mkdir(path, 0777) != 0 && errno != EEXIST)
+            fatal("cannot mkdir '%s': %s", path, strerror(errno));
+        free(path);
+    }
+    head_text = init_head_text(branch, &head_len);
+    create_with(head_path, head_text, head_len);
+    free(head_text);
+    if (!quiet) {
+        char *abs = init_abs_path(gitdir);
+
+        printf("%s Git repository in %s/\n",
+               reinit ? "Reinitialized existing" : "Initialized empty", abs);
+        free(abs);
+    }
+    /* Совет про имя ветки — только у СВЕЖЕГО репозитория и только когда имя
+     * не задано ни -b, ни init.defaultBranch; -q глушит и его (P3, S1). */
+    if (show_hint && !quiet)
+        fputs(init_hint, stderr);
+    free(hook_dir);
+    free(config_path);
+    free(head_path);
+    free(gitdir);
+    return 0;
+}
+
+/* Своё хранилище мини-гита (objects.idx + objects.bin + refs.list) — только
+ * по ЯВНОМУ флагу --server: срез 35 сделал главной раскладку git. */
+static int init_store_layout(const char *dir, const char *branch, int quiet)
+{
+    struct stat st;
+    char *idx_path = join_path(dir, "objects.idx");
+    char *bin_path = join_path(dir, "objects.bin");
+    char *head_path = join_path(dir, "HEAD");
+    char *refs_path = join_path(dir, "refs");
+    char *list_path = join_path(dir, "refs.list");
+    char *head_text;
+    size_t head_len = 0;
+    int rc = 0;
+
+    /* Чужое непустое хранилище не трогаем: отказ до любых mkdir/write. */
+    if (stat(idx_path, &st) == 0) {
+        if (st.st_size > 0) {
+            fprintf(stderr, "fatal: '%s' already exists and is not empty\n",
+                    idx_path);
+            rc = 1;
+        }
+    } else if (errno != ENOENT) {
+        /* stat не смог: путь нечитаем — это тоже отказ, но код 1. */
+        fprintf(stderr, "fatal: cannot stat '%s': %s\n", idx_path,
+                strerror(errno));
+        rc = 1;
+    }
+    if (rc == 0) {
+        mkdir_p(dir);
+        if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "fatal: '%s' is not a directory\n", dir);
+            rc = 1;
+        }
+    }
+    if (rc == 0) {
+        head_text = init_head_text(branch, &head_len);
+        create_empty(idx_path);
+        create_empty(bin_path);
+        create_with(head_path, head_text, head_len);
+        if (mkdir(refs_path, 0777) != 0 && errno != EEXIST)
+            fatal("cannot create directory '%s': %s", refs_path,
+                  strerror(errno));
+        create_empty(list_path);
+        free(head_text);
+        if (!quiet)
+            printf("Initialized empty " PROGRAM " repository in %s/\n", dir);
+    }
+    free(idx_path);
+    free(bin_path);
+    free(head_path);
+    free(refs_path);
+    free(list_path);
+    return rc;
+}
+
+/* minigit init [-q|--quiet] [--bare] [-b <ветка>] [--server] [<каталог>]
+ *
+ * -q/--quiet (срез 17) подавляет печать: у git — и «Initialized empty …», и
+ * «Reinitialized existing …», и совет про имя ветки (P3, P36, S1).
+ * --bare — раскладка голого репозитория прямо в <каталоге> (без слоя .git).
+ * -b/--initial-branch и -c init.defaultBranch меняют имя начальной ветки,
+ * встроенное имя — master (P4, P5b, P23, P40).
+ * --server — СВОЁ хранилище мини-гита (objects.idx + objects.bin +
+ * refs.list) вместо раскладки git: им пользуются стенды и инструменты,
+ * которые работают с хранилищем сервера.
  */
 static int cmd_init(int argc, char **argv)
 {
-    struct stat st;
-    const char *dir = NULL;
-    char *idx_path;
-    char *bin_path;
-    char *head_path;
-    char *refs_path;
-    char *list_path;
+    const char *dir_arg = NULL;
+    const char *branch_arg = NULL;
+    const char *cfg_branch;
+    const char *dir;
+    const char *branch;
     int bare = 0;
     int quiet = 0;
+    int server = 0;
     int end_opts = 0;
     int i;
 
     for (i = 0; i < argc; i++) {
-        char *arg = argv[i];
+        const char *arg = argv[i];
 
         if (!end_opts && strcmp(arg, "--") == 0) {
             end_opts = 1;
@@ -2955,87 +3533,105 @@ static int cmd_init(int argc, char **argv)
             bare = 1;
             continue;
         }
-        /* Срез 17: «git init -q» (2 вызова gitsignals). У git 2.53.0 -q
-         * подавляет ТОЛЬКО печать: «Initialized empty Git repository in …»
-         * (и «Reinitialized existing …») не появляется, код и файлы те же
-         * (пробы build/minigit5_probe_e.sh, раздел H). */
+        if (!end_opts && strcmp(arg, "--server") == 0) {
+            server = 1;
+            continue;
+        }
         if (!end_opts && (strcmp(arg, "-q") == 0
                           || strcmp(arg, "--quiet") == 0)) {
             quiet = 1;
             continue;
         }
+        if (!end_opts && (strcmp(arg, "-b") == 0
+                          || strcmp(arg, "--initial-branch") == 0)) {
+            if (i + 1 >= argc) {
+                /* У git — только эта строка и код 129, без usage (P41). */
+                fputs("error: switch `b' requires a value\n", stderr);
+                return 129;
+            }
+            branch_arg = argv[++i];
+            continue;
+        }
+        if (!end_opts && strncmp(arg, "--initial-branch=", 17) == 0) {
+            branch_arg = arg + 17;
+            continue;
+        }
         if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
-            fprintf(stderr, "error: unknown option `%s'\n", skip_dashes(arg));
+            unknown_flag(arg);
             usage_init();
             return 129;
         }
-        if (dir != NULL) {
+        if (dir_arg != NULL) {
             usage_init();
             return 129;
         }
-        dir = arg;
+        dir_arg = arg;
     }
-    (void)bare;                 /* хранилище мини-гита от флага не зависит */
-    if (dir == NULL || dir[0] == '\0') {
-        /* Срез 20: «minigit -C <репозиторий> init» — это запись в .git. */
-        if (backend == BACKEND_GIT)
-            git_refuse("init", GIT_READ_ONLY);
+    if (dir_arg != NULL && dir_arg[0] == '\0') {
         usage_init();
         return 129;
     }
-    /* Срез 20: в существующий git-репозиторий мини-гит не пишет — отказ 129
-     * (своё хранилище в этот каталог не подкладывается). */
-    {
-        char *found = git_dir_at(dir);
-
-        if (found != NULL) {
-            free(found);
-            git_refuse("init", GIT_READ_ONLY);
+    /* Каталог не назван — «здесь»: у git это текущий каталог (P31, Z12), а у
+     * мини-гита его роль играет store_dir() (-C, иначе MINIGIT_DIR, иначе
+     * «.»), иначе «-C <каталог> init» без аргумента (как у gitsignals) не
+     * совпал бы с местом, куда смотрит остальная программа. */
+    dir = dir_arg != NULL ? dir_arg : store_dir();
+    cfg_branch = cfg_get("init.defaultBranch");
+    if (!server)
+        return init_git_layout(dir, branch_arg, cfg_branch, bare, quiet);
+    /* Своё хранилище: повторный init здесь по-прежнему отказ (правило среза
+     * 8), поэтому имя ветки проверяется всегда. */
+    if (branch_arg != NULL) {
+        if (!init_branch_valid(branch_arg)) {
+            fprintf(stderr, "fatal: invalid initial branch name: '%s'\n",
+                    branch_arg);
+            return 128;
         }
-    }
-    idx_path = join_path(dir, "objects.idx");
-    bin_path = join_path(dir, "objects.bin");
-    head_path = join_path(dir, "HEAD");
-    refs_path = join_path(dir, "refs");
-    list_path = join_path(dir, "refs.list");
-
-    /* Чужое непустое хранилище не трогаем: отказ до любых mkdir/write. */
-    if (stat(idx_path, &st) == 0) {
-        if (st.st_size > 0) {
-            fprintf(stderr, "fatal: '%s' already exists and is not empty\n",
-                    idx_path);
-            return 1;
+        branch = branch_arg;
+    } else if (cfg_branch != NULL) {
+        if (!init_branch_valid(cfg_branch)) {
+            fprintf(stderr,
+                    "fatal: invalid branch name: init.defaultBranch = %s\n",
+                    cfg_branch);
+            return 128;
         }
-    } else if (errno != ENOENT) {
-        /* stat не смог: путь нечитаем — это тоже отказ, но код 1. */
-        fprintf(stderr, "fatal: cannot stat '%s': %s\n", idx_path,
-                strerror(errno));
-        return 1;
+        branch = cfg_branch;
+    } else {
+        branch = "master";
     }
-
-    mkdir_p(dir);
-    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        fprintf(stderr, "fatal: '%s' is not a directory\n", dir);
-        return 1;
-    }
-    create_empty(idx_path);
-    create_empty(bin_path);
-    create_with(head_path, "ref: refs/heads/main\n",
-                sizeof("ref: refs/heads/main\n") - 1);
-    if (mkdir(refs_path, 0777) != 0 && errno != EEXIST)
-        fatal("cannot create directory '%s': %s", refs_path, strerror(errno));
-    create_empty(list_path);
-    if (!quiet)
-        printf("Initialized empty " PROGRAM " repository in %s/\n", dir);
-    return 0;
+    return init_store_layout(dir, branch, quiet);
 }
 
-/* minigit hash-object [-t <тип>] [-w] [--] <файл>... */
+/* SHA-1 одного тела (тип известен), печать hex и, если надо, запись в
+ * хранилище — общий путь для --stdin и для файлов (срез 35). */
+static void hash_one_body(struct store *store, int type, int write,
+                          unsigned char *body, uint64_t len)
+{
+    unsigned char digest[20];
+    char hex[41];
+    object_sha_request sha;
+
+    sha.type = (uint64_t)type;
+    sha.body = (uint64_t)(uintptr_t)body;
+    sha.len = len;
+    sha.out = (uint64_t)(uintptr_t)digest;
+    if (object_sha(&sha) != 1)
+        fatal("object_sha failed (type %d)", type);
+    hex[40] = '\0';
+    if (sha_bin_to_hex(digest, hex) != 1)
+        fatal("sha_bin_to_hex failed");
+    printf("%s\n", hex);
+    if (write)
+        object_write(store, type, body, len, hex);
+}
+
+/* minigit hash-object [-t <тип>] [-w] [--stdin] [--] <файл>... */
 static int cmd_hash_object(int argc, char **argv)
 {
     const char *type_arg = "blob";
     int type;
     int write = 0;
+    int use_stdin = 0;
     int end_opts = 0;
     int i;
     int nfiles = 0;
@@ -3063,6 +3659,19 @@ static int cmd_hash_object(int argc, char **argv)
             write = 1;
             continue;
         }
+        /* Срез 35: gitsignals подаёт тело объекта на стандартный ввод
+         * («printf %s "$map" | git -C "$REPO" hash-object -w --stdin»,
+         * строки 3231, 4214, 5145). У git --stdin — одно тело, которое
+         * хешируется ПЕРВЫМ, а затем идут позиционные файлы (проба H4). */
+        if (!end_opts && strcmp(arg, "--stdin") == 0) {
+            use_stdin = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--stdin-paths") == 0) {
+            fprintf(stderr, "fatal: --stdin-paths is not supported by "
+                    PROGRAM " (gitsignals feeds object bodies, not paths)\n");
+            return 129;
+        }
         if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
             fprintf(stderr, "error: unknown option `%s'\n",
                     skip_dashes(arg));
@@ -3072,7 +3681,7 @@ static int cmd_hash_object(int argc, char **argv)
         files[nfiles++] = arg;
     }
 
-    if (nfiles == 0) {
+    if (nfiles == 0 && !use_stdin) {
         usage_hash_object();
         return 129;
     }
@@ -3093,29 +3702,25 @@ static int cmd_hash_object(int argc, char **argv)
         store_open_writable(&store, store_dir());
         store_ready = 1;
     }
+    if (use_stdin) {
+        unsigned char *body;
+        uint64_t len = 0;
+
+        body = read_fd_all(STDIN_FILENO, &len);
+        if (body == NULL)
+            fatal("cannot read standard input: %s", strerror(errno));
+        hash_one_body(&store, type, write, body, len);
+        free(body);
+    }
     for (i = 0; i < nfiles; i++) {
         unsigned char *body;
         uint64_t len = 0;
-        unsigned char digest[20];
-        char hex[41];
-        object_sha_request sha;
 
         body = read_path(files[i], &len);
         if (body == NULL)
             fatal("could not open '%s' for reading: %s", files[i],
                   strerror(errno));
-        sha.type = (uint64_t)type;
-        sha.body = (uint64_t)(uintptr_t)body;
-        sha.len = len;
-        sha.out = (uint64_t)(uintptr_t)digest;
-        if (object_sha(&sha) != 1)
-            fatal("object_sha failed (type %d)", type);
-        hex[40] = '\0';
-        if (sha_bin_to_hex(digest, hex) != 1)
-            fatal("sha_bin_to_hex failed");
-        printf("%s\n", hex);
-        if (write)
-            object_write(&store, type, body, len, hex);
+        hash_one_body(&store, type, write, body, len);
         free(body);
     }
     if (store_ready)
@@ -3889,15 +4494,6 @@ static const char *refs_root(void)
 static const char *head_root(const char *dir)
 {
     return backend == BACKEND_GIT ? git_dir : dir;
-}
-
-/* Отказ на git-бэкенде: возможность у git есть, у мини-гита — срез 21.
- * Код 129 — как у прочих «не поддержано» этого драйвера. */
-static void git_refuse(const char *what, const char *why)
-{
-    fprintf(stderr, "fatal: %s is not supported by " PROGRAM " on .git: %s\n",
-            what, why);
-    exit(129);
 }
 
 static void refs_load_file(struct refset *set, const char *path,
@@ -11012,8 +11608,26 @@ static char *ident_clean_name(const char *raw)
     return out;
 }
 
-/* Отказ «кого не хватает» — текст git 2.53.0 дословно (проба E5): блок
- * «… identity unknown» и fatal с автоматически определённым адресом. */
+/* Блок «… identity unknown» — текст git 2.53.0 дословно (проба E5).
+ * Срез 35: тот же блок git печатает и тогда, когда имя ПУСТОЕ из
+ * конфигурации (-c user.name=), а адрес известен (проба 44: блок и
+ * «fatal: empty ident name»); при явно пустой переменной окружения
+ * блока нет (проба с GIT_AUTHOR_NAME=""). */
+static void ident_advise_block(const char *who)
+{
+    fprintf(stderr,
+            "%s identity unknown\n\n"
+            "*** Please tell me who you are.\n\n"
+            "Run\n\n"
+            "  git config --global user.email \"you@example.com\"\n"
+            "  git config --global user.name \"Your Name\"\n\n"
+            "to set your account's default identity.\n"
+            "Omit --global to set the identity only in this repository.\n\n",
+            who);
+}
+
+/* Отказ «кого не хватает»: блок и fatal с автоматически определённым
+ * адресом. */
 static void MG_NORETURN ident_fatal(const char *who)
 {
     char host[256];
@@ -11029,16 +11643,10 @@ static void MG_NORETURN ident_fatal(const char *who)
         snprintf(user, sizeof(user), "%s", pw->pw_name);
     else
         snprintf(user, sizeof(user), "unknown");
+    ident_advise_block(who);
     fprintf(stderr,
-            "%s identity unknown\n\n"
-            "*** Please tell me who you are.\n\n"
-            "Run\n\n"
-            "  git config --global user.email \"you@example.com\"\n"
-            "  git config --global user.name \"Your Name\"\n\n"
-            "to set your account's default identity.\n"
-            "Omit --global to set the identity only in this repository.\n\n"
             "fatal: unable to auto-detect email address (got '%s@%s.(none)')\n",
-            who, user, host);
+            user, host);
     exit(128);
 }
 
@@ -11052,6 +11660,7 @@ static void ident_resolve(const char *prefix, const char *who,
     const char *raw_name;
     const char *email;
     const char *date;
+    int name_from_cfg = 0;   /* имя пришло из -c, а не из окружения */
 
     snprintf(name_var, sizeof(name_var), "GIT_%s_NAME", prefix);
     snprintf(email_var, sizeof(email_var), "GIT_%s_EMAIL", prefix);
@@ -11064,6 +11673,44 @@ static void ident_resolve(const char *prefix, const char *who,
 
         if (fallback != NULL && fallback[0] != '\0')
             email = fallback;
+    }
+    /* Срез 35: подмены из глобальной опции -c — ФОЛБЭК после окружения, как
+     * у git (проба build/minigit-24_probe_c.log, C3: GIT_AUTHOR_NAME/EMAIL
+     * побеждают «-c user.name/email»). Порядок ключей у git: <роль>.имя, затем
+     * user.* (C6, C6b, C9). Файлы конфигурации по-прежнему не читаются. */
+    if (raw_name == NULL) {
+        char role_key[32];
+        const char *cfg_name;
+        size_t k;
+
+        snprintf(role_key, sizeof(role_key), "%s.name", prefix);
+        for (k = 0; role_key[k] != '\0'; k++) {
+            if (role_key[k] >= 'A' && role_key[k] <= 'Z')
+                role_key[k] = (char)(role_key[k] - 'A' + 'a');
+        }
+        cfg_name = cfg_get(role_key);
+        if (cfg_name == NULL)
+            cfg_name = cfg_get("user.name");
+        if (cfg_name != NULL) {
+            raw_name = cfg_name;
+            name_from_cfg = 1;
+        }
+    }
+    if (email == NULL || email[0] == '\0') {
+        char role_key[32];
+        const char *cfg_email;
+        size_t k;
+
+        snprintf(role_key, sizeof(role_key), "%s.email", prefix);
+        for (k = 0; role_key[k] != '\0'; k++) {
+            if (role_key[k] >= 'A' && role_key[k] <= 'Z')
+                role_key[k] = (char)(role_key[k] - 'A' + 'a');
+        }
+        cfg_email = cfg_get(role_key);
+        if (cfg_email == NULL)
+            cfg_email = cfg_get("user.email");
+        if (cfg_email != NULL)
+            email = cfg_email;
     }
     if (email == NULL || email[0] == '\0')
         ident_fatal(who);
@@ -11081,6 +11728,10 @@ static void ident_resolve(const char *prefix, const char *who,
         out->name = ident_clean_name(raw_name);
     }
     if (out->name[0] == '\0') {
+        /* Пустое имя из конфигурации git сопровождает блоком «identity
+         * unknown» (проба 44), из явно пустой переменной — нет (H4). */
+        if (name_from_cfg)
+            ident_advise_block(who);
         fprintf(stderr, "fatal: empty ident name (for <%s>) not allowed\n",
                 email);
         exit(128);
@@ -21281,12 +21932,17 @@ int main(int argc, char **argv)
     const char *command;
     int i = 1;
 
-    /* Глобальные опции идут ДО команды. Единственная — «-C <путь>», как у
-     * git: это chdir, поэтому несколько -C применяются последовательно, а
-     * относительный путь считается от результата предыдущего (пробы
-     * build/minigit8_probe_a.log, A4b-A4g). Форма отказа — дословно git:
-     * несуществующий путь и файл вместо каталога — 128 «cannot change to»,
-     * -C без аргумента — 129 (A2, A3, A5g). */
+    /* Глобальные опции идут ДО команды: «-C <путь>» — это chdir, поэтому
+     * несколько -C применяются последовательно, а относительный путь считается
+     * от результата предыдущего (пробы build/minigit8_probe_a.log, A4b-A4g);
+     * форма отказа — дословно git: несуществующий путь и файл вместо каталога
+     * — 128 «cannot change to», -C без аргумента — 129 (A2, A3, A5g).
+     *
+     * Срез 35 добавил вторую глобальную опцию — «-c <имя>=<значение>»:
+     * повторяема, побеждает последнее значение, порядок с -C не важен
+     * (пробы build/minigit-24_probe_c.log, P19, Z9), «-c» без значения —
+     * «-c expects a configuration string» и 129 (Z2), слипшаяся форма
+     * «-cимя=значение» у git — «unknown option» и 129 (Z1). */
     while (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
         if (strcmp(argv[i], "-C") == 0) {
             if (i + 1 >= argc) {
@@ -21299,6 +21955,16 @@ int main(int argc, char **argv)
             if (argv[i + 1][0] != '\0' && chdir(argv[i + 1]) != 0)
                 fatal("cannot change to '%s': %s", argv[i + 1],
                       strerror(errno));
+            i += 2;
+            continue;
+        }
+        if (strcmp(argv[i], "-c") == 0) {
+            if (i + 1 >= argc) {
+                fputs("-c expects a configuration string\n", stderr);
+                usage_main();
+                return 129;
+            }
+            cfg_override_add(argv[i + 1]);
             i += 2;
             continue;
         }

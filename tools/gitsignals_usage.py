@@ -19,7 +19,30 @@ import os
 import re
 import sys
 
+# Срез 35: инструмент считает подкомандой ПЕРВОЕ НЕопционное слово после git,
+# поэтому глобальные опции (-C, -c, --git-dir, --work-tree, --no-pager,
+# --exec-path, -p, -P и прочие) больше не теряются: без этого строка 293
+# «git -C "$REPO" -c init.defaultBranch=main init -q» и строка 4085
+# «git -C "$REPO" -c user.name=gitsignals -c user.email=gs@localhost
+# commit-tree …» не попадали в инвентарь вовсе, и число форм занижалось.
 COMMANDS = ("check-ref-format", "rev-parse", "for-each-ref", "rev-list")
+
+# Глобальные опции git, которые принимают значение СВЕРХ следующего слова.
+GLOBAL_WITH_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace",
+                     "--exec-path", "--super-prefix", "--config-env",
+                     "--list-cmds", "--attr-source")
+
+# Подкоманды git, которые считаются вызовом. Список закрытый: иначе слова
+# после `git` из текстов сообщений («git (gs_computed», «git fsck ──")
+# попадали бы в инвентарь как команды.
+KNOWN_COMMANDS = (
+    "cat-file", "check-ref-format", "for-each-ref", "hash-object", "ls-tree",
+    "log", "merge-base", "mktree", "commit-tree", "rev-list", "rev-parse",
+    "show", "update-ref", "pack-refs", "fast-import", "count-objects", "fsck",
+    "remote", "bundle", "fetch", "push", "gc", "init",
+    "add", "branch", "checkout", "clone", "commit", "diff", "pull", "reset",
+    "stash", "status", "symbolic-ref", "tag", "worktree", "rev-list",
+)
 
 # Что мини-гит умеет и чего нет. Печатается отдельным разделом:
 # «не поддержано, потому что». Правится вместе с minigit.c.
@@ -397,18 +420,28 @@ def git_calls(text):
 
 
 def parse_call(words):
-    """(подкоманда, флаги, позиционные) или None."""
+    """(подкоманда, глобальные опции, флаги, позиционные) или None.
+
+    Подкоманда — первое НЕопционное слово после `git`. Глобальные опции перед
+    ней сохраняются отдельным списком: по ним видно, с какой конфигурацией
+    вызвана команда (-c init.defaultBranch=…, -c user.name=…). Опции из
+    GLOBAL_WITH_VALUE съедают следующее слово как своё значение, остальные
+    опции значения не имеют (-q, -p, -P, --no-pager, --bare …).
+    """
     index = 1
+    global_opts = []
     while index < len(words):
         word = words[index]
-        if word in ("-C", "-c", "--git-dir", "--work-tree", "--exec-path"):
-            index += 2
-            continue
-        if word.startswith("-"):
+        if word.startswith("-") and word != "-":
+            global_opts.append(word)
+            if word in GLOBAL_WITH_VALUE and index + 1 < len(words):
+                global_opts.append(words[index + 1])
+                index += 2
+                continue
             index += 1
             continue
         break
-    if index >= len(words) or words[index] not in COMMANDS:
+    if index >= len(words) or words[index] not in KNOWN_COMMANDS:
         return None
     command = words[index]
     flags = []
@@ -425,7 +458,7 @@ def parse_call(words):
             continue
         positional.append(word)
         index += 1
-    return command, flags, positional
+    return command, global_opts, flags, positional
 
 
 def features(command, flags, positional):
@@ -553,6 +586,9 @@ def main():
         say("подключённые файлы: нет (source/. в скрипте не найдены)")
 
     by_command = {name: [] for name in COMMANDS}
+    # Срез 35: ВСЕ вызовы (не только четыре разобранные команды) — по ним
+    # считается инвентарь форм и видно, какие из них идут с -c.
+    all_calls = []
     for path, text in files:
         joined = join_continuations(text)
         joined_text = "\n".join(joined)
@@ -572,18 +608,56 @@ def main():
             parsed = parse_call(words)
             if parsed is None:
                 continue
-            command, flags, positional = parsed
+            command, global_opts, flags, positional = parsed
+            all_calls.append({
+                "file": os.path.basename(path),
+                "line": line_of(start),
+                "command": command,
+                "words": words,
+                "global_opts": global_opts,
+                "flags": flags,
+                "positional": positional,
+            })
+            if command not in COMMANDS:
+                continue
             by_command[command].append({
                 "file": os.path.basename(path),
                 "line": line_of(start),
                 "words": words,
+                "global_opts": global_opts,
                 "flags": flags,
                 "positional": positional,
                 "context": context(joined_text, start, end),
             })
 
     say("")
-    say("## Сводка по командам")
+    say("## Все подкоманды git (первое НЕопционное слово) — срез 35")
+    say("  распознано вызовов: %d" % len(all_calls))
+    counts = {}
+    for call in all_calls:
+        counts[call["command"]] = counts.get(call["command"], 0) + 1
+    for command, count in sorted(counts.items(), key=lambda pair: -pair[1]):
+        call_lines = sorted({call["line"] for call in all_calls
+                             if call["command"] == command})
+        say("  %-18s вызовов: %-3d строки %s"
+            % (command, count,
+               ", ".join(str(one) for one in call_lines[:12])))
+    say("")
+    say("## Вызовы с глобальными опциями (перед подкомандой)")
+    with_globals = [call for call in all_calls if call["global_opts"]]
+    with_c = [call for call in with_globals
+              if "-c" in call["global_opts"] or "--config-env" in call["global_opts"]]
+    say("  вызовов с опциями: %d, из них с -c/--config-env: %d"
+        % (len(with_globals), len(with_c)))
+    for call in with_c:
+        say("    :%d  %s" % (call["line"],
+                            " ".join(call["words"])[:150]))
+    other = sorted({tuple(call["global_opts"]) for call in with_globals})
+    for opts in other:
+        say("  форма опций: %s" % " ".join(opts))
+
+    say("")
+    say("## Сводка по четырём разобранным командам")
     for command in COMMANDS:
         say("  %-18s вызовов: %d" % (command, len(by_command[command])))
 

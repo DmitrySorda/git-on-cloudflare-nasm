@@ -3049,3 +3049,63 @@ bare и worktree, идемпотентность. Итог: make verify-minigit 
 явно); --detach, --expire-to, --max-cruft-size — 129 с причиной; абсолютные
 даты --prune и approxidate-числа git (0/1/-1) — 128 с текстом git; пак без
 дельт и в порядке SHA, поэтому имя пака своё; gc.pid-блокировки нет.
+
+## 70. Этап 60: дроп-ин `git` для gitsignals — глобальная -c и init в git-раскладке (срез 35)
+
+Задача tasks/minigit-24.md. Владелец спросил, зовёт ли gitsignals повседневные команды
+(add/commit/checkout/branch/status/diff/tag/clone/pull/reset/stash/worktree, log --oneline).
+Проверка своим grep и сканером: НЕ зовёт ни одной из них (149 вызовов, 22 подкоманды).
+Но проверка «а если подставить мини-гит вместо git» вскрыла три других места:
+`git -C "$REPO" -c init.defaultBranch=main init -q` (строка 293),
+`gs_commit_tree`: `git -c user.name=… -c user.email=… commit-tree` (строка 4085) и
+раскладку init — git создаёт `<dir>/.git`, а мини-гит создавал своё хранилище в самом
+каталоге. Измеритель этого не видел: подкомандой считалось первое слово после `git`, а
+`-c`/`-C` перед ним отбрасывались. Ядро не менялось.
+
+Правила git 2.53.0, снятые пробами (build/minigit-24_probe_a.*; git запускался с ПУСТЫМ
+HOME и GIT_CONFIG_NOSYSTEM=1 — иначе глобальная настройка этой машины подменяет master):
+- встроенная ветка — master, HEAD = «ref: refs/heads/master»; совет 13 строк на stderr —
+  только у свежего репозитория, только без -b/init.defaultBranch, -q глушит и его;
+- раскладка .git: HEAD, config (92 байта; голый — 66, без logallrefupdates), description
+  (73), info/exclude (240), hooks/<14 имён>.sample (0775), objects/{info,pack},
+  refs/{heads,tags}; сообщение — абсолютный путь, «/.git/» или «/» у голого;
+- повторный init определяется по <gitdir>/HEAD: «Reinitialized», HEAD и config не
+  переписываются, -b → «warning: re-init: ignored --initial-branch=…»;
+- -c: повторяема (побеждает последнее), порядок с -C не важен, «-c имя» без «=» = true,
+  слипшееся «-cимя=знач» → unknown option 129, пустое имя/без раздела/с пробелом → 128
+  «unable to parse command-line config»; ключи регистронезависимы, чужие молчат;
+  в commit-tree GIT_AUTHOR_*/GIT_COMMITTER_*/EMAIL побеждают -c.
+
+Реализация: карта подмен -c в драйвере (тексты отказов дословно git), читают её init
+(init.defaultBranch) и commit-tree (user.*/author.*/committer.* — фолбэк после GIT_*);
+init — настоящая раскладка <dir>/.git (--bare — в самом <dir>), -q/--bare/-b/
+--initial-branch, повторный init = Reinitialized, каталог не назван — «здесь»; своё
+хранилище (objects.idx/bin + refs.list) — только по явному --server. Попутно добавлен
+hash-object --stdin (gitsignals подаёт тело на ввод — строки 3231, 4214, 5145): тело
+хешируется первым, затем позиционные файлы, как у git. Измеритель исправлен: подкоманда —
+первое НЕопционное слово, глобальные опции (--git-dir, --work-tree, --namespace,
+--config-env, -p, -P и др.) не теряются; инвентарь — 149 вызовов, 22 подкоманды, 3 с -c.
+
+Стенд 37 (+296 сверок): init против git на одинаковых каталогах — код, stdout, stderr,
+дерево путей с правами, байты HEAD/config/description/info/exclude; -b и -c
+init.defaultBranch; --bare; повторный init; commit-tree с -c (SHA, тело, fsck). Стенды
+2/4/21/24 переведены на --server. Итог: make verify-minigit — PASS 5527 сверок, 0 провалов
+(было 5218).
+
+Приёмка «как пользователь» (шим `git` → minigit в PATH): реальный gitsignals.sh на мини-гите
+— add ×2, toggle, json, snap, snaps, rollback, bundle, fsck, gc — всё код 0; затем НАСТОЯЩИЙ
+git на результате: fsck --strict — код 0 и ПУСТОЙ вывод, for-each-ref 8 ссылок, авторы
+коммитов cli/gitsignals (идентичность через -c), count-objects: свободных 0, in-pack 37,
+packs 1; набор ссылок и авторы совпали с прогоном того же сценария настоящим git. Моя
+независимая приёмка build/accept_mg24.sh — 36/36 (init: дерево/права/байты/сообщения,
+-b/-c/--bare/reinit, -c и env-приоритет в commit-tree, hash-object --stdin, шим-прогон).
+
+Расхождения, названные в стенде: текст usage у init свой (у git — полный список опций);
+содержимое hooks/*.sample — короткая заглушка (имена и права те же); существующий
+.git/config мини-гит не трогает (git дописывает недостающие ключи); повторный --bare не
+переписывает core.bare; core.filemode=true пишется всегда; символические ссылки в пути
+сообщения не разворачиваются (лексическая нормализация, realpath недоступен);
+hash-object -t <битое> -w у git объект не пишет, мини-гит пишет. Файлы конфигурации
+(глобальная/системная/репозитория) не читаются вовсе — единственный источник конфигурации
+это -c. Не поддержано (129 с причиной): hash-object --stdin-paths, mktree --batch,
+commit-tree -Q, -z у update-ref, символические ссылки в update-ref, сети у fetch/push.

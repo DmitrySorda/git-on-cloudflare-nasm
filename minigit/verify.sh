@@ -4985,9 +4985,12 @@ s29_no 'стенд 29: log --date=local' "$A29" log -1 --date=local \
 s29_no 'стенд 29: log --format=%d (украшения)' "$A29" log -1 --format=%d HEAD
 s29_no 'стенд 29: log --format=%ad (дата)' "$A29" log -1 --format=%ad HEAD
 s29_no 'стенд 29: log с путём после «--»' "$A29" log --format=%s HEAD -- f.txt
-s29_no 'стенд 29: merge-base без --is-ancestor' "$A29" \
+# Срез 28: обычная форма merge-base и --all реализованы — ожидание «отказ 129»
+# заменено сверкой с git (как это было с init --bare в срезе 16 и с
+# сокращениями в срезе 24b).
+git_c 'стенд 29: merge-base без --is-ancestor' "$A29" \
     merge-base "$A29H3" "$A29H"
-s29_no 'стенд 29: merge-base --all' "$A29" merge-base --all "$A29H3" "$A29H"
+git_c 'стенд 29: merge-base --all' "$A29" merge-base --all "$A29H3" "$A29H"
 s29_no 'стенд 29: merge-base --octopus' "$A29" merge-base --octopus "$A29H"
 s29_no 'стенд 29: merge-base --fork-point' "$A29" \
     merge-base --fork-point main HEAD
@@ -5023,6 +5026,469 @@ printf '      %%d/%%D, даты %%ad/%%cd, пути после «--»; у merge-
 printf '      формы кроме --is-ancestor (в gitsignals есть ещё обычный\n'
 printf '      «git merge-base <a> <b>», строка 4338 — в этом срезе не покрыт).\n'
 
+
+
+# ==================== срез minigit-17: общий предок, show -s, ls-tree (28) ==
+section 'стенд 30: merge-base (общий предок), show -s, ls-tree -l (срез 28)'
+
+# Формы среза сверяются с git ДОСЛОВНО (код, stdout, stderr) на четырёх
+# хранилищах одной истории: свободный .git, его упакованная копия, смешанный
+# .git (пак + свободные объекты) и своё хранилище (objects.idx/objects.bin из
+# make_store.py — ссылок в нём нет, ревизии задаются SHA). Фикстура — как
+# требует задача: слияние, октопус (4 родителя), criss-cross (два слияния той
+# же пары в разные стороны), перекос часов, равные времена, подкаталог,
+# симлинк, исполняемый файл, подмодуль-запись 160000, annotated и
+# lightweight теги на коммит/дерево/блоб, сиротская история.
+
+A30=$ROOT/s30repo
+git init -q -b main "$A30" || exit 1
+git -C "$A30" config user.email stand@example.invalid
+git -C "$A30" config user.name 'стенд 30'
+A30GC() { # дата аргументы git
+    local when=$1
+    shift
+    GIT_COMMITTER_DATE=$when GIT_AUTHOR_DATE=$when git -C "$A30" "$@"
+}
+
+mkdir -p "$A30/sub/inner"
+printf 'a\n' > "$A30/f.txt"
+printf 'deep\n' > "$A30/sub/deep.txt"
+printf 'inner\n' > "$A30/sub/inner/x.txt"
+printf '#!/bin/sh\necho hi\n' > "$A30/exec.sh"
+chmod 0755 "$A30/exec.sh"
+ln -s f.txt "$A30/link"
+git -C "$A30" add -A
+A30GC '2025-01-01T00:00:00+0000' commit -q -m 'корень: первый коммит'
+A30ROOT=$(git -C "$A30" rev-parse HEAD)
+for i in 1 2 3; do
+    printf 'главная %s\n' "$i" >> "$A30/f.txt"
+    git -C "$A30" add f.txt
+    A30GC "2025-01-0$((i + 1))T00:00:00+0000" commit -q -m "главная: шаг $i"
+done
+A30M3=$(git -C "$A30" rev-parse HEAD)
+git -C "$A30" checkout -q -b side "$A30ROOT"
+printf 'сторона\n' > "$A30/s.txt"
+git -C "$A30" add s.txt
+A30GC '2025-01-10T00:00:00+0000' commit -q -m 'сторона: правка'
+A30SIDE=$(git -C "$A30" rev-parse HEAD)
+git -C "$A30" checkout -q main
+A30GC '2025-01-11T00:00:00+0000' merge -q --no-ff -m 'слияние стороны' side
+A30MERGE=$(git -C "$A30" rev-parse HEAD)
+n=0
+for b in o1 o2 o3; do
+    n=$((n + 1))
+    git -C "$A30" branch "$b" "$A30MERGE"
+    git -C "$A30" checkout -q "$b"
+    printf '%s\n' "$b" > "$A30/$b.txt"
+    git -C "$A30" add "$b.txt"
+    A30GC "2025-02-0$n"T00:00:00+0000 commit -q -m "октопус: ветка $b"
+done
+git -C "$A30" checkout -q main
+A30GC '2025-02-10T00:00:00+0000' merge -q --no-ff -m 'октопус: o1 o2 o3' o1 o2 o3
+A30OCTO=$(git -C "$A30" rev-parse HEAD)
+A30O1=$(git -C "$A30" rev-parse o1)
+
+# criss-cross: две ветки от корня, два слияния той же пары в разные стороны —
+# лучших общих предков у слияний ДВА (проба build/minigit-17_probe2.log).
+git -C "$A30" checkout -q -b cc1 "$A30ROOT"
+printf 'p\n' > "$A30/p.txt"
+git -C "$A30" add p.txt
+A30GC '2025-03-01T00:00:00+0000' commit -q -m 'criss-cross: p'
+A30CCP=$(git -C "$A30" rev-parse HEAD)
+git -C "$A30" checkout -q -b cc2 "$A30ROOT"
+printf 'q\n' > "$A30/q.txt"
+git -C "$A30" add q.txt
+A30GC '2025-03-02T00:00:00+0000' commit -q -m 'criss-cross: q'
+A30CCQ=$(git -C "$A30" rev-parse HEAD)
+git -C "$A30" checkout -q cc1
+A30GC '2025-03-03T00:00:00+0000' merge -q --no-ff -m 'criss-cross: q в p' cc2
+A30CCM1=$(git -C "$A30" rev-parse HEAD)
+git -C "$A30" checkout -q cc2
+A30GC '2025-03-04T00:00:00+0000' merge -q --no-ff -m 'criss-cross: p в q' "$A30CCP"
+A30CCM2=$(git -C "$A30" rev-parse HEAD)
+
+git -C "$A30" checkout -q main
+A30GC '2025-09-01T00:00:00+0000' commit -q --allow-empty -m 'перекос: свежий'
+A30GC '2024-05-05T00:00:00+0000' commit -q --allow-empty -m 'перекос: назад'
+A30GC '2025-04-04T00:00:00+0000' commit -q --allow-empty -m 'равное время A'
+A30GC '2025-04-04T00:00:00+0000' commit -q --allow-empty -m 'равное время B'
+git -C "$A30" update-index --add --cacheinfo 160000,"$A30M3",submod
+git -C "$A30" commit -q -m 'с подмодулем (gitlink 160000)'
+A30H=$(git -C "$A30" rev-parse HEAD)
+A30BLOB=$(git -C "$A30" rev-parse 'HEAD:f.txt')
+A30TREE=$(git -C "$A30" rev-parse 'HEAD^{tree}')
+A30SUB=$(git -C "$A30" rev-parse 'HEAD:sub')
+A30MISS=0123456789abcdef0123456789abcdef01234567
+git -C "$A30" tag -a -m 'annotated на слияние' v-merge "$A30MERGE"
+git -C "$A30" tag light-root "$A30ROOT"
+git -C "$A30" tag -a -m 'annotated на дерево' v-tree "$A30TREE"
+git -C "$A30" tag -a -m 'annotated на блоб' v-blob "$A30BLOB"
+# Несвязанная история: собирается в отдельном хранилище и подтягивается одной
+# ссылкой — общих предков у неё с main нет по построению (так же в стенде 29).
+A30U=$ROOT/s30orphan
+git init -q -b only "$A30U" || exit 1
+git -C "$A30U" config user.email stand@example.invalid
+git -C "$A30U" config user.name 'стенд 30'
+printf 'сирота\n' > "$A30U/only.txt"
+git -C "$A30U" add only.txt
+GIT_COMMITTER_DATE='2025-05-05T00:00:00+0000' \
+    GIT_AUTHOR_DATE='2025-05-05T00:00:00+0000' \
+    git -C "$A30U" commit -q -m 'сирота: несвязанная история'
+git -C "$A30" fetch -q "$A30U" HEAD:refs/heads/orphan || exit 1
+A30ORPHAN=$(git -C "$A30" rev-parse refs/heads/orphan)
+A30COUNT=$(git -C "$A30" rev-list --count HEAD)
+check_condition "стенд 30: фикстура собрана (коммитов $A30COUNT)" \
+    "$([ "$A30COUNT" -ge 12 ] && echo 0 || echo 1)"
+check_condition 'стенд 30: criss-cross даёт ДВЕ базы (как в пробе)' \
+    "$([ "$(git -C "$A30" merge-base --all "$A30CCM1" "$A30CCM2" | wc -l)" -eq 2 ] \
+        && echo 0 || echo 1)"
+
+# --- упакованная копия: паки и packed-refs, свободных объектов нет ---
+A30P=$ROOT/s30packed
+git clone -q --no-local "$A30" "$A30P" || exit 1
+git -C "$A30P" repack -a -d -q || exit 1
+git -C "$A30P" pack-refs --all || exit 1
+A30PLOOSE=$(find "$A30P/.git/objects" -mindepth 2 -maxdepth 2 -type f \
+    -not -path '*/pack/*' -not -path '*/info/*' | wc -l | tr -d ' ')
+A30PPACKS=$(find "$A30P/.git/objects/pack" -name '*.idx' | wc -l | tr -d ' ')
+check_condition "стенд 30: упакованная копия (паков $A30PPACKS, свободных $A30PLOOSE)" \
+    "$([ "$A30PPACKS" -ge 1 ] && [ "$A30PLOOSE" -eq 0 ] && echo 0 || echo 1)"
+
+# --- смешанный .git: пак и свободные объекты вместе ---
+A30M=$ROOT/s30mixed
+git init -q -b main "$A30M" || exit 1
+git -C "$A30M" config user.email stand@example.invalid
+git -C "$A30M" config user.name 'стенд 30'
+A30GCM() { # дата аргументы git (в смешанном хранилище)
+    local when=$1
+    shift
+    GIT_COMMITTER_DATE=$when GIT_AUTHOR_DATE=$when git -C "$A30M" "$@"
+}
+for i in 1 2; do
+    printf 'смесь %s\n' "$i" > "$A30M/m$i.txt"
+    git -C "$A30M" add -A
+    A30GCM "2025-07-0$i"T00:00:00+0000 commit -q -m "смесь $i"
+done
+git -C "$A30M" repack -a -d -q || exit 1
+for i in 3 4; do
+    printf 'смесь %s\n' "$i" > "$A30M/m$i.txt"
+    git -C "$A30M" add -A
+    A30GCM "2025-07-0$i"T00:00:00+0000 commit -q -m "смесь $i"
+done
+A30MLOOSE=$(find "$A30M/.git/objects" -mindepth 2 -maxdepth 2 -type f \
+    -not -path '*/pack/*' -not -path '*/info/*' | wc -l | tr -d ' ')
+A30MPACKS=$(find "$A30M/.git/objects/pack" -name '*.idx' | wc -l | tr -d ' ')
+check_condition 'стенд 30: смешанный .git (пак и свободные объекты вместе)' \
+    "$([ "$A30MLOOSE" -gt 0 ] && [ "$A30MPACKS" -ge 1 ] && echo 0 || echo 1)"
+
+# --- своё хранилище из той же фикстуры (ссылок в нём нет: ревизии — SHA) ---
+A30S=$ROOT/s30store
+if python3 "$MAKE_STORE" "$A30" "$A30S" > "$ROOT/make_store_s30.log" 2>&1; then
+    check_condition 'стенд 30: своё хранилище из фикстуры собрано' 0
+else
+    check_condition 'стенд 30: своё хранилище из фикстуры собрано' 1
+fi
+
+# Отказ 129 с причиной (без тихих пустых ответов).
+s30_no() { # label dir args...
+    local label=$1 dir=$2
+    shift 2
+    "$BIN" -C "$dir" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    check_rc "$label: код 129" "$?" 129
+    contains "$label: сообщение" "$ROOT/mg.err" 'is not supported by minigit'
+    same_str "$label: stdout пуст" '' "$(cat "$ROOT/mg.out")"
+}
+
+# Отказ по числу аргументов: свой код 129 и СВОЯ строка usage (у git тут
+# многострочная справка — расхождение названо в отчёте среза).
+s30_usage() { # label dir needle args...
+    local label=$1 dir=$2 needle=$3
+    shift 3
+    "$BIN" -C "$dir" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    check_rc "$label: код 129" "$?" 129
+    contains "$label: usage" "$ROOT/mg.err" "$needle"
+    same_str "$label: stdout пуст" '' "$(cat "$ROOT/mg.out")"
+}
+
+# Незнакомый флаг: первая строка — дословно как у git, дальше наша usage.
+s30_flag() { # label dir needle args...
+    local label=$1 dir=$2 needle=$3
+    shift 3
+    "$BIN" -C "$dir" "$@" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
+    check_rc "$label: код 129" "$?" 129
+    same_str "$label: первая строка как у git" \
+        "$(git -C "$dir" "$@" 2>&1 | sed -n 1p)" "$(sed -n 1p "$ROOT/mg.err")"
+    contains "$label: далее наша usage" "$ROOT/mg.err" "$needle"
+}
+
+# --- (а) merge-base: общий предок на парах ---
+git_c 'стенд 30: merge-base предок (корень, HEAD)' "$A30" \
+    merge-base "$A30ROOT" "$A30H"
+git_c 'стенд 30: merge-base предок (сторона, слияние)' "$A30" \
+    merge-base "$A30SIDE" "$A30MERGE"
+git_c 'стенд 30: merge-base аргументы наоборот' "$A30" \
+    merge-base "$A30MERGE" "$A30SIDE"
+git_c 'стенд 30: merge-base равные аргументы' "$A30" \
+    merge-base "$A30H" "$A30H"
+git_c 'стенд 30: merge-base равные через HEAD' "$A30" merge-base HEAD HEAD
+git_c 'стенд 30: merge-base несвязанные истории (код 1)' "$A30" \
+    merge-base "$A30H" "$A30ORPHAN"
+git_c 'стенд 30: merge-base несвязанные (наоборот)' "$A30" \
+    merge-base "$A30ORPHAN" "$A30H"
+git_c 'стенд 30: merge-base criss-cross (первые две базы)' "$A30" \
+    merge-base "$A30CCM1" "$A30CCM2"
+git_c 'стенд 30: merge-base criss-cross наоборот' "$A30" \
+    merge-base "$A30CCM2" "$A30CCM1"
+git_c 'стенд 30: merge-base criss-cross --all (две строки)' "$A30" \
+    merge-base --all "$A30CCM1" "$A30CCM2"
+git_c 'стенд 30: merge-base criss-cross --all наоборот' "$A30" \
+    merge-base --all "$A30CCM2" "$A30CCM1"
+git_c 'стенд 30: merge-base criss-cross -a' "$A30" \
+    merge-base -a "$A30CCM1" "$A30CCM2"
+git_c 'стенд 30: merge-base --all с одной базой' "$A30" \
+    merge-base --all "$A30ROOT" "$A30H"
+git_c 'стенд 30: merge-base --all слияния и стороны' "$A30" \
+    merge-base --all "$A30MERGE" "$A30SIDE"
+git_c 'стенд 30: merge-base --all октопуса и ветки' "$A30" \
+    merge-base --all "$A30OCTO" "$A30O1"
+git_c 'стенд 30: merge-base октопус и ветка' "$A30" \
+    merge-base "$A30OCTO" "$A30O1"
+git_c 'стенд 30: merge-base annotated тег' "$A30" \
+    merge-base v-merge "$A30H"
+git_c 'стенд 30: merge-base lightweight тег' "$A30" \
+    merge-base light-root "$A30H"
+git_c 'стенд 30: merge-base тег на дерево (128)' "$A30" \
+    merge-base v-tree "$A30H"
+git_c 'стенд 30: merge-base тег на блоб (128)' "$A30" \
+    merge-base v-blob "$A30H"
+git_c 'стенд 30: merge-base блоб как аргумент' "$A30" \
+    merge-base "$A30BLOB" "$A30H"
+git_c 'стенд 30: merge-base дерево как аргумент' "$A30" \
+    merge-base "$A30TREE" "$A30H"
+git_c 'стенд 30: merge-base HEAD:f.txt как аргумент' "$A30" \
+    merge-base 'HEAD:f.txt' "$A30H"
+git_c 'стенд 30: merge-base несуществующая ревизия' "$A30" \
+    merge-base bogus-rev "$A30H"
+git_c 'стенд 30: merge-base отсутствующий объект' "$A30" \
+    merge-base "$A30MISS" "$A30H"
+git_c 'стенд 30: merge-base после «--»' "$A30" \
+    merge-base -- "$A30ROOT" "$A30H"
+git_c 'стенд 30: merge-base --all --is-ancestor (128)' "$A30" \
+    merge-base --all --is-ancestor "$A30ROOT" "$A30H"
+git_c 'стенд 30: is-ancestor (прежняя форма)' "$A30" \
+    merge-base --is-ancestor "$A30ROOT" "$A30H"
+git_c 'стенд 30: is-ancestor не предок' "$A30" \
+    merge-base --is-ancestor "$A30H" "$A30ROOT"
+
+# Неподдержанные формы merge-base: отказ 129 с причиной.
+s30_no 'стенд 30: merge-base --octopus' "$A30" \
+    merge-base --octopus "$A30OCTO" "$A30O1"
+s30_no 'стенд 30: merge-base --independent' "$A30" \
+    merge-base --independent "$A30H" "$A30ORPHAN"
+s30_no 'стенд 30: merge-base --fork-point' "$A30" \
+    merge-base --fork-point main HEAD
+s30_no 'стенд 30: merge-base три ревизии (октопус-форма)' "$A30" \
+    merge-base "$A30OCTO" "$A30O1" "$A30CCP"
+s30_usage 'стенд 30: merge-base без ревизий' "$A30" \
+    'usage: minigit merge-base' merge-base
+s30_usage 'стенд 30: merge-base одна ревизия' "$A30" \
+    'usage: minigit merge-base' merge-base "$A30H"
+s30_flag 'стенд 30: merge-base незнакомый флаг' "$A30" \
+    'usage: minigit merge-base' merge-base --bogus "$A30H" "$A30H"
+
+# --- (б) show -s --format: коммит, тег, не-коммит ---
+git_c 'стенд 30: show -s --format=%ct HEAD' "$A30" \
+    show -s --format=%ct "$A30H"
+git_c 'стенд 30: show -s --format=%ct корня' "$A30" \
+    show -s --format=%ct "$A30ROOT"
+git_c 'стенд 30: show -s --format=%ct слияния' "$A30" \
+    show -s --format=%ct "$A30MERGE"
+git_c 'стенд 30: show -s --format=%ct перекоса часов' "$A30" \
+    show -s --format=%ct 'HEAD~3'
+git_c 'стенд 30: show -s --format=%ct annotated тега' "$A30" \
+    show -s --format=%ct v-merge
+git_c 'стенд 30: show -s --format=%ct lightweight тега' "$A30" \
+    show -s --format=%ct light-root
+git_c 'стенд 30: show -s --format=%ct тега на дерево' "$A30" \
+    show -s --format=%ct v-tree
+git_c 'стенд 30: show -s --format=%ct тега на блоб' "$A30" \
+    show -s --format=%ct v-blob
+git_c 'стенд 30: show -s --format=%ct блоба' "$A30" \
+    show -s --format=%ct "$A30BLOB"
+git_c 'стенд 30: show -s --format=%ct дерева' "$A30" \
+    show -s --format=%ct "$A30TREE"
+git_c 'стенд 30: show -s --format=%ct вложенного дерева' "$A30" \
+    show -s --format=%ct 'HEAD:sub'
+git_c 'стенд 30: show -s --format=%ct без ревизии' "$A30" \
+    show -s --format=%ct
+git_c 'стенд 30: show -s --format=%ct сироты' "$A30" \
+    show -s --format=%ct "$A30ORPHAN"
+git_c 'стенд 30: show -s --format с полями' "$A30" \
+    show -s --format='%ct %H %T %s %an %ae' "$A30H"
+git_c 'стенд 30: show -s --format=%p октопуса' "$A30" \
+    show -s --format='%H %p' "$A30OCTO"
+git_c 'стенд 30: show -s --format=%B %b' "$A30" \
+    show -s --format='[%B][%b][%s]' "$A30H"
+git_c 'стенд 30: show -s --format=%h %t' "$A30" \
+    show -s --format='%h %t' "$A30H"
+git_c 'стенд 30: show -s с двумя ревизиями' "$A30" \
+    show -s --format=%ct "$A30ROOT" "$A30H"
+git_c 'стенд 30: show -s тег и его цель (одна цель)' "$A30" \
+    show -s --format=%ct v-merge "$A30MERGE"
+git_c 'стенд 30: show --no-patch --format=%ct' "$A30" \
+    show --no-patch --format=%ct "$A30H"
+git_c 'стенд 30: show --quiet --format=%ct' "$A30" \
+    show -s --quiet --format=%ct "$A30H"
+git_c 'стенд 30: show -s --format= (пустой формат)' "$A30" \
+    show -s --format= "$A30H"
+git_c 'стенд 30: show -s --pretty=format:%ct' "$A30" \
+    show -s --pretty=format:%ct "$A30H"
+git_c 'стенд 30: show -s несуществующая ревизия' "$A30" \
+    show -s --format=%ct bogus-rev
+git_c 'стенд 30: show -s отсутствующий объект' "$A30" \
+    show -s --format=%ct "$A30MISS"
+git_c 'стенд 30: show -s незнакомая опция (128)' "$A30" \
+    show --bogus "$A30H"
+
+# --- (в) ls-tree: корень и вложенное дерево, с -l и без -l ---
+git_c 'стенд 30: ls-tree HEAD' "$A30" ls-tree "$A30H"
+git_c 'стенд 30: ls-tree -l HEAD' "$A30" ls-tree -l "$A30H"
+git_c 'стенд 30: ls-tree HEAD^{tree}' "$A30" ls-tree 'HEAD^{tree}'
+git_c 'стенд 30: ls-tree -l дерева по SHA' "$A30" ls-tree -l "$A30TREE"
+git_c 'стенд 30: ls-tree -l вложенного дерева' "$A30" ls-tree -l "$A30SUB"
+git_c 'стенд 30: ls-tree вложенного дерева' "$A30" ls-tree "$A30SUB"
+git_c 'стенд 30: ls-tree -l annotated тега на дерево' "$A30" \
+    ls-tree -l v-tree
+git_c 'стенд 30: ls-tree -l annotated тега на коммит' "$A30" \
+    ls-tree -l v-merge
+git_c 'стенд 30: ls-tree -l lightweight тега' "$A30" \
+    ls-tree -l light-root
+git_c 'стенд 30: ls-tree --long (длинная форма)' "$A30" \
+    ls-tree --long "$A30H"
+git_c 'стенд 30: ls-tree после «--»' "$A30" ls-tree -- "$A30H"
+git_c 'стенд 30: ls-tree блоба (128)' "$A30" ls-tree "$A30BLOB"
+git_c 'стенд 30: ls-tree тега на блоб (128)' "$A30" ls-tree v-blob
+git_c 'стенд 30: ls-tree несуществующей ревизии' "$A30" ls-tree bogus-rev
+git_c 'стенд 30: ls-tree отсутствующего объекта' "$A30" ls-tree "$A30MISS"
+s30_usage 'стенд 30: ls-tree без дерева' "$A30" \
+    'usage: minigit ls-tree' ls-tree
+s30_no 'стенд 30: ls-tree -r' "$A30" ls-tree -r "$A30H"
+s30_no 'стенд 30: ls-tree -d' "$A30" ls-tree -d "$A30H"
+s30_no 'стенд 30: ls-tree -t' "$A30" ls-tree -t "$A30H"
+s30_no 'стенд 30: ls-tree -z' "$A30" ls-tree -z "$A30H"
+s30_no 'стенд 30: ls-tree --name-only' "$A30" ls-tree --name-only "$A30H"
+s30_no 'стенд 30: ls-tree --abbrev' "$A30" ls-tree --abbrev "$A30H"
+s30_no 'стенд 30: ls-tree --full-name' "$A30" ls-tree --full-name "$A30H"
+s30_no 'стенд 30: ls-tree --format=…' "$A30" \
+    ls-tree '--format=%(objectname)' "$A30H"
+s30_no 'стенд 30: ls-tree с путём' "$A30" ls-tree -l "$A30H" sub
+s30_flag 'стенд 30: ls-tree незнакомый флаг' "$A30" \
+    'usage: minigit ls-tree' ls-tree -Q "$A30H"
+
+# --- (г) неподдержанные формы show: отказ 129 с причиной ---
+s30_no 'стенд 30: show без -s (патч)' "$A30" show --format=%ct "$A30H"
+s30_no 'стенд 30: show -s без --format' "$A30" show -s "$A30H"
+s30_no 'стенд 30: show -p' "$A30" show -s -p --format=%ct "$A30H"
+s30_no 'стенд 30: show --stat' "$A30" show -s --stat --format=%ct "$A30H"
+s30_no 'стенд 30: show --oneline' "$A30" show -s --oneline "$A30H"
+s30_no 'стенд 30: show --graph' "$A30" show -s --graph --format=%ct "$A30H"
+s30_no 'стенд 30: show --pretty=medium' "$A30" \
+    show -s --pretty=medium "$A30H"
+# У git эта форма печатает ПУСТО и даёт код 0 (проба
+# build/minigit-17_probe_extra.sh); молчаливый пустой ответ драйвер не
+# отдаёт — здесь отказ 129 с причиной.
+s30_no 'стенд 30: show с путём после «--»' "$A30" \
+    show -s --format=%ct "$A30H" -- f.txt
+s30_no 'стенд 30 (своё): show без -s' "$A30S" show --format=%ct "$A30H"
+
+# --- (д) упакованная копия: те же формы на объектах пака ---
+git_snapshot "$A30P/.git" "$ROOT/s30.snap.before"
+git_c 'стенд 30 (пак): merge-base предок' "$A30P" \
+    merge-base "$A30ROOT" "$A30H"
+git_c 'стенд 30 (пак): merge-base criss-cross' "$A30P" \
+    merge-base "$A30CCM1" "$A30CCM2"
+git_c 'стенд 30 (пак): merge-base criss-cross --all' "$A30P" \
+    merge-base --all "$A30CCM1" "$A30CCM2"
+git_c 'стенд 30 (пак): merge-base несвязанные' "$A30P" \
+    merge-base "$A30H" "$A30ORPHAN"
+git_c 'стенд 30 (пак): show -s --format=%ct' "$A30P" \
+    show -s --format=%ct "$A30H"
+git_c 'стенд 30 (пак): show -s --format=%ct тега' "$A30P" \
+    show -s --format=%ct v-merge
+git_c 'стенд 30 (пак): show -s --format=%ct блоба' "$A30P" \
+    show -s --format=%ct "$A30BLOB"
+git_c 'стенд 30 (пак): ls-tree HEAD' "$A30P" ls-tree "$A30H"
+git_c 'стенд 30 (пак): ls-tree -l HEAD' "$A30P" ls-tree -l "$A30H"
+git_c 'стенд 30 (пак): ls-tree -l вложенного дерева' "$A30P" \
+    ls-tree -l "$A30SUB"
+git_c 'стенд 30 (пак): ls-tree -l блоба (128)' "$A30P" \
+    ls-tree -l "$A30BLOB"
+git_snapshot "$A30P/.git" "$ROOT/s30.snap.after"
+same_file 'стенд 30: .git упакованной фикстуры не изменился' \
+    "$ROOT/s30.snap.before" "$ROOT/s30.snap.after"
+same_str 'стенд 30: в .git не появился objects.idx мини-гита' 'нет' \
+    "$([ -e "$A30P/.git/objects.idx" ] && echo да || echo нет)"
+
+# --- (е) смешанный .git ---
+git_c 'стенд 30 (смешанный): merge-base' "$A30M" merge-base HEAD~3 HEAD
+git_c 'стенд 30 (смешанный): show -s --format=%ct' "$A30M" \
+    show -s --format=%ct HEAD
+git_c 'стенд 30 (смешанный): ls-tree -l' "$A30M" ls-tree -l HEAD
+
+# --- (ж) своё хранилище: те же сверки дословно, ревизии — SHA ---
+same_cmd 'стенд 30 (своё): merge-base предок' "$A30S" "$A30" \
+    merge-base "$A30ROOT" "$A30H"
+same_cmd 'стенд 30 (своё): merge-base criss-cross' "$A30S" "$A30" \
+    merge-base "$A30CCM1" "$A30CCM2"
+same_cmd 'стенд 30 (своё): merge-base criss-cross --all' "$A30S" "$A30" \
+    merge-base --all "$A30CCM1" "$A30CCM2"
+same_cmd 'стенд 30 (своё): merge-base октопус' "$A30S" "$A30" \
+    merge-base "$A30OCTO" "$A30O1"
+same_cmd 'стенд 30 (своё): merge-base несвязанные' "$A30S" "$A30" \
+    merge-base "$A30H" "$A30ORPHAN"
+same_cmd 'стенд 30 (своё): show -s --format=%ct' "$A30S" "$A30" \
+    show -s --format=%ct "$A30H"
+same_cmd 'стенд 30 (своё): show -s --format=%ct корня' "$A30S" "$A30" \
+    show -s --format=%ct "$A30ROOT"
+same_cmd 'стенд 30 (своё): show -s --format с полями' "$A30S" "$A30" \
+    show -s --format='%ct %H %s' "$A30MERGE"
+same_cmd 'стенд 30 (своё): ls-tree HEAD' "$A30S" "$A30" ls-tree "$A30H"
+same_cmd 'стенд 30 (своё): ls-tree -l HEAD' "$A30S" "$A30" \
+    ls-tree -l "$A30H"
+same_cmd 'стенд 30 (своё): ls-tree -l вложенного дерева' "$A30S" "$A30" \
+    ls-tree -l "$A30SUB"
+same_cmd 'стенд 30 (своё): ls-tree -l блоба (128)' "$A30S" "$A30" \
+    ls-tree -l "$A30BLOB"
+
+# --- (з) замеры на фикстуре: медиана 5 прогонов, без порога ---
+A30MB_MG=$(median5 "$BIN" -C "$A30" merge-base "$A30ROOT" "$A30H")
+A30MB_GIT=$(median5 git -C "$A30" merge-base "$A30ROOT" "$A30H")
+A30CC_MG=$(median5 "$BIN" -C "$A30" merge-base "$A30CCM1" "$A30CCM2")
+A30CC_GIT=$(median5 git -C "$A30" merge-base "$A30CCM1" "$A30CCM2")
+A30NEG_MG=$(median5 "$BIN" -C "$A30" merge-base "$A30H" "$A30ORPHAN")
+A30NEG_GIT=$(median5 git -C "$A30" merge-base "$A30H" "$A30ORPHAN")
+A30SHOW_MG=$(median5 "$BIN" -C "$A30" show -s --format=%ct "$A30H")
+A30SHOW_GIT=$(median5 git -C "$A30" show -s --format=%ct "$A30H")
+A30LS_MG=$(median5 "$BIN" -C "$A30" ls-tree -l "$A30H")
+A30LS_GIT=$(median5 git -C "$A30" ls-tree -l "$A30H")
+printf 'INFO: стенд 30: замеры (медиана 5, история %s коммитов):\n' "$A30COUNT"
+printf '      merge-base предок:       мини-гит %s мс, git %s мс\n' \
+    "$(ms "$A30MB_MG")" "$(ms "$A30MB_GIT")"
+printf '      merge-base criss-cross:  мини-гит %s мс, git %s мс\n' \
+    "$(ms "$A30CC_MG")" "$(ms "$A30CC_GIT")"
+printf '      merge-base нет общего:   мини-гит %s мс, git %s мс\n' \
+    "$(ms "$A30NEG_MG")" "$(ms "$A30NEG_GIT")"
+printf '      show -s --format=%%ct:   мини-гит %s мс, git %s мс\n' \
+    "$(ms "$A30SHOW_MG")" "$(ms "$A30SHOW_GIT")"
+printf '      ls-tree -l:              мини-гит %s мс, git %s мс\n' \
+    "$(ms "$A30LS_MG")" "$(ms "$A30LS_GIT")"
+printf 'INFO: стенд 30: не поддержано, отказ 129 с причиной: у merge-base —\n'
+printf '      --octopus/--independent/--fork-point и октопус-форма (3+ ревизии);\n'
+printf '      у show — без -s/--no-patch (патч, статистика) и без --format;\n'
+printf '      у ls-tree — пути после <tree-ish> и опции -r/-d/-t/-z/--name-only/\n'
+printf '      --name-status/--object-only/--full-name/--full-tree/--abbrev/--format.\n'
+printf '      Расхождения текстов: своя строка usage у merge-base и ls-tree (у git\n'
+printf '      многострочная справка), у show на незнакомую опцию текст совпадает.\n'
 
 # ---------------------------------------------------------------- итог
 printf '\n'

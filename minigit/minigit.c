@@ -251,6 +251,8 @@ static void usage_main(void)
           "   for-each-ref      Output information on each ref\n"
           "   rev-list          List commit objects in reverse chronological order\n"
           "   log               Show commit logs\n"
+          "   show              Show various types of objects\n"
+          "   ls-tree           List the contents of a tree object\n"
           "   merge-base        Find as good common ancestors as possible for a merge\n"
           "   update-ref        Update the object name stored in a ref safely\n"
           "   pack-refs         Pack heads and tags for efficient repository access\n"
@@ -266,6 +268,18 @@ static const char *skip_dashes(const char *arg)
     while (*arg == '-')
         arg++;
     return arg;
+}
+
+/* Текст отказа на незнакомый флаг — дословно как у git 2.53.0: для
+ * однобуквенного ключа «unknown switch `X'», для длинного — «unknown
+ * option `имя'» (проба build/minigit-17_probe_extra.sh: merge-base -Q,
+ * ls-tree -Q). */
+static void unknown_flag(const char *arg)
+{
+    if (arg[0] == '-' && arg[1] != '-' && arg[2] == '\0')
+        fprintf(stderr, "error: unknown switch `%c'\n", arg[1]);
+    else
+        fprintf(stderr, "error: unknown option `%s'\n", skip_dashes(arg));
 }
 
 /* Код типа по имени; 0 — типа нет (как type_from_string_gently у git). */
@@ -8316,15 +8330,371 @@ static int cmd_log(int argc, char **argv)
  *     128 (m17); меньше двух — usage и 129 (m16);
  *   * незнакомый флаг — «error: unknown option `имя'» и usage, 129 (m19).
  *
- * Прочие формы merge-base (общий предок, --all/-a, --octopus, --independent,
- * --fork-point) не поддержаны — отказ 129 с причиной. Это названный пробел:
- * в gitsignals есть ещё один вызов — обычный «git merge-base <a> <b>»
- * (строка 4338), — он закрывается отдельным срезом, здесь его нет.
+ * Срез 28 закрыл названный пробел: обычная форма «merge-base <a> <b>»
+ * (строка 4338 gitsignals) и --all/-a работают на обоих бэкендах — правила
+ * см. в блоке «общий предок» выше. Что осталось отказом 129 с причиной:
+ * --octopus, --independent, --fork-point и октопус-форма (три ревизии и
+ * больше) — в gitsignals их нет.
  */
+
+/* Лучшие общие предки: метки обхода, как PARENT1/PARENT2/STALE у git
+ * (commit-reach.c, paint_down_to_common). Метки хранятся в своей таблице:
+ * у hist_seen метка одна на ключ, а обходу merge-base нужно три. */
+#define MB_ONE    0x01u     /* достижим от первого аргумента */
+#define MB_TWO    0x02u     /* достижим от второго */
+#define MB_STALE  0x04u     /* найденный предок: в список уже отдан */
+
+/* Таблица «SHA -> байт меток»: открытая адресация, линейное пробирование. */
+struct mb_table {
+    unsigned char *keys;    /* по 20 байт на гнездо */
+    unsigned char *marks;   /* по байту меток */
+    unsigned char *used;    /* по байту: 0 — гнездо свободно */
+    size_t slots;           /* степень двойки */
+    size_t count;
+};
+
+/* Гнездо ключа: младшие биты произведения по байтам SHA. */
+static size_t mb_hash(const unsigned char sha[20], size_t slots)
+{
+    uint64_t hash = 0;
+    size_t i;
+
+    for (i = 0; i < 20; i++)
+        hash = hash * 1000003u + sha[i];
+    return (size_t)(hash & (uint64_t)(slots - 1));
+}
+
+static void mb_table_alloc(struct mb_table *table, size_t slots)
+{
+    table->keys = xmalloc(slots * 20);
+    table->marks = xmalloc(slots);
+    table->used = xmalloc(slots);
+    memset(table->keys, 0, slots * 20);
+    memset(table->marks, 0, slots);
+    memset(table->used, 0, slots);
+    table->slots = slots;
+}
+
+/* Перестроение таблицы вдвое: ключи переезжают, метки — с ними. */
+static void mb_table_grow(struct mb_table *table)
+{
+    struct mb_table grown;
+    size_t i;
+
+    memset(&grown, 0, sizeof(grown));
+    grown.count = table->count;
+    mb_table_alloc(&grown, table->slots * 2);
+    for (i = 0; i < table->slots; i++) {
+        size_t slot;
+
+        if (table->used[i] == 0)
+            continue;
+        slot = mb_hash(table->keys + 20 * i, grown.slots);
+        while (grown.used[slot] != 0)
+            slot = (slot + 1) & (grown.slots - 1);
+        memcpy(grown.keys + 20 * slot, table->keys + 20 * i, 20);
+        grown.marks[slot] = table->marks[i];
+        grown.used[slot] = 1;
+    }
+    free(table->keys);
+    free(table->marks);
+    free(table->used);
+    *table = grown;
+}
+
+static void mb_table_begin(struct mb_table *table)
+{
+    memset(table, 0, sizeof(*table));
+    mb_table_alloc(table, 64);
+}
+
+static void mb_table_free(struct mb_table *table)
+{
+    free(table->keys);
+    free(table->marks);
+    free(table->used);
+    memset(table, 0, sizeof(*table));
+}
+
+/* Метки коммита: гнездо заводится при первом обращении. Указатель годен
+ * до следующего вызова mb_marks (таблица может переехать). */
+static unsigned char *mb_marks(struct mb_table *table,
+                               const unsigned char sha[20])
+{
+    size_t slot;
+
+    if (table->count * 2 >= table->slots)
+        mb_table_grow(table);
+    slot = mb_hash(sha, table->slots);
+    while (table->used[slot] != 0) {
+        if (memcmp(table->keys + 20 * slot, sha, 20) == 0)
+            return table->marks + slot;
+        slot = (slot + 1) & (table->slots - 1);
+    }
+    memcpy(table->keys + 20 * slot, sha, 20);
+    table->marks[slot] = 0;
+    table->used[slot] = 1;
+    table->count++;
+    return table->marks + slot;
+}
+
+/* Лёгкий старт обхода merge-base: у revlist_begin таблицы hist_seen строятся
+ * по числу объектов, а это на свободном .git стоит переписи всего каталога
+ * objects (замер: 10,7 мс против 1,7 мс у упакованного на ответе расстояния
+ * 1). Обходу merge-base эти таблицы не нужны — метки он держит в своей
+ * таблице, — поэтому здесь заводится только очередь с буферами. */
+static void mb_list_begin(struct revlist *list, struct store *store,
+                          uint64_t cap)
+{
+    memset(list, 0, sizeof(*list));
+    list->store = store;
+    list->queue_cap = cap;
+    list->queue = xmalloc((size_t)(16 + 28 * cap));
+    memset(list->queue, 0, 16);
+    *(uint64_t *)(void *)list->queue = cap;
+}
+
+/* Очередь обхода: у revlist вместимость — число строк индекса, а paint
+ * ставит коммит в очередь ПОВТОРНО, когда у него прибавляются метки, поэтому
+ * здесь очередь своя и удваивается по мере надобности. */
+static void mb_queue_reserve(struct revlist *list, uint64_t cap)
+{
+    uint64_t have = *(const uint64_t *)(const void *)list->queue;
+
+    if (cap <= have)
+        return;
+    list->queue = xrealloc(list->queue, (size_t)(16 + 28 * cap));
+    *(uint64_t *)(void *)list->queue = cap;
+    list->queue_cap = cap;
+}
+
+static void mb_push(struct revlist *list, int64_t when,
+                    const unsigned char sha[20])
+{
+    hist_pq_push_request request;
+
+    if (*(const uint64_t *)(const void *)(list->queue + 8) + 1
+        > *(const uint64_t *)(const void *)list->queue) {
+        uint64_t cap = *(const uint64_t *)(const void *)list->queue;
+
+        mb_queue_reserve(list, cap * 2);
+    }
+    memset(&request, 0, sizeof(request));
+    request.queue = (uint64_t)(uintptr_t)list->queue;
+    request.time = (uint64_t)when;
+    memcpy(request.sha, sha, 20);
+    if (hist_pq_push(&request) != 1)
+        fatal("merge-base queue overflow");
+}
+
+/* Постановка коммита в очередь с его временем коммитера (его читает ядро:
+ * commit_committer_time). */
+static void mb_push_commit(struct revlist *list, const unsigned char sha[20])
+{
+    char hex[41];
+    uint64_t len;
+    long when;
+
+    hex_of(sha, hex);
+    len = revlist_body(list, hex);
+    when = commit_committer_time(list->buf, len);
+    mb_push(list, when < 0 ? 0 : (int64_t)when, sha);
+}
+
+/* Список лучших предков в порядке строк: время коммитера плюс 20 байт SHA. */
+struct mb_bases {
+    unsigned char *sha;
+    int64_t *when;
+    size_t count;
+    size_t cap;
+};
+
+/* Вставка по дате — как commit_list_insert_by_date у git: новый встаёт после
+ * всех предков с ТЕМ ЖЕ временем, то есть равные по дате сохраняют порядок
+ * находки (проба probe2 C). */
+static void mb_base_add(struct mb_bases *bases, const unsigned char sha[20],
+                        int64_t when)
+{
+    size_t at;
+
+    if (bases->count == bases->cap) {
+        bases->cap = bases->cap > 0 ? bases->cap * 2 : 4;
+        bases->sha = xrealloc(bases->sha, bases->cap * 20);
+        bases->when = xrealloc(bases->when,
+                               bases->cap * sizeof(*bases->when));
+    }
+    at = bases->count;
+    while (at > 0 && bases->when[at - 1] < when)
+        at--;
+    if (at < bases->count) {
+        memmove(bases->sha + 20 * (at + 1), bases->sha + 20 * at,
+                20 * (bases->count - at));
+        memmove(bases->when + at + 1, bases->when + at,
+                sizeof(*bases->when) * (bases->count - at));
+    }
+    memcpy(bases->sha + 20 * at, sha, 20);
+    bases->when[at] = when;
+    bases->count++;
+}
+
+/* Достижим ли target от start (сам start считается): лёгкий обход той же
+ * очередью ядра и своей таблицей меток — БЕЗ таблиц hist_seen, которые у
+ * свободного .git тянут перепись всего каталога objects (замер: 10,7 мс
+ * против 1,7 мс на ответе merge-base). Нужен только отбрасыванию лишних баз. */
+static int mb_reaches(struct store *store, const unsigned char target[20],
+                      const unsigned char start[20])
+{
+    struct revlist list;
+    struct mb_table table;
+    int found = 0;
+
+    if (memcmp(target, start, 20) == 0)
+        return 1;
+    mb_list_begin(&list, store, 256);
+    mb_table_begin(&table);
+    *mb_marks(&table, start) = 1;
+    mb_push_commit(&list, start);
+    for (;;) {
+        unsigned char sha[20];
+        char hex[41];
+        uint64_t len;
+        int64_t when = 0;
+        size_t i;
+
+        if (!queue_pop(&list, &when, sha))
+            break;
+        if (memcmp(sha, target, 20) == 0) {
+            found = 1;
+            break;
+        }
+        hex_of(sha, hex);
+        len = revlist_body(&list, hex);
+        collect_parents(&list, list.buf, len);
+        for (i = 0; i < list.parent_count; i++) {
+            unsigned char *marks = mb_marks(&table, list.parents + 20 * i);
+
+            if (*marks != 0)
+                continue;
+            *marks = 1;
+            mb_push_commit(&list, list.parents + 20 * i);
+        }
+    }
+    mb_table_free(&table);
+    free(list.queue);
+    free(list.buf);
+    free(list.parents);
+    return found;
+}
+
+/* Все лучшие общие предки двух коммитов в порядке git. Возвращает их число;
+ * 0 — общих предков нет (у git это код 1 и пустой вывод). */
+static size_t merge_bases(struct store *store, const unsigned char one[20],
+                          const unsigned char two[20],
+                          struct mb_bases *bases)
+{
+    struct revlist list;
+    struct mb_table table;
+    size_t i;
+
+    memset(bases, 0, sizeof(*bases));
+    if (memcmp(one, two, 20) == 0) {
+        /* Общий предок коммита с самим собой — он сам (пробы mb4, mb5):
+         * без обхода, иначе на большой истории он стоил бы всего достижимого
+         * (замер: 53 мс против 1,9 мс у git до этой правки). */
+        mb_base_add(bases, one, 0);
+        return bases->count;
+    }
+    mb_list_begin(&list, store, 256);
+    mb_table_begin(&table);
+    *mb_marks(&table, one) |= MB_ONE;
+    *mb_marks(&table, two) |= MB_TWO;
+    mb_push_commit(&list, one);
+    mb_push_commit(&list, two);
+    for (;;) {
+        unsigned char sha[20];
+        unsigned char *marks;
+        unsigned cur;
+        int64_t when = 0;
+        char hex[41];
+        uint64_t len;
+
+        if (!queue_pop(&list, &when, sha))
+            break;
+        marks = mb_marks(&table, sha);
+        cur = (unsigned)(*marks & (MB_ONE | MB_TWO | MB_STALE));
+        if ((cur & (MB_ONE | MB_TWO)) == (MB_ONE | MB_TWO)) {
+            /* Найденный общий предок: в список (если ещё не там) и ВСЁ —
+             * родителей обход не трогает. Так же поступает git: у попавшего
+             * в результат ставится STALE и стоит continue, поэтому предок
+             * найденного предка лучшим стать не может, а обход на
+             * положительном ответе кончается сразу (замеры: 53 мс против
+             * 2 мс у git до этой правки). */
+            if ((cur & MB_STALE) == 0) {
+                *marks |= MB_STALE;
+                mb_base_add(bases, sha, when);
+            }
+            continue;
+        }
+        hex_of(sha, hex);
+        len = revlist_body(&list, hex);
+        collect_parents(&list, list.buf, len);
+        for (i = 0; i < list.parent_count; i++) {
+            unsigned char *parent = list.parents + 20 * i;
+            unsigned char *parent_marks = mb_marks(&table, parent);
+
+            if ((*parent_marks & cur) == cur)
+                continue;
+            *parent_marks |= cur;
+            mb_push_commit(&list, parent);
+        }
+    }
+    mb_table_free(&table);
+    /* Отбрасывание «лишних» баз: предок другой найденной базы лучшим не
+     * является. У git это отдельный шаг после paint_down_to_common
+     * (remove_redundant): обход кончается на первой найденной базе и НЕ
+     * спускается под неё, поэтому дальний общий предок может попасть в
+     * список через другую ветку. Проверка запускается только когда баз
+     * больше одной — на обычном ответе (одна база) лишних обходов нет. */
+    if (bases->count > 1) {
+        size_t keep = 0;
+        size_t at;
+
+        for (at = 0; at < bases->count; at++) {
+            size_t other;
+            int redundant = 0;
+
+            for (other = 0; other < bases->count; other++) {
+                if (other == at)
+                    continue;
+                if (mb_reaches(store, bases->sha + 20 * at,
+                               bases->sha + 20 * other)) {
+                    redundant = 1;
+                    break;
+                }
+            }
+            if (redundant)
+                continue;
+            if (keep != at) {
+                memmove(bases->sha + 20 * keep, bases->sha + 20 * at, 20);
+                bases->when[keep] = bases->when[at];
+            }
+            keep++;
+        }
+        bases->count = keep;
+    }
+    free(list.queue);
+    free(list.buf);
+    free(list.parents);
+    return bases->count;
+}
+
 
 static void usage_merge_base(void)
 {
-    fputs("usage: " PROGRAM " merge-base --is-ancestor <commit> <commit>\n",
+    /* Первой строкой остаётся форма --is-ancestor: её текст проверяет стенд
+     * 29, а git первым делом упоминает формулы с --all. */
+    fputs("usage: " PROGRAM " merge-base --is-ancestor <commit> <commit>\n"
+          "   or: " PROGRAM " merge-base [-a|--all] <commit> <commit>\n",
           stderr);
 }
 
@@ -8441,19 +8811,24 @@ static int ancestry_reach(struct store *store, const unsigned char target[20],
     return found;
 }
 
-/* minigit merge-base --is-ancestor <commit> <commit> */
+/* minigit merge-base [--all|-a] <commit> <commit>
+ *                    | merge-base --is-ancestor <commit> <commit> */
 static int cmd_merge_base(int argc, char **argv)
 {
     int is_ancestor = 0;
+    int show_all = 0;
     int end_opts = 0;
     int count = 0;
     int i;
+    size_t found = 0;
+    size_t k;
     const char *first = NULL;
     const char *second = NULL;
     char one[41];
     char two[41];
     unsigned char bin_one[20];
     unsigned char bin_two[20];
+    struct mb_bases bases;
     struct lazy_refs lazy;
     struct store store;
     const char *dir = refs_root();   /* у .git — общий каталог репозитория */
@@ -8469,14 +8844,19 @@ static int cmd_merge_base(int argc, char **argv)
             is_ancestor = 1;
             continue;
         }
-        if (!end_opts && (strcmp(arg, "--all") == 0 || strcmp(arg, "-a") == 0
-                          || strcmp(arg, "--octopus") == 0
+        if (!end_opts && (strcmp(arg, "--all") == 0
+                          || strcmp(arg, "-a") == 0)) {
+            show_all = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "--octopus") == 0
                           || strcmp(arg, "--independent") == 0
                           || strcmp(arg, "--fork-point") == 0))
-            unsupported(arg, "gitsignals asks only for --is-ancestor; no other "
-                             "merge-base form is implemented");
+            unsupported(arg, "gitsignals asks only for the common ancestor "
+                             "of two commits and for --is-ancestor; this "
+                             "merge-base form is not implemented");
         if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
-            fprintf(stderr, "error: unknown option `%s'\n", skip_dashes(arg));
+            unknown_flag(arg);
             usage_merge_base();
             return 129;
         }
@@ -8486,31 +8866,645 @@ static int cmd_merge_base(int argc, char **argv)
             second = arg;
         count++;
     }
-    if (!is_ancestor)
-        unsupported("merge-base without --is-ancestor",
-                    "only `merge-base --is-ancestor <commit> <commit>` is "
-                    "implemented; gitsignals asks for nothing else");
-    if (count > 2) {
-        fputs("fatal: --is-ancestor takes exactly two commits\n", stderr);
+    /* Проба mb36: --all и --is-ancestor вместе git не принимает. */
+    if (is_ancestor && show_all) {
+        fputs("fatal: options '--is-ancestor' and '--all' cannot be used "
+              "together\n", stderr);
         return 128;
     }
     if (count < 2) {
         usage_merge_base();
         return 129;
     }
+    if (is_ancestor && count > 2) {
+        fputs("fatal: --is-ancestor takes exactly two commits\n", stderr);
+        return 128;
+    }
+    if (!is_ancestor && count > 2)
+        unsupported("merge-base of more than two revisions (octopus form)",
+                    "gitsignals asks for the common ancestor of exactly two "
+                    "commits");
     objects_open(&store, dir);
     lazy_reset(&lazy, dir);
+    /* Оба аргумента проверяются по порядку и текстами git (mb18-mb25). */
     merge_base_commit(&store, &lazy, dir, first, one);
     merge_base_commit(&store, &lazy, dir, second, two);
     if (sha_hex_to_bin(one, bin_one) != 1)
         fatal("sha_hex_to_bin failed");
     if (sha_hex_to_bin(two, bin_two) != 1)
         fatal("sha_hex_to_bin failed");
-    i = ancestry_reach(&store, bin_one, bin_two);
+    if (is_ancestor) {
+        i = ancestry_reach(&store, bin_one, bin_two);
+        lazy_release(&lazy);
+        close(store.idx_fd);
+        close(store.bin_fd);
+        return i ? 0 : 1;
+    }
+    found = merge_bases(&store, bin_one, bin_two, &bases);
+    /* Без --all печатается ПЕРВАЯ база списка, как у git (gb_1). */
+    for (k = 0; k < found; k++) {
+        char hex[41];
+
+        if (!show_all && k > 0)
+            break;
+        hex_of(bases.sha + 20 * k, hex);
+        printf("%s\n", hex);
+    }
+    free(bases.sha);
+    free(bases.when);
+    if (fflush(stdout) != 0)
+        fatal("write error: %s", strerror(errno));
     lazy_release(&lazy);
     close(store.idx_fd);
     close(store.bin_fd);
-    return i ? 0 : 1;
+    return found > 0 ? 0 : 1;   /* общих предков нет — у git код 1 */
+}
+
+/* ---------------------------------------------------- show -s (срез 28) --
+ *
+ * gitsignals зовёт ровно одну форму — "git show -s --format=%ct <oid>"
+ * (sync_ts, строка 4135): время коммиттера одной строкой. Правила git 2.53.0
+ * сняты пробами build/minigit-17_probe{,3}.log:
+ *   * коммит печатается форматом --format с '\n' ТЕРМИНАТОРОМ — тот же
+ *     разбор формата и та же печать блока, что у log (sh1, sh12, sh20, sh22);
+ *   * annotated тег печатает СНАЧАЛА шапку тега ("tag <имя>", "Tagger: <имя>
+ *     <почта>", пустая строка, сообщение), а ЗАТЕМ цель: коммит — форматом,
+ *     дерево — «tree <аргумент>» и имена, блоб — содержимым (sh5, sh7, sh8;
+ *     точные байты — probe3);
+ *   * блоб печатается содержимым, дерево — «tree <аргумент>», пустая строка и
+ *     имена записей (каталог с «/» на конце); формат к ним НЕ применяется
+ *     (sh9, sh10, sh24);
+ *   * --format=%ct без ревизии — HEAD (sh11); несколько ревизий — блок на
+ *     каждую (sh13), одинаковые цели печатаются один раз (probe3);
+ *   * -s/--no-patch/--quiet отменяют патч (sh16, sh23);
+ *   * неразрешимая ревизия — «fatal: ambiguous argument …», три строки, 128
+ *     (sh17); отсутствующий 40 hex — «fatal: bad object …», 128 (sh18);
+ *   * незнакомая опция — «fatal: unrecognized argument: --bogus», 128 (sh25).
+ *
+ * Не поддержано — отказ 129 с причиной: show БЕЗ -s/--no-patch (патч, diff,
+ * статистика) и show БЕЗ --format (формат git по умолчанию): в gitsignals нет
+ * ни того, ни другого — там всегда "show -s --format=%ct".
+ */
+
+
+/* Строка «tagger <имя> <почта> <время> <пояс>» в «Tagger: <имя> <почта>» —
+ * как печатает git show (probe3: имя без хвостовых пробелов, почта в
+ * угловых скобках). */
+static void show_tagger_line(const unsigned char *value, size_t len)
+{
+    const unsigned char *lt = memchr(value, '<', len);
+    const unsigned char *gt = NULL;
+    size_t name_len;
+
+    fputs("Tagger: ", stdout);
+    if (lt == NULL) {
+        fwrite(value, 1, len, stdout);
+        fputc('\n', stdout);
+        return;
+    }
+    gt = memchr(lt + 1, '>', len - (size_t)(lt + 1 - value));
+    name_len = (size_t)(lt - value);
+    while (name_len > 0 && value[name_len - 1] == ' ')
+        name_len--;
+    fwrite(value, 1, name_len, stdout);
+    fputc(' ', stdout);
+    if (gt != NULL)
+        fwrite(lt, 1, (size_t)(gt - lt) + 1, stdout);
+    fputc('\n', stdout);
+}
+
+/* Шапка annotated тега: строки заголовка, пустая строка и сообщение как есть. */
+static void show_tag_header(const unsigned char *body, uint64_t len)
+{
+    size_t line = 0;
+    int have = 0;
+
+    while (line < len) {
+        size_t end = line;
+
+        while (end < len && body[end] != '\n')
+            end++;
+        if (end == line) {
+            fputc('\n', stdout);
+            if (len > end + 1)
+                fwrite(body + end + 1, 1, (size_t)(len - end - 1), stdout);
+            return;
+        }
+        if (end - line > 4 && memcmp(body + line, "tag ", 4) == 0) {
+            fputs("tag ", stdout);
+            fwrite(body + line + 4, 1, end - line - 4, stdout);
+            fputc('\n', stdout);
+            have = 1;
+        } else if (end - line > 7
+                   && memcmp(body + line, "tagger ", 7) == 0) {
+            show_tagger_line(body + line + 7, end - line - 7);
+            have = 1;
+        }
+        line = end + 1;
+    }
+    if (have)
+        fputc('\n', stdout);
+}
+
+/* Дерево так, как его печатает git show: «tree <аргумент>», пустая строка и
+ * имена записей (каталог — с «/» на конце); режимов и SHA нет (probe3).
+ * blank_line — лишняя пустая строка ПЕРЕД «tree»: у тега на дерево она есть,
+ * у дерева-аргумента её нет (probe3, sh7 против sh10). */
+static void show_tree_listing(struct store *store, const char *name,
+                              const char *hex, int blank_line)
+{
+    struct kernel_idx_entry idx;
+    tree_next_entry_s_request request;
+    struct kernel_tree_entry entry;
+    unsigned char *buf = NULL;
+    size_t cap = 0;
+    uint64_t cursor = 0;
+    uint64_t len;
+
+    if (blank_line)
+        fputc('\n', stdout);
+    printf("tree %s\n\n", name);
+    store_lookup(store, hex, &idx);
+    if (idx.found != 1 || idx.type != OBJ_TREE) {
+        free(buf);
+        return;
+    }
+    len = store_body(store, hex, idx.size, &buf, &cap);
+    request.body = (uint64_t)(uintptr_t)buf;
+    request.len = len;
+    request.cursor = (uint64_t)(uintptr_t)&cursor;
+    request.out = (uint64_t)(uintptr_t)&entry;
+    for (;;) {
+        long rc = tree_next_entry_s(&request);
+
+        if (rc == 0)
+            break;
+        if (rc < 0)
+            fatal("tree object is malformed");
+        if (fwrite((const void *)(uintptr_t)entry.name, 1,
+                   (size_t)entry.name_len, stdout)
+            != (size_t)entry.name_len)
+            fatal("write error: %s", strerror(errno));
+        if ((entry.mode & 0170000u) == 0040000u)
+            fputc('/', stdout);
+        fputc('\n', stdout);
+    }
+    free(buf);
+}
+
+/* Показ одного аргумента show: тег — шапкой и дальше целью, коммит — блоком
+ * формата, дерево и блоб — своим видом (см. шапку среза выше). */
+static void show_one(struct store *store, const char *arg, const char *start,
+                     struct log_out *out)
+{
+    char hex[41];
+    struct kernel_idx_entry entry;
+    int tagged = 0;
+
+    snprintf(hex, sizeof(hex), "%s", start);
+    for (;;) {
+        store_lookup(store, hex, &entry);
+        if (entry.found != 1) {
+            fprintf(stderr, "fatal: bad object %s\n", arg);
+            exit(128);
+        }
+        if (entry.type != OBJ_TAG)
+            break;
+        {
+            unsigned char *body = NULL;
+            size_t cap = 0;
+            uint64_t len = store_body(store, hex, entry.size, &body, &cap);
+            unsigned char sha[20];
+            uint64_t target_type = 0;
+            tag_target_s_request request;
+
+            show_tag_header(body, len);
+            memset(&request, 0, sizeof(request));
+            request.body = (uint64_t)(uintptr_t)body;
+            request.len = len;
+            request.sha = (uint64_t)(uintptr_t)sha;
+            request.type_out = (uint64_t)(uintptr_t)&target_type;
+            if (tag_target_s(&request) != 1) {
+                free(body);
+                fprintf(stderr, "fatal: bad object %s\n", arg);
+                exit(128);
+            }
+            free(body);
+            hex_of(sha, hex);
+            tagged = 1;
+        }
+    }
+    switch (entry.type) {
+    case OBJ_COMMIT: {
+        unsigned char *body = NULL;
+        size_t cap = 0;
+        uint64_t len = store_body(store, hex, entry.size, &body, &cap);
+        unsigned char parents[20 * 32];
+        size_t parent_count = 0;
+        char parent_hex[41];
+
+        while (parent_count < 32
+               && commit_parent_n(store, hex,
+                                  (unsigned long)parent_count + 1,
+                                  parent_hex)) {
+            if (sha_hex_to_bin(parent_hex,
+                               parents + 20 * parent_count) != 1)
+                break;
+            parent_count++;
+        }
+        log_emit(out, hex, body, len, parents, parent_count);
+        free(body);
+        break;
+    }
+    case OBJ_TREE:
+        show_tree_listing(store, arg, hex, tagged);
+        break;
+    case OBJ_BLOB: {
+        unsigned char *body = NULL;
+        size_t cap = 0;
+        uint64_t len = store_body(store, hex, entry.size, &body, &cap);
+
+        if (len > 0 && fwrite(body, 1, (size_t)len, stdout) != (size_t)len)
+            fatal("write error: %s", strerror(errno));
+        free(body);
+        break;
+    }
+    default:
+        fatal("'%s': object is not a commit, tree or blob", hex);
+    }
+}
+
+/* minigit show [-s|--no-patch] [--pretty=format:]<--format=> [<rev>...] */
+static int cmd_show(int argc, char **argv)
+{
+    int end_opts = 0;
+    int have_paths = 0;
+    int no_patch = 0;
+    int have_format = 0;
+    int tformat = 1;
+    int i;
+    int nrevs = 0;
+    char **revs;
+    char **hexes;
+    struct log_format format;
+    struct log_out out;
+    struct lazy_refs lazy;
+    struct store store;
+    unsigned char *seen = NULL;
+    size_t seen_count = 0;
+    const char *dir = refs_root();
+
+    memset(&format, 0, sizeof(format));
+    revs = xmalloc(sizeof(char *) * (size_t)(argc + 1));
+    for (i = 0; i < argc; i++) {
+        char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (end_opts) {
+            /* Путь после «--» отбирал бы коммиты по путям — этого у драйвера
+             * нет; молча отдать все ревизии нельзя (у git «show -s
+             * --format=%ct HEAD -- f.txt» печатает ПУСТО, проба
+             * minigit-17_probe_extra.sh), поэтому отказ 129. */
+            have_paths = 1;
+            continue;
+        }
+        {
+            const char *value = NULL;
+
+            if (strcmp(arg, "-s") == 0 || strcmp(arg, "--no-patch") == 0
+                || strcmp(arg, "--quiet") == 0) {
+                no_patch = 1;
+                continue;
+            }
+            if (option_match(arg, "--format", &value)) {
+                if (value == NULL)
+                    continue;
+                log_format_free(&format);
+                log_format_parse(&format, value);
+                have_format = 1;
+                tformat = 1;
+                continue;
+            }
+            if (option_match(arg, "--pretty", &value)) {
+                if (value == NULL)
+                    unsupported("--pretty without a value",
+                                "the default pretty formats are not "
+                                "implemented; pass --format=<fmt>");
+                if (strncmp(value, "tformat:", 8) == 0) {
+                    log_format_free(&format);
+                    log_format_parse(&format, value + 8);
+                    tformat = 1;
+                } else if (strncmp(value, "format:", 7) == 0) {
+                    log_format_free(&format);
+                    log_format_parse(&format, value + 7);
+                    tformat = 0;
+                } else {
+                    unsupported("--pretty=<name>",
+                                "only --pretty=format:<fmt> and "
+                                "--pretty=tformat:<fmt> are implemented; "
+                                "gitsignals passes --format=<fmt>");
+                }
+                have_format = 1;
+                continue;
+            }
+            if (strcmp(arg, "-p") == 0 || strcmp(arg, "-u") == 0
+                || strcmp(arg, "--patch") == 0
+                || strcmp(arg, "--stat") == 0
+                || strcmp(arg, "--name-only") == 0
+                || strcmp(arg, "--oneline") == 0
+                || strcmp(arg, "--graph") == 0)
+                unsupported(arg, "patch and stat output is not implemented; "
+                                 "gitsignals asks for -s --format=%ct");
+            if (arg[0] == '-' && arg[1] != '\0')
+                log_bad_argument(arg);
+        }
+        revs[nrevs++] = arg;
+    }
+    if (have_paths)
+        unsupported("pathspec after '--'",
+                    "history filtering by paths is not implemented; "
+                    "gitsignals passes no paths to show");
+    if (nrevs == 0)
+        revs[nrevs++] = "HEAD";     /* как git show без ревизий (sh11) */
+    objects_open(&store, dir);
+    lazy_reset(&lazy, dir);
+    hexes = xmalloc(sizeof(char *) * (size_t)nrevs);
+    for (i = 0; i < nrevs; i++) {
+        hexes[i] = xmalloc(41);
+        if (!resolve_rev(&store, NULL, &lazy, dir, revs[i], hexes[i]))
+            revision_bad(&store, revs[i]);
+    }
+    /* Отказы идут ПОСЛЕ разбора ревизий: у git дурная ревизия важнее (sh17). */
+    if (!have_format)
+        unsupported("show without --format",
+                    "the default pretty format is not implemented; pass "
+                    "--format=<fmt> (gitsignals uses -s --format=%ct)");
+    if (!no_patch)
+        unsupported("show without -s/--no-patch",
+                    "patch and stat output is not implemented; gitsignals "
+                    "uses -s --format=%ct");
+    memset(&out, 0, sizeof(out));
+    out.store = &store;
+    out.format = &format;
+    out.tformat = tformat;
+    for (i = 0; i < nrevs; i++) {
+        unsigned char *buf = NULL;
+        size_t cap = 0;
+        unsigned type = 0;
+        char final[41];
+        size_t j;
+        int already = 0;
+
+        unsigned char bin[20];
+
+        if (resolve_deref(&store, hexes[i], final, &type, &buf, &cap) <= 0)
+            goto bad;
+        free(buf);
+        (void)type;
+        /* Сравнение — по ИТОГОВОМУ объекту: у git «show ta HEAD», где тег
+         * указывает на HEAD, печатает одну цель (probe3). */
+        if (sha_hex_to_bin(final, bin) != 1) {
+            fprintf(stderr, "fatal: bad object %s\n", hexes[i]);
+            exit(128);
+        }
+        for (j = 0; j < seen_count; j++) {
+            if (memcmp(seen + 20 * j, bin, 20) == 0) {
+                already = 1;
+                break;
+            }
+        }
+        if (!already) {
+            seen = xrealloc(seen, 20 * (seen_count + 1));
+            memcpy(seen + 20 * seen_count, bin, 20);
+            seen_count++;
+            show_one(&store, revs[i], hexes[i], &out);
+        }
+        free(hexes[i]);
+        continue;
+bad:
+        free(buf);
+        fprintf(stderr, "fatal: bad object %s\n", hexes[i]);
+        exit(128);
+    }
+    if (fflush(stdout) != 0)
+        fatal("write error: %s", strerror(errno));
+    free(seen);
+    free(hexes);
+    free(revs);
+    log_format_free(&format);
+    lazy_release(&lazy);
+    close(store.idx_fd);
+    close(store.bin_fd);
+    return 0;
+}
+
+/* ---------------------------------------------------- ls-tree -l (срез 28)
+ *
+ * gitsignals зовёт "git ls-tree -l <oid>" один раз (строка 4266) и разбирает
+ * строки как «режим тип sha размер ИМЯ». Правила git 2.53.0 сняты пробами
+ * build/minigit-17_probe{,3}.log:
+ *   * формат строки — "%06o %s %s\t<имя>\n"; с -l между SHA и именем
+ *     добавляется размер, ВЫРОВНЕННЫЙ ПО ПРАВОМУ КРАЮ в поле ширины 7:
+ *     у блоба это размер объекта, у дерева и подмодуля (gitlink 160000) —
+ *     дефис (lt2, lt5; байты — lt25/probe3);
+ *   * порядок записей — порядок дерева (git его же и печатает);
+ *   * коммит и annotated тег разыменовываются до дерева (lt3, lt11, lt13);
+ *   * блоб и тег на блоб — «fatal: not a tree object», 128 (lt10, lt12);
+ *     отсутствующий объект — тем же текстом (lt21);
+ *   * неразрешимое имя — «fatal: Not a valid object name <аргумент>», 128
+ *     (lt20); без аргумента — 129 и usage (lt6).
+ *
+ * Не поддержано — отказ 129 с причиной: пути после <tree-ish> (у git это
+ * путь-шаблон: точное имя, «каталог/» с содержимым, полные пути — probe3) и
+ * опции -r/-d/-t/-z/--name-only/--name-status/--object-only/--full-name/
+ * --full-tree/--abbrev/--format — в gitsignals их нет.
+ */
+
+static void usage_ls_tree(void)
+{
+    fputs("usage: " PROGRAM " ls-tree [-l|--long] <tree-ish>\n", stderr);
+}
+
+/* Дерево по имени: коммит и тег разыменовываются до дерева, прочее — не
+ * дерево (текст и код git). */
+static void ls_tree_object(struct store *store, char hex[41],
+                           struct kernel_idx_entry *entry)
+{
+    for (;;) {
+        unsigned char *body = NULL;
+        size_t cap = 0;
+        uint64_t len;
+
+        store_lookup(store, hex, entry);
+        if (entry->found != 1) {
+            fputs("fatal: not a tree object\n", stderr);
+            exit(128);
+        }
+        if (entry->type == OBJ_COMMIT) {
+            unsigned char bin[20];
+
+            len = store_body(store, hex, entry->size, &body, &cap);
+            if (commit_tree_sha(body, len, bin) != 1) {
+                free(body);
+                fputs("fatal: not a tree object\n", stderr);
+                exit(128);
+            }
+            free(body);
+            hex_of(bin, hex);
+            continue;
+        }
+        if (entry->type == OBJ_TAG) {
+            unsigned char sha[20];
+            uint64_t target_type = 0;
+            tag_target_s_request request;
+
+            len = store_body(store, hex, entry->size, &body, &cap);
+            memset(&request, 0, sizeof(request));
+            request.body = (uint64_t)(uintptr_t)body;
+            request.len = len;
+            request.sha = (uint64_t)(uintptr_t)sha;
+            request.type_out = (uint64_t)(uintptr_t)&target_type;
+            if (tag_target_s(&request) != 1) {
+                free(body);
+                fputs("fatal: not a tree object\n", stderr);
+                exit(128);
+            }
+            free(body);
+            hex_of(sha, hex);
+            continue;
+        }
+        break;
+    }
+    if (entry->type != OBJ_TREE) {
+        fputs("fatal: not a tree object\n", stderr);
+        exit(128);
+    }
+}
+
+/* minigit ls-tree [-l|--long] <tree-ish> */
+static int cmd_ls_tree(int argc, char **argv)
+{
+    int long_format = 0;
+    int end_opts = 0;
+    int i;
+    int nargs = 0;
+    const char *treeish = NULL;
+    char hex[41];
+    struct kernel_idx_entry entry;
+    struct lazy_refs lazy;
+    struct store store;
+    const char *dir = refs_root();
+    unsigned char *buf = NULL;
+    size_t cap = 0;
+    uint64_t len;
+
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "-l") == 0
+                          || strcmp(arg, "--long") == 0)) {
+            long_format = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "-r") == 0 || strcmp(arg, "-d") == 0
+                          || strcmp(arg, "-t") == 0 || strcmp(arg, "-z") == 0
+                          || strcmp(arg, "--name-only") == 0
+                          || strcmp(arg, "--name-status") == 0
+                          || strcmp(arg, "--object-only") == 0
+                          || strcmp(arg, "--full-name") == 0
+                          || strcmp(arg, "--full-tree") == 0
+                          || strcmp(arg, "--abbrev") == 0
+                          || strncmp(arg, "--format", 8) == 0))
+            unsupported(arg, "gitsignals asks only for ls-tree -l <tree-ish>; "
+                             "other ls-tree options are not implemented");
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            unknown_flag(arg);
+            usage_ls_tree();
+            return 129;
+        }
+        if (nargs == 0)
+            treeish = arg;
+        nargs++;
+    }
+    if (nargs == 0) {
+        usage_ls_tree();
+        return 129;
+    }
+    if (nargs > 1)
+        unsupported("ls-tree <tree-ish> <path>...",
+                    "pathspec filtering is not implemented; gitsignals "
+                    "passes no paths");
+    objects_open(&store, dir);
+    lazy_reset(&lazy, dir);
+    if (!resolve_rev(&store, NULL, &lazy, dir, treeish, hex)) {
+        fprintf(stderr, "fatal: Not a valid object name %s\n", treeish);
+        exit(128);
+    }
+    ls_tree_object(&store, hex, &entry);
+    len = store_body(&store, hex, entry.size, &buf, &cap);
+    {
+        tree_next_entry_s_request request;
+        struct kernel_tree_entry item;
+        uint64_t cursor = 0;
+
+        request.body = (uint64_t)(uintptr_t)buf;
+        request.len = len;
+        request.cursor = (uint64_t)(uintptr_t)&cursor;
+        request.out = (uint64_t)(uintptr_t)&item;
+        for (;;) {
+            char oid[41];
+            long rc = tree_next_entry_s(&request);
+
+            if (rc == 0)
+                break;
+            if (rc < 0)
+                fatal("tree object is malformed");
+            oid[40] = '\0';
+            if (sha_bin_to_hex((const void *)(uintptr_t)item.sha, oid) != 1)
+                fatal("sha_bin_to_hex failed");
+            if (long_format) {
+                char size_text[32];
+
+                if (strcmp(tree_mode_type(item.mode), "blob") != 0) {
+                    /* У дерева и подмодуля размера нет — дефис (lt2). */
+                    snprintf(size_text, sizeof(size_text), "-");
+                } else {
+                    struct kernel_idx_entry blob;
+
+                    store_lookup(&store, oid, &blob);
+                    if (blob.found == 1)
+                        snprintf(size_text, sizeof(size_text),
+                                 "%" PRIu64, blob.size);
+                    else
+                        snprintf(size_text, sizeof(size_text), "-");
+                }
+                printf("%06o %s %s %7s\t", (unsigned int)item.mode,
+                       tree_mode_type(item.mode), oid, size_text);
+            } else {
+                printf("%06o %s %s\t", (unsigned int)item.mode,
+                       tree_mode_type(item.mode), oid);
+            }
+            if (fwrite((const void *)(uintptr_t)item.name, 1,
+                       (size_t)item.name_len, stdout)
+                != (size_t)item.name_len)
+                fatal("write error: %s", strerror(errno));
+            fputc('\n', stdout);
+        }
+    }
+    free(buf);
+    if (fflush(stdout) != 0)
+        fatal("write error: %s", strerror(errno));
+    lazy_release(&lazy);
+    close(store.idx_fd);
+    close(store.bin_fd);
+    return 0;
 }
 
 /* ------------------------------------------------- update-ref (срез 18) ----
@@ -10038,6 +11032,10 @@ int main(int argc, char **argv)
         return cmd_log(argc, argv);
     if (strcmp(command, "merge-base") == 0)
         return cmd_merge_base(argc, argv);
+    if (strcmp(command, "show") == 0)
+        return cmd_show(argc, argv);
+    if (strcmp(command, "ls-tree") == 0)
+        return cmd_ls_tree(argc, argv);
     if (strcmp(command, "update-ref") == 0)
         return cmd_update_ref(argc, argv);
     if (strcmp(command, "pack-refs") == 0)

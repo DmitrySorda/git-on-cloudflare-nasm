@@ -9560,7 +9560,10 @@ static void usage_update_ref(void)
 enum {
     REF_CTX_UPDATE,             /* update-ref <ref> <new> [<old>] */
     REF_CTX_DELETE,             /* update-ref -d <ref> [<old>]    */
-    REF_CTX_STDIN               /* update-ref --stdin             */
+    REF_CTX_STDIN,              /* update-ref --stdin             */
+    /* Своего текста-обёртки нет: «fatal: » и всё (так печатает pack-refs,
+     * когда не удался лок packed-refs, проба Q4). */
+    REF_CTX_PLAIN
 };
 
 /* Вид изменения в транзакции. */
@@ -9583,11 +9586,13 @@ struct ref_change {
     char old_hex[41];
 };
 
+/* name == NULL — у отказа нет ссылки в приставке: так печатает git, когда не
+ * удался лок packed-refs (проба N4, N5: «fatal: Unable to create …»). */
 static void ref_fail(int ctx, const char *name, const char *fmt, ...)
 {
     va_list ap;
 
-    if (ctx == REF_CTX_UPDATE)
+    if (ctx == REF_CTX_UPDATE && name != NULL)
         fprintf(stderr, "fatal: update_ref failed for ref '%s': ", name);
     else if (ctx == REF_CTX_DELETE)
         fputs("error: ", stderr);
@@ -9675,6 +9680,541 @@ static void write_atomic(const char *dir, const char *path, const void *data,
         fatal("cannot rename '%s': %s", path, strerror(saved));
     }
     free(tmp);
+}
+
+/* ==================== срез 30: ссылки в настоящем .git ====================
+ *
+ * Правила git 2.53.0 сняты пробами build/minigit-19_probe_{a..f}.{sh,log}.
+ * Запись ссылки в .git — свободный файл refs/<имя> с телом «<40 hex>\n»
+ * (41 байт, проба A), каталоги 0777&~umask, файл 0666&~umask (проба M6).
+ * Атомарность — как у git: лок-файл «<имя>.lock» через O_CREAT|O_EXCL и
+ * rename поверх; чужой лок отменяет команду (пробы J, L6, M1).
+ *
+ * Тексты отказов git дословно:
+ *   * чужой лок — «cannot lock ref '<имя>': Unable to create '<путь>.lock':
+ *     File exists.» и ПЯТЬ строк совета (проба F, od -c: точка после
+ *     текста errno, пустая строка перед советом); путь в отказе
+ *     АБСОЛЮТНЫЙ;
+ *   * путь занят непустым каталогом — «cannot lock ref '<имя>':
+ *     '<имя>/<первый>' exists; cannot create '<имя>'»; занят
+ *     файлом-родителем — «'<родитель>' exists; cannot create '<имя>'»
+ *     (M2, M3); ПУСТОЙ каталог git снимает и пишет файл (N1);
+ *   * битый свободный файл — «cannot lock ref '<имя>': unable to resolve
+ *     reference '<имя>': reference broken» (M4, N2, N3);
+ *   * packed-refs пишется через «packed-refs.lock» и rename; занят —
+ *     «Unable to create '<путь>': File exists.» и тот же совет: у
+ *     pack-refs код 128 (Q4), у update-ref обёртка своя — «error:» у -d
+ *     (N5), «fatal:» у --stdin (N4).
+ * Лок-файлы при отказе транзакции снимаются (L6, P5, M1). reflog мини-гит
+ * НЕ пишет (решение владельца): проба L1 — git читает ссылки, for-each-ref,
+ * rev-parse, log и fsck --strict работают без .git/logs вовсе, а pack-refs
+ * упаковывает написанное без reflog (L2).
+ */
+
+static void rmdir_empty_parents(const char *dir, const char *name);
+
+/* Хвост отказа на занятый лок-файл — дословно git 2.53.0 (проба F, od -c):
+ * точка после текста errno, пустая строка перед советом, пять строк совета. */
+#define GIT_LOCK_ADVICE \
+    "\n\nAnother git process seems to be running in this repository, e.g.\n" \
+    "an editor opened by 'git commit'. Please make sure all processes\n" \
+    "are terminated then try again. If it still fails, a git process\n" \
+    "may have crashed in this repository earlier:\n" \
+    "remove the file manually to continue."
+
+/* Каталог ссылок .git в абсолютном виде: так git печатает пути в отказах
+ * («Unable to create '/tmp/….git/refs/heads/x.lock'»). Свернуто текстом —
+ * как absolute_path у git: без разворота символических ссылок, «.» и «..»
+ * вычёркиваются. Считается один раз на процесс. */
+static char *git_refs_base;
+
+static char *path_absolute(const char *path)
+{
+    char *joined;
+    char *copy;
+    char **parts;
+    char *cursor;
+    char *out;
+    size_t count = 0;
+    size_t len = 0;
+    size_t joined_len = 0;
+    size_t i;
+
+    if (path[0] == '/') {
+        joined = xstrdup(path);
+    } else {
+        char cwd[PATH_MAX];
+
+        if (getcwd(cwd, sizeof(cwd)) == NULL)
+            return xstrdup(path);
+        joined = xmalloc(strlen(cwd) + strlen(path) + 2);
+        sprintf(joined, "%s/%s", cwd, path);
+    }
+    copy = xstrdup(joined);
+    free(joined);
+    /* Длина берётся ДО разбора: разбор заменяет '/' на NUL, и strlen(copy)
+     * после него — длина только первого слагаемого (на этом ловилась порча
+     * кучи). */
+    joined_len = strlen(copy) + 2;
+    parts = xmalloc((joined_len + 1) * sizeof(*parts));
+    cursor = copy;
+    while (*cursor != '\0') {
+        char *start;
+
+        while (*cursor == '/')
+            cursor++;
+        if (*cursor == '\0')
+            break;
+        start = cursor;
+        while (*cursor != '\0' && *cursor != '/')
+            cursor++;
+        if (*cursor != '\0')
+            *cursor++ = '\0';
+        if (strcmp(start, ".") == 0)
+            continue;
+        if (strcmp(start, "..") == 0) {
+            if (count > 0)
+                count--;
+            continue;
+        }
+        parts[count++] = start;
+    }
+    out = xmalloc(joined_len);
+    for (i = 0; i < count; i++) {
+        size_t part_len = strlen(parts[i]);
+
+        out[len++] = '/';
+        memcpy(out + len, parts[i], part_len);
+        len += part_len;
+    }
+    if (len == 0)
+        out[len++] = '/';
+    out[len] = '\0';
+    free(parts);
+    free(copy);
+    return out;
+}
+
+static const char *git_refs_abs(void)
+{
+    if (git_refs_base == NULL)
+        git_refs_base = path_absolute(refs_root());
+    return git_refs_base;
+}
+
+/* Отказ на неудачное создание лок-файла (errno ещё жив у вызывающего).
+ * with_ref — у лока ссылки git добавляет «cannot lock ref '<имя>': »,
+ * у лока packed-refs такой приставки нет. */
+static void git_lock_failed(int ctx, const char *name, const char *path,
+                            int with_ref)
+{
+    if (with_ref)
+        ref_fail(ctx, name, "cannot lock ref '%s': Unable to create '%s': "
+                 "%s.%s", name, path, strerror(errno), GIT_LOCK_ADVICE);
+    else
+        ref_fail(ctx, NULL, "Unable to create '%s': %s.%s", path,
+                 strerror(errno), GIT_LOCK_ADVICE);
+}
+
+/* Первое имя внутри каталога (без «.» и «..») — его git называет в отказе
+ * на путь ссылки, занятый каталогом (проба M3). NULL — каталог пуст. */
+static char *dir_first_entry(const char *path)
+{
+    DIR *handle = opendir(path);
+    struct dirent *item;
+    char *found = NULL;
+
+    if (handle == NULL)
+        return NULL;
+    while ((item = readdir(handle)) != NULL) {
+        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0)
+            continue;
+        found = xstrdup(item->d_name);
+        break;
+    }
+    closedir(handle);
+    return found;
+}
+
+/* Путь относительно текущего каталога — так git печатает лок-файл, который не
+ * удалось создать (проба K1: «unable to create lock file
+ * .git/refs/heads/f1/b.lock; non-directory in the way»). Вне текущего каталога
+ * остаётся абсолютный путь. */
+static char *path_relative_to_cwd(const char *path)
+{
+    char cwd[PATH_MAX];
+    size_t len;
+
+    if (getcwd(cwd, sizeof(cwd)) == NULL)
+        return xstrdup(path);
+    len = strlen(cwd);
+    if (strncmp(path, cwd, len) != 0 || path[len] != '/')
+        return xstrdup(path);
+    return xstrdup(path + len + 1);
+}
+
+/* Файл на месте каталога имени — ГОДНАЯ ссылка? Тогда git говорит «'<п>'
+ * exists; cannot create '<имя>'»; мусорный файл ссылкой не считается, и отказ
+ * приходит с уровня файловой системы (пробы K1, K2). */
+static int loose_ref_valid_at(const char *path)
+{
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    long kind;
+    unsigned char bin[20];
+    const char *target = NULL;
+    size_t target_len = 0;
+
+    if (content == NULL)
+        return 0;
+    kind = parse_loose_ref(content, len, bin, &target, &target_len);
+    free(content);
+    return kind == 1 || (kind == 2 && target != NULL);
+}
+
+/* Каталоги и проверки D/F перед локом ссылки: у git лок-файл создаётся через
+ * mkdir -p каталогов ссылки, поэтому файл на месте каталога и непустой
+ * каталог на месте ссылки отменяют команду, а ПУСТОЙ каталог снимается.
+ * 0 — путь готов, -1 — отказ напечатан. */
+static int git_path_prepare(const char *dir, const char *name, int ctx,
+                            const char *shown)
+{
+    size_t name_len = strlen(name);
+    size_t i;
+    size_t need;
+    struct stat st;
+    char *path;
+
+    for (i = 1; i < name_len; i++) {
+        char *prefix;
+
+        if (name[i] != '/')
+            continue;
+        prefix = xmalloc(i + 1);
+        memcpy(prefix, name, i);
+        prefix[i] = '\0';
+        path = join_path(dir, prefix);
+        if (lstat(path, &st) == 0 && !S_ISDIR(st.st_mode)) {
+            if (loose_ref_valid_at(path)) {
+                ref_fail(ctx, shown, "cannot lock ref '%s': '%s' exists; "
+                         "cannot create '%s'", shown, prefix, name);
+            } else {
+                char *lock_abs;
+                char *lock_rel;
+
+                need = strlen(git_refs_abs()) + strlen(name) + 8;
+                lock_abs = xmalloc(need);
+                sprintf(lock_abs, "%s/%s.lock", git_refs_abs(), name);
+                lock_rel = path_relative_to_cwd(lock_abs);
+                ref_fail(ctx, shown, "cannot lock ref '%s': unable to create "
+                         "lock file %s; non-directory in the way", shown,
+                         lock_rel);
+                free(lock_rel);
+                free(lock_abs);
+            }
+            free(path);
+            free(prefix);
+            return -1;
+        }
+        free(path);
+        free(prefix);
+    }
+    path = join_path(dir, name);
+    if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        char *first = dir_first_entry(path);
+
+        if (first != NULL) {
+            ref_fail(ctx, shown, "cannot lock ref '%s': '%s/%s' exists; "
+                     "cannot create '%s'", shown, name, first, name);
+            free(first);
+            free(path);
+            return -1;
+        }
+        rmdir(path);    /* пустой каталог git снимает (проба N1) */
+    }
+    free(path);
+    return 0;
+}
+
+/* Взятый лок ссылки. ref_path/lock_path — абсолютные: по ним идёт rename
+ * поверх ссылки, и в тексте отказа стоит тот же путь, что у git. */
+struct ref_lock {
+    char *ref_path;
+    char *lock_path;
+    int fd;
+};
+
+static void ref_lock_init(struct ref_lock *lock)
+{
+    memset(lock, 0, sizeof(*lock));
+    lock->fd = -1;
+}
+
+/* Взять лок ссылки: каталоги, проверки D/F, O_CREAT|O_EXCL. 0 — взят,
+ * -1 — отказ напечатан (чужая команда держит лок, путь занят и т.п.). */
+static int ref_lock_take(const char *dir, const char *name, int ctx,
+                         const char *shown, struct ref_lock *lock)
+{
+    char *path;
+    size_t need;
+    int fd;
+
+    ref_lock_init(lock);
+    if (git_path_prepare(dir, name, ctx, shown) != 0)
+        return -1;
+    path = join_path(dir, name);
+    mkdir_parents(path);
+    free(path);
+    need = strlen(git_refs_abs()) + strlen(name) + 16;
+    lock->ref_path = xmalloc(need);
+    lock->lock_path = xmalloc(need);
+    sprintf(lock->ref_path, "%s/%s", git_refs_abs(), name);
+    sprintf(lock->lock_path, "%s/%s.lock", git_refs_abs(), name);
+    fd = open(lock->lock_path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0) {
+        git_lock_failed(ctx, shown, lock->lock_path, 1);
+        free(lock->ref_path);
+        free(lock->lock_path);
+        lock->ref_path = NULL;
+        lock->lock_path = NULL;
+        return -1;
+    }
+    lock->fd = fd;
+    return 0;
+}
+
+/* Отпустить лок: файл снимается (при записи его уже забрал rename).
+ * Опустевшие каталоги убираются — git делает так же после удаления ссылки
+ * и после отката транзакции (пробы M5, M9). */
+static void ref_lock_drop(const char *dir, const char *name,
+                          struct ref_lock *lock)
+{
+    char *path;
+    struct stat st;
+
+    if (lock->fd >= 0) {
+        close(lock->fd);
+        lock->fd = -1;
+    }
+    if (lock->lock_path != NULL) {
+        unlink(lock->lock_path);
+        free(lock->lock_path);
+        lock->lock_path = NULL;
+    }
+    free(lock->ref_path);
+    lock->ref_path = NULL;
+    path = join_path(dir, name);
+    if (lstat(path, &st) != 0)
+        rmdir_empty_parents(dir, name);
+    free(path);
+}
+
+/* Записать ссылку из лока: тело «<40 hex>\n» и rename поверх — для читателя
+ * состояние меняется одной операцией, как у git. Лок этим исчерпан. */
+static void ref_lock_write(struct ref_lock *lock, const char hex[41])
+{
+    char body[41];
+    size_t done = 0;
+
+    memcpy(body, hex, 40);
+    body[40] = '\n';
+    while (done < sizeof(body)) {
+        ssize_t n = write(lock->fd, body + done, sizeof(body) - done);
+
+        if (n < 0) {
+            int saved = errno;
+
+            if (saved == EINTR)
+                continue;
+            close(lock->fd);
+            lock->fd = -1;
+            unlink(lock->lock_path);
+            fatal("cannot write '%s': %s", lock->lock_path, strerror(saved));
+        }
+        done += (size_t)n;
+    }
+    if (close(lock->fd) != 0) {
+        int saved = errno;
+
+        lock->fd = -1;
+        unlink(lock->lock_path);
+        fatal("cannot write '%s': %s", lock->lock_path, strerror(saved));
+    }
+    lock->fd = -1;
+    if (rename(lock->lock_path, lock->ref_path) != 0) {
+        int saved = errno;
+
+        unlink(lock->lock_path);
+        fatal("cannot rename '%s': %s", lock->ref_path, strerror(saved));
+    }
+    free(lock->lock_path);
+    lock->lock_path = NULL;
+}
+
+/* Лок packed-refs: у git файл переписывается через packed-refs.lock и rename,
+ * и занятый лок отменяет ВСЮ транзакцию update-ref --stdin (проба N4) и всю
+ * упаковку (Q4). */
+static struct {
+    char *path;
+    int fd;
+} packed_lock_held = { NULL, -1 };
+
+static int packed_lock_take(int ctx)
+{
+    int fd;
+
+    packed_lock_held.path = xmalloc(strlen(git_refs_abs()) + 24);
+    sprintf(packed_lock_held.path, "%s/packed-refs.lock", git_refs_abs());
+    fd = open(packed_lock_held.path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0) {
+        git_lock_failed(ctx, NULL, packed_lock_held.path, 0);
+        free(packed_lock_held.path);
+        packed_lock_held.path = NULL;
+        return -1;
+    }
+    packed_lock_held.fd = fd;
+    return 0;
+}
+
+/* Снять лок packed-refs, если он ещё у нас: при записи его забрал rename. */
+static void packed_lock_drop(void)
+{
+    if (packed_lock_held.fd >= 0) {
+        close(packed_lock_held.fd);
+        packed_lock_held.fd = -1;
+    }
+    if (packed_lock_held.path != NULL) {
+        unlink(packed_lock_held.path);
+        free(packed_lock_held.path);
+        packed_lock_held.path = NULL;
+    }
+}
+
+/* Записать packed-refs: у .git — через удержанный лок и rename (тексты
+ * отказа git), у своего хранилища — прежний write_atomic. Код выхода при
+ * отказе лока — как у команды: 1 у «-d», 128 у прочих. */
+static void packed_write(const char *dir, const void *data, size_t len,
+                         int ctx)
+{
+    char *path = join_path(dir, "packed-refs");
+    char *target;
+    size_t done = 0;
+
+    if (backend != BACKEND_GIT) {
+        write_atomic(dir, path, data, len);
+        free(path);
+        return;
+    }
+    if (packed_lock_held.fd < 0 && packed_lock_take(ctx) != 0) {
+        free(path);
+        exit(ctx == REF_CTX_DELETE ? 1 : 128);
+    }
+    target = xmalloc(strlen(git_refs_abs()) + 24);
+    sprintf(target, "%s/packed-refs", git_refs_abs());
+    while (done < len) {
+        ssize_t n = write(packed_lock_held.fd, (const char *)data + done,
+                          len - done);
+
+        if (n < 0) {
+            int saved = errno;
+
+            if (saved == EINTR)
+                continue;
+            packed_lock_drop();
+            fatal("cannot write '%s': %s", target, strerror(saved));
+        }
+        done += (size_t)n;
+    }
+    if (close(packed_lock_held.fd) != 0) {
+        int saved = errno;
+
+        packed_lock_held.fd = -1;
+        packed_lock_drop();
+        fatal("cannot write '%s': %s", target, strerror(saved));
+    }
+    packed_lock_held.fd = -1;
+    if (rename(packed_lock_held.path, target) != 0) {
+        int saved = errno;
+
+        packed_lock_drop();
+        fatal("cannot rename '%s': %s", target, strerror(saved));
+    }
+    free(packed_lock_held.path);
+    packed_lock_held.path = NULL;
+    free(target);
+    free(path);
+}
+
+/* Имя есть в packed-refs? По нему транзакция заранее решает, нужен ли лок
+ * packed-refs (N4: занятый лок отменяет транзакцию ДО первых записей). */
+static int packed_has(const char *dir, const char *name)
+{
+    char *path = join_path(dir, "packed-refs");
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    uint64_t cursor = 0;
+    size_t name_len = strlen(name);
+    int found = 0;
+
+    free(path);
+    if (content == NULL)
+        return 0;
+    for (;;) {
+        refs_next_packed_s_request request;
+        struct kernel_packed_ref packed;
+
+        request.packed = (uint64_t)(uintptr_t)content;
+        request.len = len;
+        request.cursor = (uint64_t)(uintptr_t)&cursor;
+        request.out = (uint64_t)(uintptr_t)&packed;
+        if (refs_next_packed_s(&request) != 1)
+            break;
+        if ((size_t)packed.name_len == name_len
+            && memcmp((const void *)(uintptr_t)packed.name, name,
+                      name_len) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    free(content);
+    return found;
+}
+
+/* Свободный файл ссылки не разбирается (мусор вместо 40 hex) — у git это
+ * «reference broken», и он отказывает ДО сверки значения (M4, N2, N3). */
+static int loose_ref_broken(const char *dir, const char *name)
+{
+    char *path = join_path(dir, name);
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    int broken;
+
+    free(path);
+    if (content == NULL)
+        return 0;
+    if (len == 0) {
+        broken = 1;
+    } else {
+        unsigned char bin[20];
+        const char *target = NULL;
+        size_t target_len = 0;
+
+        broken = parse_loose_ref(content, len, bin, &target, &target_len) == 0;
+    }
+    free(content);
+    return broken;
+}
+
+/* Хранилище объектов для записи ссылок: у .git индекса нет (пустая
+ * структура, как в objects_open), у своего — файлы открываются только на
+ * чтение: ссылки лежат в них отдельно (refs.list). */
+static void store_open_refs(struct store *store, const char *dir)
+{
+    if (backend == BACKEND_GIT) {
+        store_open_writable(store, dir);
+        return;
+    }
+    store_open(store, dir, 0);
 }
 
 /* ====================== запись объектов (срез 29) ====================== */
@@ -10916,7 +11456,7 @@ static void list_update(const char *dir, const char *name, const char *hex)
 /* packed-refs: убрать запись имени вместе со следующей строкой "^<sha>"
  * (peeled) — так делает git (проба M3); заголовок и остальные строки
  * сохраняются байт в байт. 1 — запись была и убрана. */
-static int packed_remove(const char *dir, const char *name)
+static int packed_remove(const char *dir, const char *name, int ctx)
 {
     char *path = join_path(dir, "packed-refs");
     uint64_t len = 0;
@@ -10957,8 +11497,10 @@ static int packed_remove(const char *dir, const char *name)
         pos = end + 1;
     }
     free(content);
+    /* Запись через лок: у .git это packed-refs.lock + rename, у своего
+     * хранилища — прежний write_atomic (см. packed_write). */
     if (removed)
-        write_atomic(dir, path, out.data, out.len);
+        packed_write(dir, out.data, out.len, ctx);
     free(out.data);
     free(path);
     return removed;
@@ -10984,7 +11526,7 @@ static void ref_store_put(const char *dir, const char *name, const char hex[41])
 /* Удалить ссылку отовсюду: свободный файл, строка refs.list, запись
  * packed-refs с peeled-строкой. Пустые каталоги остаются — читателю они не
  * мешают (git их убирает). */
-static void ref_store_delete(const char *dir, const char *name)
+static void ref_store_delete(const char *dir, const char *name, int ctx)
 {
     char *path = join_path(dir, name);
 
@@ -10993,15 +11535,17 @@ static void ref_store_delete(const char *dir, const char *name)
     free(path);
     if (ref_name_listed(name, strlen(name)))
         list_update(dir, name, NULL);
-    packed_remove(dir, name);
+    packed_remove(dir, name, ctx);
 }
 
-/* Применить изменение к хранилищу (только после успешной проверки). */
-static void change_apply(const char *dir, const struct ref_change *change)
+/* Применить изменение к СВОЕМУ хранилищу (только после успешной проверки).
+ * У .git запись идёт другим ритуалом — ref_git_apply (лок-файл + rename). */
+static void change_apply(const char *dir, const struct ref_change *change,
+                         int ctx)
 {
     if (change->verb == REF_VERB_DELETE
         || (change->has_new && hex_is_null(change->new_hex)))
-        ref_store_delete(dir, change->target);
+        ref_store_delete(dir, change->target, ctx);
     else
         ref_store_put(dir, change->target, change->new_hex);
 }
@@ -11010,13 +11554,25 @@ static void change_apply(const char *dir, const struct ref_change *change)
  * состояние ссылки (create на существующую, сверка старого значения), затем
  * наличие объекта (пробы AR, AS, AJ, AL1). */
 static int change_check(struct store *store, struct lazy_refs *lazy,
-                        struct ref_change *change, int ctx, int *code)
+                        const char *dir, struct ref_change *change, int ctx,
+                        int *code)
 {
     char current[41];
     struct kernel_idx_entry entry;
     int found;
     int fail_code = ctx == REF_CTX_DELETE ? 1 : 128;
 
+    /* У .git свободный файл с мусором вместо 40 hex — не «нет ссылки», а
+     * «reference broken», и git отказывает ДО сверки значения (пробы M4,
+     * N2, N3). У своего хранилища такого файла быть не может: ссылка там
+     * либо строка refs.list, либо годный свободный файл. */
+    if (backend == BACKEND_GIT && loose_ref_broken(dir, change->target)) {
+        ref_fail(ctx, change->name,
+                 "cannot lock ref '%s': unable to resolve reference '%s': "
+                 "reference broken", change->name, change->name);
+        *code = fail_code;
+        return -1;
+    }
     memset(current, 0, sizeof(current));
     found = lazy_find(lazy, change->target, strlen(change->target), current);
     if (change->verb == REF_VERB_CREATE && found) {
@@ -11066,6 +11622,99 @@ static int change_check(struct store *store, struct lazy_refs *lazy,
     return 0;
 }
 
+/* Применить изменение в .git под взятым локом: запись — тело «<40 hex>\n»
+ * в лок-файл и rename поверх; удаление — снять свободный файл и запись
+ * packed-refs вместе с peeled-строкой (проба S). Лок отпускается здесь. */
+static void ref_git_apply(const char *dir, const struct ref_change *change,
+                          struct ref_lock *lock, int ctx)
+{
+    if (change->verb == REF_VERB_DELETE
+        || (change->has_new && hex_is_null(change->new_hex))) {
+        if (unlink(lock->ref_path) != 0 && errno != ENOENT)
+            fatal("cannot delete '%s': %s", lock->ref_path, strerror(errno));
+        packed_remove(dir, change->target, ctx);
+        ref_lock_drop(dir, change->target, lock);
+        return;
+    }
+    ref_lock_write(lock, change->new_hex);
+    ref_lock_drop(dir, change->target, lock);
+}
+
+/* Транзакция записи ссылок в .git: локи в порядке имён (как git), проверки
+ * ПОД локом, затем записи. Любой отказ снимает все взятые локи и не меняет
+ * ни одной ссылки (пробы P1, P5, M1, L6). Лок packed-refs берётся заранее,
+ * если транзакция трогает упакованную ссылку: у git он на всю транзакцию, и
+ * занятый лок отменяет её ДО первых записей (N4). Код возврата — как у
+ * формы вызова: 1 у «-d», 128 у прочих (пробы I2, J3, L9). */
+static int update_ref_apply_git(struct store *store, struct lazy_refs *lazy,
+                                const char *dir, struct ref_change *list,
+                                size_t count, int ctx)
+{
+    struct ref_change **order;
+    struct ref_lock *locks;
+    size_t i;
+    size_t taken = 0;
+    int code = 128;
+    int rc = 0;
+    int needs_packed = 0;
+    int fail_code = ctx == REF_CTX_DELETE ? 1 : 128;
+
+    if (count == 0)
+        return 0;
+    order = xmalloc(count * sizeof(*order));
+    locks = xmalloc(count * sizeof(*locks));
+    memset(locks, 0, count * sizeof(*locks));
+    for (i = 0; i < count; i++) {
+        order[i] = &list[i];
+        locks[i].fd = -1;
+    }
+    /* Порядок — ПОРЯДОК СТРОК ВВОДА, а не сортировка: снято пробами
+     * build/minigit-19_probe_m.log — при «create main (есть) + create main/x»
+     * git сообщает про main («reference already exists»), а при обратном
+     * порядке строк — про main/x (D/F). Порядок локов при этом тот же: снимает
+     * строку, пришедшую раньше. */
+    for (i = 0; i < count; i++) {
+        if ((order[i]->verb == REF_VERB_DELETE
+             || (order[i]->has_new && hex_is_null(order[i]->new_hex)))
+            && packed_has(dir, order[i]->target)) {
+            needs_packed = 1;
+            break;
+        }
+    }
+    if (needs_packed && packed_lock_take(ctx) != 0) {
+        free(order);
+        free(locks);
+        return fail_code;
+    }
+    /* Лок и проверка — по строке за раз, в порядке ввода: первый отказ по
+     * строке и становится ответом (пробы P5, M1, probe_m). Взятые раньше локи
+     * при отказе снимаются. */
+    for (i = 0; i < count; i++) {
+        if (ref_lock_take(dir, order[i]->target, ctx, order[i]->name,
+                          &locks[i]) != 0) {
+            rc = fail_code;
+            break;
+        }
+        taken++;
+        if (change_check(store, lazy, dir, order[i], ctx, &code) != 0) {
+            rc = code;
+            break;
+        }
+    }
+    if (rc == 0) {
+        for (i = 0; i < count; i++)
+            ref_git_apply(dir, order[i], &locks[i], ctx);
+    }
+    /* Лок-файлов после команды не остаётся — ни при успехе (запись забрал
+     * rename), ни при отказе (P5, L6, M1). */
+    for (i = 0; i < taken; i++)
+        ref_lock_drop(dir, order[i]->target, &locks[i]);
+    if (needs_packed)
+        packed_lock_drop();
+    free(order);
+    free(locks);
+    return rc;
+}
 /* Значение из токена --stdin: 0 — пустой токен (нулевое значение), 1 — 40 hex
  * в out, -1 — мусор. */
 static int parse_value(struct store *store, const char *dir,
@@ -11086,6 +11735,29 @@ static int word_matches(const unsigned char *input, size_t len,
                         const char *word)
 {
     return strlen(word) == len && memcmp(input, word, len) == 0;
+}
+
+/* Короткое имя уже лежит НА ДИСКЕ свободным файлом: тогда git сообщает не
+ * «cannot process …», а отказ файловой системы («'<короткое>' exists; cannot
+ * create '<длинное>'») — проверка D/F в git_path_prepare даёт тот же текст
+ * (пробы J, L: update/delete родителя + создание потомка). */
+static int loose_ref_file_exists(const char *dir, const char *name)
+{
+    char *path = join_path(dir, name);
+    struct stat st;
+    int yes = lstat(path, &st) == 0 && S_ISREG(st.st_mode);
+
+    free(path);
+    return yes;
+}
+
+/* Имя a — КАТАЛОГ имени b: a короче, b начинается с a и следующим байтом у b
+ * стоит '/' («refs/heads/a» и «refs/heads/a/b»). Такой парой git отвергает
+ * транзакцию, где одна ссылка лежит на пути другой (пробы I, J). */
+static int ref_name_dir_of(const char *a, size_t a_len, const char *b,
+                           size_t b_len)
+{
+    return b_len > a_len && b[a_len] == '/' && memcmp(a, b, a_len) == 0;
 }
 
 /* Следующий токен строки [.., line_end): разделитель — ровно один пробел
@@ -11238,6 +11910,38 @@ static int update_ref_stdin(struct store *store, struct lazy_refs *lazy,
                 goto done;
             }
         }
+        /* D/F внутри ОДНОЙ транзакции (.git): git отвергает пару «<имя>» и
+         * «<имя>/…», и ТЕКСТ зависит от того, какое имя пришло позже (пробы
+         * I, J): новый длиннее — отказ разбора без обёртки, новый короче —
+         * отказ лока. Проверка идёт ДО взятия локов, поэтому после отказа не
+         * остаётся ни лок-файлов, ни созданных каталогов. У своего хранилища
+         * такой пары не бывает: там ссылка — строка списка, а не путь. */
+        if (backend == BACKEND_GIT) {
+            size_t j;
+            int conflict = 0;
+
+            for (j = 0; j < count && conflict == 0; j++) {
+                if (loose_ref_file_exists(dir, list[j].name)
+                    || loose_ref_file_exists(dir, name_buf))
+                    break;      /* приоритет у отказа файловой системы */
+                if (ref_name_dir_of(list[j].name, strlen(list[j].name),
+                                    name_buf, (size_t)token_len)) {
+                    fprintf(stderr, "fatal: cannot process '%s' and '%s' at "
+                                    "the same time\n", list[j].name, name_buf);
+                    conflict = 1;
+                } else if (ref_name_dir_of(name_buf, (size_t)token_len,
+                                           list[j].name,
+                                           strlen(list[j].name))) {
+                    ref_fail(REF_CTX_STDIN, name_buf,
+                             "cannot lock ref '%s': cannot process '%s' and "
+                             "'%s' at the same time", name_buf, name_buf,
+                             list[j].name);
+                    conflict = 1;
+                }
+            }
+            if (conflict)
+                goto done;
+        }
         if (count == cap) {
             cap = cap > 0 ? cap * 2 : 16;
             list = xrealloc(list, cap * sizeof(*list));
@@ -11330,11 +12034,18 @@ static int update_ref_stdin(struct store *store, struct lazy_refs *lazy,
         }
         pos = line_end + 1;
     }
+    /* В .git — локи по порядку имён, проверка под локом и запись под ним;
+     * в своём хранилище — прежний порядок (проверка всех, затем запись). */
+    if (backend == BACKEND_GIT) {
+        code = update_ref_apply_git(store, lazy, dir, list, count,
+                                    REF_CTX_STDIN);
+        goto done;
+    }
     for (i = 0; i < count; i++)
-        if (change_check(store, lazy, &list[i], REF_CTX_STDIN, &code) != 0)
+        if (change_check(store, lazy, dir, &list[i], REF_CTX_STDIN, &code) != 0)
             goto done;
     for (i = 0; i < count; i++)
-        change_apply(dir, &list[i]);
+        change_apply(dir, &list[i], REF_CTX_STDIN);
     code = 0;
 done:
     for (i = 0; i < count; i++) {
@@ -11388,12 +12099,19 @@ static int update_ref_one(struct store *store, struct lazy_refs *lazy,
     }
     change.name = xstrdup(name);
     change.target = ref_effective_name(dir, name);
-    if (change_check(store, lazy, &change, ctx, &code) != 0) {
+    if (backend == BACKEND_GIT) {
+        /* .git: лок-файл, проверка под ним и запись через rename. */
+        code = update_ref_apply_git(store, lazy, dir, &change, 1, ctx);
         free(change.name);
         free(change.target);
         return code;
     }
-    change_apply(dir, &change);
+    if (change_check(store, lazy, dir, &change, ctx, &code) != 0) {
+        free(change.name);
+        free(change.target);
+        return code;
+    }
+    change_apply(dir, &change, ctx);
     free(change.name);
     free(change.target);
     return 0;
@@ -11409,7 +12127,7 @@ static int update_ref_one(struct store *store, struct lazy_refs *lazy,
 static int cmd_update_ref(int argc, char **argv)
 {
     const char *args[3];
-    const char *dir = store_dir();
+    const char *dir = refs_root();   /* у .git — общий каталог репозитория */
     struct store store;
     struct lazy_refs lazy;
     int delete_mode = 0;
@@ -11470,15 +12188,12 @@ static int cmd_update_ref(int argc, char **argv)
         }
         args[nargs++] = arg;
     }
-    /* Срез 20: на git-бэкенде запись ссылок запрещена — чтение только. */
-    if (backend == BACKEND_GIT)
-        git_refuse("update-ref", GIT_READ_ONLY);
     if (stdin_mode) {
         if (nargs != 0 || delete_mode) {
             usage_update_ref();
             return 129;
         }
-        store_open(&store, dir, 0);
+        store_open_refs(&store, dir);
         lazy_reset(&lazy, dir);
         rc = update_ref_stdin(&store, &lazy, dir);
         lazy_release(&lazy);
@@ -11491,7 +12206,7 @@ static int cmd_update_ref(int argc, char **argv)
             usage_update_ref();
             return 129;
         }
-        store_open(&store, dir, 0);
+        store_open_refs(&store, dir);
         lazy_reset(&lazy, dir);
         rc = update_ref_one(&store, &lazy, dir, 1, args[0], NULL,
                             nargs == 2 ? args[1] : NULL);
@@ -11504,7 +12219,7 @@ static int cmd_update_ref(int argc, char **argv)
         usage_update_ref();
         return 129;
     }
-    store_open(&store, dir, 0);
+    store_open_refs(&store, dir);
     lazy_reset(&lazy, dir);
     rc = update_ref_one(&store, &lazy, dir, 0, args[0], args[1],
                         nargs == 3 ? args[2] : NULL);
@@ -11885,7 +12600,7 @@ static void rmdir_empty_parents(const char *dir, const char *name)
  * stdout с тем же кодом 129; расхождение названо в отчёте среза). */
 static int cmd_pack_refs(int argc, char **argv)
 {
-    const char *dir = store_dir();
+    const char *dir = refs_root();   /* у .git — общий каталог репозитория */
     struct store store;
     struct pack_list list;
     struct pack_entry *final;
@@ -11893,7 +12608,6 @@ static int cmd_pack_refs(int argc, char **argv)
     unsigned char *peel_buf = NULL;
     size_t peel_cap = 0;
     struct bytebuf body;
-    char *packed_path;
     int all_mode = 0;
     int prune = 1;
     int end_opts = 0;
@@ -11937,12 +12651,8 @@ static int cmd_pack_refs(int argc, char **argv)
         usage_pack_refs();      /* лишний аргумент: у git usage и 129 */
         return 129;
     }
-    /* Срез 20: упаковка переписывает packed-refs — на git-бэкенде запись
-     * запрещена (чтение только). */
-    if (backend == BACKEND_GIT)
-        git_refuse("pack-refs", GIT_READ_ONLY);
     memset(&list, 0, sizeof(list));
-    store_open(&store, dir, 0);
+    store_open_refs(&store, dir);
     pack_load_old(&list, dir);
     pack_load_list(&list, dir, all_mode);
     {
@@ -12028,9 +12738,9 @@ static int cmd_pack_refs(int argc, char **argv)
             bytebuf_add(&body, "\n", 1);
         }
     }
-    packed_path = join_path(dir, "packed-refs");
-    write_atomic(dir, packed_path, body.data, body.len);
-    free(packed_path);
+    /* У .git файл переписывается через packed-refs.lock и rename (тексты
+     * отказа и код — как у git, проба Q4), у своего хранилища — write_atomic. */
+    packed_write(dir, body.data, body.len, REF_CTX_PLAIN);
     free(body.data);
     /* Снос свободных файлов — только тех, что упакованы. Пустые каталоги
      * глубже первого уровня убираются (как у git, проба A, раздел 3). */

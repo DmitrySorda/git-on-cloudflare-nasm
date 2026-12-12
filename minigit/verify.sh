@@ -3134,24 +3134,15 @@ git_c 'стенд 24: for-each-ref --sort=committerdate' "$S24W" for-each-ref \
 git_c 'стенд 24: rev-list' "$S24W" rev-list HEAD
 git_c 'стенд 24: rev-list --count' "$S24W" rev-list --count HEAD
 
-# --- отказы, которые остались: запись ССЫЛОК и индекса (129) ---
-# Срез 29 снял отказ только с ЗАПИСИ ОБЪЕКТОВ: hash-object -w стал работать
-# (проверка — ниже, после слепков: это единственная команда стенда 24,
-# которая .git меняет, и именно этого от среза 29 и ждут).
-git_no 'стенд 24: update-ref' "$S24W" update-ref refs/heads/p-never "$S24C3"
-git_no 'стенд 24: update-ref -d' "$S24W" update-ref -d refs/heads/side
-git_no 'стенд 24: update-ref --stdin' "$S24W" update-ref --stdin
-git_no 'стенд 24: pack-refs --all' "$S24W" pack-refs --all
+# --- отказы, которые остались: init поверх готового репозитория (129) ---
+# Срез 29 снял отказ с ЗАПИСИ ОБЪЕКТОВ (hash-object -w), срез 30 — с записи
+# ССЫЛОК (update-ref, pack-refs). Обе проверки стоят НИЖЕ слепков: до них .git
+# не тронут ни одной командой, и слепки это доказывают.
 git_no 'стенд 24: init поверх рабочего дерева' "$S24W" init
 git_no 'стенд 24: init поверх голого' "$S24BARE" init --bare
-
-# Отказы не оставили следов: ссылок и файлов не появилось.
-same_str 'стенд 24: отказ update-ref не создал ссылку' 'нет' \
-    "$([ -e "$S24W/.git/refs/heads/p-never" ] && echo да || echo нет)"
-same_str 'стенд 24: отказ update-ref -d не удалил side' "$S24C1" \
-    "$(git -C "$S24W" rev-parse refs/heads/side)"
-same_str 'стенд 24: отказ pack-refs не тронул свободные ссылки' "$S24C3" \
-    "$(cat "$S24W/.git/refs/heads/main")"
+# Отказы не оставили следов: лок-файлов и временных файлов нет.
+same_str 'стенд 24: после отказов лок-файлов нет' '0' \
+    "$(find "$S24W/.git" -name '*.lock' | wc -l | tr -d ' ')"
 
 # --- «.git не тронут»: слепки mtime/размеров/путей совпадают ---
 git_snapshot "$S24W/.git" "$ROOT/s24.snap.w.after"
@@ -3193,12 +3184,45 @@ same_str 'стенд 24: git читает записанный нами объе
     "$(git -C "$S24W" cat-file -t "$S24WSHA" 2> /dev/null)"
 same_str 'стенд 24: временных файлов объекта не осталось' '0' \
     "$(find "$S24W/.git/objects" -name 'tmp_obj_*' | wc -l | tr -d ' ')"
+
+# --- срез 30: update-ref и pack-refs в .git ПИШУТ (вместо прежних отказов) ---
+(cd "$S24W" && "$BIN" update-ref refs/heads/p-now "$S24C3")
+check_rc 'стенд 24: update-ref в .git — код 0 (срез 30)' "$?" 0
+same_str 'стенд 24: git читает ссылку, записанную мини-гитом' "$S24C3" \
+    "$(git -C "$S24W" rev-parse refs/heads/p-now 2> /dev/null)"
+same_str 'стенд 24: файл ссылки — 41 байт (40 hex и перевод строки)' '41' \
+    "$(stat -c '%s' "$S24W/.git/refs/heads/p-now" 2> /dev/null)"
+(cd "$S24W" && "$BIN" update-ref -d refs/heads/side)
+check_rc 'стенд 24: update-ref -d в .git — код 0 (срез 30)' "$?" 0
+same_str 'стенд 24: update-ref -d снял ссылку side' 'нет' \
+    "$([ -e "$S24W/.git/refs/heads/side" ] && echo да || echo нет)"
+printf 'create refs/heads/p-stdin %s\n' "$S24C3" \
+    | (cd "$S24W" && "$BIN" update-ref --stdin)
+check_rc 'стенд 24: update-ref --stdin в .git — код 0 (срез 30)' "$?" 0
+same_str 'стенд 24: --stdin создал ссылку' "$S24C3" \
+    "$(git -C "$S24W" rev-parse refs/heads/p-stdin 2> /dev/null)"
+(cd "$S24W" && "$BIN" pack-refs --all)
+check_rc 'стенд 24: pack-refs --all в .git — код 0 (срез 30)' "$?" 0
+same_str 'стенд 24: наш pack-refs упаковал ссылки' 'да' \
+    "$(grep -q 'refs/heads/p-now' "$S24W/.git/packed-refs" && echo да || echo нет)"
+# Битые ссылки (p-broken смотрит на отсутствующий объект) не пакуются — как
+# у git: печатается «error: … does not point to a valid object!», код 0, файл
+# остаётся. Поэтому после упаковки свободным остаётся РОВНО он.
+same_str 'стенд 24: после нашего pack-refs свободной осталась только битая ссылка' \
+    '.git/refs/heads/p-broken' \
+    "$(cd "$S24W" && find .git/refs -type f | tr '\n' ' ' | sed 's/ $//')"
+same_str 'стенд 24: reflog мини-гит не пишет (решение владельца)' 'нет' \
+    "$([ -e "$S24W/.git/logs/refs/heads/p-now" ] && echo есть || echo нет)"
+same_str 'стенд 24: брошенных лок-файлов после записи ссылок нет' '0' \
+    "$(find "$S24W/.git" -name '*.lock' | wc -l | tr -d ' ')"
 printf 'INFO: расхождения стенда 24 названы и осознаны: срез 22 включил чтение\n'
 printf '      СВОБОДНЫХ объектов .git, поэтому 21 прежний отказ 129 стал сверкой\n'
 printf '      с git (то же число сверок: код, stdout и stderr); срез 29 снял\n'
 printf '      отказ ещё и с hash-object -w (объект пишется свободным файлом);\n'
-printf '      остались отказы на запись ССЫЛОК (update-ref, pack-refs, init); они\n'
-printf '      печатают СВОЙ текст, у git те же команды работают; -C в каталог\n'
+printf '      срез 30 — с записи ССЫЛОК (update-ref и pack-refs пишут в .git с\n'
+printf '      лок-файлом, как git); остался отказ на init поверх готового\n'
+printf '      репозитория: у git он печатает свой текст, мини-гит — свой;\n'
+printf '      -C в каталог\n'
 printf '      вне git даёт своё прежнее сообщение (код тот же 128); граница\n'
 printf '      файловой системы при поиске вверх не проверяется — подъём до "/".\n'
 
@@ -3430,13 +3454,14 @@ git_c 'стенд 25: cat-file -t коммита, ставшего свобод�
     cat-file -t "$O25PC"
 git_c 'стенд 25: for-each-ref %(objectname:short) при паках (срез 24b)' \
     "$O25P" for-each-ref --format='%(refname) %(objectname:short)'
-$BIN -C "$O25P" update-ref refs/heads/p-never "$O25PC" \
-    > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 25: update-ref в .git — код 129' "$?" 129
-contains 'стенд 25: update-ref в .git — текст записи' "$ROOT/mg.err" \
-    'writing into .git is disabled'
-same_str 'стенд 25: отказ update-ref не создал ссылку' 'нет' \
-    "$([ -e "$O25P/.git/refs/heads/p-never" ] && echo да || echo нет)"
+# Срез 30 разрешил запись ССЫЛОК в .git: прежний отказ сменился записью
+# (лок-файл и rename, как у git) — проверка та же, что у записи объектов.
+(cd "$O25P" && "$BIN" update-ref refs/heads/p-new "$O25PC")
+check_rc 'стенд 25: update-ref в .git — код 0 (срез 30)' "$?" 0
+same_str 'стенд 25: update-ref в .git записал ссылку как git' "$O25PC" \
+    "$(git -C "$O25P" rev-parse refs/heads/p-new 2> /dev/null)"
+same_str 'стенд 25: файл ссылки — 41 байт (40 hex и перевод строки)' '41' \
+    "$(stat -c '%s' "$O25P/.git/refs/heads/p-new" 2> /dev/null)"
 
 # --- испорченные свободные объекты: поведение как у git (срез 23d) ---
 # Срез 23d: для -t/-s/--batch-check/-e свободный объект читается как у git —
@@ -5737,12 +5762,13 @@ same_str 'стенд 31 (своё): повторная запись не доб�
     "$("$BIN" -C "$S31STORE" hash-object -w "$ROOT/s31store.txt" \
        > /dev/null; wc -l < "$S31STORE/objects.idx" | tr -d ' ')"
 
-# --- (и) отказы: ссылки и index в .git по-прежнему 129 ---
-"$BIN" -C "$S31" update-ref refs/heads/s31 "$S31C2" \
-    > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 31: update-ref в .git — код 129' "$?" 129
-contains 'стенд 31: update-ref в .git — текст отказа' "$ROOT/mg.err" \
-    'writing into .git is disabled'
+# --- (и) запись ССЫЛОК в .git разрешена срезом 30; mktree/commit-tree — нет ---
+(cd "$S31" && "$BIN" update-ref refs/heads/s31 "$S31C2")
+check_rc 'стенд 31: update-ref в .git — код 0 (срез 30)' "$?" 0
+same_str 'стенд 31: git читает ссылку, записанную мини-гитом' "$S31C2" \
+    "$(git -C "$S31" rev-parse refs/heads/s31 2> /dev/null)"
+same_str 'стенд 31: файл ссылки — 41 байт (40 hex и перевод строки)' '41' \
+    "$(stat -c '%s' "$S31/.git/refs/heads/s31" 2> /dev/null)"
 "$BIN" -C "$S31" mktree --batch < /dev/null > "$ROOT/mg.out" 2> "$ROOT/mg.err"
 check_rc 'стенд 31: mktree --batch — код 129' "$?" 129
 contains 'стенд 31: mktree --batch — причина' "$ROOT/mg.err" \
@@ -5751,8 +5777,8 @@ contains 'стенд 31: mktree --batch — причина' "$ROOT/mg.err" \
 check_rc 'стенд 31: mktree -Q — код 129' "$?" 129
 "$BIN" -C "$S31" commit-tree -Q "$S31T1" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
 check_rc 'стенд 31: commit-tree -Q — код 129' "$?" 129
-same_str 'стенд 31: отказы не создали ссылку' 'нет' \
-    "$([ -e "$S31/.git/refs/heads/s31" ] && echo да || echo нет)"
+same_str 'стенд 31: отказы mktree/commit-tree не создали лишних файлов' '0' \
+    "$(find "$S31/.git" -name '*.lock' -o -name '.mgtmp.*' | wc -l | tr -d ' ')"
 
 # --- (к) временных файлов не осталось ни в одной раскладке ---
 same_str 'стенд 31: временных файлов объекта нет' '0' \
@@ -5870,6 +5896,489 @@ printf '        прежних записей мини-гита): атомарн
 printf '      * порядок равных имён в mktree при совпадении ключей (одинаковые\n'
 printf '        имена с разными режимами) — qsort без устойчивости, как и\n'
 printf '        у git; в стенде такого ввода нет.\n'
+
+# ==================== срез minigit-19: ссылки в настоящий .git ==============
+# Срез 30: gitsignals отдаёт свой цикл публикации — update-ref (13 вызовов) и
+# pack-refs (1) пишут в НАСТОЯЩИЙ .git. Правила сняты пробами git 2.53.0
+# (build/minigit-19_probe_{a..h}.{sh,log}) и сверяются здесь дословно: код
+# выхода, stdout, stderr (путь репозитория обезличен) и СОСТОЯНИЕ ссылок —
+# свободные файлы, каталоги refs/, packed-refs байт в байт, HEAD, лок-файлы,
+# которые остались. Каждая форма исполняется в ДВУХ одинаковых репозиториях:
+# в «g» её ведёт git, в «m» — та же строка, где слово git заменено мини-гитом.
+# .git/logs в состояние НЕ входит: reflog мини-гит НЕ пишет (решение
+# владельца), и стенд отдельно доказывает, что git читает ссылки без reflog.
+section 'стенд 32: update-ref и pack-refs в настоящем .git (срез 30)'
+
+export GIT_AUTHOR_NAME='A U Thor'
+export GIT_AUTHOR_EMAIL='author@example.invalid'
+export GIT_COMMITTER_NAME='C O Mitter'
+export GIT_COMMITTER_EMAIL='committer@example.invalid'
+
+S32ROOT=$ROOT/s32
+mkdir -p "$S32ROOT"
+S32Z=0000000000000000000000000000000000000000
+S32CALLS=0
+
+# Состояние ссылок: набор каталогов, тела свободных файлов, packed-refs, HEAD и
+# ВЕРХ .git без logs/refs/objects (там видно брошенные лок-файлы).
+s32_state() { # каталог
+    ( cd "$1" && {
+        find .git/refs -type d 2>/dev/null | sort
+        echo '--- files ---'
+        find .git/refs -type f 2>/dev/null | sort | while read -r f; do
+            printf '%s => ' "$f"; cat "$f"
+        done
+        echo '--- packed ---'
+        [ -f .git/packed-refs ] && cat .git/packed-refs
+        echo '--- head ---'
+        cat .git/HEAD
+        echo '--- top ---'
+        ls -a .git | grep -v -x -e logs -e refs -e objects
+      } 2>&1 ) || true
+}
+
+# Репозиторий фикстуры: два коммита, одинаковые в обоих каталогах (одни даты и
+# одно окружение), поэтому SHA совпадают.
+s32_repo() { # каталог
+    rm -rf "$1"
+    mkdir -p "$1"
+    git init -q "$1" || exit 1
+    git -C "$1" config user.email stand@example.invalid
+    git -C "$1" config user.name 'стенд 32'
+    printf 'one\n' > "$1/a.txt"
+    git -C "$1" add a.txt
+    git -C "$1" commit -q -m base 2> /dev/null || exit 1
+    printf 'two\n' > "$1/b.txt"
+    git -C "$1" add b.txt
+    git -C "$1" commit -q -m second 2> /dev/null || exit 1
+    S32C1=$(git -C "$1" rev-parse HEAD~1)
+    S32C2=$(git -C "$1" rev-parse HEAD)
+}
+
+# Одна форма записи ссылок: git против мини-гита в одинаковых репозиториях.
+s32_mgit() {
+    S32CALLS=$((S32CALLS + 1))
+    echo "$*" >> "$S32ROOT/calls.log"
+    "$BIN" "$@"
+}
+s32_pair() { # метка подготовка команда
+    local label=$1 setup=$2 cmd=$3
+    local G=$S32ROOT/g M=$S32ROOT/m rc_g rc_m
+    s32_repo "$G"
+    s32_repo "$M"
+    ( cd "$G" && eval "$setup" ) > /dev/null 2>&1
+    ( cd "$M" && eval "$setup" ) > /dev/null 2>&1
+    local st_g st_m
+    st_g=$(s32_state "$G")
+    st_m=$(s32_state "$M")
+    if [ "$st_g" != "$st_m" ]; then
+        checks=$((checks + 1)); fails=$((fails + 1))
+        printf 'FAIL: стенд 32 (%s): стартовые состояния различаются\n' "$label"
+        return
+    fi
+    ( cd "$G" && eval "$cmd" ) > "$S32ROOT/g.out" 2> "$S32ROOT/g.err"
+    rc_g=$?
+    local mg_cmd=${cmd//"git "/"s32_mgit "}
+    ( cd "$M" && eval "$mg_cmd" ) > "$S32ROOT/m.out" 2> "$S32ROOT/m.err"
+    rc_m=$?
+    sed -e "s#$G#<REPO>#g" "$S32ROOT/g.err" > "$S32ROOT/g.err.n"
+    sed -e "s#$M#<REPO>#g" "$S32ROOT/m.err" > "$S32ROOT/m.err.n"
+    local after_g after_m
+    after_g=$(s32_state "$G")
+    after_m=$(s32_state "$M")
+    checks=$((checks + 1))
+    if [ "$rc_g" = "$rc_m" ] && cmp -s "$S32ROOT/g.out" "$S32ROOT/m.out" \
+        && cmp -s "$S32ROOT/g.err.n" "$S32ROOT/m.err.n" \
+        && [ "$after_g" = "$after_m" ]; then
+        return 0
+    fi
+    fails=$((fails + 1))
+    printf 'FAIL: стенд 32 (%s): код git=%s мини-гит=%s\n' \
+        "$label" "$rc_g" "$rc_m"
+    cmp -s "$S32ROOT/g.out" "$S32ROOT/m.out" || {
+        printf '  stdout git:     %s\n' "$(head -3 "$S32ROOT/g.out")"
+        printf '  stdout minigit: %s\n' "$(head -3 "$S32ROOT/m.out")"
+    }
+    cmp -s "$S32ROOT/g.err.n" "$S32ROOT/m.err.n" || {
+        printf '  stderr git:     %s\n' "$(head -4 "$S32ROOT/g.err.n")"
+        printf '  stderr minigit: %s\n' "$(head -4 "$S32ROOT/m.err.n")"
+    }
+    if [ "$after_g" != "$after_m" ]; then
+        printf '  состояние ссылок различается:\n'
+        diff <(printf '%s\n' "$after_g") <(printf '%s\n' "$after_m") \
+            | head -10 | sed 's/^/    /'
+    fi
+}
+
+# Барьер: подстановка обязана работать, иначе обе стороны прогоняли бы git.
+S32PROBE="git update-ref x"
+check_condition 'стенд 32: подстановка git→мини-гит работает (барьер стенда)' \
+    "$([ "${S32PROBE//"git "/"s32_mgit "}" = "s32_mgit update-ref x" ] \
+       && echo 0 || echo 1)"
+
+# --- (а) базовые формы: создание, обновление, CAS, удаление, HEAD ---------
+s32_pair 'создание' '' 'git update-ref refs/heads/n1 "$S32C1"'
+s32_pair 'обновление без старого значения' \
+    'git update-ref refs/heads/n1 "$S32C1"' \
+    'git update-ref refs/heads/n1 "$S32C2"'
+s32_pair 'CAS: старое совпало' '' 'git update-ref refs/heads/main "$S32C1" "$S32C2"'
+s32_pair 'CAS: старое НЕ совпало' '' \
+    'git update-ref refs/heads/main "$S32C1" 1111111111111111111111111111111111111111'
+s32_pair 'старое=нули на существующей (отказ)' '' \
+    'git update-ref refs/heads/main "$S32C1" "$S32Z"'
+s32_pair 'старое=нули на отсутствующей (создание)' '' \
+    'git update-ref refs/heads/zz "$S32C1" "$S32Z"'
+s32_pair 'старое не нули на отсутствующей' '' \
+    'git update-ref refs/heads/zz "$S32C1" 1111111111111111111111111111111111111111'
+s32_pair 'удаление существующей' '' 'git update-ref -d refs/heads/main'
+s32_pair 'удаление отсутствующей (код 0, тишина)' '' \
+    'git update-ref -d refs/heads/nosuch'
+s32_pair 'удаление отсутствующей со старым (код 1)' '' \
+    'git update-ref -d refs/heads/nosuch "$S32C1"'
+s32_pair 'HEAD символическая обновляется через цель' '' \
+    'git update-ref HEAD "$S32C1"'
+s32_pair 'символическая refs/remotes/o/HEAD' \
+    'git symbolic-ref refs/remotes/o/HEAD refs/remotes/o/main' \
+    'git update-ref refs/remotes/o/HEAD "$S32C1"'
+s32_pair '-d HEAD снимает ЦЕЛЬ' '' 'git update-ref -d HEAD'
+s32_pair 'отсоединённый HEAD (запись в сам HEAD)' \
+    'git checkout -q --detach "$S32C1"' 'git update-ref HEAD "$S32C2"'
+s32_pair 'значение сокращённым SHA' '' \
+    'git update-ref refs/heads/sh "${S32C1:0:8}"'
+
+# --- (б) отказы: лок-файл, имя, битый файл, D/F ---------------------------
+s32_pair 'лок-файл занят (создание)' ': > .git/refs/heads/zz.lock' \
+    'git update-ref refs/heads/zz "$S32C1"'
+s32_pair 'лок-файл занят (CAS)' ': > .git/refs/heads/main.lock' \
+    'git update-ref refs/heads/main "$S32C1" "$S32C2"'
+s32_pair 'лок-файл занят (удаление, код 1)' ': > .git/refs/heads/main.lock' \
+    'git update-ref -d refs/heads/main'
+s32_pair 'имя с точкой в конце (плохое имя)' '' \
+    'git update-ref refs/heads/x. "$S32C1"'
+s32_pair 'битый свободный файл: reference broken' \
+    'printf "zzzz\\n" > .git/refs/heads/brk' \
+    'git update-ref refs/heads/brk "$S32C1"'
+s32_pair 'битый свободный файл: -d (код 1)' \
+    'printf "zzzz\\n" > .git/refs/heads/brk' \
+    'git update-ref -d refs/heads/brk'
+s32_pair 'D/F: непустой каталог на месте ссылки' \
+    'mkdir -p .git/refs/heads/d1; printf "x\\n" > .git/refs/heads/d1/x' \
+    'git update-ref refs/heads/d1 "$S32C1"'
+s32_pair 'D/F: файл-ссылка на месте каталога' \
+    'printf "%s\\n" "$S32C1" > .git/refs/heads/f2' \
+    'git update-ref refs/heads/f2/b "$S32C1"'
+s32_pair 'D/F: мусорный файл на месте каталога' \
+    'printf "x\\n" > .git/refs/heads/f1' \
+    'git update-ref refs/heads/f1/b "$S32C1"'
+s32_pair 'D/F: ПУСТОЙ каталог снимается' \
+    'mkdir -p .git/refs/heads/ed' 'git update-ref refs/heads/ed "$S32C1"'
+
+# --- (в) --stdin: одна транзакция ----------------------------------------
+s32_pair '--stdin пустой ввод' '' 'printf "" | git update-ref --stdin'
+s32_pair '--stdin пустая строка' '' 'printf "\\n" | git update-ref --stdin'
+s32_pair '--stdin: две ссылки одной транзакцией' '' \
+    'printf "create refs/heads/t1 $S32C1\\ncreate refs/heads/t2 $S32C2\\n" | git update-ref --stdin'
+s32_pair '--stdin: CAS-промах в СЕРЕДИНЕ — ни одной записи' '' \
+    'printf "create refs/heads/t1 $S32C1\\nupdate refs/heads/main $S32C1 $S32C1\\ncreate refs/heads/t3 $S32C2\\n" | git update-ref --stdin'
+s32_pair '--stdin: create на существующей' '' \
+    'printf "create refs/heads/t1 $S32C1\\ncreate refs/heads/main $S32C1\\n" | git update-ref --stdin'
+s32_pair '--stdin: повторы имени' '' \
+    'printf "create refs/heads/t1 $S32C1\\ncreate refs/heads/t1 $S32C2\\n" | git update-ref --stdin'
+s32_pair '--stdin: лок занят на второй — транзакция отменена' \
+    ': > .git/refs/heads/t2.lock' \
+    'printf "create refs/heads/t1 $S32C1\\ncreate refs/heads/t2 $S32C2\\n" | git update-ref --stdin'
+s32_pair '--stdin: delete + create' '' \
+    'printf "delete refs/heads/main\\ncreate refs/heads/bb $S32C1\\n" | git update-ref --stdin'
+s32_pair '--stdin: update без значения' '' \
+    'printf "update refs/heads/main\\n" | git update-ref --stdin'
+s32_pair '--stdin: одна ссылка на пути другой (новый длиннее)' '' \
+    'printf "create refs/heads/a $S32C1\\ncreate refs/heads/a/b $S32C2\\n" | git update-ref --stdin'
+s32_pair '--stdin: одна ссылка на пути другой (новый короче)' '' \
+    'printf "create refs/heads/a/b $S32C1\\ncreate refs/heads/a $S32C2\\n" | git update-ref --stdin'
+s32_pair '--stdin: delete родителя + создание потомка (отказ файловой системы)' '' \
+    'printf "delete refs/heads/main\\ncreate refs/heads/main/x $S32C1\\n" | git update-ref --stdin'
+s32_pair '--stdin: create на существующей + потомок (порядок строк решает текст)' '' \
+    'printf "create refs/heads/main $S32C1\ncreate refs/heads/main/x $S32C2\n" | git update-ref --stdin'
+s32_pair '--stdin: потомок + create на существующей (обратный порядок)' '' \
+    'printf "create refs/heads/main/x $S32C1\ncreate refs/heads/main $S32C2\n" | git update-ref --stdin'
+s32_pair '--stdin: незнакомая команда' '' \
+    'printf "frobnicate refs/heads/x $S32C1\\n" | git update-ref --stdin'
+
+# --- (г) упакованные ссылки и packed-refs --------------------------------
+s32_pair 'обновление упакованной ссылки (packed-refs не трогается)' \
+    'git pack-refs --all' 'git update-ref refs/heads/main "$S32C1"'
+s32_pair '-d упакованной ссылки (запись уходит из packed-refs)' \
+    'git pack-refs --all' 'git update-ref -d refs/heads/main'
+s32_pair '--stdin -d упакованной + create' 'git pack-refs --all' \
+    'printf "delete refs/heads/main\\ncreate refs/heads/new $S32C2\\n" | git update-ref --stdin'
+s32_pair '-d при занятом packed-refs.lock (код 1, error:)' \
+    'git pack-refs --all; : > .git/packed-refs.lock' \
+    'git update-ref -d refs/heads/main'
+s32_pair '--stdin -d при занятом packed-refs.lock (код 128, ничего не меняется)' \
+    'git pack-refs --all; : > .git/packed-refs.lock' \
+    'printf "delete refs/heads/main\\n" | git update-ref --stdin'
+s32_pair 'pack-refs --all: все свободные ссылки' \
+    'git tag -a -m ann ann1 "$S32C1"; git tag light1 "$S32C2"; git update-ref refs/signals/s1 "$S32C1"; git update-ref refs/remotes/o/m "$S32C2"' \
+    'git pack-refs --all'
+s32_pair 'pack-refs без флагов: только refs/tags' \
+    'git tag -a -m ann ann1 "$S32C1"; git update-ref refs/heads/loose "$S32C1"' \
+    'git pack-refs'
+s32_pair 'pack-refs --no-prune: свободные файлы остаются' \
+    'git tag light1 "$S32C2"' 'git pack-refs --all --no-prune'
+s32_pair 'pack-refs при занятом packed-refs.lock (код 128)' \
+    ': > .git/packed-refs.lock' 'git pack-refs --all'
+s32_pair 'pack-refs: вложенный тег даёт итоговую peeled-строку' \
+    'git tag -a -m one a1 "$S32C1" 2> /dev/null; git tag -a -m two a2 a1 2> /dev/null' \
+    'git pack-refs --all'
+s32_pair 'pack-refs: опустевшие каталоги снимаются' \
+    'git update-ref refs/heads/t2/q/x "$S32C1"' 'git pack-refs --all'
+s32_pair 'pack-refs: пустой репозиторий (только шапка)' '' \
+    'git pack-refs --all'
+
+# --- (д) НАСТОЯЩИЙ git читает то, что записал мини-гит -------------------
+# Здесь в репозиторий пишет ТОЛЬКО мини-гит: ни один вызов git его не меняет
+# (git только читает), поэтому это и есть приёмка записи.
+S32ACC=$S32ROOT/acc
+s32_repo "$S32ACC"
+$BIN -C "$S32ACC" update-ref refs/heads/mg1 "$S32C1" || exit 1
+$BIN -C "$S32ACC" update-ref refs/heads/mg2 "$S32C2" "$S32Z" > /dev/null
+printf 'tag a\n' > "$S32ACC/t.txt"
+git -C "$S32ACC" add t.txt > /dev/null
+git -C "$S32ACC" commit -q -m third > /dev/null 2>&1
+S32C3=$(git -C "$S32ACC" rev-parse HEAD)
+git -C "$S32ACC" tag -a -m annotated ann "$S32C2" > /dev/null 2>&1
+$BIN -C "$S32ACC" update-ref refs/signals/pub "$S32C3"
+same_str 'стенд 32: git for-each-ref видит ссылки мини-гита дословно' \
+    "$(git -C "$S32ACC" for-each-ref --format='%(refname) %(objectname)' \
+        refs/heads refs/signals | tr '\n' '|')" \
+    "refs/heads/main $S32C3|refs/heads/mg1 $S32C1|refs/heads/mg2 $S32C2|refs/signals/pub $S32C3|"
+same_str 'стенд 32: git rev-parse читает ссылку мини-гита' \
+    "$S32C1" "$(git -C "$S32ACC" rev-parse refs/heads/mg1 2> /dev/null)"
+same_str 'стенд 32: наш rev-parse читает ту же ссылку' \
+    "$(git -C "$S32ACC" rev-parse refs/heads/mg1)" \
+    "$("$BIN" -C "$S32ACC" rev-parse refs/heads/mg1 2> /dev/null)"
+same_str 'стенд 32: git log идёт по ссылке, записанной мини-гитом' \
+    "$S32C1" "$(git -C "$S32ACC" log --format=%H -1 refs/heads/mg1)"
+git -C "$S32ACC" fsck --strict > "$S32ROOT/acc.fsck" 2>&1
+same_str 'стенд 32: git fsck --strict после наших ссылок — код 0' '0' "$?"
+same_str 'стенд 32: git fsck --strict — ни одной строки вывода' '0' \
+    "$(wc -l < "$S32ROOT/acc.fsck" | tr -d ' ')"
+# reflog: мини-гит его НЕ пишет. Проверяем, что при этом git читает ссылки:
+# после ручной записи без reflog удаляем уже созданные git-ом журналы и
+# убеждаемся, что чтение и fsck по-прежнему проходят.
+rm -rf "$S32ACC/.git/logs"
+same_str 'стенд 32: reflog мини-гит не пишет (каталога logs нет)' 'нет' \
+    "$([ -e "$S32ACC/.git/logs" ] && echo есть || echo нет)"
+same_str 'стенд 32: без reflog git for-each-ref читает все ссылки' \
+    "$(git -C "$S32ACC" for-each-ref --format='%(refname)' | wc -l | tr -d ' ')" '5'
+same_str 'стенд 32: без reflog git rev-parse HEAD' \
+    "$(git -C "$S32ACC" rev-parse HEAD)" "$S32C3"
+same_str 'стенд 32: без reflog git log --format=%H -1 HEAD' \
+    "$S32C3" "$(git -C "$S32ACC" log --format=%H -1 HEAD)"
+git -C "$S32ACC" fsck --strict > "$S32ROOT/acc2.fsck" 2>&1
+same_str 'стенд 32: без reflog git fsck --strict — код 0' '0' "$?"
+same_str 'стенд 32: без reflog git fsck --strict — пустой вывод' '0' \
+    "$(wc -l < "$S32ROOT/acc2.fsck" | tr -d ' ')"
+same_str 'стенд 32: мини-гит тоже не создал logs ни разу' 'нет' \
+    "$([ -e "$S32ACC/.git/logs" ] && echo есть || echo нет)"
+
+# pack-refs мини-гита: packed-refs БАЙТ В БАЙТ равен файлу от git pack-refs на
+# тех же ссылках (git делает это в КОПИИ репозитория, чтобы не мешать).
+S32TWIN=$S32ROOT/twin
+rm -rf "$S32TWIN"
+cp -a "$S32ACC" "$S32TWIN"
+$BIN -C "$S32ACC" pack-refs --all || exit 1
+git -C "$S32TWIN" pack-refs --all || exit 1
+same_file 'стенд 32: packed-refs мини-гита БАЙТ В БАЙТ как у git pack-refs' \
+    "$S32TWIN/.git/packed-refs" "$S32ACC/.git/packed-refs"
+same_str 'стенд 32: свободные файлы упакованных ссылок снесены' '0' \
+    "$(find "$S32ACC/.git/refs" -type f | wc -l | tr -d ' ')"
+same_str 'стенд 32: набор каталогов refs/ тот же, что после git pack-refs' \
+    "$(cd "$S32TWIN" && find .git/refs -type d | sort | tr '\n' ' ')" \
+    "$(cd "$S32ACC" && find .git/refs -type d | sort | tr '\n' ' ')"
+same_str 'стенд 32: git for-each-ref по упакованным ссылкам мини-гита' \
+    "$(git -C "$S32TWIN" for-each-ref --format='%(refname) %(objectname)')" \
+    "$(git -C "$S32ACC" for-each-ref --format='%(refname) %(objectname)')"
+same_str 'стенд 32: после нашей упаковки git видит то же число ссылок' \
+    "$(git -C "$S32TWIN" for-each-ref | wc -l | tr -d ' ')" \
+    "$(git -C "$S32ACC" for-each-ref | wc -l | tr -d ' ')"
+git -C "$S32ACC" fsck --strict > "$S32ROOT/acc3.fsck" 2>&1
+same_str 'стенд 32: git fsck --strict после нашего pack-refs — код 0' '0' "$?"
+
+# --- (е) раскладки: голый репозиторий и worktree (commondir) -------------
+S32BARE=$S32ROOT/bare.git
+rm -rf "$S32BARE"
+git init -q --bare "$S32BARE" || exit 1
+git init -q "$S32ROOT/baresrc" || exit 1
+git -C "$S32ROOT/baresrc" config user.email stand@example.invalid
+git -C "$S32ROOT/baresrc" config user.name 'стенд 32'
+printf 'bare\n' > "$S32ROOT/baresrc/f.txt"
+git -C "$S32ROOT/baresrc" add -A
+git -C "$S32ROOT/baresrc" commit -q -m barebase || exit 1
+S32BC=$(git -C "$S32ROOT/baresrc" rev-parse HEAD)
+git -C "$S32ROOT/baresrc" push -q "$S32BARE" HEAD:refs/heads/main || exit 1
+$BIN -C "$S32BARE" update-ref refs/heads/mgbare "$S32BC"
+$BIN -C "$S32BARE" pack-refs --all
+same_str 'стенд 32 (голый): git for-each-ref видит ссылку мини-гита' \
+    "$S32BC" "$(git -C "$S32BARE" rev-parse refs/heads/mgbare 2> /dev/null)"
+git -C "$S32BARE" fsck --strict > "$S32ROOT/bare.fsck" 2>&1
+same_str 'стенд 32 (голый): git fsck --strict — код 0 и пустой вывод' '0 0' \
+    "$(printf '%s %s' "$?" "$(wc -l < "$S32ROOT/bare.fsck" | tr -d ' ')")"
+same_str 'стенд 32 (голый): ссылка легла в packed-refs мини-гита' 'да' \
+    "$(grep -q "refs/heads/mgbare" "$S32BARE/packed-refs" && echo да || echo нет)"
+
+S32WT=$S32ROOT/wt
+S32WTMAIN=$S32ROOT/wtmain
+s32_repo "$S32WTMAIN"
+git -C "$S32WTMAIN" worktree add -q "$S32WT" -b wtb "$S32C1" || exit 1
+$BIN -C "$S32WT" update-ref refs/heads/fromwt "$S32C2"
+same_str 'стенд 32 (worktree): ссылка ушла в ОБЩИЙ каталог' 'да' \
+    "$([ -f "$S32WTMAIN/.git/refs/heads/fromwt" ] && echo да || echo нет)"
+same_str 'стенд 32 (worktree): в своём каталоге ссылки нет' 'нет' \
+    "$([ -e "$S32WT/.git/refs/heads/fromwt" ] && echo есть || echo нет)"
+same_str 'стенд 32 (worktree): git читает нашу ссылку' "$S32C2" \
+    "$(git -C "$S32WT" rev-parse refs/heads/fromwt 2> /dev/null)"
+$BIN -C "$S32WT" pack-refs --all
+same_str 'стенд 32 (worktree): packed-refs общий, git его читает' 'да' \
+    "$(grep -q "refs/heads/fromwt" "$S32WTMAIN/.git/packed-refs" \
+        && echo да || echo нет)"
+same_str 'стенд 32 (worktree): HEAD рабочего дерева не тронут' \
+    'refs/heads/wtb' "$(git -C "$S32WT" symbolic-ref HEAD 2> /dev/null)"
+
+# --- (ж) своё хранилище: прежнее поведение не изменилось ------------------
+S32ST=$S32ROOT/store
+rm -rf "$S32ST"
+mkdir -p "$S32ST"
+"$BIN" init -q "$S32ST" || exit 1
+printf 'своё\n' > "$S32ROOT/store.txt"
+S32SB=$("$BIN" -C "$S32ST" hash-object -w "$S32ROOT/store.txt")
+"$BIN" -C "$S32ST" update-ref refs/heads/own "$S32SB" || exit 1
+same_str 'стенд 32 (своё): свободный файл ссылки — 40 hex и перевод строки' \
+    "$S32SB" "$(cat "$S32ST/refs/heads/own")"
+same_str 'стенд 32 (своё): строка refs.list ведётся как прежде' \
+    "$S32SB	refs/heads/own" "$(cat "$S32ST/refs.list")"
+"$BIN" -C "$S32ST" update-ref refs/heads/own "$S32SB" "$S32SB" || exit 1
+same_str 'стенд 32 (своё): CAS по своему хранилищу' "$S32SB" \
+    "$("$BIN" -C "$S32ST" rev-parse refs/heads/own 2> /dev/null)"
+printf "create refs/heads/s2 %s\n" "$S32SB" | "$BIN" -C "$S32ST" update-ref --stdin
+same_str 'стенд 32 (своё): --stdin одной транзакцией' '2' \
+    "$(wc -l < "$S32ST/refs.list" | tr -d ' ')"
+"$BIN" -C "$S32ST" pack-refs --all || exit 1
+same_str 'стенд 32 (своё): pack-refs упаковал и снёс свободный файл' '0' \
+    "$(find "$S32ST/refs" -type f | wc -l | tr -d ' ')"
+same_str 'стенд 32 (своё): packed-refs со строками обоих имён' '2' \
+    "$(grep -c "^$S32SB " "$S32ST/packed-refs" | tr -d ' ')"
+"$BIN" -C "$S32ST" update-ref -d refs/heads/own || exit 1
+same_str 'стенд 32 (своё): -d убрал и запись packed-refs' '0' \
+    "$(grep -c "refs/heads/own" "$S32ST/packed-refs" 2>/dev/null | tr -d ' ' || true)"
+
+# --- (з) неподдержанное по-прежнему 129 -----------------------------------
+"$BIN" -C "$S32ACC" update-ref --create-reflog refs/heads/x "$S32C1" \
+    > /dev/null 2> "$ROOT/mg.err"
+check_rc 'стенд 32: update-ref --create-reflog — код 129' "$?" 129
+contains 'стенд 32: --create-reflog — причина' "$ROOT/mg.err" \
+    'is not supported by minigit'
+"$BIN" -C "$S32ACC" update-ref -z refs/heads/x "$S32C1" \
+    > /dev/null 2> "$ROOT/mg.err"
+check_rc 'стенд 32: update-ref -z — код 129' "$?" 129
+"$BIN" -C "$S32ACC" update-ref --no-deref refs/heads/x "$S32C1" \
+    > /dev/null 2> "$ROOT/mg.err"
+check_rc 'стенд 32: update-ref --no-deref — код 129' "$?" 129
+"$BIN" -C "$S32ACC" update-ref --batch-updates > /dev/null 2> "$ROOT/mg.err"
+check_rc 'стенд 32: update-ref --batch-updates — код 129' "$?" 129
+"$BIN" -C "$S32ACC" pack-refs --auto > /dev/null 2> "$ROOT/mg.err"
+check_rc 'стенд 32: pack-refs --auto — код 129' "$?" 129
+printf 'start\ncreate refs/heads/vv %s\nprepare\ncommit\n' "$S32C1" \
+    | "$BIN" -C "$S32ACC" update-ref --stdin > /dev/null 2> "$ROOT/mg.err"
+check_rc 'стенд 32: --stdin start/prepare/commit — код 129' "$?" 129
+contains 'стенд 32: --stdin start — причина' "$ROOT/mg.err" \
+    'only update/create/delete are implemented'
+same_str 'стенд 32: отказы не создали ни одной ссылки' 'нет' \
+    "$([ -e "$S32ACC/.git/refs/heads/x" ] && echo да || echo нет)"
+
+# --- (и) осознанное расхождение: имя без refs/ ---------------------------
+# git пишет .git/<имя> и возвращает 0; мини-гит отказывает 128 с текстом git
+# «refusing to update ref with bad name» (решение срезов 18-19: у хранилища
+# сервера места вне refs/ нет, а gitsignals такое имя не передаёт). Стенд
+# фиксирует ОБЕ стороны расхождения, чтобы оно не разъехалось молча.
+S32DIV=$S32ROOT/div
+s32_repo "$S32DIV"
+( cd "$S32DIV" && git update-ref myref "$S32C1" ) > /dev/null 2>&1
+check_rc 'стенд 32: (расхождение) git имя без refs/ принимает' "$?" 0
+same_str 'стенд 32: (расхождение) git записал .git/myref' 'да' \
+    "$([ -f "$S32DIV/.git/myref" ] && echo да || echo нет)"
+rm -f "$S32DIV/.git/myref"
+"$BIN" -C "$S32DIV" update-ref myref "$S32C1" > /dev/null 2> "$ROOT/mg.err"
+check_rc 'стенд 32: (расхождение) мини-гит имя без refs/ отвергает' "$?" 128
+contains 'стенд 32: (расхождение) текст — дословно git' "$ROOT/mg.err" \
+    "refusing to update ref with bad name 'myref'"
+
+# --- (к) ни лок-файлов, ни временных файлов после всех прогонов ----------
+same_str 'стенд 32: брошенных лок-файлов в подопытных репозиториях нет' '0' \
+    "$(find "$S32ROOT" -name "*.lock" | wc -l | tr -d ' ')"
+same_str 'стенд 32: временных файлов .mgtmp.* нигде нет' '0' \
+    "$(find "$S32ROOT" -name '.mgtmp.*' | wc -l | tr -d ' ')"
+
+# --- (л) замеры: update-ref и pack-refs против git (медиана 5) ----------
+# Каждый прогон пишет НОВОЕ имя ссылки: мерится запись, а не «ссылка уже
+# такая». Для pack-refs в каждом прогоне заново распаковываем две ссылки.
+S32TMG=$S32ROOT/timemg
+S32TGIT=$S32ROOT/timegit
+s32_repo "$S32TMG"
+s32_repo "$S32TGIT"
+s32_ur_median() { # каталог команда...
+    local dir=$1
+    shift
+    local vals='' i t0 t1
+    for i in 1 2 3 4 5; do
+        t0=$EPOCHREALTIME
+        "$@" -C "$dir" update-ref "refs/heads/bench$i" "$S32C1" \
+            > /dev/null 2>&1
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf '%s\n' $vals | sort -n | sed -n 3p
+}
+s32_pr_median() { # каталог команда...
+    local dir=$1
+    shift
+    local vals='' i t0 t1
+    for i in 1 2 3 4 5; do
+        "$@" -C "$dir" update-ref "refs/heads/pk$i" "$S32C2" \
+            > /dev/null 2>&1
+        t0=$EPOCHREALTIME
+        "$@" -C "$dir" pack-refs --all > /dev/null 2>&1
+        t1=$EPOCHREALTIME
+        vals="$vals $(awk -v a="$t0" -v b="$t1" \
+            'BEGIN{printf "%.0f", (b-a)*1000000}')"
+    done
+    printf '%s\n' $vals | sort -n | sed -n 3p
+}
+S32UR_MG=$(s32_ur_median "$S32TMG" "$BIN")
+S32UR_GIT=$(s32_ur_median "$S32TGIT" git)
+S32PR_MG=$(s32_pr_median "$S32TMG" "$BIN")
+S32PR_GIT=$(s32_pr_median "$S32TGIT" git)
+printf 'INFO: стенд 32: замеры (медиана 5, каждый прогон — новое имя ссылки):\n'
+printf '      update-ref: мини-гит %s мс, git %s мс\n' \
+    "$(ms "$S32UR_MG")" "$(ms "$S32UR_GIT")"
+printf '      pack-refs:  мини-гит %s мс, git %s мс\n' \
+    "$(ms "$S32PR_MG")" "$(ms "$S32PR_GIT")"
+check_condition "стенд 32: update-ref не хуже 3x git ($(ms "$S32UR_MG") против $(ms "$S32UR_GIT") мс)" \
+    "$([ "$S32UR_MG" -le $((S32UR_GIT * 3)) ] && echo 0 || echo 1)"
+check_condition "стенд 32: pack-refs не хуже 3x git ($(ms "$S32PR_MG") против $(ms "$S32PR_GIT") мс)" \
+    "$([ "$S32PR_MG" -le $((S32PR_GIT * 3)) ] && echo 0 || echo 1)"
+
+printf 'INFO: стенд 32: reflog мини-гит НЕ пишет (решение владельца). Проба\n'
+printf '      build/minigit-19_probe_c.log (L1-L3): git читает ссылки без\n'
+printf '      .git/logs — for-each-ref, rev-parse, log, fsck --strict (0 ошибок)\n'
+printf '      и pack-refs работают; стенд это повторяет на своих записях.\n'
+printf 'INFO: стенд 32: не поддержано (129 с причиной): --create-reflog/\n'
+printf '      -z/--batch-updates/--no-deref у update-ref, --stdin start/prepare/\n'
+printf '      commit/abort/verify/symref-*; у pack-refs — --auto и шаблоны.\n'
+printf 'INFO: стенд 32: осознанные расхождения: имя без refs/ (git пишет\n'
+printf '      .git/<имя>, мини-гит отказывает 128 — решение срезов 18-19);\n'
+printf '      fsync нет (у git есть), атомарность для читателя — rename.\n'
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

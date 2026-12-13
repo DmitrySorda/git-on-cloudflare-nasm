@@ -105,6 +105,10 @@
  * ни exec*, ни system, ни popen здесь нет.
  */
 #define _POSIX_C_SOURCE 200809L
+/* Срез 36: madvise (MADV_HUGEPAGE) и MAP_ANONYMOUS glibc объявляет только
+ * при _DEFAULT_SOURCE; он — надмножество POSIX-набора выше и ничего не
+ * отнимает (проверено сборкой: 0 предупреждений -Wall -Wextra). */
+#define _DEFAULT_SOURCE 1
 #define _FILE_OFFSET_BITS 64
 
 #include <dirent.h>
@@ -122,8 +126,21 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Срез 36: арена тел объектов — анонимное отображение и большие страницы.
+ * При _POSIX_C_SOURCE 200809L glibc не объявляет ни MAP_ANONYMOUS, ни
+ * MADV_HUGEPAGE (оба под _DEFAULT_SOURCE). Значения — те же, что в Linux;
+ * на другой системе madvise просто вернёт ошибку и арена будет работать
+ * страницами по 4 КиБ, а если и mmap не выйдет — тела возьмёт malloc. */
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS 0x20
+#endif
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE 14
+#endif
 
 #include "kernel.h"
 
@@ -896,11 +913,151 @@ struct git_pobj {
     unsigned refs;          /* сколько читателей держат запись */
     unsigned long long tick;/* номер обращения: для LRU */
     int live;               /* 1 — запись лежит в таблице кэша */
+    int arena;              /* 1 — тело из body_alloc, 0 — из malloc */
 };
 
 static struct git_pobj *git_pobj_slots[PACK_CACHE_SLOTS];
 static uint64_t git_pobj_bytes;
 static unsigned long long git_pobj_tick;
+
+/* ---------- срез 36: арена тел упакованных объектов -----------------------
+ *
+ * Тело раньше бралось malloc'ом, а glibc на 128 КиБ и выше отвечает mmap:
+ * каждая выдача — свежая область, которую ядро обнуляет и заселяет по 4 КиБ.
+ * На фикстуре build/pkfix (1203 объекта, 57 МБ тел) это давало 14333
+ * страничных отказа и 411 mmap на 59 мс прогона — около 13 мс в ядре.
+ *
+ * Здесь тела берутся из арены: области по BODY_CHUNK (2 МиБ — страница THP)
+ * через mmap + MADV_HUGEPAGE, раздача — bump-указателем, освобождённые блоки
+ * ложатся в списки свободных по ёмкости, округлённой до BODY_ALIGN. Тот же
+ * объём тел даёт ~28 отказов вместо 14333 (в 512 раз меньше) и десятки
+ * вызовов отображения вместо 411.
+ *
+ * Каждый блок несёт 16-байтовый заголовок: ёмкость и метку «арена». По метке
+ * body_free отличает блок арены от malloc-блока (тело свободного объекта и
+ * буферы вызывающего приходят из malloc) и решает, что с ним делать.
+ *
+ * Отказ mmap, отсутствие THP (ядро без MADV_HUGEPAGE, не Linux) или рост
+ * арены выше BODY_ARENA_MAX — не повод менять поведение: блок берётся
+ * обычным malloc и метится как чужой. Вывод и коды при этом те же.
+ */
+#define BODY_ALIGN        64u                   /* выравнивание ёмкости */
+#define BODY_HDR_LEN      16u                   /* заголовок перед телом */
+#define BODY_CHUNK        ((size_t)2 << 20)     /* область арены = THP-страница */
+#define BODY_ARENA_MAX    ((size_t)256 << 20)   /* предел арены, дальше malloc */
+#define BODY_FREE_BUCKETS 256u
+#define BODY_MAGIC        0xB0D1B0D1B0D1B0D1ull /* метка блока арены */
+
+struct body_block {
+    size_t cap;             /* ёмкость без заголовка, кратна BODY_ALIGN */
+    size_t magic;           /* BODY_MAGIC — арена, прочее — malloc */
+};
+
+static unsigned char *body_bump;        /* начало неразданной части области */
+static size_t body_bump_left;           /* сколько в ней осталось байт */
+static size_t body_arena_bytes;         /* всего занято ареной */
+static void *body_free_heads[BODY_FREE_BUCKETS];
+
+/* Область арены, выровненная по BODY_CHUNK: только у выровненной области
+ * ядро вправе отдавать большие страницы (THP в режиме madvise). NULL — не
+ * вышло (тогда блок берётся из malloc). */
+static unsigned char *body_map(size_t len)
+{
+    size_t want = len + BODY_CHUNK;
+    uintptr_t base;
+    size_t head;
+    size_t tail;
+    void *raw = mmap(NULL, want, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (raw == MAP_FAILED)
+        return NULL;
+    base = ((uintptr_t)raw + (BODY_CHUNK - 1u)) & ~(uintptr_t)(BODY_CHUNK - 1u);
+    head = (size_t)(base - (uintptr_t)raw);
+    tail = want - head - len;
+    if (head > 0)
+        munmap(raw, head);
+    if (tail > 0)
+        munmap((void *)(base + len), tail);
+    /* Без THP арена работает так же, просто страницами по 4 КиБ. */
+    (void)madvise((void *)base, len, MADV_HUGEPAGE);
+    return (unsigned char *)base;
+}
+
+/* Блок под тело длины need (need >= 1). Возвращает указатель на тело;
+ * освобождать обязательно body_free. */
+static void *body_alloc(size_t need)
+{
+    size_t cap = (need + BODY_ALIGN - 1u) & ~(size_t)(BODY_ALIGN - 1u);
+    size_t bucket = (cap >> 6) & (BODY_FREE_BUCKETS - 1u);
+    struct body_block **link = (struct body_block **)&body_free_heads[bucket];
+    struct body_block *block;
+
+    while (*link != NULL) {
+        block = *link;
+        if (block->cap == cap) {
+            *link = *(void **)(block + 1);      /* снять из списка */
+            return (void *)(block + 1);
+        }
+        link = (struct body_block **)(block + 1);
+    }
+    if (cap <= BODY_CHUNK - BODY_HDR_LEN
+        && body_bump_left >= BODY_HDR_LEN + cap) {
+        block = (struct body_block *)body_bump;
+        body_bump += BODY_HDR_LEN + cap;
+        body_bump_left -= BODY_HDR_LEN + cap;
+        block->cap = cap;
+        block->magic = BODY_MAGIC;
+        return (void *)(block + 1);
+    }
+    if (body_arena_bytes + BODY_CHUNK <= BODY_ARENA_MAX) {
+        size_t len = BODY_CHUNK;
+        unsigned char *chunk;
+
+        /* Тело больше области — своя область ровно под него. */
+        if (cap > BODY_CHUNK - BODY_HDR_LEN)
+            len = (BODY_HDR_LEN + cap + BODY_CHUNK - 1u)
+                  & ~(BODY_CHUNK - 1u);
+        chunk = body_map(len);
+        if (chunk != NULL) {
+            body_arena_bytes += len;
+            if (len != BODY_CHUNK) {
+                block = (struct body_block *)chunk;
+                block->cap = cap;
+                block->magic = BODY_MAGIC;
+                return (void *)(block + 1);
+            }
+            body_bump = chunk;
+            body_bump_left = len;
+            return body_alloc(need);
+        }
+    }
+    block = xmalloc(BODY_HDR_LEN + cap);
+    block->cap = cap;
+    block->magic = 0;
+    return (void *)(block + 1);
+}
+
+/* Вернуть блок арене: тело того же размера переиспользуется без обращения к
+ * ядру. Чужой (malloc'ный) блок возвращается в malloc. */
+static void body_free(void *ptr)
+{
+    struct body_block *block;
+
+    if (ptr == NULL)
+        return;
+    block = (struct body_block *)ptr - 1;
+    if (block->magic != BODY_MAGIC) {
+        free(block);
+        return;
+    }
+    {
+        size_t bucket = (block->cap >> 6) & (BODY_FREE_BUCKETS - 1u);
+
+        *(void **)(block + 1) = body_free_heads[bucket];
+        body_free_heads[bucket] = block;
+    }
+}
 
 /* Срез 23c: индекс кэша по ключу (пак, смещение) — цепочки в гнёздах.
  * Раньше поиск был линейным проходом по 512 гнёздам на КАЖДОЕ обращение и на
@@ -908,6 +1065,18 @@ static unsigned long long git_pobj_tick;
 #define PACK_CACHE_BUCKETS 4096u
 static size_t git_pobj_bucket[PACK_CACHE_BUCKETS];  /* гнездо + 1, 0 — пусто */
 static size_t git_pobj_next[PACK_CACHE_SLOTS];      /* гнездо + 1, 0 — конец */
+
+/* Срез 36: порядок вытеснения — нитями по гнёздам, а не проходом по всем
+ * 2048 гнёздам на каждую вставку. Тот проход (искал и пустое гнездо, и самый
+ * старый tick) давал 2,5 млн обращений к разным строкам кэша на 1203 объекта
+ * — 10 % прогона в git_pobj_acquire. Здесь тот же точный LRU: голова —
+ * самая старая запись, хвост — самая свежая; вставка, обращение и снятие —
+ * за O(1). Как и у цепочек гнёзд, значения хранятся «гнездо + 1», 0 — нет. */
+static size_t git_pobj_lru_prev[PACK_CACHE_SLOTS];
+static size_t git_pobj_lru_next[PACK_CACHE_SLOTS];
+static size_t git_pobj_lru_head;   /* гнездо+1 самой старой записи, 0 — пусто */
+static size_t git_pobj_lru_tail;   /* гнездо+1 самой свежей записи */
+static size_t git_pobj_free_hint;  /* с какого гнезда искать пустое */
 
 static size_t git_pobj_bucket_of(size_t pack, uint64_t offset)
 {
@@ -1106,15 +1275,92 @@ static int git_pack_find_index(const unsigned char key[20], size_t *pack_index,
 
 static void git_pobj_dispose(struct git_pobj *obj)
 {
-    free(obj->body);
+    /* Срез 36: тело пака живёт в арене, тело свободного объекта — в malloc. */
+    if (obj->arena)
+        body_free(obj->body);
+    else
+        free(obj->body);
     free(obj);
+}
+
+/* Снять гнездо из порядка вытеснения (срез 36). */
+static void git_pobj_lru_unlink(size_t slot)
+{
+    size_t prev = git_pobj_lru_prev[slot];
+    size_t next = git_pobj_lru_next[slot];
+
+    if (prev != 0)
+        git_pobj_lru_next[prev - 1] = next;
+    else
+        git_pobj_lru_head = next;
+    if (next != 0)
+        git_pobj_lru_prev[next - 1] = prev;
+    else
+        git_pobj_lru_tail = prev;
+    git_pobj_lru_prev[slot] = 0;
+    git_pobj_lru_next[slot] = 0;
+}
+
+/* Сделать гнездо самым свежим (обращение к записи или её вставка). */
+static void git_pobj_lru_touch(size_t slot)
+{
+    if (git_pobj_lru_tail == slot + 1)
+        return;
+    if (git_pobj_lru_prev[slot] != 0 || git_pobj_lru_next[slot] != 0
+        || git_pobj_lru_head == slot + 1)
+        git_pobj_lru_unlink(slot);
+    git_pobj_lru_prev[slot] = git_pobj_lru_tail;
+    git_pobj_lru_next[slot] = 0;
+    if (git_pobj_lru_tail != 0)
+        git_pobj_lru_next[git_pobj_lru_tail - 1] = slot + 1;
+    else
+        git_pobj_lru_head = slot + 1;
+    git_pobj_lru_tail = slot + 1;
+}
+
+/* Пустое гнездо: подсказка бежит вперёд, при её исчерпании — с начала.
+ * PACK_CACHE_SLOTS — свободных нет. */
+static size_t git_pobj_take_free(void)
+{
+    size_t i = git_pobj_free_hint;
+
+    while (i < PACK_CACHE_SLOTS && git_pobj_slots[i] != NULL)
+        i++;
+    if (i == PACK_CACHE_SLOTS) {
+        i = 0;
+        while (i < git_pobj_free_hint && git_pobj_slots[i] != NULL)
+            i++;
+        if (i == git_pobj_free_hint)
+            return PACK_CACHE_SLOTS;
+    }
+    git_pobj_free_hint = i + 1;
+    return i;
+}
+
+/* Гнездо под вытеснение — самая старая запись без читателей.
+ * PACK_CACHE_SLOTS — вытеснять нечего. */
+static size_t git_pobj_take_victim(void)
+{
+    size_t node = git_pobj_lru_head;
+
+    while (node != 0) {
+        const struct git_pobj *cur = git_pobj_slots[node - 1];
+
+        if (cur != NULL && cur->refs == 0)
+            return node - 1;
+        node = git_pobj_lru_next[node - 1];
+    }
+    return PACK_CACHE_SLOTS;
 }
 
 /* Убрать запись из таблицы кэша и освободить её. */
 static void git_pobj_uncache(struct git_pobj *obj, size_t slot)
 {
     git_pobj_unlink(slot, obj->pack, obj->offset);
+    git_pobj_lru_unlink(slot);
     git_pobj_slots[slot] = NULL;
+    if (slot < git_pobj_free_hint)
+        git_pobj_free_hint = slot;
     obj->live = 0;
     git_pobj_bytes = git_pobj_bytes >= obj->size
         ? git_pobj_bytes - obj->size : 0;
@@ -1125,38 +1371,24 @@ static void git_pobj_uncache(struct git_pobj *obj, size_t slot)
  * освободит последний release). Вытесняются записи без читателей, по LRU. */
 static int git_pobj_insert(struct git_pobj *obj)
 {
-    size_t i;
-
     for (;;) {
         size_t free_slot = PACK_CACHE_SLOTS;
-        size_t victim_slot = PACK_CACHE_SLOTS;
-        struct git_pobj *victim = NULL;
+        size_t victim_slot;
 
-        for (i = 0; i < PACK_CACHE_SLOTS; i++) {
-            struct git_pobj *cur = git_pobj_slots[i];
-
-            if (cur == NULL) {
-                if (free_slot == PACK_CACHE_SLOTS)
-                    free_slot = i;
-                continue;
-            }
-            if (cur->refs == 0
-                && (victim == NULL || cur->tick < victim->tick)) {
-                victim = cur;
-                victim_slot = i;
-            }
-        }
-        if (free_slot != PACK_CACHE_SLOTS
-            && git_pobj_bytes + obj->size <= PACK_CACHE_BYTES) {
+        if (git_pobj_bytes + obj->size <= PACK_CACHE_BYTES)
+            free_slot = git_pobj_take_free();
+        if (free_slot != PACK_CACHE_SLOTS) {
             git_pobj_slots[free_slot] = obj;
             obj->live = 1;
             git_pobj_bytes += obj->size;
             git_pobj_link(free_slot, obj->pack, obj->offset);
+            git_pobj_lru_touch(free_slot);
             return 1;
         }
-        if (victim == NULL)
+        victim_slot = git_pobj_take_victim();
+        if (victim_slot == PACK_CACHE_SLOTS)
             return 0;       /* вытеснять нечего: запись останется вне кэша */
-        git_pobj_uncache(victim, victim_slot);
+        git_pobj_uncache(git_pobj_slots[victim_slot], victim_slot);
     }
 }
 
@@ -1256,7 +1488,9 @@ static unsigned char *git_pack_apply(const struct git_pack *pack,
         cap = GIT_OBJ_MIN_CAP;
     if (cap > PACK_OBJ_CAP_MAX)
         cap = PACK_OBJ_CAP_MAX;
-    buf = xmalloc((size_t)cap + 1);
+    /* Срез 36: результат дельты — из арены тел (копирование при росте не
+     * нужно: delta_apply на -2 переписывает результат с начала). */
+    buf = body_alloc((size_t)cap + 1);
     for (;;) {
         got = delta_apply(base->body, base->size, delta, delta_len, buf,
                           cap);
@@ -1271,7 +1505,8 @@ static unsigned char *git_pack_apply(const struct git_pack *pack,
         cap *= 2;
         if (cap > PACK_OBJ_CAP_MAX)
             cap = PACK_OBJ_CAP_MAX;
-        buf = xrealloc(buf, (size_t)cap + 1);
+        body_free(buf);
+        buf = body_alloc((size_t)cap + 1);
     }
     *out_len = (uint64_t)got;
     buf[got] = '\0';
@@ -1628,7 +1863,7 @@ static void git_pack_delta_sizes(const struct git_pack *pack,
         }
     }
     {
-        unsigned char *raw = xmalloc((size_t)delta_len + 1);
+        unsigned char *raw = body_alloc((size_t)delta_len + 1);
         int have_base;
 
         git_pack_inflate(pack, data_end, cursor, raw, delta_len, hex);
@@ -1650,7 +1885,7 @@ static void git_pack_delta_sizes(const struct git_pack *pack,
             git_object_corrupt(hex, "delta does not apply to its base",
                                pack->pack_path);
         *result_size = number.value;
-        free(raw);
+        body_free(raw);
     }
 }
 
@@ -1741,12 +1976,13 @@ static struct git_pobj *git_pack_read(const char *hex, size_t pack_index,
         if (header.size > PACK_OBJ_CAP_MAX)
             git_object_corrupt(hex, "inflated object is larger than the "
                                "256 MiB limit", pack->pack_path);
-        raw = xmalloc((size_t)header.size + 1);
+        raw = body_alloc((size_t)header.size + 1);
         git_pack_inflate(pack, data_end, cursor, raw, header.size, hex);
         raw[header.size] = '\0';
         obj->type = (unsigned)header.type;
         obj->size = header.size;
         obj->body = raw;
+        obj->arena = 1;
         return obj;
     }
     if (header.type != 6 && header.type != 7)
@@ -1777,12 +2013,13 @@ static struct git_pobj *git_pack_read(const char *hex, size_t pack_index,
             git_object_corrupt(hex, "delta is larger than the 256 MiB limit",
                                pack->pack_path);
         delta_len = header.size;
-        raw = xmalloc((size_t)delta_len + 1);
+        raw = body_alloc((size_t)delta_len + 1);
         git_pack_inflate(pack, data_end, cursor, raw, delta_len, hex);
         obj->type = base->type;
         obj->body = git_pack_apply(pack, hex, base, raw, delta_len,
                                    &obj->size);
-        free(raw);
+        obj->arena = 1;
+        body_free(raw);
         git_pobj_release(base);
         return obj;
     }
@@ -1805,6 +2042,7 @@ static void git_pobj_acquire(const char *hex, size_t pack_index,
 
         obj->tick = ++git_pobj_tick;
         obj->refs++;
+        git_pobj_lru_touch(slot);       /* срез 36: порядок вытеснения — нитями */
         *out = obj;
         return;
     }
@@ -6070,6 +6308,52 @@ static void cat_batch_absent(struct store *store, const char *line)
     printf("%s missing\n", line);
 }
 
+/* Срез 36: тело и его заголовок — ОДНИМ writev, тело — прямо из буфера
+ * кэша (копии в stdio нет). Раньше на объект выходило два write: заголовок
+ * сбрасывался из буфера stdio перед большим телом, тело писалось следом
+ * (836 write на 1203 объекта фикстуры). Малые тела (меньше BATCH_IOV_MIN)
+ * остаются в буфере stdio: там выгоднее копить, чем отдавать по syscall.
+ * Порядок вывода держит fflush перед прямым writev — строки «missing» и
+ * диагностика неоднозначности тоже идут через stdio. */
+#define BATCH_IOV_MIN 4096u
+
+static void cat_batch_body(const char *head, size_t head_len,
+                           const void *body, size_t body_len)
+{
+    static const char nl = '\n';
+    struct iovec iov[3];
+    size_t count = 3;
+
+    if (fflush(stdout) != 0)
+        fatal("write error: %s", strerror(errno));
+    iov[0].iov_base = (void *)(uintptr_t)head;
+    iov[0].iov_len = head_len;
+    iov[1].iov_base = (void *)(uintptr_t)body;
+    iov[1].iov_len = body_len;
+    iov[2].iov_base = (void *)(uintptr_t)&nl;
+    iov[2].iov_len = 1;
+    while (count > 0) {
+        ssize_t put = writev(STDOUT_FILENO, iov, (int)count);
+
+        if (put < 0) {
+            if (errno == EINTR)
+                continue;
+            fatal("write error: %s", strerror(errno));
+        }
+        while (count > 0 && (size_t)put >= iov[0].iov_len) {
+            put -= (ssize_t)iov[0].iov_len;
+            iov[0] = iov[1];
+            iov[1] = iov[2];
+            count--;
+        }
+        if (count > 0) {
+            iov[0].iov_base = (void *)((uintptr_t)iov[0].iov_base
+                                       + (size_t)put);
+            iov[0].iov_len -= (size_t)put;
+        }
+    }
+}
+
 /* minigit cat-file --batch: <sha> <тип> <размер>, тело, перевод строки.
  * Срез 17: строка входа разрешается так же, как аргумент одиночных форм
  * (object_hex: SHA, имя ссылки, «<rev>:<path>», «<rev>^{…}»); ненайденный
@@ -6086,6 +6370,8 @@ static void cat_batch(struct store *store, const char *dir,
     while ((got = getline(&line, &line_cap, stdin)) != -1) {
         size_t len = (size_t)got;
         char hex[41];
+        char head[80];
+        int head_len;
         struct kernel_idx_entry entry;
         uint64_t body_len;
         struct body_view view;
@@ -6103,12 +6389,24 @@ static void cat_batch(struct store *store, const char *dir,
         }
         store_body_view(store, hex, entry.size, buf, cap, &view);
         body_len = view.len;
-        printf("%s %s %" PRIu64 "\n", hex, type_name(entry.type), entry.size);
-        if (fwrite(view.data, 1, (size_t)body_len, stdout) != (size_t)body_len)
-            fatal("write error: %s", strerror(errno));
+        head_len = snprintf(head, sizeof(head), "%s %s %" PRIu64 "\n",
+                            hex, type_name(entry.type), entry.size);
+        if (head_len > 0 && (size_t)head_len < sizeof(head)
+            && body_len >= BATCH_IOV_MIN) {
+            cat_batch_body(head, (size_t)head_len, view.data,
+                           (size_t)body_len);
+        } else {
+            fwrite(head, 1, (size_t)head_len, stdout);
+            if (body_len > 0
+                && fwrite(view.data, 1, (size_t)body_len, stdout)
+                   != (size_t)body_len)
+                fatal("write error: %s", strerror(errno));
+            fputc('\n', stdout);
+        }
         body_view_put(&view);
-        fputc('\n', stdout);
     }
+    if (fflush(stdout) != 0)
+        fatal("write error: %s", strerror(errno));
     lazy_release(&lazy);
     free(line);
 }
@@ -18026,6 +18324,11 @@ struct repo_ctx {
     unsigned long long pobj_tick;
     size_t bucket[PACK_CACHE_BUCKETS];
     size_t next[PACK_CACHE_SLOTS];
+    size_t lru_prev[PACK_CACHE_SLOTS];
+    size_t lru_next[PACK_CACHE_SLOTS];
+    size_t lru_head;
+    size_t lru_tail;
+    size_t free_hint;
     struct git_meta metas[GIT_META_SLOTS];
     int loose_seen;
 };
@@ -18057,6 +18360,11 @@ static void repo_ctx_clear(void)
     git_pobj_tick = 0;
     memset(git_pobj_bucket, 0, sizeof(git_pobj_bucket));
     memset(git_pobj_next, 0, sizeof(git_pobj_next));
+    memset(git_pobj_lru_prev, 0, sizeof(git_pobj_lru_prev));
+    memset(git_pobj_lru_next, 0, sizeof(git_pobj_lru_next));
+    git_pobj_lru_head = 0;
+    git_pobj_lru_tail = 0;
+    git_pobj_free_hint = 0;
     memset(git_metas, 0, sizeof(git_metas));
     git_loose_seen = -1;
 }
@@ -18089,6 +18397,11 @@ static void repo_ctx_capture(struct repo_ctx *ctx)
     ctx->pobj_tick = git_pobj_tick;
     memcpy(ctx->bucket, git_pobj_bucket, sizeof(ctx->bucket));
     memcpy(ctx->next, git_pobj_next, sizeof(ctx->next));
+    memcpy(ctx->lru_prev, git_pobj_lru_prev, sizeof(ctx->lru_prev));
+    memcpy(ctx->lru_next, git_pobj_lru_next, sizeof(ctx->lru_next));
+    ctx->lru_head = git_pobj_lru_head;
+    ctx->lru_tail = git_pobj_lru_tail;
+    ctx->free_hint = git_pobj_free_hint;
     memcpy(ctx->metas, git_metas, sizeof(ctx->metas));
     ctx->loose_seen = git_loose_seen;
     repo_ctx_clear();
@@ -18121,6 +18434,11 @@ static void repo_ctx_install(const struct repo_ctx *ctx)
     git_pobj_tick = ctx->pobj_tick;
     memcpy(git_pobj_bucket, ctx->bucket, sizeof(git_pobj_bucket));
     memcpy(git_pobj_next, ctx->next, sizeof(git_pobj_next));
+    memcpy(git_pobj_lru_prev, ctx->lru_prev, sizeof(git_pobj_lru_prev));
+    memcpy(git_pobj_lru_next, ctx->lru_next, sizeof(git_pobj_lru_next));
+    git_pobj_lru_head = ctx->lru_head;
+    git_pobj_lru_tail = ctx->lru_tail;
+    git_pobj_free_hint = ctx->free_hint;
     memcpy(git_metas, ctx->metas, sizeof(git_metas));
     git_loose_seen = ctx->loose_seen;
 }

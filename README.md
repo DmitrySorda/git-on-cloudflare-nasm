@@ -63,7 +63,13 @@
 `make verify-minigit` — 5527 сверок против git; формы вызовов первого
 потребителя разбирает `tools/gitsignals_usage.py`. Цели проекта и состояние —
 `docs/MINIGIT.md`; что не дословно и что ждёт ядра — docs/PROTOCOL.md, разделы
-39–70 (в том числе потеря скорости на тысячах ссылок — `tools/realrepo_check.py`).
+39–73 (в том числе потеря скорости на тысячах ссылок — `tools/realrepo_check.py`).
+
+Кросс-платформа (цель владельца): порт ядра на AArch64 начат 2026-12-13 в
+отдельном репозитории `aarch64-kernel/` (свой git, GNU as/ld для aarch64,
+прогон под qemu-aarch64 без root). Статус и план модулей —
+`aarch64-kernel/docs/PORTING.md`; спецификация среза — `tasks/minigit-26.md`;
+реестр долгов — `docs/DEBTS.md`.
 
 ## Как проверять
 

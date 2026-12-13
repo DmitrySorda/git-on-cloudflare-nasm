@@ -3386,6 +3386,42 @@ HRY-LX1 (Android 10, arm64-v8a) через `scripts/device-test.sh`; `build/devi
 Остаток порта: 9б (odb, odbio, history, packread — в работе), 10 (capi под AAPCS64),
 сборка драйвера через NDK и прогон самого мини-гита на устройстве.
 
+## 79. Этап 69: порт AArch64 — партия 6 (packread, odb, odbio, history)
+
+Репозиторий `aarch64-kernel`, коммит a4ed7f4. Принято после независимой пересборки: **18 модулей PASS**
+(crc32 16, adler32 43, sha1 33, sha256 33, b64 93, ofsdelta 23, delta 155, huff 48,
+deflate 264, inflate 615, pack 71, objmodel 113, refs 152, idxhash 80, packread 178,
+odb 349, odbio 131, history 456); `check-tables` PASS; дифференциал с x86-64 ядром —
+поток 2 072 704 байта, совпал байт в байт (новые фазы: packread 5, odb 11, odbio 4,
+history 6; указатели печатаются смещениями от базы).
+
+Прогон на реальном Android (HRY-LX1, Android 10, arm64-v8a): **18/18 PASS** через
+`scripts/device-test.sh`; `build/device-pack.tgz` пересобран (18 харнессов, 212 КБ).
+
+Эталоны — настоящий git: packread сверен с `git verify-pack -v`, наш собранный пак принят
+`git index-pack`; odb — с `ls-tree`, `rev-parse^{}`, `rev-parse --disambiguate`, `rev-parse --short`
+(последняя останавливает генерацию при расхождении правила сокращения); odbio — тела из
+`git cat-file`, SHA из `rev-list`, записи против `git hash-object -t blob`; history — с
+`git rev-list --parents` и `%ct`/`%ci` (121 случай, эталоны сверены с git).
+
+**Найден дефект x86-64 ядра (основной проект!).** При дифференциале фазы `odb_resolve_deref`
+x86-64-ядро отвечает «объекта нет» там, где модель и AArch64 находят объект: `odb_idx_varint`-
+таблица описывает 22 строки, `odb_idx_hash_find` находит первую строку индекса, но не вторую.
+Функция в AArch64 проверена харнессом odb (349 случаев против модели, сверенной с git
+`rev-parse`), поэтому это баг ОСНОВНОГО проекта, а не порта. Внесён в `docs/DEBTS.md` как
+C-12 (нужен отдельный срез основного проекта: воспроизведение, починка, стенд).
+
+Ошибки истории, найденные при починке (не в порте, а в данных): таблица «уже видели» —
+2^n записей по 24 байта (для n=8 нужно 6144, в харнессе было 2048); SHA в векторах истории
+были ASCII-текстом 40 байт вместо двоичных 20 (запись очереди 28 байт разъезжалась);
+плюс реальный баг порта — `odb_prefix_candidates` затирал x25/x26 без сохранения
+(нашёл драйвер, а не харнесс) — исправлено.
+
+Что осталось: модуль 10 (`capi` под AAPCS64), сборка драйвера под aarch64-linux-gnu (qemu)
+и под Android через NDK 27.3, интеграционный прогон мини-гита на временных репозиториях с
+проверкой настоящим git — это следующая (финальная по ядру) партия; после неё — ОС-цели
+(iOS/Windows/macOS) и настройка памяти под мобильные (A-3).
+
 Не перенесено (следующий срез): deflate/inflate (модуль 7б) — count_tokens, build_clc,
 cost_*, emit_*, lz_token*, deflate_dyn/_lim/_multi; затем pack/objmodel, refs/odb/odbio/history/
 idxhash, packread/deltaapply/capi. Скорость не тюнинговалась; sha1/sha256 и хеш-таблицы

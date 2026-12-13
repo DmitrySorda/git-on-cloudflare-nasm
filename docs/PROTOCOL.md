@@ -3357,6 +3357,35 @@ ARM Cortex без qemu-эмуляции. Прежние прогоны были 
 history, packread, deltaapply), 10 (capi под AAPCS64), сборка драйвера мини-гита через
 NDK 27.3 (aarch64-linux-android21-clang проверен) и прогон уже самого мини-гита на устройстве.
 
+## 78. Этап 68: порт AArch64 — партия 5 (pack, objmodel, refs, idxhash) и прогон 14 модулей на Android
+
+Репозиторий `aarch64-kernel`, коммит 018821d. Перенесено: `pack.S` (5 функций), `objmodel.S`
+(obj_parse_header, obj_header_encode, sha_hex_to_bin/bin_to_hex, commit_next_sha/commit_tree_sha),
+`refs.S` (правила имён, разбор loose и packed-refs, odb_idx_parse_line, таблицы смещений/hex/space),
+`idxhash.S` (odb_idx_hash_build/find, odb_get_hashed). Независимая пересборка с нуля:
+**14 модулей PASS** — pack 71, objmodel 113, refs 152, idxhash 80 случаев (+416 новых);
+`check-tables` PASS (22 проверки, 7 новых: ref_disp/ref_hex/ref_space 768 байт, .rodata refs,
+.rodata objmodel, 5 констант пака); дифференциал с x86-64: поток 2 038 254 байт, cmp совпал.
+
+Векторы сверены настоящим git, а не только моделью: `git index-pack`/`verify-pack` принимают
+собранные нами паки (включая OFS-дельту, SHA итогового объекта сверен), `git check-ref-format`
+подтверждает 49 случаев правил имён, `git pack-refs`+`for-each-ref` сверяют перечисление
+настоящего packed-refs (7 ссылок с peeled-строкой), `cat-file`/`rev-parse` — разбор коммитов
+с двумя родителями.
+
+Прогон на реальном устройстве (телефон владельца): **14/14 PASS** — те же числа на
+HRY-LX1 (Android 10, arm64-v8a) через `scripts/device-test.sh`; `build/device-pack.tgz`
+пере-собран с 14 харнессами (156 КБ) для пути через Termux.
+
+Инцидент процесса (честно): пока исполнитель работал, оркестратор сделал `git add -A` в этом
+же репозитории под сообщением о прогоне на Android — недоделанные файлы партии 5 попали в
+коммит a64bd17, а полное содержимое пришло следующим коммитом. Правило впредь: пока в
+репозитории работает исполнитель, `git add -A` не делать — индексировать только известные
+файлы или дожидаться сдачи.
+
+Остаток порта: 9б (odb, odbio, history, packread — в работе), 10 (capi под AAPCS64),
+сборка драйвера через NDK и прогон самого мини-гита на устройстве.
+
 Не перенесено (следующий срез): deflate/inflate (модуль 7б) — count_tokens, build_clc,
 cost_*, emit_*, lz_token*, deflate_dyn/_lim/_multi; затем pack/objmodel, refs/odb/odbio/history/
 idxhash, packread/deltaapply/capi. Скорость не тюнинговалась; sha1/sha256 и хеш-таблицы

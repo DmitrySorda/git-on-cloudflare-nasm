@@ -11,7 +11,7 @@
 
 | ID | Долг | Состояние |
 | --- | --- | --- |
-| A-1 | Кросс-платформа: запуск на aarch64/ARM, Android, iOS, Windows, macOS. Ядро — NASM x86-64, других целей сборки нет | В РАБОТЕ с 2026-12-13: порт на AArch64 в отдельном репозитории `aarch64-kernel/`. Готовы модули 1–7 (crc32 16, adler32 43, sha1 33, sha256 33, b64 93, ofsdelta 23, delta 155, huff 48, deflate 264, inflate 615 случаев; qemu + дифференциал с x86-64 ядром: 2 023 047 байт потока). В работе: pack/objmodel/refs/idxhash. Впереди: odb/odbio/history/packread/deltaapply, capi, драйвер под aarch64, ОС-цели, прогоны на Android-устройстве |
+| A-1 | Кросс-платформа: запуск на aarch64/ARM, Android, iOS, Windows, macOS. Ядро — NASM x86-64, других целей сборки нет | В РАБОТЕ с 2026-12-13: порт на AArch64 в отдельном репозитории `aarch64-kernel/`. Готовы модули 1–8 и 9а (14 модулей, 1553 случая: crc32 16, adler32 43, sha1 33, sha256 33, b64 93, ofsdelta 23, delta 155, huff 48, deflate 264, inflate 615, pack 71, objmodel 113, refs 152, idxhash 80; qemu + дифференциал с x86-64 ядром: 2 038 254 байта потока; прогон на реальном Android HRY-LX1 — 14/14 PASS). В работе: odb/odbio/history/packread. Впереди: capi, драйвер под aarch64, ОС-цели |
 | A-2 | Кросс-платформенный драйвер: C-часть собирается переносимо, но не проверена ни на одной не-Linux платформе (syscalls: pread/pwrite/mmap, file layout) | Не начато; ждёт готовности ядра AArch64 |
 | A-3 | Память под мобильные: арена тел 256 МиБ и кэш паков 64 МиБ фиксированы | Не начато; нужно сделать настраиваемым (срез после порта) |
 

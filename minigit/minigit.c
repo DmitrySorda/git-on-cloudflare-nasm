@@ -1924,8 +1924,8 @@ static int loose_meta(const char *hex, const char *path, uint64_t file_len,
     static const uint64_t caps[3] = {
         LOOSE_HEAD_CAP_SMALL, LOOSE_HEAD_CAP_MID, LOOSE_HEAD_CAP_BIG
     };
-    uint64_t want;
-    uint64_t got = 0;
+    size_t want;
+    size_t got = 0;
     uint64_t cap;
     uint64_t len;
     uint64_t at;
@@ -1942,9 +1942,11 @@ static int loose_meta(const char *hex, const char *path, uint64_t file_len,
     fd = open(path, O_RDONLY);
     if (fd < 0)
         return 0;               /* файл исчез — объекта нет, как у git */
-    want = file_len < (uint64_t)sizeof(head) ? file_len : (uint64_t)sizeof(head);
+    want = file_len < (uint64_t)sizeof(head) ? (size_t)file_len : sizeof(head);
+    if (want > sizeof(head))
+        want = sizeof(head);    /* кламп: компилятор видит границу буфера */
     while (got < want) {
-        ssize_t n = pread(fd, head + got, (size_t)(want - got), (off_t)got);
+        ssize_t n = pread(fd, head + got, want - got, (off_t)got);
 
         if (n < 0) {
             if (errno == EINTR)
@@ -1953,7 +1955,9 @@ static int loose_meta(const char *hex, const char *path, uint64_t file_len,
         }
         if (n == 0)
             break;
-        got += (uint64_t)n;
+        got += (size_t)n;
+        if (got > want)
+            got = want;    /* pread не отдаёт больше запрошенного; кламп — для компилятора */
     }
     close(fd);
     if (got == 0) {

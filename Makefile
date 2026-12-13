@@ -160,7 +160,7 @@ test: build
 	@set -e; $(BIN); echo "векторы: все проверки совпали, код выхода 0"
 
 CC      ?= gcc
-CFLAGS  ?= -O0 -fno-stack-protector -fno-pie -no-pie -Wall -Wextra
+CFLAGS  ?= -O2 -fno-stack-protector -fno-pie -no-pie -Wall -Wextra
 
 # Вызов ядра из C: ссылочные объектники подключаются к программе на C и
 # доказывают, что структура запроса и callback'и — System V AMD64.
@@ -172,7 +172,7 @@ check-c-call: $(BUILD)/call_from_c
 
 # Мини-git: программа на C поверх ядра (minigit/). Ядро подключается теми
 # же ссылочными объектниками, что и в check-c-call; ABI — System V AMD64.
-$(MINIGIT): minigit/minigit.c minigit/kernel.h $(OBJS) | $(DIR)
+$(MINIGIT): minigit/minigit.c minigit/kernel.h $(OBJS) Makefile | $(DIR)
 	$(CC) $(CFLAGS) -o $@ minigit/minigit.c $(OBJS)
 
 minigit: $(MINIGIT)

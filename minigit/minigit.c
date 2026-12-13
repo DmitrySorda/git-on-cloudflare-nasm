@@ -13307,6 +13307,402 @@ static char *ref_effective_name(const char *dir, const char *name)
     }
     return current;
 }
+
+/* ------------------------------------------------ журналы ссылок (срез 28)
+ *
+ * Долг C-2: до среза мини-гит не писал reflog ни при каком изменении ссылок.
+ * Правила сняты пробами настоящего git 2.53.0 (LC_ALL=C, герметично:
+ * HOME/XDG/GIT_CONFIG_NOSYSTEM подменены, даты фиксированы) —
+ * build/minigit-28_probe_{a..n}.{sh,log}:
+ *   * строка журнала: «<old40> <new40> <Имя> <<адрес>> <секунды> <пояс>», а
+ *     если сообщение непустое — ещё табуляция и сообщение; перевод строки в
+ *     конце (пробы A1-A3, A16). Пустой old — сорок нулей. Без -m сообщения
+ *     нет вовсе: табуляции в строке тоже нет (A2, A7, A16);
+ *   * сообщение -m нормализуется: пробелы по краям срезаются, любая
+ *     последовательность пробельных байтов (пробел, табуляция, перевод
+ *     строки) сжимается в ОДИН пробел (A4, A5, K10); «-m ""» — отказ
+ *     «fatal: Refusing to perform update with empty message.» (A5);
+ *   * подпись — КОММИТЕР и его время (A1: «C O Mitter <committer@example.com>
+ *     1112904793 +0200» при GIT_COMMITTER_DATE); у git пустое имя переменной
+ *     подменяется именем из пароля (A13);
+ *   * пишутся журналы HEAD, refs/heads…, refs/remotes…, refs/notes… — по
+ *     умолчанию НЕ пишутся refs/tags…, refs/signals…, refs/stash,
+ *     ORIG_HEAD и прочие имена вне refs/ (A10-A12, B1);
+ *   * core.logAllRefUpdates: true (умолчание рабочего репозитория; ключ
+ *     «logallrefupdates = true» пишет сам init), false — журналы не
+ *     СОЗДАЮТСЯ (существующие при этом дописываются — пробы N3, N4),
+ *     always — пишется всё, включая теги и ORIG_HEAD (B3); у голого
+ *     репозитория умолчание — выключено (B1, B4); негодное значение —
+ *     «fatal: bad boolean config value '<v>' for 'core.logallrefupdates'»
+ *     и 128 (B5);
+ *   * обновление ссылки, на которую указывает HEAD, пишет И logs/HEAD — даже
+ *     когда значение не изменилось (проба K1); остальные ссылки при
+ *     неизменном значении строки не дают; «update-ref HEAD <sha>» пишет
+ *     ТОЛЬКО logs/HEAD (N6);
+ *   * удаление ссылки (-d, delete) снимает её файл журнала (A6, K9);
+ *   * pack-refs журналы не трогает (B6, N10); fetch пишет журнал ТОЛЬКО для
+ *     реально обновлённых ссылок с сообщением «<командная строка>: <глагол>»
+ *     (B7, K4, K5), push — «push» в журнале приёмника (L1-L3), подпись
+ *     приёмника — из его config, если в окружении подписи нет (L5).
+ */
+#define REFLOG_MODE_NEVER 0
+#define REFLOG_MODE_NORMAL 1
+#define REFLOG_MODE_ALWAYS 2
+
+static const char reflog_null_hex[] =
+    "0000000000000000000000000000000000000000";
+
+/* Голый ли репозиторий: ключ core.bare главнее раскладки (как и у приёмника
+ * push, срез 71). Раскладка: у рабочего дерева git-каталог значится «.git». */
+static int reflog_repo_bare(void)
+{
+    const char *value = cfg_get("core.bare");
+    int flag = 0;
+
+    if (value != NULL && cfg_bool_value(value, &flag))
+        return flag;
+    if (backend != BACKEND_GIT || git_dir == NULL)
+        return 1;
+    return strcmp(cfg_last_component(git_dir), ".git") != 0;
+}
+
+/* Режим core.logAllRefUpdates — один раз на процесс (ключ читается слоями
+ * среза 71: файлы и «-c»). */
+static int reflog_mode(void)
+{
+    static int done;
+    static int mode = REFLOG_MODE_NORMAL;
+    const char *value;
+    int flag = 0;
+
+    if (done)
+        return mode;
+    done = 1;
+    value = cfg_get("core.logAllRefUpdates");
+    if (value == NULL) {
+        mode = reflog_repo_bare() ? REFLOG_MODE_NEVER : REFLOG_MODE_NORMAL;
+        return mode;
+    }
+    if (cfg_same(value, "always"))
+        mode = REFLOG_MODE_ALWAYS;
+    else if (cfg_bool_value(value, &flag))
+        mode = flag ? REFLOG_MODE_NORMAL : REFLOG_MODE_NEVER;
+    else
+        fatal("bad boolean config value '%s' for 'core.logallrefupdates'",
+              value);
+    return mode;
+}
+
+/* Создаёт ли журнал ссылки политика из ключа (таблица умолчания). Нужна и
+ * приёмнику push: у него СВОЙ core.logAllRefUpdates. */
+static int reflog_autocreate_mode(int mode, const char *refname)
+{
+    if (mode == REFLOG_MODE_ALWAYS)
+        return 1;
+    if (mode == REFLOG_MODE_NEVER)
+        return 0;
+    return strcmp(refname, "HEAD") == 0
+           || strncmp(refname, "refs/heads/", 11) == 0
+           || strncmp(refname, "refs/remotes/", 13) == 0
+           || strncmp(refname, "refs/notes/", 11) == 0;
+}
+
+/* Создаёт ли git журнал этой ссылки, если его ещё нет. */
+static int reflog_autocreate(const char *refname)
+{
+    return reflog_autocreate_mode(reflog_mode(), refname);
+}
+
+/* Каталог, под которым лежит «logs»: у ссылок — общий каталог ссылок (у
+ * worktree он общий), у HEAD — каталог HEAD. */
+static const char *reflog_logs_root(int head)
+{
+    if (backend != BACKEND_GIT)
+        return store_dir();
+    return head ? head_root(git_dir) : refs_root();
+}
+
+static char *reflog_path_of(const char *root, const char *refname)
+{
+    char *logs = join_path(root, "logs");
+    char *path = join_path(logs, refname);
+
+    free(logs);
+    return path;
+}
+
+/* Имя, на которое указывает HEAD (символическая ссылка); NULL — HEAD
+ * отсоединён или ссылки нет. */
+static char *reflog_head_target(void)
+{
+    char *path = join_path(reflog_logs_root(1), "HEAD");
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    unsigned char bin[20];
+    const char *target = NULL;
+    size_t target_len = 0;
+    char *result = NULL;
+
+    if (content != NULL
+        && parse_loose_ref(content, len, bin, &target, &target_len) == 2
+        && target != NULL && target_len > 0) {
+        result = xmalloc(target_len + 1);
+        memcpy(result, target, target_len);
+        result[target_len] = 0;
+    }
+    free(content);
+    free(path);
+    return result;
+}
+
+/* Подпись записи журнала — коммитер, но БЕЗ отказа при отсутствии подписи:
+ * у git запись журнала (и приёмника push) тогда пишется как
+ * «<пользователь> <<пользователь>@<хост>.(none)>» — проба S:
+ * «sorda <sorda@pc-generic.(none)>». Порядок источников тот же, что у
+ * коммитера (срез 71): окружение, затем <роль>.* / user.* из КОНФИГУРАЦИИ,
+ * затем имя из пароля. Время — GIT_COMMITTER_DATE или «сейчас».
+ * Считается один раз на процесс, как у git. */
+static void reflog_who(struct commit_ident *out)
+{
+    static int done;
+    static struct commit_ident cached;
+    const char *env;
+    const char *value;
+    char fallback[320];
+
+    if (!done) {
+        memset(&cached, 0, sizeof(cached));
+        env = getenv("GIT_COMMITTER_NAME");
+        if (env != NULL && env[0] != '\0') {
+            value = env;
+        } else {
+            value = cfg_get("committer.name");
+            if (value == NULL)
+                value = cfg_get("user.name");
+        }
+        if (value == NULL || value[0] == '\0') {
+            char *auto_name = ident_auto_name();
+
+            value = auto_name != NULL ? auto_name : "unknown";
+        }
+        cached.name = ident_clean_name(value);
+        env = getenv("GIT_COMMITTER_EMAIL");
+        if (env == NULL || env[0] == '\0')
+            env = getenv("EMAIL");
+        if (env != NULL && env[0] != '\0') {
+            cached.email = xstrdup(env);
+        } else {
+            value = cfg_get("committer.email");
+            if (value == NULL)
+                value = cfg_get("user.email");
+            if (value != NULL && value[0] != '\0') {
+                cached.email = xstrdup(value);
+            } else {
+                /* автоматический адрес: <пользователь>@<хост>.(none) */
+                char host[256];
+                struct passwd *pw = getpwuid(getuid());
+
+                host[0] = '\0';
+                if (gethostname(host, sizeof(host) - 1) != 0)
+                    host[0] = '\0';
+                host[sizeof(host) - 1] = '\0';
+                snprintf(fallback, sizeof(fallback), "%s@%s.(none)",
+                         pw != NULL && pw->pw_name != NULL ? pw->pw_name
+                                                           : "unknown",
+                         host);
+                cached.email = xstrdup(fallback);
+            }
+        }
+        env = getenv("GIT_COMMITTER_DATE");
+        if (env != NULL && env[0] != '\0'
+            && parse_date_value(env, &cached.when, &cached.tz)) {
+            /* дата из окружения */
+        } else {
+            cached.when = (int64_t)time(NULL);
+            cached.tz = local_tz_offset(cached.when);
+        }
+        done = 1;
+    }
+    *out = cached;
+}
+
+/* Подпись приёмника push: его окружение, затем ЕГО config (проба L5), и лишь
+ * потом наша подпись (время всё равно коммитерское). */
+static void reflog_who_peer(const char *peer_root, const char *peer_git_dir,
+                            struct commit_ident *out)
+{
+    char buf[512];
+    const char *env;
+
+    reflog_who(out);
+    env = getenv("GIT_COMMITTER_NAME");
+    if (env != NULL && env[0] != 0)
+        out->name = xstrdup(env);
+    else if (cfg_peer_value(peer_root, peer_git_dir, "user.name", buf,
+                            sizeof(buf)))
+        out->name = xstrdup(buf);
+    env = getenv("GIT_COMMITTER_EMAIL");
+    if (env == NULL || env[0] == 0)
+        env = getenv("EMAIL");
+    if (env != NULL && env[0] != 0)
+        out->email = xstrdup(env);
+    else if (cfg_peer_value(peer_root, peer_git_dir, "user.email", buf,
+                            sizeof(buf)))
+        out->email = xstrdup(buf);
+}
+
+/* Сообщение записи: края срезаются, пробельные байты сжимаются в один пробел
+ * (пробы A4, A5, K10). NULL или пусто — сообщения нет. */
+static char *reflog_message(const char *msg)
+{
+    struct bytebuf out;
+    const char *p;
+    int space = 0;
+
+    if (msg == NULL)
+        return NULL;
+    memset(&out, 0, sizeof(out));
+    for (p = msg; *p != 0; p++) {
+        unsigned char c = (unsigned char)*p;
+
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v'
+            || c == '\f') {
+            space = 1;
+            continue;
+        }
+        if (space && out.len > 0)
+            bytebuf_add(&out, " ", 1);
+        space = 0;
+        bytebuf_add(&out, p, 1);
+    }
+    bytebuf_add(&out, "", 1);   /* завершающий ноль */
+    return (char *)out.data;
+}
+
+/* Дописать запись в <root>/logs/<refname>. Файла нет — он создаётся, только
+ * если autocreate (ключ решает ЛИШЬ создание: существующий журнал git
+ * дописывает всегда — пробы N3, N4). Права 0666 & ~umask, каталоги
+ * создаются (проба N8). */
+static void reflog_append_at(const char *root, const char *refname,
+                             int autocreate, const char *old_hex,
+                             const char *new_hex, const char *msg,
+                             const char *peer_root, const char *peer_git_dir)
+{
+    char *path = reflog_path_of(root, refname);
+    char *clean;
+    char tz[8];
+    char line[1024];
+    struct stat st;
+    struct commit_ident who_value;
+    const struct commit_ident *who = &who_value;
+    size_t len;
+    size_t done = 0;
+    int fd;
+
+    if (lstat(path, &st) != 0) {
+        if (!autocreate) {
+            free(path);
+            return;
+        }
+        mkdir_parents(path);
+    }
+    /* Подпись нужна ТОЛЬКО когда запись действительно пишется: иначе
+     * «update-ref при отсутствии подписи» падал бы даже там, где git журнала
+     * не ведёт (стенд 38, push в голый приёмник без user.*). */
+    if (peer_root != NULL)
+        reflog_who_peer(peer_root, peer_git_dir, &who_value);
+    else
+        reflog_who(&who_value);
+    clean = reflog_message(msg);
+    ident_tz_string(who->tz, tz);
+    snprintf(line, sizeof(line), "%s %s %s <%s> %lld %s", old_hex, new_hex,
+             who->name, who->email, (long long)who->when, tz);
+    len = strlen(line);
+    if (clean != NULL && clean[0] != 0) {
+        size_t text = strlen(clean);
+
+        if (len + text + 2 < sizeof(line)) {
+            line[len++] = '\t';
+            memcpy(line + len, clean, text);
+            len += text;
+        }
+    }
+    line[len++] = '\n';
+    free(clean);
+    fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0)
+        fatal("cannot append to reflog '%s': %s", path, strerror(errno));
+    while (done < len) {
+        ssize_t n = write(fd, line + done, len - done);
+
+        if (n <= 0)
+            fatal("cannot write reflog '%s': %s", path, strerror(errno));
+        done += (size_t)n;
+    }
+    if (close(fd) != 0)
+        fatal("cannot close reflog '%s': %s", path, strerror(errno));
+    free(path);
+}
+
+/* Снять файл журнала (удаление ссылки, проба K9). */
+static void reflog_remove_at(const char *root, const char *refname)
+{
+    char *path = reflog_path_of(root, refname);
+
+    if (unlink(path) != 0 && errno != ENOENT)
+        fatal("cannot delete reflog '%s': %s", path, strerror(errno));
+    free(path);
+}
+
+/* Записать журнал СВОЕЙ ссылки (только при изменении значения). */
+static void reflog_append_ref(const char *refname, const char *old_hex,
+                              const char *new_hex, const char *msg)
+{
+    if (strcmp(old_hex, new_hex) == 0)
+        return;
+    reflog_append_at(reflog_logs_root(0), refname, reflog_autocreate(refname),
+                     old_hex, new_hex, msg, NULL, NULL);
+}
+
+/* Записать журнал HEAD (та же строка, что у ссылки). */
+static void reflog_append_head(const char *old_hex, const char *new_hex,
+                               const char *msg)
+{
+    reflog_append_at(reflog_logs_root(1), "HEAD", reflog_autocreate("HEAD"),
+                     old_hex, new_hex, msg, NULL, NULL);
+}
+
+/* Журналы после УСПЕШНОГО изменения одной ссылки:
+ *   * собственная запись ссылки — только при реальном изменении значения
+ *     (проба K1: повторная запись того же SHA строки у ветки не даёт);
+ *   * logs/HEAD — когда менялась ссылка, на которую указывает HEAD, В ТОМ
+ *     ЧИСЛЕ при неизменном значении (K1), и при «update-ref HEAD <sha>»
+ *     (журнал САМОЙ ССЫЛКИ при этом тоже пишется, проба A);
+ *   * удаление снимает файл журнала ссылки (A6, K9). */
+static void reflog_after_update(const char *name, const char *target,
+                                const char *old_hex, const char *new_hex,
+                                int deleted, const char *msg)
+{
+    char *head = reflog_head_target();
+    int is_head = strcmp(name, "HEAD") == 0;
+    int head_points = head != NULL && strcmp(head, target) == 0;
+
+    if (deleted) {
+        if (!is_head)
+            reflog_remove_at(reflog_logs_root(0), target);
+        free(head);
+        return;
+    }
+    /* Запись ЦЕЛИ пишется всегда, когда значение изменилось, — даже если в
+     * команде названо «HEAD» (проба A: «update-ref HEAD <old>» на пустом
+     * каталоге журналов создаёт И logs/HEAD, И logs/refs/heads/main с одной
+     * и той же строкой). Удаление снимает только файл журнала ссылки. */
+    reflog_append_ref(target, old_hex, new_hex, msg);
+    if (is_head || head_points)
+        reflog_append_head(old_hex, new_hex, msg);
+    free(head);
+}
+
 /* Значение ссылки — имя объекта, как у git: полный 40 hex, сокращённый SHA
  * или имя ревизии (пробы X1, X3: git разрешает "main" и "HEAD"). Разрешение —
  * общая функция resolve_rev: правила префиксов и поиск по индексу ядра, своих
@@ -13589,10 +13985,11 @@ static void ref_git_apply(const char *dir, const struct ref_change *change,
  * формы вызова: 1 у «-d», 128 у прочих (пробы I2, J3, L9). */
 static int update_ref_apply_git(struct store *store, struct lazy_refs *lazy,
                                 const char *dir, struct ref_change *list,
-                                size_t count, int ctx)
+                                size_t count, int ctx, const char *msg)
 {
     struct ref_change **order;
     struct ref_lock *locks;
+    char *old_values;
     size_t i;
     size_t taken = 0;
     int code = 128;
@@ -13643,8 +14040,28 @@ static int update_ref_apply_git(struct store *store, struct lazy_refs *lazy,
         }
     }
     if (rc == 0) {
+        /* Срез 28: старое значение каждой ссылки снимается ДО записи (журнал
+         * пишется по нему), затем запись, затем журналы. */
+        old_values = xmalloc(count * 41);
+        for (i = 0; i < count; i++) {
+            if (!lazy_find(lazy, order[i]->target, strlen(order[i]->target),
+                           old_values + i * 41))
+                memcpy(old_values + i * 41, reflog_null_hex, 41);
+        }
         for (i = 0; i < count; i++)
             ref_git_apply(dir, order[i], &locks[i], ctx);
+        for (i = 0; i < count; i++) {
+            int deleted = order[i]->verb == REF_VERB_DELETE
+                          || (order[i]->has_new
+                              && hex_is_null(order[i]->new_hex));
+
+            reflog_after_update(order[i]->name, order[i]->target,
+                                old_values + i * 41,
+                                deleted ? reflog_null_hex
+                                        : order[i]->new_hex,
+                                deleted, msg);
+        }
+        free(old_values);
     }
     /* Лок-файлов после команды не остаётся — ни при успехе (запись забрал
      * rename), ни при отказе (P5, L6, M1). */
@@ -13728,7 +14145,7 @@ static int stdin_token(const unsigned char *input, uint64_t *cursor,
  * Любая ошибка на первых двух фазах означает "ничего не записано" — так же
  * ведёт себя git (пробы N13, N14). */
 static int update_ref_stdin(struct store *store, struct lazy_refs *lazy,
-                            const char *dir)
+                            const char *dir, const char *msg)
 {
     static const char *const verbs[] = { "update", "create", "delete" };
     struct ref_change *list = NULL;
@@ -13979,14 +14396,32 @@ static int update_ref_stdin(struct store *store, struct lazy_refs *lazy,
      * в своём хранилище — прежний порядок (проверка всех, затем запись). */
     if (backend == BACKEND_GIT) {
         code = update_ref_apply_git(store, lazy, dir, list, count,
-                                    REF_CTX_STDIN);
+                                    REF_CTX_STDIN, msg);
         goto done;
     }
     for (i = 0; i < count; i++)
         if (change_check(store, lazy, dir, &list[i], REF_CTX_STDIN, &code) != 0)
             goto done;
-    for (i = 0; i < count; i++)
-        change_apply(dir, &list[i], REF_CTX_STDIN);
+    {
+        char *old_values = xmalloc(count * 41);
+
+        for (i = 0; i < count; i++) {
+            if (!lazy_find(lazy, list[i].target, strlen(list[i].target),
+                           old_values + i * 41))
+                memcpy(old_values + i * 41, reflog_null_hex, 41);
+        }
+        for (i = 0; i < count; i++)
+            change_apply(dir, &list[i], REF_CTX_STDIN);
+        for (i = 0; i < count; i++) {
+            int deleted = list[i].verb == REF_VERB_DELETE
+                          || (list[i].has_new && hex_is_null(list[i].new_hex));
+
+            reflog_after_update(list[i].name, list[i].target, old_values + i * 41,
+                                deleted ? reflog_null_hex : list[i].new_hex,
+                                deleted, msg);
+        }
+        free(old_values);
+    }
     code = 0;
 done:
     for (i = 0; i < count; i++) {
@@ -14001,7 +14436,8 @@ done:
  * update-ref -d <ref> [<old>]. */
 static int update_ref_one(struct store *store, struct lazy_refs *lazy,
                           const char *dir, int delete_mode, const char *name,
-                          const char *new_arg, const char *old_arg)
+                          const char *new_arg, const char *old_arg,
+                          const char *msg)
 {
     struct ref_change change;
     int ctx = delete_mode ? REF_CTX_DELETE : REF_CTX_UPDATE;
@@ -14042,7 +14478,7 @@ static int update_ref_one(struct store *store, struct lazy_refs *lazy,
     change.target = ref_effective_name(dir, name);
     if (backend == BACKEND_GIT) {
         /* .git: лок-файл, проверка под ним и запись через rename. */
-        code = update_ref_apply_git(store, lazy, dir, &change, 1, ctx);
+        code = update_ref_apply_git(store, lazy, dir, &change, 1, ctx, msg);
         free(change.name);
         free(change.target);
         return code;
@@ -14052,7 +14488,18 @@ static int update_ref_one(struct store *store, struct lazy_refs *lazy,
         free(change.target);
         return code;
     }
-    change_apply(dir, &change, ctx);
+    {
+        char old_hex[41];
+        int deleted = change.verb == REF_VERB_DELETE
+                      || (change.has_new && hex_is_null(change.new_hex));
+
+        if (!lazy_find(lazy, change.target, strlen(change.target), old_hex))
+            memcpy(old_hex, reflog_null_hex, 41);
+        change_apply(dir, &change, ctx);
+        reflog_after_update(change.name, change.target, old_hex,
+                            deleted ? reflog_null_hex : change.new_hex,
+                            deleted, msg);
+    }
     free(change.name);
     free(change.target);
     return 0;
@@ -14069,6 +14516,7 @@ static int cmd_update_ref(int argc, char **argv)
 {
     const char *args[3];
     const char *dir = refs_root();   /* у .git — общий каталог репозитория */
+    const char *reason = NULL;
     struct store store;
     struct lazy_refs lazy;
     int delete_mode = 0;
@@ -14099,7 +14547,22 @@ static int cmd_update_ref(int argc, char **argv)
                 usage_update_ref();
                 return 129;
             }
-            i++;                /* причина живёт только в reflog, его нет */
+            /* Срез 28: прикладной текст записи журнала. Пустой -m git
+             * отвергает до всякой работы (проба A5). */
+            if (argv[i + 1][0] == '\0') {
+                fputs("fatal: Refusing to perform update with empty "
+                      "message.\n", stderr);
+                return 128;
+            }
+            reason = argv[i + 1];
+            i++;
+            continue;
+        }
+        if (!end_opts && strncmp(arg, "-m", 2) == 0 && arg[2] != '\0') {
+            /* слипшаяся форма «-m<текст>»: у git значение — ВСЁ после «-m»,
+             * включая знак «=» (проба 06-dashed-msg: «-m='a   b  c'» даёт
+             * сообщение «=a b c»). */
+            reason = arg + 2;
             continue;
         }
         if (!end_opts && strcmp(arg, "--deref") == 0)
@@ -14136,7 +14599,7 @@ static int cmd_update_ref(int argc, char **argv)
         }
         store_open_refs(&store, dir);
         lazy_reset(&lazy, dir);
-        rc = update_ref_stdin(&store, &lazy, dir);
+        rc = update_ref_stdin(&store, &lazy, dir, reason);
         lazy_release(&lazy);
         close(store.idx_fd);
         close(store.bin_fd);
@@ -14150,7 +14613,7 @@ static int cmd_update_ref(int argc, char **argv)
         store_open_refs(&store, dir);
         lazy_reset(&lazy, dir);
         rc = update_ref_one(&store, &lazy, dir, 1, args[0], NULL,
-                            nargs == 2 ? args[1] : NULL);
+                            nargs == 2 ? args[1] : NULL, reason);
         lazy_release(&lazy);
         close(store.idx_fd);
         close(store.bin_fd);
@@ -14163,7 +14626,7 @@ static int cmd_update_ref(int argc, char **argv)
     store_open_refs(&store, dir);
     lazy_reset(&lazy, dir);
     rc = update_ref_one(&store, &lazy, dir, 0, args[0], args[1],
-                        nargs == 3 ? args[2] : NULL);
+                        nargs == 3 ? args[2] : NULL, reason);
     lazy_release(&lazy);
     close(store.idx_fd);
     close(store.bin_fd);
@@ -15694,8 +16157,11 @@ static int fi_apply_branches(struct store *store, struct lazy_refs *lazy,
             change.has_old = 1;
         }
         if (backend == BACKEND_GIT) {
+            /* Журнал fast-import не пишет — названное расхождение среза 28:
+             * сообщение git («fast-import») не снято пробами, а строка
+             * журнала должна совпадать байт в байт. */
             code = update_ref_apply_git(store, lazy, dir, &change, 1,
-                                        REF_CTX_UPDATE);
+                                        REF_CTX_UPDATE, NULL);
         } else if (change_check(store, lazy, dir, &change, REF_CTX_UPDATE,
                                 &code) == 0) {
             change_apply(dir, &change, REF_CTX_UPDATE);
@@ -19937,6 +20403,8 @@ struct transport_op {
     int action;                 /* 0 — ничего, 1 — запись, 2 — удаление */
     char *target;               /* имя ссылки, которая меняется */
     char hex[41];               /* новое значение */
+    char old_hex[41];           /* прежнее значение (журнал fetch, срез 28) */
+    int verb;                   /* 0 storing head, 1 fast-forward, 2 forced-update */
     int status;                 /* 1 — строка в FETCH_HEAD */
     int not_for_merge;          /* 1 — строка автоследования тега */
     char fh_sha[41];
@@ -20682,6 +21150,34 @@ static void usage_fetch(void)
  * Спец — каталог репозитория (настоящее .git: рабочее дерево, его .git,
  * голый, упакованный; или своё хранилище) либо файл-бандл. Сети — 129.
  * Без refspec тянется HEAD источника (как git, проба C8). */
+/* Журнал СВОЕЙ стороны при fetch. Форма строки — как у update-ref, но
+ * сообщение у git — «<командная строка>: <глагол>» (пробы B7, K4, K5:
+ * «fetch -q /path refs/heads/main:refs/remotes/origin/main: storing head»);
+ * глагол взят из вида обновления (storing head / fast-forward /
+ * forced-update — проба K4). Обновление ветки, на которую смотрит HEAD,
+ * пишет и logs/HEAD (проба M2). */
+static void fetch_reflog(const char *refname, const char *old_hex,
+                         const char *new_hex, int verb, const char *cmd)
+{
+    static const char *const verbs[] = {
+        "storing head", "fast-forward", "forced-update"
+    };
+    size_t need = strlen(cmd) + 32;
+    char *msg = xmalloc(need);
+    char *head;
+
+    snprintf(msg, need, "%s: %s", cmd, verbs[verb]);
+    reflog_append_at(reflog_logs_root(0), refname, reflog_autocreate(refname),
+                     old_hex, new_hex, msg, NULL, NULL);
+    head = reflog_head_target();
+    if (head != NULL && strcmp(head, refname) == 0)
+        reflog_append_at(reflog_logs_root(1), "HEAD",
+                         reflog_autocreate("HEAD"), old_hex, new_hex, msg,
+                         NULL, NULL);
+    free(head);
+    free(msg);
+}
+
 static int cmd_fetch(int argc, char **argv)
 {
     int quiet = 0;
@@ -21065,6 +21561,8 @@ static int cmd_fetch(int argc, char **argv)
             op->action = 1;
             op->target = xstrdup(match->dst);
             memcpy(op->hex, match->sha, 41);
+            memcpy(op->old_hex, reflog_null_hex, 41);
+            op->verb = 0;       /* новой ссылки: «storing head» (проба K4) */
             op->status = 1;
             memcpy(op->fh_sha, match->sha, 41);
             op->fh_desc = fetch_head_desc(match->src, display_spec);
@@ -21101,6 +21599,8 @@ static int cmd_fetch(int argc, char **argv)
             op->remote = xstrdup(transport_pretty(match->src));
             op->local = xstrdup(transport_pretty(match->dst));
             op->action = 1;
+            memcpy(op->old_hex, old, 41);
+            op->verb = 1;       /* продолжение: «fast-forward» (K4) */
             op->target = xstrdup(match->dst);
             memcpy(op->hex, match->sha, 41);
             op->status = 1;
@@ -21118,6 +21618,8 @@ static int cmd_fetch(int argc, char **argv)
             op->note = xstrdup("forced update");
             op->action = 1;
             op->target = xstrdup(match->dst);
+            memcpy(op->old_hex, old, 41);
+            op->verb = 2;       /* принудительное: «forced-update» (K4) */
             memcpy(op->hex, match->sha, 41);
             op->status = 1;
             memcpy(op->fh_sha, match->sha, 41);
@@ -21171,6 +21673,8 @@ static int cmd_fetch(int argc, char **argv)
         op->local = xstrdup(transport_pretty(tag->name));
         op->action = 1;
         op->target = xstrdup(tag->name);
+        memcpy(op->old_hex, reflog_null_hex, 41);
+        op->verb = 0;
         memcpy(op->hex, tag->sha, 41);
         op->status = 1;
         op->not_for_merge = 1;
@@ -21201,13 +21705,35 @@ static int cmd_fetch(int argc, char **argv)
         }
     }
     /* ---- применение ---- */
-    for (j = 0; j < ops.count; j++) {
-        struct transport_op *op = &ops.items[j];
+    {
+        /* Срез 28: сообщение журнала у git — командная строка целиком с
+         * глаголом (пробы K4, K5: «fetch -q <спец> <refspec>: storing
+         * head»). Глобальные опции (-C, -c) в неё не попадают — git их тоже
+         * снимает до команды. */
+        struct bytebuf cmd;
+        char *fetch_cmd;
 
-        if (op->action == 1)
-            transport_ref_put(is_local_git, local_refs, op->target, op->hex);
-        else if (op->action == 2)
-            transport_ref_delete(is_local_git, local_refs, op->target);
+        memset(&cmd, 0, sizeof(cmd));
+        bytebuf_add(&cmd, "fetch", 5);
+        for (i = 0; i < argc; i++) {
+            bytebuf_add(&cmd, " ", 1);
+            bytebuf_add(&cmd, argv[i], strlen(argv[i]));
+        }
+        bytebuf_add(&cmd, "", 1);
+        fetch_cmd = (char *)cmd.data;
+        for (j = 0; j < ops.count; j++) {
+            struct transport_op *op = &ops.items[j];
+
+            if (op->action == 1) {
+                transport_ref_put(is_local_git, local_refs, op->target,
+                                  op->hex);
+                fetch_reflog(op->target, op->old_hex, op->hex, op->verb,
+                             fetch_cmd);
+            } else if (op->action == 2) {
+                transport_ref_delete(is_local_git, local_refs, op->target);
+            }
+        }
+        free(fetch_cmd);
     }
     /* ---- FETCH_HEAD ---- */
     {
@@ -21445,6 +21971,47 @@ static void usage_push(void)
           "    -f, --[no-]force      force updates\n"
           "    --[no-]follow-tags    push missing but relevant tags\n"
           "\n", stderr);
+}
+
+/* Журнал ПРИЁМНИКА push. Пробы L1-L3: сообщение — ровно «push»; подпись —
+ * коммитер отправителя, а если в окружении подписи нет — из config ПРИЁМНИКА
+ * (L5). Ведётся по ЕГО ключу core.logAllRefUpdates с его умолчанием (голый
+ * приёмник журналов не ведёт — проба B8, logs появляются только при always).
+ * Обновление ссылки, на которую смотрит HEAD приёмника, пишет и его
+ * logs/HEAD (проба M3). */
+static void push_reflog(struct peer *peer, const char *refname,
+                        const char *old_hex, const char *new_hex)
+{
+    char cfg[64];
+    char head[512];
+    char *logs_root;
+    char *head_dir;
+    int mode = peer->nonbare ? REFLOG_MODE_NORMAL : REFLOG_MODE_NEVER;
+    int flag = 0;
+
+    if (peer->kind != PEER_GIT)
+        return;                 /* своё хранилище: git его не знает */
+    if (strcmp(old_hex, new_hex) == 0)
+        return;
+    if (peer_config_get(peer, "core", "logAllRefUpdates", cfg, sizeof(cfg))) {
+        if (cfg_same(cfg, "always"))
+            mode = REFLOG_MODE_ALWAYS;
+        else if (cfg_bool_value(cfg, &flag))
+            mode = flag ? REFLOG_MODE_NORMAL : REFLOG_MODE_NEVER;
+        else
+            fatal("bad boolean config value '%s' for "
+                  "'core.logallrefupdates'", cfg);
+    }
+    logs_root = peer->common != NULL ? peer->common : peer->path;
+    head_dir = peer->git_dir != NULL ? peer->git_dir : peer->path;
+    reflog_append_at(logs_root, refname,
+                     reflog_autocreate_mode(mode, refname), old_hex, new_hex,
+                     "push", logs_root, peer->git_dir);
+    if (peer_head_symref(peer, head, sizeof(head))
+        && strcmp(head, refname) == 0)
+        reflog_append_at(head_dir, "HEAD",
+                         reflog_autocreate_mode(mode, "HEAD"), old_hex,
+                         new_hex, "push", logs_root, peer->git_dir);
 }
 
 static int cmd_push(int argc, char **argv)
@@ -21890,15 +22457,42 @@ static int cmd_push(int argc, char **argv)
     {
         int peer_is_git = peer.kind == PEER_GIT;
 
+        /* Одна и та же ссылка может прийти двумя строками (явный refspec и
+         * автоследование annotated тега): у git запись журнала одна, поэтому
+         * повтор по тому же имени пропускается. */
+        const char **logged = xmalloc(sizeof(*logged) * ops.count);
+        size_t logged_count = 0;
+
         for (j = 0; j < ops.count; j++) {
             struct transport_op *op = &ops.items[j];
 
-            if (op->action == 1)
+            if (op->action == 1) {
+                char old_hex[41];
+                size_t k;
+                int seen = 0;
+
+                for (k = 0; k < logged_count; k++) {
+                    if (strcmp(logged[k], op->target) == 0)
+                        seen = 1;
+                }
+                if (!set_lookup(&peer.set, op->target, old_hex))
+                    memcpy(old_hex, reflog_null_hex, 41);
                 transport_ref_put(peer_is_git, peer.refs_dir, op->target,
                                   op->hex);
-            else if (op->action == 2)
+                if (!seen) {
+                    push_reflog(&peer, op->target, old_hex, op->hex);
+                    logged[logged_count++] = op->target;
+                }
+            } else if (op->action == 2) {
+                char old_hex[41];
+
+                if (!set_lookup(&peer.set, op->target, old_hex))
+                    memcpy(old_hex, reflog_null_hex, 41);
                 transport_ref_delete(peer_is_git, peer.refs_dir, op->target);
+                push_reflog(&peer, op->target, old_hex, reflog_null_hex);
+            }
         }
+        free(logged);
     }
     peer_ctx_end(&saved);
     /* ---- вывод ----
@@ -22350,71 +22944,6 @@ static void gc_write_pack(const char *objects_root, struct gc_pack *pack)
     gc_file_write(pack_dir, name, idx, idx_len);
     free(idx);
     free(pack_dir);
-}
-
-/* Рефлоги — корни gc (проба D1: коммит удалённой ветки со свежей записью
- * жив). Строка журнала: «<old> <new> <идентификация>» и сообщение после
- * табуляции; корни — оба SHA. Сроки жизни записей (reflog expire) не
- * считаются: берутся ВСЕ, поэтому недостижимое живёт дольше, чем у git
- * (названо в отчёте). Объекта, которого уже нет, в корни не берём: он
- * удалён раньше. */
-static void gc_reflog_file(const char *path, struct mg_list *roots)
-{
-    uint64_t len = 0;
-    unsigned char *content = read_file_if_exists(path, &len);
-    uint64_t pos = 0;
-
-    if (content == NULL)
-        return;
-    while (pos < len) {
-        uint64_t line_end = pos;
-        int field;
-
-        while (line_end < len && content[line_end] != '\n')
-            line_end++;
-        for (field = 0; field < 2; field++) {
-            uint64_t start = pos;
-            char hex[41];
-
-            while (pos < line_end && content[pos] != ' ')
-                pos++;
-            if (pos - start != 40)
-                break;
-            memcpy(hex, content + start, 40);
-            hex[40] = '\0';
-            if (git_hex_ok(hex, hex) && git_object_exists(hex))
-                mg_list_add(roots, hex);
-            while (pos < line_end && content[pos] == ' ')
-                pos++;
-        }
-        pos = line_end + 1;
-    }
-    free(content);
-}
-
-static void gc_reflog_dir(const char *path, struct mg_list *roots)
-{
-    DIR *dir = opendir(path);
-    struct dirent *item;
-
-    if (dir == NULL)
-        return;
-    while ((item = readdir(dir)) != NULL) {
-        char *child;
-        struct stat st;
-
-        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0)
-            continue;
-        child = join_path(path, item->d_name);
-        if (lstat(child, &st) == 0) {
-            if (S_ISDIR(st.st_mode))
-                gc_reflog_dir(child, roots);
-            else if (S_ISREG(st.st_mode))
-                gc_reflog_file(child, roots);
-        }
-        free(child);
-    }
-    closedir(dir);
 }
 
 /* Битый файл ссылки (ни 40 hex, ни строка ref:): у git это 128 «fatal: bad
@@ -22952,6 +23481,575 @@ static void usage_gc(void)
  * что объект каждой ссылки существует), затем снос старых паков, свободных
  * копий и мусора. При обрыве посередине репозиторий остаётся целым: объект в
  * двух паках или в паке и свободном файле — не ошибка git. */
+/* ------------------------------------------------ reflog expire (срез 28)
+ *
+ * Долг C-2, вторая половина: gc у git ПЕРЕД пакованием зовёт
+ * «git reflog expire --all» (GIT_TRACE, проба C1: pack-refs, reflog expire,
+ * repack, prune), а корни достижимости берутся уже из ОСТАВШИХСЯ записей.
+ * Правила сняты матрицей возрастов (пробы C3-C5, D, E, H, I):
+ *   * запись срезается, если её время МЕНЬШЕ порога «достижимых»
+ *     (gc.reflogExpire) ИЛИ если она недостижима и меньше порога
+ *     недостижимых (gc.reflogExpireUnreachable) — замерено: 30 суток живы,
+ *     31 срезаны при умолчаниях (H1: 27-30 keep, 31+ prune);
+ *   * умолчание ПРИ НЕЗАДАННЫХ ключах — 30 суток ОБА (створ H1, E1, E12:
+ *     gc без ключей срезает и достижимые, и недостижимые записи старше 30
+ *     суток — это НЕ то, что написано в man git-config про 90 суток: у
+ *     git 2.53.0 при несозданных ключах действует 30/30, проверено пробами
+ *     и расхождение названо в отчёте среза); ключ gc.reflogExpire=N меняет
+ *     порог достижимых (H3: 45.days → 40 keep, 46 prune), а если
+ *     gc.reflogExpireUnreachable НЕ задан, ОН ЖЕ становится порогом и
+ *     недостижимых (E5/E6: с --expire=90.days живы и записи 60 суток);
+ *     обратное неверно: один gc.reflogExpireUnreachable порог достижимых не
+ *     меняет (E3, E7);
+ *   * «never» выключает срез по своему порогу, «now»/«all» срезает всё
+ *     (E2, E8, H6); негодное значение — «fatal: failed to parse
+ *     '<ключ>' value '<v>'» и 128 (C4);
+ *   * файл журнала ПЕРЕПИСЫВАЕТСЯ (остаются выжившие строки в прежнем
+ *     порядке); вымели всё — файл остаётся ПУСТЫМ, каталоги logs/ не
+ *     удаляются (C5); повторный проход ничего не меняет (D8);
+ *   * досягаемость считается по объектам, достижимым от ссылок (у git —
+ *     «от текущей вершины ветки»; мини-гит берёт объединение по всем
+ *     ссылкам — расхождение названо в отчёте), запись с нулевым new
+ *     считается достижимой (её не срезаем раньше времени);
+ *   * после среза корни gc — ТОЛЬКО выжившие записи (C7: объект, живший лишь
+ *     в журнале, после «reflog expire --expire=now --all» и «gc --prune=now»
+ *     удалён; в свежем журнале он переживает gc с умолчаниями).
+ */
+#define RL_EXPIRE_NEVER INT64_MIN
+#define RL_DEFAULT_DAYS 30
+#define RL_NEVER_UNREACH_DAYS 90   /* «never» у достижимых: недостижимые — 90 */
+
+/* Порог из ключа конфигурации; негодное значение — текст git (проба C4). */
+static int64_t reflog_expiry_cfg(const char *key, int *given)
+{
+    const char *value = cfg_get(key);
+    int64_t parsed = 0;
+    char lower[64];
+    size_t i;
+
+    *given = 0;
+    if (value == NULL)
+        return 0;
+    *given = 1;
+    if (!gc_prune_parse(value, &parsed)) {
+        for (i = 0; key[i] != '\0' && i + 1 < sizeof(lower); i++)
+            lower[i] = (char)(key[i] >= 'A' && key[i] <= 'Z'
+                                  ? key[i] - 'A' + 'a' : key[i]);
+        lower[i] = '\0';
+        fprintf(stderr, "fatal: failed to parse '%s' value '%s'\n", lower,
+                value);
+        exit(128);
+    }
+    if (parsed == GC_PRUNE_NEVER)
+        return RL_EXPIRE_NEVER;
+    return parsed;
+}
+
+/* Порог из опции командной строки: текст отказа у git другой (проба C6:
+ * «fatal: invalid timestamp 'bogus' given to '--expire'»). */
+static int64_t reflog_expiry_opt(const char *text, const char *option)
+{
+    int64_t parsed = 0;
+
+    if (!gc_prune_parse(text, &parsed)) {
+        fprintf(stderr, "fatal: invalid timestamp '%s' given to '%s'\n",
+                text, option);
+        exit(128);
+    }
+    if (parsed == GC_PRUNE_NEVER)
+        return RL_EXPIRE_NEVER;
+    return parsed;
+}
+
+struct reflog_expire {
+    int64_t total;
+    int64_t unreach;
+    const struct fsck_set *reachable;
+    struct mg_list *roots;
+    int dry_run;
+    int verbose;
+    size_t pruned;
+};
+
+/* Строка журнала: «<old40> <new40> <идентификация> <секунды> <пояс>» и
+ * сообщение после табуляции. 1 — разобрана (годны old, new и время). */
+static int reflog_parse_line(const unsigned char *line, size_t len,
+                             char old_hex[41], char new_hex[41],
+                             int64_t *when, const unsigned char **msg,
+                             size_t *msg_len)
+{
+    size_t head = len;
+    size_t tok_start[64];
+    size_t tok_len[64];
+    size_t count = 0;
+    size_t i = 0;
+    size_t p = 0;
+    int64_t value = 0;
+
+    *msg = NULL;
+    *msg_len = 0;
+    for (i = 0; i < len; i++) {
+        if (line[i] == '\t') {
+            head = i;
+            *msg = line + i + 1;
+            *msg_len = len - i - 1;
+            break;
+        }
+    }
+    while (p < head && count < 64) {
+        size_t start = p;
+
+        while (p < head && line[p] != ' ')
+            p++;
+        if (p > start) {
+            tok_start[count] = start;
+            tok_len[count] = p - start;
+            count++;
+        }
+        while (p < head && line[p] == ' ')
+            p++;
+    }
+    /* Нужны old, new, имя/адрес, время и пояс: минимум четыре поля. */
+    if (count < 4)
+        return 0;
+    if (tok_len[0] != 40 || tok_len[1] != 40)
+        return 0;
+    memcpy(old_hex, line + tok_start[0], 40);
+    old_hex[40] = '\0';
+    memcpy(new_hex, line + tok_start[1], 40);
+    new_hex[40] = '\0';
+    if (!git_hex_ok(old_hex, old_hex) || !git_hex_ok(new_hex, new_hex))
+        return 0;
+    for (i = 0; i < tok_len[count - 2]; i++) {
+        if (line[tok_start[count - 2] + i] < '0'
+            || line[tok_start[count - 2] + i] > '9')
+            return 0;
+        if (value > (INT64_MAX - 9) / 10)
+            return 0;
+        value = value * 10 + (line[tok_start[count - 2] + i] - '0');
+    }
+    if (tok_len[count - 2] == 0)
+        return 0;
+    *when = value;
+    return 1;
+}
+
+/* Срез по порогам: TRUE, если запись уходит. */
+static int reflog_entry_expired(const struct reflog_expire *cfg,
+                                int64_t when, int reachable)
+{
+    if (cfg->total != RL_EXPIRE_NEVER && when < cfg->total)
+        return 1;
+    if (!reachable && cfg->unreach != RL_EXPIRE_NEVER && when < cfg->unreach)
+        return 1;
+    return 0;
+}
+
+/* Один файл журнала: срезать по порогам, ПЕРЕПИСАТЬ (остаются выжившие в
+ * прежнем порядке), собрать корни gc из выживших. */
+static void reflog_expire_file(struct reflog_expire *cfg, const char *root,
+                               const char *path)
+{
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    struct bytebuf kept;
+    uint64_t pos = 0;
+    size_t pruned = 0;
+    size_t total = 0;
+
+    if (content == NULL)
+        return;
+    memset(&kept, 0, sizeof(kept));
+    while (pos < len) {
+        uint64_t line_end = pos;
+        char old_hex[41];
+        char new_hex[41];
+        int64_t when = 0;
+        const unsigned char *msg = NULL;
+        size_t msg_len = 0;
+        int parsed;
+        int reachable;
+        int expired = 0;
+
+        while (line_end < len && content[line_end] != '\n')
+            line_end++;
+        parsed = reflog_parse_line(content + pos, (size_t)(line_end - pos),
+                                   old_hex, new_hex, &when, &msg, &msg_len);
+        if (parsed) {
+            total++;
+            /* Запись считается НЕДОСТИЖИМОЙ, если недостижим ЛЮБОЙ из её
+             * двух объектов (проба R: строка «<U недостижим> -> <C=вершина>»
+             * при --expire-unreachable=now срезается, хотя её new — вершина
+             * ветки; нулевой old достижимости не мешает). */
+            reachable = (hex_is_null(old_hex)
+                         || (cfg->reachable != NULL
+                             && fsck_set_has(cfg->reachable, old_hex)))
+                        && (hex_is_null(new_hex)
+                            || (cfg->reachable != NULL
+                                && fsck_set_has(cfg->reachable, new_hex)));
+            expired = reflog_entry_expired(cfg, when, reachable);
+        }
+        if (expired) {
+            pruned++;
+        } else if (!parsed) {
+            /* Строка, которую git не разобрал, при ПЕРЕЗАПИСИ журнала
+             * теряется (проба T, случай z3: «<old>  <new>  <Имя> <адрес>  ts
+             * tz» с двойными пробелами — файл после expire пуст). */
+            pruned++;
+        } else {
+            /* Перезапись нормализует строку: у записи БЕЗ сообщения git
+             * ставит табуляцию перед переводом строки (проба T, z1: у
+             * нетронутой записи появляется «\t»), а у записи с сообщением
+             * оставляет её как есть (z2, z4, z5: двойные пробелы, края и
+             * табуляции внутри сообщения сохраняются байт в байт). */
+            bytebuf_add(&kept, content + pos, (size_t)(line_end - pos));
+            if (msg == NULL)
+                bytebuf_add(&kept, "\t", 1);
+            bytebuf_add(&kept, "\n", 1);
+            if (parsed && cfg->roots != NULL) {
+                if (git_object_exists(old_hex))
+                    mg_list_add(cfg->roots, old_hex);
+                if (git_object_exists(new_hex))
+                    mg_list_add(cfg->roots, new_hex);
+            }
+        }
+        if (cfg->verbose && parsed) {
+            fputs(expired ? "prune " : "keep ", stdout);
+            if (msg != NULL && msg_len > 0)
+                fwrite(msg, 1, msg_len, stdout);
+            fputc('\n', stdout);
+        }
+        pos = line_end + 1;
+    }
+    (void)total;
+    cfg->pruned += pruned;
+    if (!cfg->dry_run) {
+        /* git переписывает КАЖДЫЙ обработанный журнал (даже когда ничего не
+         * срезано): проба T — при --expire=never у записи без сообщения
+         * появилась табуляция. Пустой файл остаётся ПУСТЫМ файлом, каталоги
+         * logs/ не снимаются (проба C5). */
+        write_atomic(root, path,
+                     kept.len > 0 ? (const void *)kept.data
+                                  : (const void *)(const char *)"",
+                     kept.len);
+    }
+    free(kept.data);
+    free(content);
+}
+
+/* Сравнение имён для qsort: порядок обхода у git — по именам ссылок
+ * (HEAD первым, затем refs/… по алфавиту), иначе вывод --verbose не совпал бы
+ * с git построчно. */
+static int reflog_name_cmp(const void *left, const void *right)
+{
+    const char *const *a = left;
+    const char *const *b = right;
+
+    return strcmp(*a, *b);
+}
+
+static void reflog_expire_walk(struct reflog_expire *cfg, const char *root,
+                               const char *path)
+{
+    DIR *dir = opendir(path);
+    struct dirent *item;
+    char **names = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    size_t i;
+
+    if (dir == NULL)
+        return;
+    while ((item = readdir(dir)) != NULL) {
+        if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0)
+            continue;
+        if (count == cap) {
+            cap = cap > 0 ? cap * 2 : 16;
+            names = xrealloc(names, cap * sizeof(*names));
+        }
+        names[count++] = xstrdup(item->d_name);
+    }
+    closedir(dir);
+    qsort(names, count, sizeof(*names), reflog_name_cmp);
+    for (i = 0; i < count; i++) {
+        char *child = join_path(path, names[i]);
+        struct stat st;
+
+        if (lstat(child, &st) == 0) {
+            if (S_ISDIR(st.st_mode))
+                reflog_expire_walk(cfg, root, child);
+            else if (S_ISREG(st.st_mode))
+                reflog_expire_file(cfg, root, child);
+        }
+        free(child);
+        free(names[i]);
+    }
+    free(names);
+}
+
+/* Пороги среза. Правило снято матрицей проб O и P (возрасты 25/35/50/70/95/
+ * 200 суток на все сочетания ключей):
+ *   * gc.reflogExpire НЕ задан — порог достижимых 30 суток, и он же порог
+ *     недостижимых (O1);
+ *   * gc.reflogExpire задан — он порог достижимых, и он же (если второй ключ
+ *     не задан) порог недостижимых: 45.days → 35 живы, 50 срезаны (O2);
+ *     7.days → срезано всё (O15); 200.days → 95 живы, 200 срезаны (O14);
+ *   * gc.reflogExpireUnreachable задан — он порог недостижимых, а порог
+ *     достижимых остаётся 30 сутками (O6: 45.days → 35 недостижимая жива,
+ *     35 достижимая срезана);
+ *   * «never» у недостижимых означает «взять порог достижимых» (O11: 45/never
+ *     → 50 недостижимая срезана, как при 45/45);
+ *   * «never» у достижимых — ОСОБЫЙ случай: недостижимые тогда срезаются по
+ *     90 суткам (O4, P: 89/90 живы, 91 срезана), если второй ключ не задан.
+ * text != NULL — значение из опции командной строки (у git другой текст
+ * отказа), NULL — из ключа конфигурации. */
+static void reflog_thresholds(const char *total_text, const char *unreach_text,
+                              int64_t *total, int64_t *unreach)
+{
+    int64_t total_value = 0;
+    int64_t unreach_value = 0;
+    int64_t dflt = (int64_t)time(NULL) - (int64_t)RL_DEFAULT_DAYS * 86400;
+    int total_given = total_text != NULL;
+    int unreach_given = unreach_text != NULL;
+
+    if (total_text != NULL)
+        total_value = reflog_expiry_opt(total_text, "--expire");
+    else
+        total_value = reflog_expiry_cfg("gc.reflogExpire", &total_given);
+    if (unreach_text != NULL)
+        unreach_value = reflog_expiry_opt(unreach_text,
+                                          "--expire-unreachable");
+    else
+        unreach_value = reflog_expiry_cfg("gc.reflogExpireUnreachable",
+                                          &unreach_given);
+    *total = total_given ? total_value : dflt;
+    if (unreach_given && unreach_value != RL_EXPIRE_NEVER) {
+        *unreach = unreach_value;
+    } else if (*total == RL_EXPIRE_NEVER) {
+        /* никогда по достижимым: у недостижимых — 90 суток (проба P) */
+        *unreach = (int64_t)time(NULL) - (int64_t)RL_NEVER_UNREACH_DAYS * 86400;
+    } else {
+        *unreach = *total;
+    }
+}
+
+/* Тело «reflog expire»: журнал HEAD обрабатывается ПЕРВЫМ, затем refs/… по
+ * алфавиту — так у git идёт вывод --verbose (проба: HEAD, затем refs/heads,
+ * refs/notes, refs/remotes). У HEAD каталог свой (worktree), у ссылок —
+ * общий. */
+static void reflog_expire_run(struct reflog_expire *cfg)
+{
+    const char *root = reflog_logs_root(0);
+    const char *head_root_dir = reflog_logs_root(1);
+    char *path = join_path(head_root_dir, "logs/HEAD");
+    struct stat st;
+
+    if (lstat(path, &st) == 0 && S_ISREG(st.st_mode))
+        reflog_expire_file(cfg, head_root_dir, path);
+    free(path);
+    if (strcmp(root, head_root_dir) != 0) {
+        path = join_path(root, "logs/HEAD");
+        if (lstat(path, &st) == 0 && S_ISREG(st.st_mode))
+            reflog_expire_file(cfg, root, path);
+        free(path);
+    }
+    path = join_path(root, "logs/refs");
+    reflog_expire_walk(cfg, root, path);
+    free(path);
+}
+
+/* minigit reflog expire [--expire=<время>] [--expire-unreachable=<время>]
+ *                        [--all [--single-worktree] | <ссылка>...]
+ *                        [-n|--dry-run] [--verbose]
+ *
+ * Подкоманды git reflog, которых нет в gitsignals (show/list/exists/write/
+ * delete/drop), отвечают честным отказом 129. */
+static int cmd_reflog(int argc, char **argv)
+{
+    const char *sub = NULL;
+    const char *expire_text = NULL;
+    const char *unreach_text = NULL;
+    const char **refs = xmalloc(sizeof(*refs) * (size_t)(argc > 0 ? argc : 1));
+    size_t ref_count = 0;
+    size_t i;
+    int all = 0;
+    int dry_run = 0;
+    int verbose = 0;
+    int end_opts = 0;
+    struct reflog_expire cfg;
+    int64_t total = 0;
+    int64_t unreach = 0;
+    int rc = 0;
+
+    for (i = 0; i < (size_t)argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            if (strcmp(arg, "-n") == 0 || strcmp(arg, "--dry-run") == 0) {
+                dry_run = 1;
+                continue;
+            }
+            if (strcmp(arg, "--no-dry-run") == 0) {
+                dry_run = 0;
+                continue;
+            }
+            if (strcmp(arg, "--verbose") == 0) {
+                verbose = 1;
+                continue;
+            }
+            if (strcmp(arg, "--no-verbose") == 0) {
+                verbose = 0;
+                continue;
+            }
+            if (strcmp(arg, "--all") == 0) {
+                all = 1;
+                continue;
+            }
+            if (strcmp(arg, "--single-worktree") == 0)
+                continue;       /* worktree у мини-гита один */
+            if (strncmp(arg, "--expire-unreachable=", 21) == 0) {
+                unreach_text = arg + 21;
+                continue;
+            }
+            if (strncmp(arg, "--expire=", 9) == 0) {
+                expire_text = arg + 9;
+                continue;
+            }
+            if (strcmp(arg, "--rewrite") == 0
+                || strcmp(arg, "--updateref") == 0
+                || strcmp(arg, "--stale-fix") == 0) {
+                /* Эти три меняют САМИ строки журнала (правят old у соседней
+                 * записи, двигают ссылку, ищут битые коммиты); gitsignals
+                 * их не зовёт, а молча их игнорировать — соврать. */
+                char what[64];
+
+                snprintf(what, sizeof(what), "option '%s'", arg);
+                unsupported(what, "only --expire, --expire-unreachable, "
+                            "--all, --single-worktree, --dry-run and "
+                            "--verbose are implemented");
+            }
+            if (strcmp(arg, "--no-rewrite") == 0
+                || strcmp(arg, "--no-updateref") == 0
+                || strcmp(arg, "--no-stale-fix") == 0
+                || strcmp(arg, "--no-all") == 0
+                || strcmp(arg, "--no-single-worktree") == 0)
+                continue;       /* отрицания ничего не включают */
+            unsupported("reflog expire option", "only --expire, "
+                        "--expire-unreachable, --all, --dry-run and --verbose "
+                        "are implemented");
+        }
+        if (sub == NULL) {
+            sub = arg;
+            continue;
+        }
+        refs[ref_count++] = arg;   /* имена ссылок — в любом месте строки */
+    }
+    if (sub == NULL || strcmp(sub, "expire") != 0) {
+        if (sub == NULL)
+            unsupported("reflog", "gitsignals does not read reflogs; only "
+                        "'reflog expire' (needed by gc) is implemented");
+        unsupported("reflog subcommand", "only 'expire' is implemented");
+    }
+    if (!all && ref_count == 0)
+        return 0;               /* нечего срезать: у git тоже 0 (проба C6) */
+    if (all && ref_count > 0) {
+        fputs("fatal: --all can't be combined with refs\n", stderr);
+        return 128;
+    }
+    reflog_thresholds(expire_text, unreach_text, &total, &unreach);
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.total = total;
+    cfg.unreach = unreach;
+    cfg.dry_run = dry_run;
+    cfg.verbose = verbose;
+    cfg.roots = NULL;
+    {
+        /* Достижимость считается так же, как в gc: множество объектов,
+         * достижимых от ссылок, HEAD и индекса. У gc это уже собранный
+         * objs.set, здесь набор строится отдельно. */
+        struct store store;
+        struct refset set;
+        struct mg_list roots;
+        struct bundle_objs reach;
+        size_t k;
+
+        memset(&set, 0, sizeof(set));
+        memset(&roots, 0, sizeof(roots));
+        objects_open(&store, store_dir());
+        refs_load(&set, refs_root());
+        for (k = 0; k < set.count; k++) {
+            if (set.items[k].resolved && git_object_exists(set.items[k].sha))
+                mg_list_add(&roots, set.items[k].sha);
+        }
+        {
+            char head[41];
+
+            if (head_target(&set, NULL, refs_root(), head)
+                && git_object_exists(head))
+                mg_list_add(&roots, head);
+        }
+        {
+            char *index_path = join_path(head_root(git_dir), "index");
+            char *index_dir = dir_part(index_path);
+
+            gc_index_file(index_dir, index_path, &roots, 0);
+            free(index_dir);
+            free(index_path);
+        }
+        bundle_objs_begin(&reach);
+        if (roots.count > 0)
+            bundle_collect(&store, &reach, roots.items, roots.count);
+        cfg.reachable = &reach.set;
+        if (all) {
+            reflog_expire_run(&cfg);
+        } else {
+            goto named_refs;
+        }
+        bundle_objs_free(&reach);
+        mg_list_free(&roots);
+        for (k = 0; k < set.count; k++)
+            free(set.items[k].name);
+        free(set.items);
+        store_close(&store);
+        free(store.idx_path);
+        free(store.bin_path);
+        free(store.idx);
+        free(store.table);
+        free(store.sorted_keys);
+        free(refs);
+        return 0;
+    }
+named_refs:
+    for (i = 0; i < ref_count; i++) {
+        char *path = reflog_path_of(reflog_logs_root(0), refs[i]);
+        struct stat st;
+
+        if (lstat(path, &st) != 0) {
+            char *alt = xmalloc(strlen(refs[i]) + 16);
+
+            sprintf(alt, "refs/heads/%s", refs[i]);
+            free(path);
+            path = reflog_path_of(reflog_logs_root(0), alt);
+            free(alt);
+        }
+        if (lstat(path, &st) != 0) {
+            /* текст git (проба C6: «error: reflog could not be found» и 255) */
+            fprintf(stderr, "error: reflog could not be found: '%s'\n",
+                    refs[i]);
+            rc = 255;
+            free(path);
+            continue;
+        }
+        reflog_expire_file(&cfg, reflog_logs_root(0), path);
+        free(path);
+    }
+    return rc;
+}
+
 static int cmd_gc(int argc, char **argv)
 {
     int quiet = 0;
@@ -22967,7 +24065,7 @@ static int cmd_gc(int argc, char **argv)
     struct gc_pack pack;
     char *pack_dir;
     char *refs_path;
-    char *logs_path;
+    struct reflog_expire cfg_logged;
     uint64_t packed_gone = 0;
     uint64_t pruned = 0;
     uint64_t loosened = 0;
@@ -23109,13 +24207,33 @@ static int cmd_gc(int argc, char **argv)
         free(index_dir);
         free(index_path);
     }
-    logs_path = join_path(refs_root(), "logs");
-    gc_reflog_dir(logs_path, &roots);
-    free(logs_path);
     objects_open(&store, store_dir());
     bundle_objs_begin(&objs);
     if (roots.count > 0)
         bundle_collect(&store, &objs, roots.items, roots.count);
+    /* Срез 28: reflog expire ДО сбора корней из журналов (у git он стоит
+     * между pack-refs и repack — проба C1). Пороги из
+     * gc.reflogExpire/gc.reflogExpireUnreachable, достижимость — по
+     * множеству объектов, собранных от ссылок (objs.set). Корни из журналов
+     * берутся уже ПОСЛЕ среза (C7: объект, живший лишь в срезанной записи,
+     * уходит из репозитория). */
+    {
+        struct mg_list logged;
+        struct reflog_expire rcfg;
+
+        memset(&cfg_logged, 0, sizeof(cfg_logged));
+        memset(&logged, 0, sizeof(logged));
+        memset(&rcfg, 0, sizeof(rcfg));
+        reflog_thresholds(NULL, NULL, &rcfg.total, &rcfg.unreach);
+        rcfg.reachable = &objs.set;
+        rcfg.roots = &logged;
+        rcfg.dry_run = 0;
+        rcfg.verbose = 0;
+        reflog_expire_run(&rcfg);
+        if (logged.count > 0)
+            bundle_collect(&store, &objs, logged.items, logged.count);
+        mg_list_free(&logged);
+    }
     pack_dir = join_path(git_objects_root(), "pack");
     /* Объекты паков с .keep в новый пак не переносятся: их паки не сносятся,
      * а дубликат в двух паках сбил бы count-objects. */
@@ -23274,6 +24392,8 @@ int main(int argc, char **argv)
         return cmd_push(argc, argv);
     if (strcmp(command, "gc") == 0)
         return cmd_gc(argc, argv);
+    if (strcmp(command, "reflog") == 0)
+        return cmd_reflog(argc, argv);
     fprintf(stderr, PROGRAM ": unknown command '%s'\n", command);
     usage_main();
     return 129;

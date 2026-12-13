@@ -100,6 +100,23 @@ build/scan_git_forms.py с учётом продолжений строк по �
   а -p/--batch у свободного объекта дополнительно сверяют SHA-1 — наша
   документированная строгость. Хранилище мини-гита (objects.idx + objects.bin +
   refs.list) продолжает работать как раньше.
+- Журналы ссылок (срез 28, долг C-2 закрыт): мини-гит пишет reflog при изменении
+  ссылок — строка «<old> <new> <коммитер> <секунды> <пояс>» плюс табуляция с
+  сообщением (`-m`, нормализуется), подпись коммитера, без подписи —
+  «<пользователь>@<хост>.(none)»; журналы ведутся для `HEAD`, `refs/heads…`,
+  `refs/remotes…`, `refs/notes…` по ключу `core.logAllRefUpdates` (умолчание
+  рабочего репозитория — true, голого — false, `always` — всё, включая теги);
+  обновление ветки, на которую смотрит HEAD, пишет и `logs/HEAD`, `-d` снимает
+  файл журнала, `pack-refs` журналы не трогает. Пишут и приёмник push (сообщение
+  «push»), и локальные ссылки fetch («<командная строка>: storing head /
+  fast-forward / forced-update»). `gc` перед сборкой корней делает reflog expire
+  по `gc.reflogExpire`/`gc.reflogExpireUnreachable` — замеренное умолчание у
+  git 2.53.0 при незаданных ключах 30/30 суток (man обещает 90, пробы H1/E12
+  показывают 30), запись недостижима, если недостижим ЛЮБОЙ из её объектов,
+  перезапись журнала нормализует строку (у записи без сообщения появляется
+  табуляция) и теряет неразобранные строки. Есть и отдельная команда
+  `reflog expire` (`--all`, `--expire`, `--expire-unreachable`, `-n`,
+  `--verbose`). Байт в байт сверено стендом 39 (+725 сверок).
 - Конфигурация (срез 71, долг C-1 закрыт): драйвер читает ФАЙЛЫ, как git, и
   слоями — системный (`$GIT_CONFIG_SYSTEM` или `/etc/gitconfig`, отменяется
   `GIT_CONFIG_NOSYSTEM`), глобальный (`$XDG_CONFIG_HOME/git/config`, затем
@@ -110,21 +127,24 @@ build/scan_git_forms.py с учётом продолжений строк по �
   file <путь>` и 128 у любой команды, как у git. Читают файлы: init
   (init.defaultBranch, включая config ЦЕЛЕВОГО каталога), commit-tree и
   fast-import (user./author./committer.), приёмник push (receive.denyCurrentBranch
-  и core.bare — поверх раскладки), gc (gc.pruneExpire, gc.cruftPacks), push
-  (push.followTags; умолчание теперь как у git — false). Не поддержано:
+  и core.bare — поверх раскладки), gc (gc.pruneExpire, gc.cruftPacks,
+  gc.reflogExpire и gc.reflogExpireUnreachable — срез 28), push
+  (push.followTags; умолчание теперь как у git — false), журналы ссылок
+  (core.logAllRefUpdates). Не поддержано:
   includeIf с onbranch/hasconfig, подстановочные знаки в gitdir,
   GIT_CONFIG_PARAMETERS.
 - Платформа: ядро — NASM, -f elf64, System V AMD64 (5595 инструкций);
   драйвер — portable C без __asm__, ввод-вывод через pread/pwrite; сборка
   make + nasm -f elf64; драйвер собирается gcc -O2 -fno-stack-protector -fno-pie
-  -no-pie -Wall -Wextra (срез 61; было -O0), бинарник build/minigit — 376 736 байт (срез 71 добавил 9 КБ читателя
-  конфигурации),
+  -no-pie -Wall -Wextra (срез 61; было -O0), бинарник build/minigit — 394 120 байт (срез 71 добавил 9 КБ читателя
+  конфигурации, срез 28 — 17 КБ журналов ссылок и reflog expire),
   ELF x86-64, glibc. Установка: `make install [PREFIX=/usr/local]` кладёт бинарь в
   `$(PREFIX)/bin/minigit` (удаление — `make uninstall`). Целей под aarch64,
   Android, iOS, Windows, macOS нет ни одной.
-- Стенд и проверки: make verify-minigit — PASS 5810 сверок (стенды срезов
-  16–38; стенд 27 держит пороги массовой выдачи, стенд 38 — чтение файлов
-  конфигурации, +283 сверки); make test — 3224 точки, 0 F;
+- Стенд и проверки: make verify-minigit — PASS 6535 сверок (стенды срезов
+  16–39; стенд 27 держит пороги массовой выдачи, стенд 38 — чтение файлов
+  конфигурации, +283 сверки, стенд 39 — журналы ссылок и reflog expire,
+  +725 сверок); make test — 3224 точки, 0 F;
   make check-c-call — 21/0; make fuzz —
   121 случай, 0 провалов; make gate по reports/coverage.md — 6596 из 6596
   инструкций, 123 функции, PASS.
@@ -169,7 +189,8 @@ build/scan_git_forms.py с учётом продолжений строк по �
   срез 27, план, срезы 28–31, срез 32 (1e6bc17), срез 33 (3941ade), срез 34,
   срез 35 (дроп-ин `git` для gitsignals), срез 61 (-O2), срез 62 (кэш тел) и срез 36
   (арена и O(1)-LRU; в истории он идёт 63-м этапом), срез 71 (чтение файлов
-  конфигурации, долг C-1); документация — разделы 44–82 PROTOCOL.
+  конфигурации, долг C-1), срез 28 (журналы ссылок и reflog expire, долг C-2);
+  документация — разделы 44–84 PROTOCOL.
 
 ## 4. Порядок закрытия разрыва
 
@@ -217,7 +238,12 @@ build/scan_git_forms.py с учётом продолжений строк по �
    долг C-1 закрыт, стенд 38 сверяет слои, include и отказы. Осталось вне
    слоёв: includeIf с onbranch/hasconfig, подстановочные знаки в gitdir,
    GIT_CONFIG_PARAMETERS, cruft-паки по gc.cruftPacks (долг C-3).
-8. Кросс-платформа: порт ядра и цели сборки под aarch64, Android, iOS,
+8. Журналы ссылок: запись при update-ref/fetch/push и reflog expire в gc —
+   ВЫПОЛНЕНО срезом 28 (раздел 84): долг C-2 закрыт, стенд 39 сверяет байты
+   журналов и матрицу expire (+725 сверок). Осталось: сообщение fast-import
+   (не снято пробами), достижимость по своей ветке, подкоманды reflog кроме
+   expire.
+9. Кросс-платформа: порт ядра и цели сборки под aarch64, Android, iOS,
    Windows, macOS — без этого цель «кросс-платформенное» не выполнена.
    НАЧАТО 2026-12-13 по решению владельца (порт на AArch64): отдельный
    репозиторий `aarch64-kernel/` (вложен, свой git), окружение без root

@@ -3292,7 +3292,9 @@ same_str 'стенд 24: наш pack-refs упаковал ссылки' 'да' 
 same_str 'стенд 24: после нашего pack-refs свободной осталась только битая ссылка' \
     '.git/refs/heads/p-broken' \
     "$(cd "$S24W" && find .git/refs -type f | tr '\n' ' ' | sed 's/ $//')"
-same_str 'стенд 24: reflog мини-гит не пишет (решение владельца)' 'нет' \
+# Срез 28 (долг C-2): мини-гит ПИШЕТ журнал ссылки — как git. Форму строки
+# байт в байт сверяет стенд 39; здесь важно, что файл появился у refs/heads/.
+same_str 'стенд 24: reflog ссылки пишется (срез 28: C-2)' 'есть' \
     "$([ -e "$S24W/.git/logs/refs/heads/p-now" ] && echo есть || echo нет)"
 same_str 'стенд 24: брошенных лок-файлов после записи ссылок нет' '0' \
     "$(find "$S24W/.git" -name '*.lock' | wc -l | tr -d ' ')"
@@ -8927,12 +8929,23 @@ check_condition 'стенд 36: индекс v4: блоб упакован' \
 s36_fsck 'стенд 36: индекс v4: fsck' "$S36ROOT/ix4"
 
 # ---------------------------------------------------------------- корни: рефлоги
+# Срез 28: gc СНАЧАЛА срезает старые записи журналов (reflog expire), а корни
+# берутся из ОСТАВШИХСЯ. Поэтому записи этой пробы датируются ЯВНО «сейчас»:
+# в окружении стенда висят GIT_COMMITTER_DATE=2005 года (строка 5715), и без
+# своих дат записи журнала были бы старше порога и срезались бы (как у git).
 s36_mk "$S36ROOT/rl"
-( cd "$S36ROOT/rl" && git checkout -q -b tmp && printf 'rl\n' >> a.txt \
-  && git commit -qam 'ветка tmp' && git rev-parse HEAD > "$S36ROOT/rl.sha" \
-  && git checkout -q main 2>/dev/null || git checkout -q master \
-  && git branch -D -q tmp ) > /dev/null 2>&1
-S36RL=$(cat "$S36ROOT/rl.sha")
+S36NOW=$(date +%s)
+(
+  cd "$S36ROOT/rl" || exit 1
+  export GIT_AUTHOR_DATE="$S36NOW +0000" GIT_COMMITTER_DATE="$S36NOW +0000"
+  git checkout -q -b tmp || exit 1
+  printf 'rl\n' >> a.txt || exit 1
+  git commit -qam 'ветка tmp' || exit 1
+  git rev-parse HEAD > "$S36ROOT/rl.sha" || exit 1
+  git checkout -q main > /dev/null 2>&1 || git checkout -q master > /dev/null 2>&1
+  git branch -D -q tmp > /dev/null 2>&1
+) > /dev/null 2>&1
+S36RL=$(cat "$S36ROOT/rl.sha" 2> /dev/null)
 touch -d '100 days ago' "$(s36_path "$S36ROOT/rl" "$S36RL")"
 S36RC=$(s36_mgc "$S36ROOT/rl" -q)
 check_rc 'стенд 36: рефлог — код' "$S36RC" "0"
@@ -9741,7 +9754,406 @@ printf '        не пишет: он всегда ведёт себя как gc
 printf '      * битый config ПРИЁМНИКА push не роняет (git в этом случае отказывает\n'
 printf '        в приёме) — ключи приёмника просто считаются незаданными;\n'
 printf '      * GIT_CONFIG_PARAMETERS (передача -c дочерним процессам) не поддержан;\n'
-printf '        core.worktree, core.fileMode, gc.reflogExpire* не читаются.\n'
+printf '        core.worktree и core.fileMode не читаются (gc.reflogExpire* читает\n'
+printf '        срез 28 — стенд 39).\n'
+# =================== срез 28: журналы ссылок (reflog) ====================
+#
+# Долг C-2 закрывается целиком: мини-гит ПИШЕТ журналы ссылок при изменении
+# ссылок (update-ref, приёмник push, локальные ссылки fetch) и СРЕЗАЕТ их
+# (reflog expire — и в gc, и отдельной командой). Правила сняты пробами
+# настоящего git 2.53.0 build/minigit-28_probe_{a..s}.{sh,log}:
+#   * строка «<old> <new> <Имя> <адрес> <секунды> <пояс>» плюс табуляция с
+#     сообщением, если сообщение непустое; подпись — коммитер; сообщение -m
+#     нормализуется (края срезаются, пробельные байты сжимаются в пробел);
+#   * журналы пишутся только для HEAD, refs/heads…, refs/remotes…, refs/notes…
+#     (ключ core.logAllRefUpdates: true — умолчание рабочего репозитория,
+#     false — журналы не создаются, существующие дописываются, always — всё);
+#   * обновление ссылки, на которую смотрит HEAD, пишет и logs/HEAD (даже при
+#     неизменном значении); -d снимает файл журнала;
+#   * запись журнала БЕЗ подписи пишется как «<пользователь>@<хост>.(none)»;
+#   * reflog expire: достижимые записи — по порогу gc.reflogExpire (при
+#     незаданном ключе 30 суток!), недостижимые — по gc.reflogExpireUnreachable
+#     (по умолчанию он равен первому, а при «never» у первого — 90 суток);
+#     файл переписывается, вымели всё — остаётся пустой файл.
+#
+# Всё сверяется «git против мини-гита» на ОДИНАКОВЫХ каталогах: код выхода,
+# stdout, stderr, СПИСОК файлов журналов и их БАЙТЫ, плюс git fsck --strict.
+section 'стенд 39: журналы ссылок — запись и expire (срез 28)'
+
+S39=$ROOT/s39
+S39GIT=$S39/w/git
+S39MG=$S39/w/mg
+S39FIX=$S39/fix
+mkdir -p "$S39GIT" "$S39MG"
+unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+unset EMAIL GIT_AUTHOR_DATE GIT_COMMITTER_DATE
+# Дата записей журнала ФИКСИРОВАНА: иначе байты не сравнить. У git строка
+# журнала подписана коммитером и его временем (проба A1).
+export GIT_AUTHOR_NAME='A U Thor'
+export GIT_AUTHOR_EMAIL='author@example.invalid'
+export GIT_COMMITTER_NAME='C O Mitter'
+export GIT_COMMITTER_EMAIL='committer@example.invalid'
+export GIT_AUTHOR_DATE='1112911993 -0700'
+export GIT_COMMITTER_DATE='1112912053 +0230'
+
+s39_either() {
+    if [ "${S39PROG:-g}" = "g" ]; then git "$@"; else "$BIN" "$@"; fi
+}
+# Фикстура создаётся НАСТОЯЩИМ git один раз: SHA коммитов у обеих сторон
+# обязаны совпасть, иначе сравнивать журналы нечего. Журналы фикстуры
+# снимаются — их пишут сами пробы.
+s39_fix_repo() { # каталог
+    git init -q -b main "$1" > /dev/null 2>&1 || return 1
+    ( cd "$1" || exit 1
+      printf 'x\n' > f || exit 1
+      git add f || exit 1
+      git commit -qm one || exit 1
+      printf 'y\n' >> f || exit 1
+      git commit -qam two || exit 1
+      git tag -a -m 'тег один' v1 || exit 1
+      # Боковой коммит: НЕ достижим от main (для недостижимых записей журнала)
+      git checkout -q --detach HEAD || exit 1
+      printf 's\n' > s; git add s || exit 1
+      git commit -qm side || exit 1
+      git rev-parse HEAD > "$1-side" || exit 1
+      git checkout -q main || exit 1 ) > /dev/null 2>&1
+    rm -rf "$1/.git/logs"
+}
+s39_fix_repo "$S39FIX" || exit 1
+S39BASESHA=$(git -C "$S39FIX" rev-parse HEAD)
+# Одинаковый каталог пробы: рабочее дерево (копия фикстуры) или голый
+# (objects и ссылки фикстуры, без журналов).
+s39_mk() { # каталог [bare]
+    rm -rf "$1"
+    if [ "${2:-}" = "bare" ]; then
+        git init -q -b main --bare "$1" > /dev/null 2>&1
+        cp -a "$S39FIX/.git/objects/." "$1/objects/" 2> /dev/null
+        printf '%s\n' "$S39BASESHA" > "$1/refs/heads/main"
+        printf 'ref: refs/heads/main\n' > "$1/HEAD"
+    else
+        cp -a "$S39FIX" "$1"
+    fi
+}
+s39_logs_dir() { # каталог -> каталог журналов
+    if [ -d "$1/.git/logs" ]; then printf '%s' "$1/.git/logs"
+    elif [ -d "$1/logs" ]; then printf '%s' "$1/logs"
+    else printf '%s' "$1/.git/logs"; fi
+}
+# Сверка журналов: список файлов и байты каждого.
+s39_logs_cmp() { # метка каталог_git каталог_mg
+    local label=$1 g=$2 m=$3 rel gl ml
+
+    gl=$(s39_logs_dir "$g")
+    ml=$(s39_logs_dir "$m")
+    ( cd "$gl" 2> /dev/null && find . -type f 2> /dev/null | sort ) > "$S39/lt.g"
+    ( cd "$ml" 2> /dev/null && find . -type f 2> /dev/null | sort ) > "$S39/lt.m"
+    same_file "$label: список файлов журналов" "$S39/lt.g" "$S39/lt.m"
+    while read -r rel; do
+        [ -n "$rel" ] || continue
+        same_file "$label: байты журнала $rel" "$gl/$rel" "$ml/$rel"
+    done < "$S39/lt.g"
+}
+# Пара «git и мини-гит»: одна последовательность команд, затем сверка кода,
+# stdout, stderr, журналов и git fsck --strict на обеих сторонах.
+s39_pair() { # метка скрипт [bare]
+    local label=$1 script=$2 bare=${3:-} grc mrc
+    local g=$S39GIT/$label m=$S39MG/$label
+
+    s39_mk "$g" "$bare"
+    s39_mk "$m" "$bare"
+    ( cd "$g" && S39PROG=g && eval "$script" ) > "$S39/o.g" 2> "$S39/e.g"
+    grc=$?
+    ( cd "$m" && S39PROG=m && eval "$script" ) > "$S39/o.m" 2> "$S39/e.m"
+    mrc=$?
+    sed -e "s|$S39GIT|ROOT|g" -e "s|$S39MG|ROOT|g" "$S39/o.g" > "$S39/o.g.n"
+    sed -e "s|$S39GIT|ROOT|g" -e "s|$S39MG|ROOT|g" "$S39/o.m" > "$S39/o.m.n"
+    sed -e "s|$S39GIT|ROOT|g" -e "s|$S39MG|ROOT|g" "$S39/e.g" > "$S39/e.g.n"
+    sed -e "s|$S39GIT|ROOT|g" -e "s|$S39MG|ROOT|g" "$S39/e.m" > "$S39/e.m.n"
+    check_rc "стенд 39: $label: код" "$mrc" "$grc"
+    same_file "стенд 39: $label: stdout" "$S39/o.g.n" "$S39/o.m.n"
+    same_file "стенд 39: $label: stderr" "$S39/e.g.n" "$S39/e.m.n"
+    s39_logs_cmp "стенд 39: $label" "$g" "$m"
+    # Ожидание — код git fsck на ТАКОЙ ЖЕ копии: у пары с негодным
+    # core.logAllRefUpdates fsck падает и у git.
+    git -C "$g" fsck --strict --no-dangling > /dev/null 2>&1
+    local frc=$?
+    git -C "$m" fsck --strict --no-dangling > /dev/null 2>&1
+    check_rc "стенд 39: $label: git fsck совпал с git" "$?" "$frc"
+}
+
+S39C='$(git rev-parse HEAD)'
+S39P='$(git rev-parse HEAD~1)'
+echo '  — запись: сообщения, -m, -d, --stdin, HEAD-зеркало'
+s39_pair 01-plain        "s39_either update-ref refs/heads/a $S39C"
+s39_pair 02-message      "s39_either update-ref -m 'my message here' refs/heads/a $S39C"
+s39_pair 03-multi-line   "s39_either update-ref -m 'line1
+line2	tabbed' refs/heads/a $S39C"
+s39_pair 04-padded       "s39_either update-ref -m '  leading and trailing  ' refs/heads/a $S39C"
+s39_pair 05-empty-msg    "s39_either update-ref -m '' refs/heads/a $S39C"
+s39_pair 06-dashed-msg   "s39_either update-ref -m='a   b  c' refs/heads/a $S39C"
+s39_pair 07-delete       "s39_either update-ref refs/heads/a $S39C; s39_either update-ref -d refs/heads/a"
+s39_pair 08-delete-msg   "s39_either update-ref refs/heads/a $S39C; s39_either update-ref -d -m 'удаляю' refs/heads/a"
+s39_pair 09-nonhead-op   "s39_either update-ref refs/heads/other $S39C"
+s39_pair 10-head-op      "s39_either update-ref HEAD $S39P"
+s39_pair 11-noop-head    "s39_either update-ref -m 'noop' refs/heads/main $S39C"
+s39_pair 12-noop-other   "s39_either update-ref refs/heads/other $S39C; s39_either update-ref -m 'noop2' refs/heads/other $S39C"
+s39_pair 13-cas          "s39_either update-ref refs/heads/a $S39P $S39C"
+echo '  — какие имена получают журнал (теги, remotes, notes, signals, stash)'
+s39_pair 14-kinds        "s39_either update-ref refs/heads/h1 $S39C; s39_either update-ref refs/remotes/o/r1 $S39C; s39_either update-ref refs/notes/n1 $S39C; s39_either update-ref refs/signals/s1 $S39C; s39_either update-ref refs/tags/t1 $S39C; s39_either update-ref refs/stash $S39C"
+s39_pair 15-nested       "s39_either update-ref refs/heads/deep/a/b $S39C"
+echo '  — update-ref --stdin (update/create/delete)'
+s39_pair 16-stdin        "printf 'update refs/heads/s1 %s\ncreate refs/heads/s2 %s\n' $S39C $S39P | s39_either update-ref --stdin"
+s39_pair 17-stdin-msg    "printf 'update refs/heads/s1 %s\n' $S39C | s39_either update-ref --stdin -m 'сообщение stdin'"
+s39_pair 18-stdin-delete "s39_either update-ref refs/heads/s1 $S39C; printf 'delete refs/heads/s1\n' | s39_either update-ref --stdin"
+echo '  — core.logAllRefUpdates: false, always, негодное значение, голый'
+s39_pair 20-logall-false  "git config core.logAllRefUpdates false; s39_either update-ref refs/heads/a $S39C; s39_either update-ref refs/tags/tt $S39C"
+s39_pair 21-logall-append "git config core.logAllRefUpdates false; s39_either update-ref refs/heads/main $S39P"
+s39_pair 22-logall-always "git config core.logAllRefUpdates always; s39_either update-ref refs/tags/at $S39C; s39_either update-ref refs/signals/x $S39C; s39_either update-ref refs/rewritten/w $S39C"
+# Негодное значение ключа: у git после fatal печатается ещё и usage update-ref
+# (свой текст, он и в срезе 30 расходится), поэтому сверяются код, ПЕРВАЯ
+# строка отказа и журналы.
+s39_pair_first() { # метка скрипт
+    local label=$1 script=$2 grc mrc
+    local g=$S39GIT/$label m=$S39MG/$label
+
+    s39_mk "$g"
+    s39_mk "$m"
+    ( cd "$g" && S39PROG=g && eval "$script" ) > "$S39/o.g" 2> "$S39/e.g"
+    grc=$?
+    ( cd "$m" && S39PROG=m && eval "$script" ) > "$S39/o.m" 2> "$S39/e.m"
+    mrc=$?
+    check_rc "стенд 39: $label: код" "$mrc" "$grc"
+    same_str "стенд 39: $label: первая строка отказа" \
+        "$(head -1 "$S39/e.g")" "$(head -1 "$S39/e.m")"
+    s39_logs_cmp "стенд 39: $label" "$g" "$m"
+}
+s39_pair_first 23-logall-bad "git config core.logAllRefUpdates maybe; s39_either update-ref refs/heads/a $S39C"
+s39_pair 24-bare-default  "s39_either update-ref refs/heads/b1 $S39P" bare
+s39_pair 25-bare-always   "git config core.logAllRefUpdates always; s39_either update-ref refs/heads/b1 $S39P; s39_either update-ref refs/tags/bt $S39P" bare
+s39_pair 26-worktree-main "s39_either update-ref -m 'обновление ветки' refs/heads/main $S39P"
+echo '  — приёмник push и локальные ссылки fetch'
+S39SRC=$S39/src
+s39_mk "$S39SRC"
+# Третий коммит в источнике — для fast-forward у fetch (обе стороны видят один
+# и тот же источник, поэтому SHA одинаковы).
+( cd "$S39SRC" && printf 'z\n' >> f && git commit -qam three ) > /dev/null 2>&1
+S39SIDE=$(cat "$S39FIX-side" 2> /dev/null)
+
+s39_push_pair() { # метка prep bare argv...
+    local label=$1 prep=$2 bare=$3 grc mrc
+    shift 3
+    local g=$S39GIT/$label m=$S39MG/$label
+
+    s39_mk "$g" "$bare"
+    s39_mk "$m" "$bare"
+    ( cd "$g" && eval "$prep" ) > /dev/null 2>&1
+    ( cd "$m" && eval "$prep" ) > /dev/null 2>&1
+    ( cd "$S39SRC" && S39PROG=g && s39_either push -q "$g" "$@" ) \
+        > "$S39/o.g" 2> "$S39/e.g"
+    grc=$?
+    ( cd "$S39SRC" && S39PROG=m && s39_either push -q "$m" "$@" ) \
+        > "$S39/o.m" 2> "$S39/e.m"
+    mrc=$?
+    sed -e "s|$g|DST|g" -e "s|$S39SRC|SRC|g" "$S39/e.g" > "$S39/e.g.n"
+    sed -e "s|$m|DST|g" -e "s|$S39SRC|SRC|g" "$S39/e.m" > "$S39/e.m.n"
+    check_rc "стенд 39: $label: код" "$mrc" "$grc"
+    same_file "стенд 39: $label: stderr" "$S39/e.g.n" "$S39/e.m.n"
+    s39_logs_cmp "стенд 39: $label" "$g" "$m"
+    git -C "$g" fsck --strict --no-dangling > /dev/null 2>&1
+    check_rc "стенд 39: $label: git fsck у git" "$?" "0"
+    git -C "$m" fsck --strict --no-dangling > /dev/null 2>&1
+    check_rc "стенд 39: $label: git fsck у мини-гита" "$?" "0"
+}
+s39_fetch_pair() { # метка prep bare argv...
+    local label=$1 prep=$2 bare=$3 grc mrc
+    shift 3
+    local g=$S39GIT/$label m=$S39MG/$label
+
+    s39_mk "$g" "$bare"
+    s39_mk "$m" "$bare"
+    ( cd "$g" && eval "$prep" ) > /dev/null 2>&1
+    ( cd "$m" && eval "$prep" ) > /dev/null 2>&1
+    ( cd "$g" && S39PROG=g && s39_either fetch -q "$S39SRC" "$@" ) \
+        > "$S39/o.g" 2> "$S39/e.g"
+    grc=$?
+    ( cd "$m" && S39PROG=m && s39_either fetch -q "$S39SRC" "$@" ) \
+        > "$S39/o.m" 2> "$S39/e.m"
+    mrc=$?
+    sed -e "s|$g|DST|g" -e "s|$S39SRC|SRC|g" "$S39/e.g" > "$S39/e.g.n"
+    sed -e "s|$m|DST|g" -e "s|$S39SRC|SRC|g" "$S39/e.m" > "$S39/e.m.n"
+    check_rc "стенд 39: $label: код" "$mrc" "$grc"
+    same_file "стенд 39: $label: stderr" "$S39/e.g.n" "$S39/e.m.n"
+    s39_logs_cmp "стенд 39: $label" "$g" "$m"
+    git -C "$g" fsck --strict --no-dangling > /dev/null 2>&1
+    check_rc "стенд 39: $label: git fsck у git" "$?" "0"
+    git -C "$m" fsck --strict --no-dangling > /dev/null 2>&1
+    check_rc "стенд 39: $label: git fsck у мини-гита" "$?" "0"
+}
+# Приёмник push: голый с always (журналы есть), голый по умолчанию (журналов
+# нет — у git умолчание голого «выключено»), неголый.
+s39_push_pair 30-push-new     'git config core.logAllRefUpdates always' bare main:refs/heads/x
+s39_push_pair 31-push-nologs  '' bare main:refs/heads/y
+s39_push_pair 32-push-tag     'git config core.logAllRefUpdates always' bare refs/tags/v1:refs/tags/v1
+s39_push_pair 33-push-sided   'git config core.logAllRefUpdates always' bare refs/heads/main:refs/heads/main
+s39_push_pair 34-push-nonbare 'git config receive.denyCurrentBranch ignore' '' main:refs/heads/main
+s39_push_pair 35-push-nb-side '' '' main:refs/heads/side
+s39_push_pair 36-push-nb-alw  'git config core.logAllRefUpdates always' '' refs/tags/v1:refs/tags/v1
+# fetch: получатель — голый репозиторий (у неголого git отказывает fetch-у в
+# проверенную ветку — эта форма в стенде не сверяется).
+s39_fetch_pair 40-fetch-new    'git config core.logAllRefUpdates true' bare refs/heads/main:refs/remotes/origin/main
+s39_fetch_pair 41-fetch-heads  'git config core.logAllRefUpdates true' bare refs/heads/main:refs/heads/main
+s39_fetch_pair 42-fetch-nologs '' bare refs/heads/main:refs/remotes/o/main
+s39_fetch_pair 43-fetch-force  'git config core.logAllRefUpdates true' bare '+refs/heads/main:refs/remotes/o/main'
+echo '  — reflog expire: возраст записей × пороги (матрица)'
+S39NOW=$(date +%s)
+S39AGES="5 20 25 35 60 85 95 200"
+S39SIDESHA=$(cat "$S39FIX-side" 2> /dev/null)
+# Журналы с заданными возрастами: r<возр> — запись на ВЕРШИНУ ветки
+# (достижимая), u<возр> — пара «боковой коммит (недостижим, возр) -> вершина
+# (сейчас)». Время записи задаётся GIT_COMMITTER_DATE, как у git.
+s39_age_mk() { # каталог
+    local dir=$1 d when
+    s39_mk "$dir"
+    ( cd "$dir" || exit 1
+      for d in $S39AGES; do
+          when=$((S39NOW - d * 86400))
+          GIT_COMMITTER_DATE="$when +0000" git update-ref refs/heads/r$d \
+              "$(git rev-parse HEAD)" || exit 1
+          GIT_COMMITTER_DATE="$when +0000" git update-ref refs/heads/u$d \
+              "$S39SIDESHA" || exit 1
+          git update-ref refs/heads/u$d "$(git rev-parse HEAD)" || exit 1
+      done ) > /dev/null 2>&1
+}
+s39_expire_pair() { # метка скрипт
+    local label=$1 script=$2 grc mrc
+    local g=$S39GIT/$label m=$S39MG/$label
+
+    s39_age_mk "$g"
+    s39_age_mk "$m"
+    ( cd "$g" && S39PROG=g && eval "$script" ) > "$S39/o.g" 2> "$S39/e.g"
+    grc=$?
+    ( cd "$m" && S39PROG=m && eval "$script" ) > "$S39/o.m" 2> "$S39/e.m"
+    mrc=$?
+    check_rc "стенд 39: $label: код" "$mrc" "$grc"
+    same_file "стенд 39: $label: stdout" "$S39/o.g" "$S39/o.m"
+    same_file "стенд 39: $label: stderr" "$S39/e.g" "$S39/e.m"
+    s39_logs_cmp "стенд 39: $label" "$g" "$m"
+}
+# Пороги, замеренные пробами O/P: умолчание 30 суток ОБОИМ порогам; заданный
+# gc.reflogExpire задаёт и недостижимым; «never» у достижимых даёт
+# недостижимым 90 суток; «never» у недостижимых означает «как у достижимых».
+s39_expire_pair 50-default      's39_either reflog expire --all'
+s39_expire_pair 51-expire-now   's39_either reflog expire --all --expire=now'
+s39_expire_pair 52-expire-30    's39_either reflog expire --all --expire=30.days'
+s39_expire_pair 53-expire-45    's39_either reflog expire --all --expire=45.days'
+s39_expire_pair 54-expire-never 's39_either reflog expire --all --expire=never'
+s39_expire_pair 55-unreach-now  's39_either reflog expire --all --expire-unreachable=now'
+s39_expire_pair 56-unreach-45   's39_either reflog expire --all --expire-unreachable=45.days'
+s39_expire_pair 57-pair-90-30   's39_either reflog expire --all --expire=90.days --expire-unreachable=30.days'
+s39_expire_pair 58-never-45     's39_either reflog expire --all --expire=never --expire-unreachable=45.days'
+s39_expire_pair 59-dry-run      's39_either reflog expire --all -n --expire=now'
+s39_expire_pair 60-verbose      's39_either reflog expire --all --verbose --expire=20.days'
+s39_expire_pair 61-one-ref      's39_either reflog expire --expire=now refs/heads/r35'
+s39_expire_pair 62-bad-value    's39_either reflog expire --all --expire=bogus'
+s39_expire_pair 63-unknown-ref  's39_either reflog expire bogus'
+s39_expire_pair 64-not-all      's39_either reflog expire'
+s39_expire_pair 65-cfg-now      's39_either -c gc.reflogExpire=now reflog expire --all'
+s39_expire_pair 66-cfg-never    's39_either -c gc.reflogExpire=never reflog expire --all'
+s39_expire_pair 67-cfg-unreach  's39_either -c gc.reflogExpireUnreachable=now reflog expire --all'
+
+echo '  — gc: reflog expire внутри gc и корни достижимости'
+s39_age_objects() { # каталог: состарить свободные объекты на 100 суток
+    find "$1/.git/objects" -type f -path '*/[0-9a-f][0-9a-f]/*' \
+        -exec touch -d '100 days ago' {} + 2> /dev/null
+}
+s39_gc_pair() { # метка аргументы gc...
+    local label=$1 grc mrc
+    shift
+    local g=$S39GIT/$label m=$S39MG/$label
+
+    s39_age_mk "$g"
+    s39_age_mk "$m"
+    s39_age_objects "$g"
+    s39_age_objects "$m"
+    ( cd "$g" && git gc "$@" ) > "$S39/o.g" 2> "$S39/e.g"
+    grc=$?
+    ( cd "$m" && "$BIN" gc "$@" ) > "$S39/o.m" 2> "$S39/e.m"
+    mrc=$?
+    check_rc "стенд 39: $label: код" "$mrc" "$grc"
+    s39_logs_cmp "стенд 39: $label" "$g" "$m"
+    # Что пережило gc: вершина ветки, боковой коммит (живёт только в записях
+    # журналов) и объект тега.
+    same_str "стенд 39: $label: вершина жива" \
+        "$(git -C "$g" cat-file -t "$(git -C "$g" rev-parse refs/heads/main)" 2>/dev/null || echo нет)" \
+        "$(git -C "$m" cat-file -t "$(git -C "$m" rev-parse refs/heads/main)" 2>/dev/null || echo нет)"
+    same_str "стенд 39: $label: боковой коммит" \
+        "$(git -C "$g" cat-file -t "$S39SIDESHA" 2> /dev/null || echo нет)" \
+        "$(git -C "$m" cat-file -t "$S39SIDESHA" 2> /dev/null || echo нет)"
+    git -C "$g" fsck --strict --no-dangling > /dev/null 2>&1
+    check_rc "стенд 39: $label: git fsck у git" "$?" "0"
+    git -C "$m" fsck --strict --no-dangling > /dev/null 2>&1
+    check_rc "стенд 39: $label: git fsck у мини-гита" "$?" "0"
+}
+s39_gc_pair 70-gc-default
+s39_gc_pair 71-gc-expire-now -c gc.reflogExpire=now
+s39_gc_pair 72-gc-never -c gc.reflogExpire=never
+s39_gc_pair 73-gc-unreach-now -c gc.reflogExpireUnreachable=now
+s39_gc_pair 74-gc-expire-45 -c gc.reflogExpire=45.days
+s39_gc_pair 75-gc-90-30 -c gc.reflogExpire=90.days -c gc.reflogExpireUnreachable=30.days
+
+echo '  — gc: свежий журнал держит объект, истёкший — нет'
+s39_roots_case() { # метка: объект живёт ТОЛЬКО в журнале; ключи gc
+    local label=$1 script=$2 grc mrc
+    local g=$S39GIT/$label m=$S39MG/$label
+
+    for pair in "$g" "$m"; do
+        s39_mk "$pair"
+        ( cd "$pair" || exit 1
+          GIT_COMMITTER_DATE="$(date +%s) +0000" \
+              git update-ref refs/heads/tmp "$S39SIDESHA" || exit 1
+          git update-ref refs/heads/tmp "$(git rev-parse HEAD)" || exit 1
+          rm -f refs_keep ) > /dev/null 2>&1
+        find "$pair/.git/objects" -type f -path '*/[0-9a-f][0-9a-f]/*' \
+            -exec touch -d '100 days ago' {} + 2> /dev/null
+    done
+    ( cd "$g" && S39PROG=g && eval "$script" ) > /dev/null 2>&1
+    grc=$?
+    ( cd "$m" && S39PROG=m && eval "$script" ) > /dev/null 2>&1
+    mrc=$?
+    check_rc "стенд 39: $label: код" "$mrc" "$grc"
+    same_str "стенд 39: $label: боковой коммит у git/мини-гита" \
+        "$(git -C "$g" cat-file -t "$S39SIDESHA" 2> /dev/null || echo нет)" \
+        "$(git -C "$m" cat-file -t "$S39SIDESHA" 2> /dev/null || echo нет)"
+    s39_logs_cmp "стенд 39: $label" "$g" "$m"
+    git -C "$m" fsck --strict --no-dangling > /dev/null 2>&1
+    check_rc "стенд 39: $label: git fsck у мини-гита" "$?" "0"
+}
+# 1) свежая запись журнала: объект переживает gc (проба C7);
+s39_roots_case 80-fresh-journal 's39_either gc'
+# 2) явный reflog expire --expire=now --all, затем gc --prune=now: объект уходит.
+s39_roots_case 81-expired-journal 's39_either reflog expire --expire=now --all; s39_either gc --prune=now'
+# 3) gc с ключом, истекающим журналы сразу.
+s39_roots_case 82-gc-expire-now 's39_either -c gc.reflogExpire=now gc --prune=now'
+
+echo '  — не поддержано (названо в отчёте среза)'
+s39_mk "$S39GIT/90-unsupported"
+( cd "$S39GIT/90-unsupported" && "$BIN" reflog show > "$S39/u.out" 2> "$S39/u.err" )
+check_rc 'стенд 39: reflog show — отказ 129' "$?" 129
+contains 'стенд 39: reflog show — причина в тексте' "$S39/u.err" 'is not supported by'
+( cd "$S39GIT/90-unsupported" && "$BIN" reflog expire --stale-fix --all > /dev/null 2>&1 )
+check_rc 'стенд 39: reflog expire --stale-fix — отказ 129' "$?" 129
+printf 'INFO: стенд 39: осознанные расхождения (названы в отчёте среза):\n'
+printf '      * достижимость записи считается по множеству объектов, достижимых\n'
+printf '        от ЛЮБОЙ ссылки, а не от вершины именно этой ветки: запись\n'
+printf '        ветки A, ссылающаяся на объект, достижимый только из ветки B,\n'
+printf '        у git недостижима, у мини-гита достижима (живёт дольше);\n'
+printf '      * fast-import журналов не пишет: сообщение git для его записей не\n'
+printf '        снято пробами, а строка журнала должна совпадать байт в байт;\n'
+printf '      * gc не печатает ничего про срезанные записи (у git gc тоже молчит);\n'
+printf '        --verbose у «reflog expire» печатается в том же порядке, что у git\n'
+printf '        (HEAD, затем ссылки по алфавиту), но worktree-ссылки не разделяются;\n'
+printf '      * reflog show/list/exists/write/delete/drop, --rewrite, --updateref,\n'
+printf '        --stale-fix не поддержаны — отказ 129 с причиной.\n'
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

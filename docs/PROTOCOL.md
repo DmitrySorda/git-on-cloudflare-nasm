@@ -3334,6 +3334,29 @@ history, packread, deltaapply), 10 (capi под AAPCS64), сборка драй�
 проверен: aarch64-linux-android21-clang собирает Android-ELF) и прогоны на подключённом
 Android-устройстве (харнессы статически собраны без libc; подготовлен `build/device-pack.tgz`).
 
+## 77. Этап 67: порт AArch64 — прогон на РЕАЛЬНОМ Android-устройстве
+
+Владелец подключил смартфон; доступ: adb-сервер на хосте (песочница не видит /dev/bus/usb,
+но сеть общая — клиент из песочницы ходит к серверу хоста на 127.0.0.1:5037). Устройство:
+**HRY-LX1 (Huawei P10 Lite), Android 10, ABI arm64-v8a, uname -m = aarch64**.
+
+Прогон: `ADB=~/Android/Sdk/platform-tools/adb scripts/device-test.sh` — push всех харнессов
+в /data/local/tmp/minigit-aarch64, chmod 755, запуск, PASS/FAIL по коду возврата. Итог:
+**10/10 PASS** — crc32 16, adler32 43, sha1 33, sha256 33, b64 93, ofsdelta 23, delta 155,
+huff 48, deflate 264, inflate 615 случаев.
+
+Почему это сильная проверка: харнессы статические и без libc (только syscalls write/exit),
+поэтому bionic Android не участвует — исполняется ровно перенесённое ядро на настоящем
+ARM Cortex без qemu-эмуляции. Прежние прогоны были только под qemu-aarch64 user-mode.
+
+Для случая, когда отладка по USB недоступна, собран запасной пакет `build/device-pack.tgz`
+(10 статических харнессов + README): копируется на телефон и запускается в Termux;
+вывод принимается как прогон на железе.
+
+Остаток порта: модули 8–9 (pack, objmodel, refs, idxhash — в работе; затем odb, odbio,
+history, packread, deltaapply), 10 (capi под AAPCS64), сборка драйвера мини-гита через
+NDK 27.3 (aarch64-linux-android21-clang проверен) и прогон уже самого мини-гита на устройстве.
+
 Не перенесено (следующий срез): deflate/inflate (модуль 7б) — count_tokens, build_clc,
 cost_*, emit_*, lz_token*, deflate_dyn/_lim/_multi; затем pack/objmodel, refs/odb/odbio/history/
 idxhash, packread/deltaapply/capi. Скорость не тюнинговалась; sha1/sha256 и хеш-таблицы

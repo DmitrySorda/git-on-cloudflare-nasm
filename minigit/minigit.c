@@ -319,6 +319,35 @@ static void usage_hash_object(void)
           " [--] <file>...\n", stderr);
 }
 
+/* Полный текст git 2.53.0 (проба build/s31probe_s.log: `git hash-object -h`
+ * печатает 690 байт в STDOUT и код 129). Отступ продолжения у git — 23
+ * пробела (по длине «usage: git hash-object »); у нас он на четыре больше,
+ * потому что имя программы длиннее, — так же выровнены прочие формы usage
+ * мини-гита (срез 30). Печатается в двух случаях несовместимости флагов,
+ * где git вслед за строкой `error:` показывает ровно этот блок. */
+static void usage_hash_object_full(FILE *out)
+{
+    fputs("usage: " PROGRAM " hash-object [-t <type>] [-w]"
+          " [--path=<file> | --no-filters]\n"
+          "                           [--stdin [--literally]]"
+          " [--] <file>...\n"
+          "   or: " PROGRAM " hash-object [-t <type>] [-w] --stdin-paths"
+          " [--no-filters]\n"
+          "\n"
+          "    -t <type>             object type\n"
+          "    -w                    write the object into the object"
+          " database\n"
+          "    --[no-]stdin          read the object from stdin\n"
+          "    --[no-]stdin-paths    read file names from stdin\n"
+          "    --no-filters          store file as is without filters\n"
+          "    --filters             opposite of --no-filters\n"
+          "    --[no-]literally      just hash any random garbage to"
+          " create corrupt objects for debugging Git\n"
+          "    --[no-]path <file>    process file as it were from this"
+          " path\n"
+          "\n", out);
+}
+
 static void usage_cat_file(void)
 {
     fputs("usage: " PROGRAM " cat-file (-t | -s | -p | -e) <object>\n"
@@ -5390,8 +5419,174 @@ static int init_opt_has_value(const char *arg, const char *name)
  * refs.list) вместо раскладки git: им пользуются стенды и инструменты,
  * которые работают с хранилищем сервера.
  */
+/* ---- срез 31: сокращения длинных опций init ----------------------------
+ *
+ * Долг C-7. git (parse-options) принимает любой ОДНОЗНАЧНЫЙ префикс длинной
+ * опции, а на неоднозначный отвечает отдельным текстом. Пробы
+ * build/s31probe_m.log, n, o, p:
+ *   * «--tem=», «--temp=», «--te=», «--t=» — это --template; «--init=»,
+ *     «--ini=», «--i=» — --initial-branch; «--b=», «--ba=» — --bare;
+ *     «--q» — --quiet; «--sh=», «--sha=» — --shared; «--sep=» —
+ *     --separate-git-dir; «--o=» — --object-format; «--r=», «--re=» —
+ *     --ref-format (уникальный префикс каждого);
+ *   * неоднозначный префикс: «error: ambiguous option: <текст после -->» +
+ *     «(could be --A or --B)», затем ПОЛНЫЙ usage в STDOUT и код 129 (M11);
+ *     список — два последних совпадения в порядке таблицы (так у git выходит
+ *     «--shared or --separate-git-dir» для «--s» и «--no-object-format or
+ *     --no-ref-format» для «--n»);
+ *   * незнакомый префикс: «error: unknown option `<текст>'» и полный usage в
+ *     STDERR, код 129 (M18, M20, O1);
+ *   * значение у boolean-опции: «error: option `<имя>' takes no value» и 129
+ *     БЕЗ usage (M6, M17); у отрицательной формы в имя входит «no-»
+ *     («--no-t=1» → «option `no-template' takes no value»);
+ *   * «--no-<опция>» — сокращаемая отрицательная форма (--no-t, --no-o);
+ *     у --shared отрицания нет: «--no-shared» — unknown option (P);
+ *   * «--h» и «--he» — НЕ сокращение справки: unknown option (M18, M19).
+ * Отличие от git: у «--no» и «--no-» (голый префикс отрицания) git печатает
+ * в сообщении одно и то же имя дважды; у нас — обычная пара последних
+ * совпадений. В стенде эти две формы не сверяются (названо в отчёте). */
+
+struct init_long_opt {
+    const char *name;           /* имя без «no-» */
+    int takes_value;
+    int negatable;
+};
+
+static const struct init_long_opt init_long_opts[] = {
+    {"template", 1, 1},
+    {"bare", 0, 1},
+    {"shared", 1, 0},
+    {"quiet", 0, 1},
+    {"separate-git-dir", 1, 1},
+    {"initial-branch", 1, 1},
+    {"object-format", 1, 1},
+    {"ref-format", 1, 1}
+};
+
+struct init_cand {
+    char name[32];              /* «template» или «no-template» */
+    const struct init_long_opt *opt;
+    int unset;
+};
+
+/* Все совпадения префикса: положительные имена и, если опция это допускает,
+ * отрицательные. Порядок — порядок таблицы, как у git. */
+static int init_candidates(const char *token, size_t head,
+                           struct init_cand *list)
+{
+    size_t k;
+    int count = 0;
+
+    for (k = 0; k < sizeof(init_long_opts) / sizeof(init_long_opts[0]); k++) {
+        const struct init_long_opt *opt = &init_long_opts[k];
+        size_t name_len = strlen(opt->name);
+        int negative;
+
+        for (negative = 0; negative < 2; negative++) {
+            size_t full_len;
+
+            if (negative && !opt->negatable)
+                continue;
+            full_len = name_len + (size_t)(negative ? 3 : 0);
+            if (head == 0 || head > full_len)
+                continue;
+            if (negative)
+                snprintf(list[count].name, sizeof(list[count].name),
+                         "no-%s", opt->name);
+            else
+                snprintf(list[count].name, sizeof(list[count].name), "%s",
+                         opt->name);
+            if (strncmp(list[count].name, token, head) != 0)
+                continue;
+            list[count].opt = opt;
+            list[count].unset = negative;
+            count++;
+        }
+    }
+    return count;
+}
+
+/* Развернуть одно «--<префикс>[=<значение>]» в каноническую форму и положить
+ * в out. Отказы печатаются здесь же (коды и тексты как у git). */
+static void init_expand_one(const char *arg, char **out, int *n,
+                            int *skip_next)
+{
+    const char *token = arg + 2;
+    const char *eq = strchr(token, '=');
+    size_t head = eq != NULL ? (size_t)(eq - token) : strlen(token);
+    struct init_cand list[16];
+    int count = init_candidates(token, head, list);
+    char *text;
+    size_t need;
+
+    if (count == 0) {
+        fprintf(stderr, "error: unknown option \140%s'\n", token);
+        usage_init_full(stderr);
+        exit(129);
+    }
+    if (count > 1) {
+        fprintf(stderr, "error: ambiguous option: %s (could be --%s or --%s)\n",
+                token, list[count - 2].name, list[count - 1].name);
+        usage_init_full(stdout);
+        exit(129);
+    }
+    if (eq != NULL && (list[0].unset || !list[0].opt->takes_value)) {
+        fprintf(stderr, "error: option \140%s' takes no value\n",
+                list[0].name);
+        exit(129);
+    }
+    need = strlen(list[0].name) + 3 + (eq != NULL ? strlen(eq) : 0);
+    text = xmalloc(need);
+    snprintf(text, need, "--%s%s", list[0].name, eq != NULL ? eq : "");
+    out[(*n)++] = text;
+    if (eq == NULL && !list[0].unset && list[0].opt->takes_value)
+        *skip_next = 1;
+}
+
+/* Массив аргументов с каноническими именами длинных опций. «-h» и всё после
+ * него копируется как есть: у git справка печатается сразу. */
+static char **init_expand_long(int argc, char **argv, int *out_argc)
+{
+    char **out = xmalloc(sizeof(char *) * (size_t)(argc > 0 ? argc : 1));
+    int n = 0;
+    int i;
+    int end_opts = 0;
+    int skip_next = 0;
+
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (skip_next) {
+            out[n++] = argv[i];
+            skip_next = 0;
+            continue;
+        }
+        if (end_opts || strcmp(arg, "--") == 0 || arg[0] != '-'
+            || arg[1] != '-' || arg[2] == '\0') {
+            if (!end_opts && strcmp(arg, "--") == 0)
+                end_opts = 1;
+            out[n++] = argv[i];
+            continue;
+        }
+        if (strcmp(arg, "-h") == 0) {
+            while (i < argc)
+                out[n++] = argv[i++];
+            break;
+        }
+        /* «--server» — своя опция мини-гита, в таблице git её нет. */
+        if (strcmp(arg, "--server") == 0) {
+            out[n++] = argv[i];
+            continue;
+        }
+        init_expand_one(arg, out, &n, &skip_next);
+    }
+    *out_argc = n;
+    return out;
+}
 static int cmd_init(int argc, char **argv)
 {
+    int expanded_argc;
+    char **expanded;
     const char *dir_arg = NULL;
     const char *branch_arg = NULL;
     const char *cfg_branch;
@@ -5405,6 +5600,12 @@ static int cmd_init(int argc, char **argv)
     int server = 0;
     int end_opts = 0;
     int i;
+
+    /* Срез 31 (долг C-7): сокращения длинных опций разворачиваются в
+     * канонические имена ДО разбора — сам разбор от этого не меняется. */
+    expanded = init_expand_long(argc, argv, &expanded_argc);
+    argc = expanded_argc;
+    argv = expanded;
 
     for (i = 0; i < argc; i++) {
         const char *arg = argv[i];
@@ -5443,6 +5644,19 @@ static int cmd_init(int argc, char **argv)
             /* Как у git: шаблон по умолчанию, поведение не меняется (P9b). */
             tpl_arg = NULL;
             tpl_given = 0;
+            continue;
+        }
+        /* Срез 31: отрицательные формы опций, которые мини-гит принимает
+         * только в значениях по умолчанию. Снять object-format/ref-format —
+         * значит вернуться к sha1/files, то есть к тому, что и так есть;
+         * снять separate-git-dir — к раскладке .git внутри каталога. У git все
+         * эти формы работают (пробы P: --no-o, --no-r, --no-s, --no-i). */
+        if (!end_opts && (strcmp(arg, "--no-object-format") == 0
+                          || strcmp(arg, "--no-ref-format") == 0
+                          || strcmp(arg, "--no-separate-git-dir") == 0))
+            continue;
+        if (!end_opts && strcmp(arg, "--no-initial-branch") == 0) {
+            branch_arg = NULL;
             continue;
         }
         if (!end_opts && (init_opt_has_value(arg, "--bare")
@@ -5594,6 +5808,9 @@ static int cmd_hash_object(int argc, char **argv)
     int type;
     int write = 0;
     int use_stdin = 0;
+    int stdin_paths = 0;     /* --stdin-paths: на вводе список ПУТЕЙ */
+    int no_filters = 0;      /* --no-filters: наше поведение и так */
+    int literally = 0;       /* --literally: у нас проверки на записи нет */
     int end_opts = 0;
     int i;
     int nfiles = 0;
@@ -5629,11 +5846,46 @@ static int cmd_hash_object(int argc, char **argv)
             use_stdin = 1;
             continue;
         }
+        /* Срез 31 (долг C-7): --stdin-paths — список ПУТЕЙ на stdin, по строке,
+         * как у git (пробы build/s31probe_a.log: «a.txt\nb.txt\n» → два SHA;
+         * строка без завершающего перевода — тоже путь). Одиночный --stdin
+         * в паре с ним у git — «error: Can't use --stdin-paths with --stdin»,
+         * позиционные файлы — «error: Can't specify files with --stdin-paths»,
+         * в обоих случаях полный usage и код 129 (A7, A8). */
         if (!end_opts && strcmp(arg, "--stdin-paths") == 0) {
-            fprintf(stderr, "fatal: --stdin-paths is not supported by "
-                    PROGRAM " (gitsignals feeds object bodies, not paths)\n");
-            return 129;
+            stdin_paths = 1;
+            continue;
         }
+        /* --no-filters — ровно наше поведение: фильтры (clean/smudge из
+         * attributes) мини-гит не применяет никогда, поэтому флаг ничего не
+         * меняет ни при каких входных данных (проба A17). */
+        if (!end_opts && strcmp(arg, "--no-filters") == 0) {
+            no_filters = 1;
+            continue;
+        }
+        /* --literally снимает у git проверку fsck на запись (A11); мини-гит
+         * объектов при записи не проверяет и без него (долг C-8), поэтому
+         * флаг принимается как no-op — поведение совпадает с git во всех
+         * случаях, где git вообще пишет объект. */
+        if (!end_opts && strcmp(arg, "--literally") == 0) {
+            literally = 1;
+            continue;
+        }
+        /* --path и --filters включают ЧТЕНИЕ attributes и clean-фильтры:
+         * проба B9 показывает, что с «filter.up.clean» в .gitattributes
+         * хеш с --path другой (5da849 против 8baef). Механизма attributes
+         * у мини-гита нет — честный отказ, а не тихо другой хеш. */
+        if (!end_opts && (strcmp(arg, "--path") == 0
+                          || strncmp(arg, "--path=", 7) == 0))
+            unsupported("hash-object --path",
+                        "путь задаёт clean-фильтр по .gitattributes, а "
+                        "разбора attributes в мини-гите нет");
+        if (!end_opts && strncmp(arg, "--filters", 10) == 0
+            && (arg[10] == '\0' || arg[10] == '='))
+            unsupported("hash-object --filters",
+                        "фильтры (clean) задаются attributes: их разбора "
+                        "в мини-гите нет; --no-filters (наше поведение) "
+                        "принимается");
         if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
             fprintf(stderr, "error: unknown option `%s'\n",
                     skip_dashes(arg));
@@ -5643,7 +5895,20 @@ static int cmd_hash_object(int argc, char **argv)
         files[nfiles++] = arg;
     }
 
-    if (nfiles == 0 && !use_stdin) {
+    /* Несовместимые наборы флагов — до всякой работы, как у git (A7, A8). */
+    if (stdin_paths && use_stdin) {
+        fputs("error: Can't use --stdin-paths with --stdin\n", stderr);
+        usage_hash_object_full(stderr);
+        return 129;
+    }
+    if (stdin_paths && nfiles > 0) {
+        fputs("error: Can't specify files with --stdin-paths\n", stderr);
+        usage_hash_object_full(stderr);
+        return 129;
+    }
+    (void)no_filters;
+    (void)literally;
+    if (nfiles == 0 && !use_stdin && !stdin_paths) {
         usage_hash_object();
         return 129;
     }
@@ -5673,6 +5938,47 @@ static int cmd_hash_object(int argc, char **argv)
             fatal("cannot read standard input: %s", strerror(errno));
         hash_one_body(&store, type, write, body, len);
         free(body);
+    }
+    /* --stdin-paths: пути по строке, каждый хешируется (и пишется при -w)
+     * ТЕМ ЖЕ путём, что позиционный файл. Хвостовой CR снимается — так
+     * читает строку strbuf_getline у git (проба B18: «x1.txt\r\n» дал хеш
+     * x1.txt). Пустая строка — путь "" и отказ git «could not open ''»
+     * (A5); недостающий файл обрывает ввод, уже напечатанные SHA остаются
+     * (A6). */
+    if (stdin_paths) {
+        unsigned char *paths;
+        uint64_t paths_len = 0;
+        uint64_t pos = 0;
+
+        paths = read_fd_all(STDIN_FILENO, &paths_len);
+        if (paths == NULL)
+            fatal("cannot read standard input: %s", strerror(errno));
+        while (pos < paths_len) {
+            uint64_t start = pos;
+            uint64_t end;
+            char *path;
+            unsigned char *body;
+            uint64_t body_len = 0;
+
+            while (pos < paths_len && paths[pos] != '\n')
+                pos++;
+            end = pos;
+            if (pos < paths_len)
+                pos++;
+            if (end > start && paths[end - 1] == '\r')
+                end--;
+            path = xmalloc((size_t)(end - start) + 1);
+            memcpy(path, paths + start, (size_t)(end - start));
+            path[end - start] = '\0';
+            body = read_path(path, &body_len);
+            if (body == NULL)
+                fatal("could not open '%s' for reading: %s", path,
+                      strerror(errno));
+            hash_one_body(&store, type, write, body, body_len);
+            free(body);
+            free(path);
+        }
+        free(paths);
     }
     for (i = 0; i < nfiles; i++) {
         unsigned char *body;
@@ -12249,6 +12555,31 @@ static void usage_update_ref(void)
           "   or: " PROGRAM " update-ref --stdin\n", stderr);
 }
 
+/* Полный текст git 2.53.0 (проба build/s31probe_s.log: `git update-ref -h` —
+ * 638 байт в STDOUT, код 129). Этим блоком git отвечает и на `-z` без
+ * --stdin, и на незнакомый флаг (пробы E8, F22). */
+static void usage_update_ref_full(FILE *out)
+{
+    fputs("usage: " PROGRAM " update-ref [<options>] -d <refname>"
+          " [<old-oid>]\n"
+          "   or: " PROGRAM " update-ref [<options>]    <refname> <new-oid>"
+          " [<old-oid>]\n"
+          "   or: " PROGRAM " update-ref [<options>] --stdin [-z]"
+          " [--batch-updates]\n"
+          "\n"
+          "    -m <reason>           reason of the update\n"
+          "    -d                    delete the reference\n"
+          "    --no-deref            update <refname> not the one it points"
+          " to\n"
+          "    --deref               opposite of --no-deref\n"
+          "    -z                    stdin has NUL-terminated arguments\n"
+          "    --[no-]stdin          read updates from stdin\n"
+          "    --[no-]create-reflog  create a reflog\n"
+          "    -0, --[no-]batch-updates\n"
+          "                          batch reference updates\n"
+          "\n", out);
+}
+
 /* Форма вызова: у трёх форм разная обёртка текста отказа (пробы C2, E5, N7):
  * одной командой update — "fatal: update_ref failed for ref '…': <деталь>"
  * и код 128, одной командой -d — "error: <деталь>" и код 1, --stdin —
@@ -13313,16 +13644,47 @@ static unsigned char *mktree_body(const struct mktree_entry *items,
     return buf.data;
 }
 
-static void usage_mktree(void)
+/* Полный текст git 2.53.0 (`git mktree -h` — 208 байт в STDOUT, код 129;
+ * проба build/s31probe_s.log). Выравнивание — по нашему имени программы. */
+static void usage_mktree_full(FILE *out)
 {
-    fputs("usage: " PROGRAM " mktree [-z] [--missing]\n", stderr);
+    fputs("usage: " PROGRAM " mktree [-z] [--missing] [--batch]\n"
+          "\n"
+          "    -z                    input is NUL terminated\n"
+          "    --[no-]missing        allow missing objects\n"
+          "    --[no-]batch          allow creation of more than one tree\n"
+          "\n", out);
 }
 
-/* minigit mktree [-z] [--missing] */
+/* Собрать и записать ОДНО дерево из накопленных записей. В batch-режиме
+ * зовётся на каждой пустой строке и в конце, иначе — один раз в конце
+ * (срез 31: --batch, долг C-7). Печать — сразу: у git дерево выходит ДО
+ * разбора следующей строки (проба C17). */
+static void mktree_flush(struct store *store, struct mktree_entry *items,
+                         size_t count)
+{
+    unsigned char *body;
+    uint64_t body_len = 0;
+    char hex[41];
+    size_t i;
+
+    if (count > 1)
+        qsort(items, count, sizeof(*items), mktree_entry_cmp);
+    body = mktree_body(items, count, &body_len);
+    object_sha_hex(OBJ_TREE, body, body_len, hex);
+    printf("%s\n", hex);
+    object_write(store, OBJ_TREE, body, body_len, hex);
+    free(body);
+    for (i = 0; i < count; i++)
+        free(items[i].name);
+}
+
+/* minigit mktree [-z] [--missing] [--batch] */
 static int cmd_mktree(int argc, char **argv)
 {
     int nul_sep = 0;
     int allow_missing = 0;
+    int batch = 0;
     int end_opts = 0;
     int i;
     const char *dir = refs_root();
@@ -13332,9 +13694,6 @@ static int cmd_mktree(int argc, char **argv)
     struct mktree_entry *items = NULL;
     size_t count = 0;
     size_t cap = 0;
-    unsigned char *body;
-    uint64_t body_len = 0;
-    char hex[41];
     struct store store;
 
     for (i = 0; i < argc; i++) {
@@ -13352,12 +13711,28 @@ static int cmd_mktree(int argc, char **argv)
             allow_missing = 1;
             continue;
         }
-        if (!end_opts && strcmp(arg, "--batch") == 0)
-            unsupported("mktree --batch",
-                        "gitsignals calls mktree only with plain lines");
+        /* Срез 31: --batch — несколько деревьев на одном вводе, разделитель —
+         * пустая строка (при -z — пустой токен). Пустая строка допустима
+         * ТОЛЬКО здесь (проба C11). */
+        if (!end_opts && strcmp(arg, "--batch") == 0) {
+            batch = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-batch") == 0) {
+            batch = 0;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-missing") == 0) {
+            allow_missing = 0;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "-h") == 0) {
+            usage_mktree_full(stdout);
+            return 129;
+        }
         if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
             unknown_flag(arg);
-            usage_mktree();
+            usage_mktree_full(stderr);
             return 129;
         }
         /* Лишние аргументы git молча игнорирует (проба B12). */
@@ -13367,6 +13742,15 @@ static int cmd_mktree(int argc, char **argv)
     if (input == NULL)
         fatal("cannot read standard input: %s", strerror(errno));
     store_open_writable(&store, dir);
+    /* Пустой ввод: без --batch — ОДНО пустое дерево (проба C12), с --batch —
+     * ничего (C10). */
+    if (input_len == 0 && !batch) {
+        mktree_flush(&store, items, 0);
+        free(items);
+        free(input);
+        store_close(&store);
+        return 0;
+    }
     while (pos < input_len) {
         uint64_t start = pos;
         size_t len;
@@ -13379,6 +13763,16 @@ static int cmd_mktree(int argc, char **argv)
         len = (size_t)(pos - start);
         if (pos < input_len)
             pos++;          /* разделитель */
+        if (len == 0) {
+            if (!batch) {
+                fputs("fatal: input format error: (blank line only valid "
+                      "in batch mode)\n", stderr);
+                exit(128);
+            }
+            mktree_flush(&store, items, count);
+            count = 0;
+            continue;
+        }
         if (!mktree_parse_line(&entry, input + start, len)) {
             fprintf(stderr, "fatal: input format error: ");
             fwrite(input + start, 1, len, stderr);
@@ -13392,12 +13786,15 @@ static int cmd_mktree(int argc, char **argv)
         }
         items[count++] = entry;
     }
-    if (count > 1)
-        qsort(items, count, sizeof(*items), mktree_entry_cmp);
-    body = mktree_body(items, count, &body_len);
-    object_sha_hex(OBJ_TREE, body, body_len, hex);
-    printf("%s\n", hex);
-    object_write(&store, OBJ_TREE, body, body_len, hex);
+    /* Хвост без разделителя — последнее дерево. В batch-режиме оно
+     * печатается, только если в нём что-то есть: у git пустой хвост после
+     * завершающей пустой строки второго дерева не даёт (C8, D6). */
+    if (count > 0) {
+        mktree_flush(&store, items, count);
+        count = 0;
+    }
+    free(items);
+    free(input);
     store_close(&store);
     return 0;
 }
@@ -13890,6 +14287,24 @@ static void usage_commit_tree(void)
           " [-F <file>]... <tree>\n", stderr);
 }
 
+/* Полный текст git 2.53.0 (проба build/s31probe_t.log: `git commit-tree -h` —
+ * 407 байт в STDOUT и код 129; тот же блок git печатает вслед за «error:
+ * unknown switch `Q'»). Выравнивание продолжения — по нашему имени. */
+static void usage_commit_tree_full(FILE *out)
+{
+    fputs("usage: " PROGRAM " commit-tree <tree> [(-p <parent>)...]\n"
+          "   or: " PROGRAM " commit-tree [(-p <parent>)...]"
+          " [-S[<keyid>]] [(-m <message>)...]\n"
+          "                       [(-F <file>)...] <tree>\n"
+          "\n"
+          "    -p <parent>           id of a parent commit object\n"
+          "    -m <message>          commit message\n"
+          "    -F <file>             read commit log message from file\n"
+          "    -S, --[no-]gpg-sign[=<key-id>]\n"
+          "                          GPG sign commit\n"
+          "\n", out);
+}
+
 /* Объект по SHA обязан быть нужного типа; тексты git 2.53.0 (пробы D9, D10, I4). */
 static void require_object_type(struct store *store, const char *hex,
                                 int type)
@@ -13975,7 +14390,16 @@ static int cmd_commit_tree(int argc, char **argv)
                 usage_commit_tree();
                 return 129;
             }
-            text = read_path(argv[i + 1], &text_len);
+            /* Срез 31: «-F -» — сообщение со стандартного ввода, как у git
+             * (проба D17: тот же коммит, что и с файлом). */
+            if (strcmp(argv[i + 1], "-") == 0) {
+                text = read_fd_all(STDIN_FILENO, &text_len);
+                if (text == NULL)
+                    fatal("cannot read standard input: %s",
+                          strerror(errno));
+            } else {
+                text = read_path(argv[i + 1], &text_len);
+            }
             if (text == NULL)
                 fatal("could not open '%s' for reading: %s", argv[i + 1],
                       strerror(errno));
@@ -13985,9 +14409,24 @@ static int cmd_commit_tree(int argc, char **argv)
             i++;
             continue;
         }
+        /* -S/--gpg-sign: у git подпись делает gpg и без ключа отвечает кодом 1
+         * с текстом gpg (проба D19/D20); подписи в мини-гите нет — честный
+         * отказ 129 с причиной, а не чужой текст чужой программы. */
+        if (!end_opts && (strcmp(arg, "-S") == 0
+                          || strncmp(arg, "-S", 2) == 0
+                          || strcmp(arg, "--gpg-sign") == 0
+                          || strncmp(arg, "--gpg-sign=", 11) == 0
+                          || strcmp(arg, "--no-gpg-sign") == 0))
+            unsupported("commit-tree -S/--gpg-sign",
+                        "подпись делает gpg (у git без ключа — код 1 и "
+                        "текст gpg); своего gpg у мини-гита нет");
+        if (!end_opts && strcmp(arg, "-h") == 0) {
+            usage_commit_tree_full(stdout);
+            return 129;
+        }
         if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
             unknown_flag(arg);
-            usage_commit_tree();
+            usage_commit_tree_full(stderr);
             return 129;
         }
         if (nargs == 0)
@@ -14221,8 +14660,16 @@ static int reflog_autocreate_mode(int mode, const char *refname)
 }
 
 /* Создаёт ли git журнал этой ссылки, если его ещё нет. */
+/* Срез 31: update-ref --create-reflog принуждает журнал к записи, даже если
+ * core.logAllRefUpdates=false (пробы G5/G6: с флагом файл журнала появляется,
+ * без него — нет). --no-create-reflog ничего не отменяет: ключ конфигурации
+ * главнее отсутствия флага (G7). Прочие команды флаг не ставят. */
+static int ref_force_reflog = 0;
+
 static int reflog_autocreate(const char *refname)
 {
+    if (ref_force_reflog)
+        return 1;
     return reflog_autocreate_mode(reflog_mode(), refname);
 }
 
@@ -14951,14 +15398,288 @@ static int stdin_token(const unsigned char *input, uint64_t *cursor,
     *cursor = to;
     return 1;
 }
+
+/* Токен, завершённый NUL (форма --stdin -z, срез 31): граница — конец ввода.
+ * 0 — токена нет (ввод кончился), как «unexpected end of input» у git. */
+static int stdin_token_nul(const unsigned char *input, uint64_t total,
+                           uint64_t *cursor, uint64_t *start,
+                           uint64_t *len)
+{
+    uint64_t from = *cursor;
+    uint64_t to = from;
+
+    if (from >= total)
+        return 0;
+    while (to < total && input[to] != '\0')
+        to++;
+    *start = from;
+    *len = to - from;
+    *cursor = to < total ? to + 1 : total;
+    return 1;
+}
 /* update-ref --stdin: одна транзакция.
  *   фаза 1 — разбор всех строк (синтаксис, имя, значения, повторы имён);
  *   фаза 2 — проверка всех изменений по состоянию хранилища, без записи;
  *   фаза 3 — запись.
  * Любая ошибка на первых двух фазах означает "ничего не записано" — так же
  * ведёт себя git (пробы N13, N14). */
+/* Применить список изменений: в .git — локи по порядку имён, проверка под
+ * локом и запись под ним; в своём хранилище — проверка всех, затем запись.
+ * Код возврата — как у формы --stdin: 128 при отказе, 0 при успехе
+ * (срез 31: общая часть обеих форм ввода — строк и NUL-токенов). */
+static int update_ref_apply_list(struct store *store, struct lazy_refs *lazy,
+                                 const char *dir, struct ref_change *list,
+                                 size_t count, const char *msg)
+{
+    int code = 128;
+    size_t i;
+
+    if (backend == BACKEND_GIT)
+        return update_ref_apply_git(store, lazy, dir, list, count,
+                                    REF_CTX_STDIN, msg);
+    for (i = 0; i < count; i++)
+        if (change_check(store, lazy, dir, &list[i], REF_CTX_STDIN, &code) != 0)
+            return code;
+    {
+        char *old_values = xmalloc(count * 41);
+
+        for (i = 0; i < count; i++) {
+            if (!lazy_find(lazy, list[i].target, strlen(list[i].target),
+                           old_values + i * 41))
+                memcpy(old_values + i * 41, reflog_null_hex, 41);
+        }
+        for (i = 0; i < count; i++)
+            change_apply(dir, &list[i], REF_CTX_STDIN);
+        for (i = 0; i < count; i++) {
+            int deleted = list[i].verb == REF_VERB_DELETE
+                          || (list[i].has_new && hex_is_null(list[i].new_hex));
+
+            reflog_after_update(list[i].name, list[i].target,
+                                old_values + i * 41,
+                                deleted ? reflog_null_hex : list[i].new_hex,
+                                deleted, msg);
+        }
+        free(old_values);
+    }
+    return 0;
+}
+
+/* ---- срез 31: update-ref --stdin -z ------------------------------------
+ *
+ * Долг C-7. Формы ввода (-z) сняты пробами build/s31probe_u.log, v:
+ *   * токены разделены NUL; КОМАНДА с именем ссылки — один токен
+ *     («update refs/heads/x»), операнды — отдельные токены;
+ *   * update: <new> обязателен, <old> ОБЯЗАТЕЛЕН как токен (пустой значит
+ *     «без сверки») — при обрыве ввода «unexpected end of input when reading
+ *     <old-oid>» (U2, U3); create: только <new> (U9); delete и verify —
+ *     <old> обязателен так же (U5, U6);
+ *   * пустой токен вместо команды — «fatal: empty command in input» (U8);
+ *     неизвестное слово — «fatal: unknown command: <токен>» (U1);
+ *   * значения разрешаются как у --stdin без -z (имена ссылок и сокращённые
+ *     SHA принимаются, V1-V4); нулевой <old> у update — «ссылка не должна
+ *     существовать» (V5, V6), у delete — «delete <имя>: zero <old-oid>»
+ *     (V14); <new> из нулей — удаление (V7);
+ *   * «option no-deref» — единственная команда option, которую знает
+ *     --stdin (V17: запись идёт в саму символическую ссылку); start,
+ *     prepare, commit, abort — команды транзакции, их мини-гит не ведёт
+ *     (честный отказ 129), verify — тоже (C-7 их не требует). */
+static int update_ref_stdin_z(struct store *store, struct lazy_refs *lazy,
+                              const char *dir, const char *msg, int no_deref)
+{
+    static const char *const verbs[] = { "update", "create", "delete" };
+    struct ref_change *list = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    uint64_t len = 0;
+    unsigned char *input = read_fd_all(STDIN_FILENO, &len);
+    uint64_t pos = 0;
+    size_t i;
+    int code = 128;
+
+    if (input == NULL)
+        fatal("cannot read standard input: %s", strerror(errno));
+    while (pos < len) {
+        char name_buf[4096];
+        uint64_t token_end = pos;
+        uint64_t cmd_end;
+        uint64_t cursor;
+        struct ref_change *change;
+        int verb = -1;
+        int kind;
+
+        while (token_end < len && input[token_end] != '\0')
+            token_end++;
+        if (pos == token_end) {
+            fputs("fatal: empty command in input\n", stderr);
+            goto done;
+        }
+        cmd_end = pos;
+        while (cmd_end < token_end && input[cmd_end] != ' ')
+            cmd_end++;
+        /* «option no-deref» — единственная команда option в --stdin (пробы
+         * V16/V17); незнакомый аргумент — «fatal: option unknown: <арг>»
+         * (G18). Токен целиком содержит и глагол, и аргумент. */
+        if (word_matches(input + pos, (size_t)(cmd_end - pos), "option")) {
+            uint64_t arg_at = cmd_end;
+            uint64_t arg_len;
+
+            while (arg_at < token_end && input[arg_at] == ' ')
+                arg_at++;
+            arg_len = token_end - arg_at;
+            if (word_matches(input + arg_at, (size_t)arg_len, "no-deref")) {
+                no_deref = 1;
+                pos = token_end < len ? token_end + 1 : len;
+                continue;
+            }
+            fprintf(stderr, "fatal: option unknown: %.*s\n",
+                    (int)arg_len, (const char *)input + arg_at);
+            goto done;
+        }
+        {
+            size_t word = (size_t)(cmd_end - pos);
+
+            for (i = 0; i < sizeof(verbs) / sizeof(verbs[0]); i++)
+                if (strlen(verbs[i]) == word
+                    && memcmp(verbs[i], input + pos, word) == 0)
+                    verb = (int)i;
+        }
+        if (verb < 0) {
+            fprintf(stderr, "fatal: unknown command: %.*s\n",
+                    (int)(token_end - pos), (const char *)input + pos);
+            goto done;
+        }
+        cursor = cmd_end;
+        while (cursor < token_end && input[cursor] == ' ')
+            cursor++;
+        if (cursor >= token_end) {
+            /* Команда без имени: у git это тоже «unknown command», потому
+             * что токен целиком не совпал с глаголом (U1). */
+            fprintf(stderr, "fatal: unknown command: %.*s\n",
+                    (int)(token_end - pos), (const char *)input + pos);
+            goto done;
+        }
+        {
+            size_t name_len = (size_t)(token_end - cursor);
+
+            if (name_len >= sizeof(name_buf)) {
+                fprintf(stderr, "fatal: invalid ref format: %.*s\n",
+                        (int)name_len, (const char *)input + cursor);
+                goto done;
+            }
+            memcpy(name_buf, input + cursor, name_len);
+            name_buf[name_len] = '\0';
+            if (!ref_name_ok(name_buf, name_len)) {
+                fprintf(stderr, "fatal: invalid ref format: %s\n", name_buf);
+                goto done;
+            }
+            if (verb == REF_VERB_DELETE
+                && !ref_name_under_refs(name_buf, name_len)) {
+                fprintf(stderr,
+                        "fatal: refusing to update ref with bad name '%s'\n",
+                        name_buf);
+                goto done;
+            }
+        }
+        for (i = 0; i < count; i++) {
+            if (strcmp(list[i].name, name_buf) == 0) {
+                fprintf(stderr,
+                        "fatal: multiple updates for ref '%s' not allowed\n",
+                        name_buf);
+                goto done;
+            }
+        }
+        if (count == cap) {
+            cap = cap > 0 ? cap * 2 : 16;
+            list = xrealloc(list, cap * sizeof(*list));
+        }
+        change = &list[count];
+        memset(change, 0, sizeof(*change));
+        count++;
+        change->verb = verb;
+        change->name = xstrdup(name_buf);
+        change->target = xstrdup(name_buf);   /* разворот — после разбора */
+        pos = token_end < len ? token_end + 1 : len;
+        /* <new> — обязательный ТОКЕН для update и create. */
+        if (verb != REF_VERB_DELETE) {
+            uint64_t start;
+            uint64_t tok_len;
+
+            if (!stdin_token_nul(input, len, &pos, &start, &tok_len)) {
+                fprintf(stderr, "fatal: %s %s: unexpected end of input when "
+                                "reading <new-oid>\n", verbs[verb], name_buf);
+                goto done;
+            }
+            kind = parse_value(store, dir, input, start, tok_len,
+                               change->new_hex);
+            if (kind < 0) {
+                fprintf(stderr, "fatal: %s %s: invalid <new-oid>: %.*s\n",
+                        verbs[verb], name_buf, (int)tok_len,
+                        (const char *)input + start);
+                goto done;
+            }
+            change->has_new = 1;
+            if (verb == REF_VERB_CREATE && hex_is_null(change->new_hex)) {
+                fprintf(stderr, "fatal: create %s: zero <new-oid>\n",
+                        name_buf);
+                goto done;
+            }
+        }
+        /* <old> — обязательный ТОКЕН у update и delete: пустой значит «без
+         * сверки». У create операнд только <new> (пробы U9, U10: лишний
+         * токен после create — уже следующая команда). */
+        if (verb != REF_VERB_CREATE) {
+            uint64_t start;
+            uint64_t tok_len;
+
+            if (!stdin_token_nul(input, len, &pos, &start, &tok_len)) {
+                fprintf(stderr, "fatal: %s %s: unexpected end of input when "
+                                "reading <old-oid>\n", verbs[verb], name_buf);
+                goto done;
+            }
+            if (tok_len > 0) {
+                kind = parse_value(store, dir, input, start, tok_len,
+                                   change->old_hex);
+                if (kind < 0) {
+                    fprintf(stderr,
+                            "fatal: %s %s: invalid <old-oid>: %.*s\n",
+                            verbs[verb], name_buf, (int)tok_len,
+                            (const char *)input + start);
+                    goto done;
+                }
+                /* Нулевой <old> у delete git отвергает отдельным текстом
+                 * (проба V14), у update нули значат «ссылки быть не должно». */
+                if (verb == REF_VERB_DELETE
+                    && hex_is_null(change->old_hex)) {
+                    fprintf(stderr, "fatal: delete %s: zero <old-oid>\n",
+                            name_buf);
+                    goto done;
+                }
+                change->has_old = 1;
+            }
+        }
+    }
+    /* Разворот символических ссылок — после разбора: «option no-deref»
+     * действует на весь ввод (у git — на транзакцию). */
+    if (!no_deref) {
+        for (i = 0; i < count; i++) {
+            char *resolved = ref_effective_name(dir, list[i].name);
+
+            free(list[i].target);
+            list[i].target = resolved;
+        }
+    }
+    code = update_ref_apply_list(store, lazy, dir, list, count, msg);
+done:
+    for (i = 0; i < count; i++) {
+        free(list[i].name);
+        free(list[i].target);
+    }
+    free(list);
+    free(input);
+    return code;
+}
 static int update_ref_stdin(struct store *store, struct lazy_refs *lazy,
-                            const char *dir, const char *msg)
+                            const char *dir, const char *msg, int no_deref)
 {
     static const char *const verbs[] = { "update", "create", "delete" };
     struct ref_change *list = NULL;
@@ -15015,15 +15736,35 @@ static int update_ref_stdin(struct store *store, struct lazy_refs *lazy,
 
             while (pos + word < line_end && input[pos + word] != ' ')
                 word++;
-            /* Команды --stdin, которых нет в gitsignals: честный отказ, а не
-             * «unknown command» — так в сообщении видно, что это не опечатка
-             * вызывающего. */
+            /* Срез 31: «option no-deref» — единственная команда option, которую
+             * знает --stdin (проба V16/V17: запись идёт в саму символическую
+             * ссылку). Незнакомый аргумент — «fatal: option unknown: <арг>»
+             * (проба G18). Строка целиком проверяется ДО того, как разбор
+             * пойдёт дальше. */
+            if (word_matches(input + pos, word, "option")) {
+                uint64_t arg_at = pos + word;
+                uint64_t arg_len;
+
+                while (arg_at < line_end && input[arg_at] == ' ')
+                    arg_at++;
+                arg_len = line_end - arg_at;
+                if (word_matches(input + arg_at, (size_t)arg_len, "no-deref")) {
+                    no_deref = 1;
+                    pos = line_end + 1;
+                    continue;
+                }
+                fprintf(stderr, "fatal: option unknown: %.*s\n",
+                        (int)arg_len, (const char *)input + arg_at);
+                goto done;
+            }
+            /* Прочие команды --stdin, которых нет в gitsignals: честный отказ,
+             * а не «unknown command» — так в сообщении видно, что это не
+             * опечатка вызывающего. */
             if (word_matches(input + pos, word, "verify")
                 || word_matches(input + pos, word, "start")
                 || word_matches(input + pos, word, "prepare")
                 || word_matches(input + pos, word, "commit")
                 || word_matches(input + pos, word, "abort")
-                || word_matches(input + pos, word, "option")
                 || word_matches(input + pos, word, "symref-update")
                 || word_matches(input + pos, word, "symref-create")
                 || word_matches(input + pos, word, "symref-delete")
@@ -15122,7 +15863,7 @@ static int update_ref_stdin(struct store *store, struct lazy_refs *lazy,
         count++;
         change->verb = verb;
         change->name = xstrdup(name_buf);
-        change->target = ref_effective_name(dir, name_buf);
+        change->target = xstrdup(name_buf);   /* разворот — после разбора */
         if (verb == REF_VERB_DELETE) {
             /* Старое значение у delete необязательно, но если ввод кончился без
              * перевода строки, дочитать строку нельзя — git сообщает об этом
@@ -15205,37 +15946,17 @@ static int update_ref_stdin(struct store *store, struct lazy_refs *lazy,
         }
         pos = line_end + 1;
     }
-    /* В .git — локи по порядку имён, проверка под локом и запись под ним;
-     * в своём хранилище — прежний порядок (проверка всех, затем запись). */
-    if (backend == BACKEND_GIT) {
-        code = update_ref_apply_git(store, lazy, dir, list, count,
-                                    REF_CTX_STDIN, msg);
-        goto done;
-    }
-    for (i = 0; i < count; i++)
-        if (change_check(store, lazy, dir, &list[i], REF_CTX_STDIN, &code) != 0)
-            goto done;
-    {
-        char *old_values = xmalloc(count * 41);
-
+    /* Разворот символических ссылок — после разбора: «option no-deref»
+     * действует на весь ввод (у git — на транзакцию). */
+    if (!no_deref) {
         for (i = 0; i < count; i++) {
-            if (!lazy_find(lazy, list[i].target, strlen(list[i].target),
-                           old_values + i * 41))
-                memcpy(old_values + i * 41, reflog_null_hex, 41);
-        }
-        for (i = 0; i < count; i++)
-            change_apply(dir, &list[i], REF_CTX_STDIN);
-        for (i = 0; i < count; i++) {
-            int deleted = list[i].verb == REF_VERB_DELETE
-                          || (list[i].has_new && hex_is_null(list[i].new_hex));
+            char *resolved = ref_effective_name(dir, list[i].name);
 
-            reflog_after_update(list[i].name, list[i].target, old_values + i * 41,
-                                deleted ? reflog_null_hex : list[i].new_hex,
-                                deleted, msg);
+            free(list[i].target);
+            list[i].target = resolved;
         }
-        free(old_values);
     }
-    code = 0;
+    code = update_ref_apply_list(store, lazy, dir, list, count, msg);
 done:
     for (i = 0; i < count; i++) {
         free(list[i].name);
@@ -15250,7 +15971,7 @@ done:
 static int update_ref_one(struct store *store, struct lazy_refs *lazy,
                           const char *dir, int delete_mode, const char *name,
                           const char *new_arg, const char *old_arg,
-                          const char *msg)
+                          const char *msg, int no_deref)
 {
     struct ref_change change;
     int ctx = delete_mode ? REF_CTX_DELETE : REF_CTX_UPDATE;
@@ -15288,7 +16009,9 @@ static int update_ref_one(struct store *store, struct lazy_refs *lazy,
         return 128;
     }
     change.name = xstrdup(name);
-    change.target = ref_effective_name(dir, name);
+    /* --no-deref: имя цели — само имя, символическая ссылка получает 40 hex
+     * (срез 31, проба F19). */
+    change.target = no_deref ? xstrdup(name) : ref_effective_name(dir, name);
     if (backend == BACKEND_GIT) {
         /* .git: лок-файл, проверка под ним и запись через rename. */
         code = update_ref_apply_git(store, lazy, dir, &change, 1, ctx, msg);
@@ -15334,6 +16057,9 @@ static int cmd_update_ref(int argc, char **argv)
     struct lazy_refs lazy;
     int delete_mode = 0;
     int stdin_mode = 0;
+    int nul_sep = 0;            /* -z: токены --stdin завершаются NUL */
+    int no_deref = 0;           /* --no-deref: писать в саму ссылку */
+    int batch_updates = 0;      /* -0/--batch-updates: только с --stdin */
     int end_opts = 0;
     int nargs = 0;
     int i;
@@ -15378,21 +16104,48 @@ static int cmd_update_ref(int argc, char **argv)
             reason = arg + 2;
             continue;
         }
-        if (!end_opts && strcmp(arg, "--deref") == 0)
-            continue;           /* обычное поведение мини-гита */
-        if (!end_opts && (strcmp(arg, "--no-deref") == 0
-                          || strcmp(arg, "-z") == 0
-                          || strcmp(arg, "--batch-updates") == 0
-                          || strcmp(arg, "-0") == 0
-                          || strcmp(arg, "--create-reflog") == 0
-                          || strcmp(arg, "--no-create-reflog") == 0)) {
-            char what[64];
-
-            snprintf(what, sizeof(what), "option '%s'", arg);
-            unsupported(what, "--no-deref would write into a symbolic ref "
-                              "itself and --create-reflog has no reflog to "
-                              "write; -z and --batch-updates are not needed by "
-                              "gitsignals");
+        /* Срез 31 (долг C-7): --no-deref пишет sha В САМУ символическую ссылку
+         * (проба F19: файл refs/heads/sym1 получает 40 hex, цель не тронута). */
+        if (!end_opts && strcmp(arg, "--deref") == 0) {
+            no_deref = 0;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-deref") == 0) {
+            no_deref = 1;
+            continue;
+        }
+        /* -z: аргументы --stdin завершаются NUL (проба U). Без --stdin у git
+         * это usage и 129 (E8, F22). */
+        if (!end_opts && strcmp(arg, "-z") == 0) {
+            nul_sep = 1;
+            continue;
+        }
+        /* -0/--batch-updates без --stdin — «fatal: --batch-updates can only be
+         * used with --stdin», код 128 (F23). С --stdin мини-гиту этот флаг
+         * ничего не добавляет: пакетная форма и так одна транзакция. */
+        if (!end_opts && (strcmp(arg, "-0") == 0
+                          || strcmp(arg, "--batch-updates") == 0)) {
+            batch_updates = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-batch-updates") == 0) {
+            batch_updates = 0;
+            continue;
+        }
+        /* --create-reflog принуждает журнал к записи и при
+         * core.logAllRefUpdates=false (G5); --no-create-reflog снимает только
+         * принуждение — ключ конфигурации главнее (G7). */
+        if (!end_opts && strcmp(arg, "--create-reflog") == 0) {
+            ref_force_reflog = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-create-reflog") == 0) {
+            ref_force_reflog = 0;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "-h") == 0) {
+            usage_update_ref_full(stdout);
+            return 129;
         }
         if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
             fprintf(stderr, "error: unknown option `%s'\n", skip_dashes(arg));
@@ -15412,11 +16165,25 @@ static int cmd_update_ref(int argc, char **argv)
         }
         store_open_refs(&store, dir);
         lazy_reset(&lazy, dir);
-        rc = update_ref_stdin(&store, &lazy, dir, reason);
+        if (nul_sep)
+            rc = update_ref_stdin_z(&store, &lazy, dir, reason, no_deref);
+        else
+            rc = update_ref_stdin(&store, &lazy, dir, reason, no_deref);
         lazy_release(&lazy);
         close(store.idx_fd);
         close(store.bin_fd);
         return rc;
+    }
+    /* -z без --stdin — usage и 129, как у git (E8, F22); -0 без --stdin —
+     * отдельный текст и 128 (F23). */
+    if (nul_sep) {
+        usage_update_ref_full(stderr);
+        return 129;
+    }
+    if (batch_updates) {
+        fputs("fatal: --batch-updates can only be used with --stdin\n",
+              stderr);
+        return 128;
     }
     if (delete_mode) {
         if (nargs != 1 && nargs != 2) {
@@ -15426,7 +16193,7 @@ static int cmd_update_ref(int argc, char **argv)
         store_open_refs(&store, dir);
         lazy_reset(&lazy, dir);
         rc = update_ref_one(&store, &lazy, dir, 1, args[0], NULL,
-                            nargs == 2 ? args[1] : NULL, reason);
+                            nargs == 2 ? args[1] : NULL, reason, no_deref);
         lazy_release(&lazy);
         close(store.idx_fd);
         close(store.bin_fd);
@@ -15439,7 +16206,7 @@ static int cmd_update_ref(int argc, char **argv)
     store_open_refs(&store, dir);
     lazy_reset(&lazy, dir);
     rc = update_ref_one(&store, &lazy, dir, 0, args[0], args[1],
-                        nargs == 3 ? args[2] : NULL, reason);
+                        nargs == 3 ? args[2] : NULL, reason, no_deref);
     lazy_release(&lazy);
     close(store.idx_fd);
     close(store.bin_fd);
@@ -20452,6 +21219,207 @@ static int cmd_bundle_verify(struct store *store, int argc, char **argv)
     return 0;
 }
 
+/* Шапка бандла общим путём для list-heads и unbundle: 0 — прочитана,
+ * 1 — файла нет или это не бандл (тексты git печатаются здесь же). Разбор
+ * тот же, что у verify (срез 32), поэтому вынесен отдельной функцией. */
+static int bundle_header_lines(const char *file, struct bundle_line **refs,
+                               size_t *ref_count, struct bundle_line **pre,
+                               size_t *pre_count)
+{
+    uint64_t len = 0;
+    unsigned char *content;
+    size_t ref_cap = 0;
+    size_t pre_cap = 0;
+    size_t pos;
+    struct stat st;
+
+    if (lstat(file, &st) != 0) {
+        fprintf(stderr, "error: could not open '%s'\n", file);
+        return 1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        fprintf(stderr, "error: '%s' does not look like a v2 or v3 "
+                "bundle file\n", file);
+        return 1;
+    }
+    content = read_file_if_exists(file, &len);
+    if (content == NULL) {
+        fprintf(stderr, "error: could not open '%s'\n", file);
+        return 1;
+    }
+    {
+        size_t first = 0;
+
+        while (first < (size_t)len && content[first] != '\n')
+            first++;
+        if (!(first == 15 && memcmp(content, "# v2 git bundle", 15) == 0)
+            && !(first == 15
+                 && memcmp(content, "# v3 git bundle", 15) == 0)) {
+            fprintf(stderr, "error: '%s' does not look like a v2 or v3 "
+                    "bundle file\n", file);
+            free(content);
+            return 1;
+        }
+        pos = first < (size_t)len ? first + 1 : (size_t)len;
+    }
+    while (pos < (size_t)len && content[pos] == '@') {
+        size_t end = pos;
+
+        while (end < (size_t)len && content[end] != '\n')
+            end++;
+        if (end - pos > 15
+            && memcmp(content + pos, "@object-format=", 15) == 0
+            && !(end - pos == 19
+                 && memcmp(content + pos + 15, "sha1", 4) == 0)) {
+            char what[192];
+
+            snprintf(what, sizeof(what), "bundle object format '%.*s'",
+                     (int)(end - pos - 15), (const char *)content + pos + 15);
+            free(content);
+            unsupported(what, "only sha1 bundles are read");
+        }
+        pos = end < (size_t)len ? end + 1 : (size_t)len;
+    }
+    while (pos < (size_t)len) {
+        size_t end = pos;
+        int prereq = 0;
+        char sha[41];
+        char *name = NULL;
+
+        while (end < (size_t)len && content[end] != '\n')
+            end++;
+        if (end >= (size_t)len)
+            break;              /* хвост без перевода строки не разбирается */
+        if (end == pos) {
+            pos = end + 1;      /* пустая строка: дальше ПАК */
+            break;
+        }
+        if (!bundle_parse_line(content + pos, end - pos, &prereq, sha,
+                               &name)) {
+            fprintf(stderr, "error: unrecognized header: %.*s (%d)\n",
+                    (int)(end - pos), (const char *)content + pos,
+                    (int)(end - pos));
+            free(name);
+            free(content);
+            bundle_lines_free(*refs, *ref_count);
+            bundle_lines_free(*pre, *pre_count);
+            *refs = NULL;
+            *pre = NULL;
+            *ref_count = 0;
+            *pre_count = 0;
+            return 1;
+        }
+        if (prereq) {
+            bundle_line_push(pre, pre_count, &pre_cap, sha, NULL);
+            free(name);
+        } else {
+            bundle_line_push(refs, ref_count, &ref_cap, sha, name);
+        }
+        pos = end + 1;
+    }
+    free(content);
+    return 0;
+}
+
+/* Ссылка печатается, если её имя названо в командной строке (точное
+ * совпадение: проба R4 — «side» без refs/ не совпадает с refs/heads/side),
+ * либо если имён не называли вовсе. */
+static int bundle_name_wanted(const char *name, char **names, int count)
+{
+    int i;
+
+    if (count == 0)
+        return 1;
+    for (i = 0; i < count; i++)
+        if (names[i] != NULL && strcmp(names[i], name) == 0)
+            return 1;
+    return 0;
+}
+
+static void usage_bundle_list_heads(FILE *out)
+{
+    fputs("usage: " PROGRAM " bundle list-heads <file> [<refname>...]\n"
+          "\n", out);
+}
+
+static void usage_bundle_unbundle(FILE *out)
+{
+    fputs("usage: " PROGRAM " bundle unbundle [--progress] <file>"
+          " [<refname>...]\n"
+          "\n"
+          "    --[no-]progress       show progress meter\n"
+          "\n", out);
+}
+
+/* bundle list-heads <файл> [<ссылка>...] — печать шапки бандла строками
+ * «<sha> <имя>» в порядке шапки (пробы R2, R5). Работает и ВНЕ репозитория
+ * (R14), и без него: объекты не читаются вовсе. Коды: 0 — напечатано (в том
+ * числе ничего), 1 — файла нет или это не бандл, 129 — нет аргумента. */
+static int cmd_bundle_list_heads(int argc, char **argv)
+{
+    struct bundle_line *refs = NULL;
+    struct bundle_line *pre = NULL;
+    size_t ref_count = 0;
+    size_t pre_count = 0;
+    char **names = NULL;
+    int name_count = 0;
+    const char *file = NULL;
+    int end_opts = 0;
+    int i;
+    int rc;
+
+    names = xmalloc(sizeof(char *) * (size_t)(argc > 0 ? argc : 1));
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "-h") == 0) {
+            usage_bundle_list_heads(stdout);
+            free(names);
+            return 129;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            unknown_flag(arg);
+            usage_bundle_list_heads(stderr);
+            free(names);
+            return 129;
+        }
+        if (file == NULL) {
+            file = arg;
+            continue;
+        }
+        names[name_count++] = (char *)arg;
+    }
+    if (file == NULL) {
+        fputs("fatal: need a <file> argument\n\n", stderr);
+        usage_bundle_list_heads(stderr);
+        free(names);
+        return 129;
+    }
+    rc = bundle_header_lines(file, &refs, &ref_count, &pre, &pre_count);
+    if (rc != 0) {
+        free(names);
+        return rc;
+    }
+    {
+        size_t k;
+
+        for (k = 0; k < ref_count; k++)
+            if (refs[k].name != NULL
+                && bundle_name_wanted(refs[k].name, names, name_count))
+                printf("%s %s\n", refs[k].sha, refs[k].name);
+    }
+    bundle_lines_free(refs, ref_count);
+    bundle_lines_free(pre, pre_count);
+    free(names);
+    return 0;
+}
+
+static int cmd_bundle_unbundle(int argc, char **argv);
+
 static int cmd_bundle(int argc, char **argv)
 {
     struct store store;
@@ -20459,7 +21427,7 @@ static int cmd_bundle(int argc, char **argv)
     if (argc == 0) {
         fputs("error: need a subcommand\n", stderr);
         usage_bundle_main();
-        return 0;               /* git 2.53.0 отвечает кодом 0 */
+        return 129;             /* проба H13: у git 2.53.0 код 129 */
     }
     if (strcmp(argv[0], "create") == 0) {
         if (!mg_have_repository())
@@ -20473,12 +21441,13 @@ static int cmd_bundle(int argc, char **argv)
         objects_open(&store, store_dir());
         return cmd_bundle_verify(&store, argc - 1, argv + 1);
     }
-    {
-        char what[192];
-
-        snprintf(what, sizeof(what), "bundle %s", argv[0]);
-        unsupported(what, "gitsignals calls bundle create and verify only");
-    }
+    if (strcmp(argv[0], "list-heads") == 0)
+        return cmd_bundle_list_heads(argc - 1, argv + 1);
+    if (strcmp(argv[0], "unbundle") == 0)
+        return cmd_bundle_unbundle(argc - 1, argv + 1);
+    fprintf(stderr, "error: unknown subcommand: \x60%s'\n", argv[0]);
+    usage_bundle_main();
+    return 129;
 }
 
 
@@ -23480,13 +24449,259 @@ static int gc_unit(const char *text, size_t len, int64_t *seconds)
     return 0;
 }
 
+/* ---- срез 31: абсолютные даты --prune ---------------------------------
+ *
+ * Долг C-7: git принимает в --prune=<дата> любую дату approxidate. Здесь
+ * разбираются формы, задающие момент ОДНОЗНАЧНО (пробы build/s31probe_j.log
+ * и build/s31probe_l.log):
+ *   * «YYYY-MM-DD», «YYYY.MM.DD», «YYYY/MM/DD» — дата; время суток —
+ *     ТЕКУЩЕЕ местное, как у approxidate (проба L1: при «сейчас 17:18»
+ *     порог 2020-06-15 срезал объекты с mtime до 17:18 того дня, а не до
+ *     полуночи);
+ *   * «YYYY-MM-DD HH:MM[:SS]» — местное время (L2, L3, L10);
+ *   * «YYYY-MM-DDTHH:MM:SS[Z|±HHMM]» и «… THH:MM:SS±HH:MM» (L5, L6);
+ *   * «Thu, 15 Jun 2020 12:00:00 +0300» — RFC 2822, пояс учитывается
+ *     (L7: 12:00+0300 — это 09:00Z).
+ * Порог сравнивается как «mtime <= дата» (L2: объект с mtime ровно в
+ * момент порога срезан). Чего НЕ разбираем и что осталось в отчёте:
+ * чистые approxidate-формы («yesterday», «2020» с переполнением полей вроде
+ * «2020-13-45») — для них отказ 128 с текстом git «failed to parse prune
+ * expiry value», тогда как сам git их принимает; это названо в docs/DEBTS.md
+ * и в стенде 42. */
+
+/* Целое из потока: 1..max цифр; 1 — прочитано. */
+static int gc_read_int(const char **cursor, int max, int *out)
+{
+    const char *p = *cursor;
+    int value = 0;
+    int digits = 0;
+
+    while (digits < max && *p >= '0' && *p <= '9') {
+        value = value * 10 + (*p - '0');
+        p++;
+        digits++;
+    }
+    if (digits == 0)
+        return 0;
+    *cursor = p;
+    *out = value;
+    return 1;
+}
+
+/* Месяц по трём буквам (Jan…Dec); -1 — не месяц. */
+static int gc_month3(const char *text)
+{
+    static const char *const names[12] = {
+        "jan", "feb", "mar", "apr", "may", "jun",
+        "jul", "aug", "sep", "oct", "nov", "dec"
+    };
+    char lower[4];
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        char c = text[i];
+
+        if (c >= 'A' && c <= 'Z')
+            c = (char)(c - 'A' + 'a');
+        if (c < 'a' || c > 'z')
+            return -1;
+        lower[i] = c;
+    }
+    lower[3] = '\0';
+    for (i = 0; i < 12; i++)
+        if (strcmp(lower, names[i]) == 0)
+            return i + 1;
+    return -1;
+}
+
+/* «HH:MM[:SS]»; 1 — прочитано. */
+static int gc_read_time(const char **cursor, int *hour, int *minute,
+                        int *second)
+{
+    const char *p = *cursor;
+    int h = 0;
+    int m = 0;
+    int s = 0;
+
+    if (!gc_read_int(&p, 2, &h) || *p != ':')
+        return 0;
+    p++;
+    if (!gc_read_int(&p, 2, &m))
+        return 0;
+    if (*p == ':') {
+        p++;
+        if (!gc_read_int(&p, 2, &s))
+            return 0;
+    }
+    if (h > 23 || m > 59 || s > 60)
+        return 0;
+    *cursor = p;
+    *hour = h;
+    *minute = m;
+    *second = s;
+    return 1;
+}
+
+/* Пояс: «Z», «±HHMM», «±HH:MM» (секунды на восток от UTC); 1 — есть. */
+static int gc_read_zone(const char **cursor, long *offset)
+{
+    const char *p = *cursor;
+    int sign;
+    int hh = 0;
+    int mm = 0;
+
+    if (*p == 'Z' || *p == 'z') {
+        *cursor = p + 1;
+        *offset = 0;
+        return 1;
+    }
+    if (*p != '+' && *p != '-')
+        return 0;
+    sign = *p == '-' ? -1 : 1;
+    p++;
+    if (!gc_read_int(&p, 2, &hh))
+        return 0;
+    if (*p == ':')
+        p++;
+    if (!gc_read_int(&p, 2, &mm))
+        return 0;
+    *cursor = p;
+    *offset = (long)sign * ((long)hh * 3600L + (long)mm * 60L);
+    return 1;
+}
+
+/* Местное гражданское время → секунды Unix (пояс машины, как approxidate). */
+static int64_t gc_local_unix(int year, int mon, int day, int hour, int minute,
+                             int second)
+{
+    struct tm tm;
+    time_t when;
+
+    memset(&tm, 0, sizeof(tm));
+    tm.tm_year = year - 1900;
+    tm.tm_mon = mon - 1;
+    tm.tm_mday = day;
+    tm.tm_hour = hour;
+    tm.tm_min = minute;
+    tm.tm_sec = second;
+    tm.tm_isdst = -1;
+    when = mktime(&tm);
+    return (int64_t)when;
+}
+
+/* Абсолютная дата (формы см. выше); 1 — разобрана, 0 — нет. */
+static int gc_abs_date(const char *text, int64_t *out)
+{
+    const char *p = text;
+    int year = 0;
+    int mon = 0;
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    int have_time = 0;
+    long zone = 0;
+    int have_zone = 0;
+    int64_t days;
+    int64_t local;
+
+    while (*p == ' ')
+        p++;
+    if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')) {
+        /* «Www, DD Mon YYYY HH:MM:SS [±HHMM]» — RFC 2822 и родственники. */
+        const char *word = p;
+
+        while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z'))
+            p++;
+        if (p - word != 3)
+            return 0;
+        while (*p == ' ' || *p == ',')
+            p++;
+        if (!gc_read_int(&p, 2, &day))
+            return 0;
+        while (*p == ' ' || *p == '-')
+            p++;
+        mon = gc_month3(p);
+        if (mon < 0)
+            return 0;
+        p += 3;
+        while (*p == ' ' || *p == '-')
+            p++;
+        if (!gc_read_int(&p, 4, &year))
+            return 0;
+        while (*p == ' ')
+            p++;
+        if (!gc_read_time(&p, &hour, &minute, &second))
+            return 0;
+        have_time = 1;
+        while (*p == ' ')
+            p++;
+        have_zone = gc_read_zone(&p, &zone);
+        while (*p == ' ')
+            p++;
+        if (*p != '\0')
+            return 0;
+    } else {
+        /* «YYYY-MM-DD[THH:MM[:SS]][Z|±HHMM]» — ISO и его родня. */
+        if (!gc_read_int(&p, 4, &year))
+            return 0;
+        if (*p != '-' && *p != '.' && *p != '/')
+            return 0;
+        p++;
+        if (!gc_read_int(&p, 2, &mon))
+            return 0;
+        if (*p != '-' && *p != '.' && *p != '/')
+            return 0;
+        p++;
+        if (!gc_read_int(&p, 2, &day))
+            return 0;
+        if (*p == 'T' || *p == 't' || *p == ' ') {
+            p++;
+            while (*p == ' ')
+                p++;
+            if (!gc_read_time(&p, &hour, &minute, &second))
+                return 0;
+            have_time = 1;
+            have_zone = gc_read_zone(&p, &zone);
+        }
+        while (*p == ' ')
+            p++;
+        if (*p != '\0')
+            return 0;
+    }
+    if (year < 1970 || year > 9999 || mon < 1 || mon > 12 || day < 1
+        || day > 31)
+        return 0;
+    days = days_from_civil(year, mon, day);
+    if (days < 0)
+        return 0;
+    if (!have_time) {
+        time_t now = time(NULL);
+        struct tm now_tm;
+
+        if (localtime_r(&now, &now_tm) == NULL)
+            return 0;
+        hour = now_tm.tm_hour;
+        minute = now_tm.tm_min;
+        second = now_tm.tm_sec;
+    }
+    local = days * 86400 + (int64_t)hour * 3600 + (int64_t)minute * 60
+            + (int64_t)second;
+    if (have_zone) {
+        *out = local - (int64_t)zone;
+        return 1;
+    }
+    *out = gc_local_unix(year, mon, day, hour, minute, second);
+    return 1;
+}
+
 /* Порог --prune в секундах Unix; GC_PRUNE_NEVER — не истекает ничего.
- * Принимаются формы (пробы C4, I, J): never|false (не трогать),
- * now|all (истекает всё), <unixtime> и @<unixtime> (порог ровно этот),
- * N.<единица>[.ago] (now - N*единица); «2.weeks» без .ago — то же.
- * Прочие формы git (абсолютные даты «2020-01-01», «1.day 2.hours.ago» и
- * approxidate-числа «0»/«1»/«-1», которые git читает как время суток) —
- * отказ 128 с текстом git «failed to parse prune expiry value <значение>». */
+ * Принимаются формы (пробы C4, I, J, а с среза 31 — L): never|false (не
+ * трогать), now|all (истекает всё), <unixtime> и @<unixtime> (порог ровно
+ * этот), N.<единица>[.ago] (now - N*единица, «2.weeks» без .ago — то же) и
+ * абсолютные даты из gc_abs_date. Остальные approxidate-формы («yesterday»,
+ * «0»/«1»/«-1» как время суток) — отказ 128 с текстом git
+ * «failed to parse prune expiry value <значение>». */
 static int gc_prune_parse(const char *text, int64_t *out)
 {
     const char *dot;
@@ -23517,6 +24732,11 @@ static int gc_prune_parse(const char *text, int64_t *out)
         *out = number;          /* unixtime — порог ровно этот */
         return 1;
     }
+    /* Срез 31: абсолютные даты (2020-01-01, RFC 2822, ISO с поясом).
+     * Разбор идёт до относительных форм: «2020.06.15» — это дата, а не
+     * «2020 единиц .06» (проба L4). */
+    if (gc_abs_date(text, out))
+        return 1;
     dot = strchr(text, '.');
     if (dot == NULL)
         return 0;
@@ -24361,7 +25581,7 @@ static void gc_loosen_packed(struct store *store, struct bundle_objs *objs,
         if (stat(git_packs[p].pack_path, &st) != 0)
             continue;
         when = st.st_mtime;
-        if (prune_at != GC_PRUNE_NEVER && (int64_t)when < prune_at)
+        if (prune_at != GC_PRUNE_NEVER && (int64_t)when <= prune_at)
             continue;           /* старый пак: недостижимое просто исчезнет */
         count = git_idx_names(&git_packs[p]);
         for (k = 0; k < count; k++) {
@@ -24552,7 +25772,7 @@ static void gc_loose_cruft(struct bundle_objs *objs,
             mg_list_add(drop, hex);
             (*packed_gone)++;
         } else if (prune_at != GC_PRUNE_NEVER
-                   && (int64_t)st.st_mtime < prune_at) {
+                   && (int64_t)st.st_mtime <= prune_at) {
             mg_list_add(drop, hex);
             (*pruned)++;
         } else {
@@ -24625,7 +25845,7 @@ static void gc_cruft_packed(struct bundle_objs *objs,
                 || (kept != NULL && fsck_set_has(kept, hex)))
                 continue;
             when = mtimes != NULL ? mtimes[k] : pack_when;
-            if (prune_at != GC_PRUNE_NEVER && when < prune_at)
+            if (prune_at != GC_PRUNE_NEVER && when <= prune_at)
                 continue;       /* истёк: уйдёт вместе с паком */
             gc_cruft_add(cruft, hex, when);
         }
@@ -24677,7 +25897,7 @@ static void gc_loose_prune(struct bundle_objs *objs,
                 fatal("cannot delete '%s': %s", path, strerror(errno));
             (*packed_gone)++;
         } else if (prune_at != GC_PRUNE_NEVER
-                   && (int64_t)st.st_mtime < prune_at) {
+                   && (int64_t)st.st_mtime <= prune_at) {
             if (unlink(path) != 0 && errno != ENOENT)
                 fatal("cannot delete '%s': %s", path, strerror(errno));
             (*pruned)++;
@@ -25710,6 +26930,97 @@ static int cmd_gc(int argc, char **argv)
     return 0;
 }
 
+
+/* bundle unbundle <файл> [<ссылка>...] — разобрать ПАК бандла и положить ВСЕ
+ * его объекты в свой репозиторий, затем напечатать шапку (пробы W1, W2: фильтр
+ * на импорт не влияет — объектов ставится столько же, печатается меньше).
+ * Вне репозитория — «fatal: Need a repository to unbundle.» и 128 (W3);
+ * файла нет или это не бандл — 1 (W4, W5); нет аргумента — 129 (W7). */
+static int cmd_bundle_unbundle(int argc, char **argv)
+{
+    struct bundle_line *refs = NULL;
+    struct bundle_line *pre = NULL;
+    size_t ref_count = 0;
+    size_t pre_count = 0;
+    char **names = NULL;
+    int name_count = 0;
+    const char *file = NULL;
+    int end_opts = 0;
+    int i;
+    int rc;
+    struct peer peer;
+    struct store store;
+
+    names = xmalloc(sizeof(char *) * (size_t)(argc > 0 ? argc : 1));
+    for (i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (!end_opts && strcmp(arg, "--") == 0) {
+            end_opts = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "--progress") == 0
+                          || strcmp(arg, "--no-progress") == 0))
+            continue;   /* прогресс-метр мини-гит не печатает (отчёт среза) */
+        if (!end_opts && strcmp(arg, "-h") == 0) {
+            usage_bundle_unbundle(stdout);
+            free(names);
+            return 129;
+        }
+        if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
+            unknown_flag(arg);
+            usage_bundle_unbundle(stderr);
+            free(names);
+            return 129;
+        }
+        if (file == NULL) {
+            file = arg;
+            continue;
+        }
+        names[name_count++] = (char *)arg;
+    }
+    if (file == NULL) {
+        fputs("fatal: need a <file> argument\n\n", stderr);
+        usage_bundle_unbundle(stderr);
+        free(names);
+        return 129;
+    }
+    if (backend != BACKEND_GIT && !mg_have_repository()) {
+        fputs("fatal: Need a repository to unbundle.\n", stderr);
+        free(names);
+        return 128;
+    }
+    rc = bundle_header_lines(file, &refs, &ref_count, &pre, &pre_count);
+    if (rc != 0) {
+        free(names);
+        return rc;
+    }
+    store_open_writable(&store, store_dir());
+    peer_begin(&peer, file, 0);
+    peer_bundle_decode(&peer);
+    {
+        size_t j;
+
+        for (j = 0; j < peer.entry_count; j++) {
+            struct transport_entry *entry = &peer.entries[j];
+
+            if (!entry->resolved)
+                continue;
+            object_write(&store, (int)entry->type, entry->body,
+                         entry->body_len, entry->hex);
+        }
+        for (j = 0; j < ref_count; j++)
+            if (refs[j].name != NULL
+                && bundle_name_wanted(refs[j].name, names, name_count))
+                printf("%s %s\n", refs[j].sha, refs[j].name);
+    }
+    peer_free(&peer);
+    store_close(&store);
+    bundle_lines_free(refs, ref_count);
+    bundle_lines_free(pre, pre_count);
+    free(names);
+    return 0;
+}
 
 int main(int argc, char **argv)
 {

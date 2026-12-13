@@ -58,13 +58,20 @@ build/scan_git_forms.py с учётом продолжений строк по �
 
 - Команды: init (-q, --bare/--no-bare, -b/--initial-branch, --template/--no-template
   и $GIT_TEMPLATE_DIR, --object-format=sha1, --ref-format=files; по умолчанию
-  раскладка .git как у git, своё хранилище — по --server), hash-object (-t, -w, --stdin), cat-file (-t|-s|-p|-e|
+  раскладка .git как у git, своё хранилище — по --server; срез 31 добавил
+  сокращения длинных опций — любой однозначный префикс, как у git),
+  hash-object (-t, -w, --stdin; срез 31: --stdin-paths, --literally, --no-filters;
+  --path и --filters — отказ 129 с причиной), cat-file (-t|-s|-p|-e|
   --batch|--batch-check|<тип> <объект>, <rev>:<path>, ^{…}), check-ref-format,
   rev-parse (--verify, -q, --short, ^{tree}/^{commit}, сокращённый SHA,
   <rev>:<path>), for-each-ref (--format с %(contents)/%(contents:body)/
   %(contents:subject), --sort, --count, --points-at), rev-list (--count,
   --parents, -n, --max-count, --no-merges, ^rev, A..B), update-ref (<ref> <new>,
-  <ref> <new> <old> (CAS), -d, --stdin с update/create/delete, одна транзакция),
+  <ref> <new> <old> (CAS), -d, --stdin с update/create/delete, одна транзакция;
+  срез 31: --stdin -z, --create-reflog, --no-deref и команда `option no-deref`),
+  mktree (срез 31: --batch, -z, --missing), commit-tree (-p, -m, -F и -F -; -S и
+  -Q — отказ по образцу git), bundle create/verify/list-heads/unbundle (срез 31
+  добавил последние две), gc (--prune=<дата> — срез 31 принимает абсолютные даты),
   pack-refs (--all, без флагов — только теги; packed-refs байт в байт как у git).
 - Покрытие потребления: 9 подкоманд из 23 — 112 вызовов из 149 (75,2 %); все
   поддержаны дословно: срез 16 закрыл cat-file -e/--batch-check/<тип>,
@@ -307,6 +314,15 @@ build/scan_git_forms.py с учётом продолжений строк по �
    git 2.53), OFS-дельты в паке, .rev; стенд 40 (+106 сверок). Не поддержано и
    названо: objects/info/commit-graph, --max-cruft-size (разбиение cruft-пака
    по размеру), --expire-to, --detach, своё имя пака.
+12. Флаги git, которые git поддерживает (долг C-7) — ВЫПОЛНЕНО ЧАСТИЧНО
+   срезом 31 (раздел 87): hash-object --stdin-paths, mktree --batch/-z/--missing,
+   commit-tree -F - (и повтор отказа git на -Q), update-ref -z/--create-reflog/
+   --no-deref, bundle list-heads/unbundle, gc --prune с абсолютными датами,
+   init с сокращениями длинных опций; стенд 42 (+281 сверка). Не поддержано и
+   названо: hash-object --path/--filters (нужен разбор .gitattributes),
+   commit-tree -S (gpg), update-ref --stdin verify/start/prepare/commit/abort/
+   symref-*, gc --detach/--expire-to/--max-cruft-size и approxidate-формы дат,
+   bundle unbundle --progress, голые префиксы --no/--no- у init.
 
 ## 5. Как проверяется
 

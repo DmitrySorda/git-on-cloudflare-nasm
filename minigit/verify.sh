@@ -2243,9 +2243,9 @@ ref_usage 'стенд 22: update-ref с одним аргументом' "$U_STO
     refs/heads/x
 ref_usage 'стенд 22: update-ref с четырьмя аргументами' "$U_STORE" \
     update-ref refs/heads/x "$U_C1" "$U_C1" "$U_C1"
-refused 'стенд 22: --no-deref (запись в саму символическую ссылку)' \
-    "$U_STORE" update-ref --no-deref refs/heads/x "$U_C1"
-refused 'стенд 22: -z (ввод через NUL)' "$U_STORE" update-ref --stdin -z
+# Срез 31: --no-deref и -z у update-ref больше НЕ отказы — они сверяются с git
+# на одинаковых репозиториях в стенде 42 (там же --create-reflog). Здесь не
+# проверяются: своё хранилище (refs.list) символических ссылок не знает.
 MINIGIT_DIR="$U_STORE" "$BIN" update-ref u-norefs "$U_C1" \
     > "$ROOT/mg.out" 2> "$ROOT/mg.err"
 check_rc 'стенд 22: имя без refs/ (наше правило: ref_name_valid требует /)' \
@@ -5852,10 +5852,13 @@ same_str 'стенд 31: git читает ссылку, записанную м�
     "$(git -C "$S31" rev-parse refs/heads/s31 2> /dev/null)"
 same_str 'стенд 31: файл ссылки — 41 байт (40 hex и перевод строки)' '41' \
     "$(stat -c '%s' "$S31/.git/refs/heads/s31" 2> /dev/null)"
+# Срез 31: --batch поддержан. На пустом вводе git не печатает ничего и
+# отвечает 0 (проба C10) — здесь то же самое.
 "$BIN" -C "$S31" mktree --batch < /dev/null > "$ROOT/mg.out" 2> "$ROOT/mg.err"
-check_rc 'стенд 31: mktree --batch — код 129' "$?" 129
-contains 'стенд 31: mktree --batch — причина' "$ROOT/mg.err" \
-    'is not supported by minigit'
+check_rc 'стенд 31: mktree --batch на пустом вводе — код 0 (срез 31)' \
+    "$?" 0
+same_str 'стенд 31: mktree --batch на пустом вводе молчит' '0' \
+    "$(wc -c < "$ROOT/mg.out" | tr -d ' ')"
 "$BIN" -C "$S31" mktree -Q < /dev/null > "$ROOT/mg.out" 2> "$ROOT/mg.err"
 check_rc 'стенд 31: mktree -Q — код 129' "$?" 129
 "$BIN" -C "$S31" commit-tree -Q "$S31T1" > "$ROOT/mg.out" 2> "$ROOT/mg.err"
@@ -6358,19 +6361,24 @@ same_str 'стенд 32 (своё): -d убрал и запись packed-refs' '
     "$(grep -c "refs/heads/own" "$S32ST/packed-refs" 2>/dev/null | tr -d ' ' || true)"
 
 # --- (з) неподдержанное по-прежнему 129 -----------------------------------
+# Срез 31: --create-reflog, --no-deref и -0 без --stdin поддержаны/уточнены;
+# подробная сверка с git — в стенде 42.
 "$BIN" -C "$S32ACC" update-ref --create-reflog refs/heads/x "$S32C1" \
     > /dev/null 2> "$ROOT/mg.err"
-check_rc 'стенд 32: update-ref --create-reflog — код 129' "$?" 129
-contains 'стенд 32: --create-reflog — причина' "$ROOT/mg.err" \
-    'is not supported by minigit'
+check_rc 'стенд 32: update-ref --create-reflog — код 0 (срез 31)' "$?" 0
+[ -f "$S32ACC/.git/logs/refs/heads/x" ]
+check_condition 'стенд 32: --create-reflog создал журнал ссылки' $?
 "$BIN" -C "$S32ACC" update-ref -z refs/heads/x "$S32C1" \
     > /dev/null 2> "$ROOT/mg.err"
 check_rc 'стенд 32: update-ref -z — код 129' "$?" 129
-"$BIN" -C "$S32ACC" update-ref --no-deref refs/heads/x "$S32C1" \
+"$BIN" -C "$S32ACC" update-ref --no-deref refs/heads/y "$S32C1" \
     > /dev/null 2> "$ROOT/mg.err"
-check_rc 'стенд 32: update-ref --no-deref — код 129' "$?" 129
+check_rc 'стенд 32: update-ref --no-deref — код 0 (срез 31)' "$?" 0
 "$BIN" -C "$S32ACC" update-ref --batch-updates > /dev/null 2> "$ROOT/mg.err"
-check_rc 'стенд 32: update-ref --batch-updates — код 129' "$?" 129
+check_rc 'стенд 32: update-ref --batch-updates без --stdin — код 128' \
+    "$?" 128
+contains 'стенд 32: --batch-updates без --stdin — текст git' \
+    "$ROOT/mg.err" 'fatal: --batch-updates can only be used with --stdin'
 "$BIN" -C "$S32ACC" pack-refs --auto > /dev/null 2> "$ROOT/mg.err"
 check_rc 'стенд 32: pack-refs --auto — код 129' "$?" 129
 printf 'start\ncreate refs/heads/vv %s\nprepare\ncommit\n' "$S32C1" \
@@ -6378,8 +6386,11 @@ printf 'start\ncreate refs/heads/vv %s\nprepare\ncommit\n' "$S32C1" \
 check_rc 'стенд 32: --stdin start/prepare/commit — код 129' "$?" 129
 contains 'стенд 32: --stdin start — причина' "$ROOT/mg.err" \
     'only update/create/delete are implemented'
-same_str 'стенд 32: отказы не создали ни одной ссылки' 'нет' \
-    "$([ -e "$S32ACC/.git/refs/heads/x" ] && echo да || echo нет)"
+# Срез 31: -z с позиционными аргументами остался отказом (usage, 129), поэтому
+# ссылки x быть не должно; --create-reflog и --no-deref теперь пишут, у них
+# свои имена (x и y).
+same_str 'стенд 32: отказ -z с позиционными не создал ссылку' 'нет' \
+    "$([ -e "$S32ACC/.git/refs/heads/z" ] && echo да || echo нет)"
 
 # --- (и) осознанное расхождение: имя без refs/ ---------------------------
 # git пишет .git/<имя> и возвращает 0; мини-гит отказывает 128 с текстом git
@@ -6458,8 +6469,10 @@ printf 'INFO: стенд 32: reflog мини-гит НЕ пишет (решен�
 printf '      build/minigit-19_probe_c.log (L1-L3): git читает ссылки без\n'
 printf '      .git/logs — for-each-ref, rev-parse, log, fsck --strict (0 ошибок)\n'
 printf '      и pack-refs работают; стенд это повторяет на своих записях.\n'
-printf 'INFO: стенд 32: не поддержано (129 с причиной): --create-reflog/\n'
-printf '      -z/--batch-updates/--no-deref у update-ref, --stdin start/prepare/\n'
+printf 'INFO: стенд 32: срез 31 закрыл часть этого долга: -z, --create-reflog\n'
+printf '      и --no-deref у update-ref работают как у git (сверка в стенде 42),\n'
+printf '      -0/--batch-updates без --stdin — 128 и текст git.\n'
+printf 'INFO: стенд 32: не поддержано (129 с причиной): --stdin start/prepare/\n'
 printf '      commit/abort/verify/symref-*; у pack-refs — --auto и шаблоны.\n'
 printf 'INFO: стенд 32: осознанные расхождения: имя без refs/ (git пишет\n'
 printf '      .git/<имя>, мини-гит отказывает 128 — решение срезов 18-19);\n'
@@ -10824,21 +10837,357 @@ s41_refuse 63-ref-format-reftable init --ref-format=reftable
 s41_pair 64-object-sha1 '' init --object-format=sha1
 s41_pair 65-ref-files '' init --ref-format=files
 
-echo '  — сокращения длинных опций (не поддержаны)'
-( cd "$S41/m" && s41mg init --tem="$S41TPL" abbrev ) > "$S41/o.m" 2> "$S41/e.m"
-check_rc 'стенд 41: сокращение --tem= — отказ 129 (у git 0)' "$?" "129"
-contains 'стенд 41: сокращение: текст unknown option' "$S41/e.m" \
-    'unknown option'
+echo '  — сокращения длинных опций (срез 31: поддержаны)'
+# Срез 31: «--tem=» — единственный префикс --template, у git и мини-гита
+# одинаково; полная сверка сокращений — в стенде 42.
+mkdir -p "$S41/g/70-abbrev" "$S41/m/70-abbrev"
+( cd "$S41/g/70-abbrev" && s41git init --tem="$S41TPL" ) > /dev/null 2> /dev/null
+grc=$?
+( cd "$S41/m/70-abbrev" && s41mg init --tem="$S41TPL" ) > /dev/null 2> /dev/null
+mrc=$?
+check_rc 'стенд 41: сокращение --tem= — код как у git' "$mrc" "$grc"
+check_condition 'стенд 41: сокращение --tem= — репозиторий создан' \
+    "$([ -d "$S41/m/70-abbrev/.git" ] && echo 0 || echo 1)"
+same_str 'стенд 41: сокращение --tem= — description как у git' \
+    "$(cat "$S41/g/70-abbrev/.git/description" 2> /dev/null)" \
+    "$(cat "$S41/m/70-abbrev/.git/description" 2> /dev/null)"
 
 printf 'INFO: стенд 41: осознанные расхождения (названы в отчёте среза):\n'
-printf '      * сокращения длинных опций (--tem=, --init=) git принимает, у\n'
-printf '        мини-гита это 129 с usage (разбор опций без префиксов);\n'
+printf '      * сокращения длинных опций срез 31 реализовал как у git (стенд 42);\n'
 printf '      * --separate-git-dir, --shared, --object-format (кроме sha1) и\n'
 printf '        --ref-format (кроме files) — отказ 129 с причиной, у git они\n'
 printf '        работают;\n'
 printf '      * недопустимый boolean в core.bare (-c-файлы) роняет git-init\n'
 printf '        текстом «bad boolean config value», у нас чтение мягче;\n'
 printf '      * блокировки config.lock при правке config нет (пишем O_TRUNC).\n'
+
+
+# ==================== срез 31: флаги git (долг C-7) ======================
+# Срез 31 закрыл часть долга C-7: флаги, которые git ПОДДЕРЖИВАЕТ, теперь
+# работают так же. Каждая форма исполняется в ДВУХ одинаковых каталогах: в «g»
+# её ведёт git, в «m» — мини-гит; сверяются код, stdout, stderr и (где важно)
+# состояние. Отступы продолжения usage у git и мини-гита выровнены по-разному
+# (у нас длиннее имя программы), поэтому в сравнении текстов ведущие пробелы
+# схлопываются — дословный текст проверяет стенд 41.
+section 'стенд 42: флаги git, которых раньше не было (срез 31, долг C-7)'
+
+S42=$ROOT/s42
+mkdir -p "$S42/g" "$S42/m"
+export GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'
+s42_norm() { # вход, выход: имя программы, отступ продолжения и корень проб
+    sed -e 's/^usage: git /usage: minigit /' \
+        -e 's/^   or: git /   or: minigit /' \
+        -e "s#$S42/g/#REPO/#" -e "s#$S42/m/#REPO/#" \
+        -e 's/^ */ /' "$1" > "$2"
+}
+# Общая фикстура: репозиторий с одним коммитом и двумя известными блобами.
+S42FIX='git init -q . && printf "aaa\n" > a.txt && printf "bbb\n" > b.txt && printf "ccc\n" > c.txt'
+s42_pair() { # метка prep входной-файл argv...
+    local label=$1 prep=$2 input=$3
+    shift 3
+    local g=$S42/g/$label m=$S42/m/$label grc mrc
+    rm -rf "$g" "$m"; mkdir -p "$g" "$m"
+    ( cd "$g" && eval "$prep" ) > /dev/null 2>&1
+    ( cd "$m" && eval "$prep" ) > /dev/null 2>&1
+    ( cd "$g" && git "$@" ) < "$input" > "$S42/o.g" 2> "$S42/e.g"; grc=$?
+    ( cd "$m" && "$BIN" "$@" ) < "$input" > "$S42/o.m" 2> "$S42/e.m"; mrc=$?
+    check_rc "стенд 42: $label — код" "$mrc" "$grc"
+    s42_norm "$S42/o.g" "$S42/o.gn"
+    s42_norm "$S42/o.m" "$S42/o.mn"
+    same_file "стенд 42: $label — stdout" "$S42/o.gn" "$S42/o.mn"
+    s42_norm "$S42/e.g" "$S42/e.gn"
+    s42_norm "$S42/e.m" "$S42/e.mn"
+    same_file "стенд 42: $label — stderr" "$S42/e.gn" "$S42/e.mn"
+}
+# Та же пара плюс сверка состояния ссылок после операции.
+s42_pair_refs() { # метка prep вход argv...
+    local label=$1
+    s42_pair "$@"
+    git -C "$S42/g/$label" for-each-ref --format='%(refname) %(objectname)' \
+        > "$S42/r.g" 2> /dev/null
+    git -C "$S42/m/$label" for-each-ref --format='%(refname) %(objectname)' \
+        > "$S42/r.m" 2> /dev/null
+    same_file "стенд 42: $label — состояние ссылок" "$S42/r.g" "$S42/r.m"
+}
+
+# --- (а) hash-object --stdin-paths ---------------------------------------
+printf 'a.txt\nb.txt\n' > "$S42/in-paths2"
+printf 'a.txt' > "$S42/in-paths-nonl"
+printf 'a.txt\n\nb.txt\n' > "$S42/in-paths-empty"
+printf 'a.txt\nnope.txt\n' > "$S42/in-paths-miss"
+printf 'a.txt\r\n' > "$S42/in-paths-crlf"
+: > "$S42/in-empty"
+s42_pair '01-stdin-paths' "$S42FIX" "$S42/in-paths2" hash-object --stdin-paths
+s42_pair '02-stdin-paths-nonl' "$S42FIX" "$S42/in-paths-nonl" hash-object --stdin-paths
+s42_pair '03-stdin-paths-w' "$S42FIX" "$S42/in-paths2" hash-object --stdin-paths -w
+s42_pair '04-stdin-paths-empty-line' "$S42FIX" "$S42/in-paths-empty" hash-object --stdin-paths
+s42_pair '05-stdin-paths-missing' "$S42FIX" "$S42/in-paths-miss" hash-object --stdin-paths
+s42_pair '06-stdin-paths-crlf' "$S42FIX" "$S42/in-paths-crlf" hash-object --stdin-paths
+s42_pair '07-stdin-paths-noinput' "$S42FIX" "$S42/in-empty" hash-object --stdin-paths
+s42_pair '08-stdin-paths-with-stdin' "$S42FIX" "$S42/in-paths2" hash-object --stdin --stdin-paths
+s42_pair '09-stdin-paths-with-file' "$S42FIX" "$S42/in-paths2" hash-object --stdin-paths a.txt
+s42_pair '10-stdin-paths-nofilters' "$S42FIX" "$S42/in-paths2" hash-object --stdin-paths --no-filters
+s42_pair '11-no-filters-stdin' "$S42FIX" "$S42/in-paths2" hash-object --no-filters --stdin
+s42_pair '12-literally-stdin' "$S42FIX" "$S42/in-paths2" hash-object --literally --stdin
+
+# --- (б) mktree --batch, -z, --missing -----------------------------------
+B1=72943a16fb2c8f38f9dde202b7a70ccc19c52f34
+B2=f761ec192d9f0dca3329044b96ebdb12839dbff6
+printf '100644 blob %s\ta.txt\n\n100644 blob %s\tb.txt\n' "$B1" "$B2" > "$S42/mt-batch2"
+printf '100644 blob %s\ta.txt\n100644 blob %s\tb.txt\n' "$B1" "$B2" > "$S42/mt-plain2"
+printf '\n' > "$S42/mt-blank"
+printf '\n\n' > "$S42/mt-blank2"
+printf 'bogus\n' > "$S42/mt-bad"
+printf '100644 blob %s\ta.txt\n\nbogus\n\n100644 blob %s\tc.txt\n' "$B1" "$B2" > "$S42/mt-badmid"
+printf '100644 blob 0000000000000000000000000000000000000001\ta.txt\n' > "$S42/mt-miss"
+printf '100644 blob %s\ta.txt\0' "$B1" > "$S42/mt-z1"
+printf '100644 blob %s\ta.txt\0\000100644 blob %s\tb.txt\0' "$B1" "$B2" > "$S42/mt-z2"
+printf '\0\0' > "$S42/mt-zblank"
+s42_pair '20-mktree-plain' "$S42FIX" "$S42/mt-plain2" mktree
+s42_pair '21-mktree-batch' "$S42FIX" "$S42/mt-batch2" mktree --batch
+s42_pair '22-mktree-batch-one' "$S42FIX" "$S42/mt-plain2" mktree --batch
+s42_pair '23-mktree-batch-blank' "$S42FIX" "$S42/mt-blank" mktree --batch
+s42_pair '24-mktree-batch-two-blanks' "$S42FIX" "$S42/mt-blank2" mktree --batch
+s42_pair '25-mktree-blank-nobatch' "$S42FIX" "$S42/mt-plain2" mktree
+s42_pair '26-mktree-bad-batch' "$S42FIX" "$S42/mt-badmid" mktree --batch
+s42_pair '27-mktree-missing' "$S42FIX" "$S42/mt-miss" mktree
+s42_pair '28-mktree-missing-allow' "$S42FIX" "$S42/mt-miss" mktree --missing
+s42_pair '29-mktree-z' "$S42FIX" "$S42/mt-z1" mktree -z
+s42_pair '30-mktree-z-batch' "$S42FIX" "$S42/mt-z2" mktree -z --batch
+s42_pair '31-mktree-z-blanks' "$S42FIX" "$S42/mt-zblank" mktree -z --batch
+s42_pair '32-mktree-bad-line' "$S42FIX" "$S42/mt-bad" mktree
+
+# --- (в) commit-tree: -F -, -Q, -S ---------------------------------------
+printf 'tree 37057b2e8a9041ef88b805a5b7c4e0e668a03be4\n' > "$S42/ct-msg"
+s42_pair '40-commit-tree-h' "$S42FIX" "$S42/in-empty" commit-tree -h
+s42_pair '41-commit-tree-Q' "$S42FIX" "$S42/in-empty" commit-tree -Q nope
+s42_pair '42-commit-tree-F-dash' "$S42FIX" "$S42/ct-msg" commit-tree -F - 37057b2e8a9041ef88b805a5b7c4e0e668a03be4
+
+# --- (г) update-ref: -z, --create-reflog, --no-deref --------------------
+S42REF='git init -q . && printf "aaa\n" > a.txt && B=$(git hash-object -w a.txt) && T=$(printf "100644 blob %s\ta.txt\n" "$B" | git mktree) && C1=$(git commit-tree -m one $T) && C2=$(git commit-tree -p $C1 -m two $T) && git update-ref refs/heads/base $C1 && printf "%s %s\n" "$C1" "$C2" > .git/commits.txt'
+s42_ref_prep() { # каталог: фикстура + разворот C1/C2 в переменные файла
+    ( cd "$1" && eval "$S42REF" ) > /dev/null 2>&1
+    ( cd "$1" && git init -q . 2> /dev/null ); true
+}
+# ВНИМАНИЕ: фикстура выше создаёт коммиты обоих каталогов ОДИНАКОВЫМИ (даты
+# фиксированы), поэтому SHA совпадают и сравнимы между «g» и «m».
+rm -rf "$S42/g/50-z" "$S42/m/50-z"; mkdir -p "$S42/g/50-z" "$S42/m/50-z"
+s42_ref_prep "$S42/g/50-z"
+s42_ref_prep "$S42/m/50-z"
+read -r S42C1 S42C2 < "$S42/g/50-z/.git/commits.txt"
+printf 'update refs/heads/z1\0%s\0\0update refs/heads/z2\0%s\0\0' "$S42C1" "$S42C2" > "$S42/ur-z-ok"
+printf 'update refs/heads/z3\0%s\0dddddddddddddddddddddddddddddddddddddddd\0' "$S42C1" > "$S42/ur-z-badold"
+printf 'update refs/heads/z4\0%s\0' "$S42C1" > "$S42/ur-z-noold"
+printf 'create refs/heads/z5\0%s\0' "$S42C1" > "$S42/ur-z-create"
+printf 'delete refs/heads/base\0\0' > "$S42/ur-z-delete"
+printf 'bogus zz\0' > "$S42/ur-z-bogus"
+printf '\0' > "$S42/ur-z-blank"
+s42_pair_refs '50-z-update' "$S42REF" "$S42/ur-z-ok" update-ref -z --stdin
+s42_pair_refs '51-z-bad-old' "$S42REF" "$S42/ur-z-badold" update-ref -z --stdin
+s42_pair_refs '52-z-no-old' "$S42REF" "$S42/ur-z-noold" update-ref -z --stdin
+s42_pair_refs '53-z-create' "$S42REF" "$S42/ur-z-create" update-ref -z --stdin
+s42_pair_refs '54-z-delete' "$S42REF" "$S42/ur-z-delete" update-ref -z --stdin
+s42_pair_refs '55-z-bogus' "$S42REF" "$S42/ur-z-bogus" update-ref -z --stdin
+s42_pair_refs '56-z-blank' "$S42REF" "$S42/ur-z-blank" update-ref -z --stdin
+s42_pair_refs '57-z-positional' "$S42REF" "$S42/in-empty" update-ref -z refs/heads/q
+s42_pair_refs '58-batch-without-stdin' "$S42REF" "$S42/in-empty" update-ref -0
+s42_pair_refs '59-h' "$S42REF" "$S42/in-empty" update-ref -h
+
+# Символическая ссылка: --no-deref пишет sha В САМУ ссылку (проба F19).
+S42SYM='git init -q . && printf "aaa\n" > a.txt && B=$(git hash-object -w a.txt) && T=$(printf "100644 blob %s\ta.txt\n" "$B" | git mktree) && C1=$(git commit-tree -m one $T) && C2=$(git commit-tree -p $C1 -m two $T) && git update-ref refs/heads/base $C1 && mkdir -p .git/refs/heads && printf "ref: refs/heads/base\n" > .git/refs/heads/sym && printf "%s %s\n" "$C1" "$C2" > .git/commits.txt'
+rm -rf "$S42/g/60-noderef" "$S42/m/60-noderef"; mkdir -p "$S42/g/60-noderef" "$S42/m/60-noderef"
+( cd "$S42/g/60-noderef" && eval "$S42SYM" ) > /dev/null 2>&1
+( cd "$S42/m/60-noderef" && eval "$S42SYM" ) > /dev/null 2>&1
+read -r S42D1 S42D2 < "$S42/g/60-noderef/.git/commits.txt"
+( cd "$S42/g/60-noderef" && git update-ref --no-deref refs/heads/sym "$S42D2" ) > "$S42/o.g" 2>&1; grc=$?
+( cd "$S42/m/60-noderef" && "$BIN" update-ref --no-deref refs/heads/sym "$S42D2" ) > "$S42/o.m" 2>&1; mrc=$?
+check_rc 'стенд 42: --no-deref — код' "$mrc" "$grc"
+same_file 'стенд 42: --no-deref — одинаковый вывод' "$S42/o.g" "$S42/o.m"
+same_str 'стенд 42: --no-deref записал sha в саму символическую ссылку' \
+    "$(cat "$S42/g/60-noderef/.git/refs/heads/sym")" \
+    "$(cat "$S42/m/60-noderef/.git/refs/heads/sym")"
+same_str 'стенд 42: --no-deref не тронул цель ссылки' \
+    "$(git -C "$S42/g/60-noderef" rev-parse refs/heads/base)" \
+    "$(git -C "$S42/m/60-noderef" rev-parse refs/heads/base)"
+printf 'option no-deref\0update refs/heads/sym\0%s\0\0' "$S42D1" > "$S42/ur-opt"
+( cd "$S42/g/60-noderef" && git update-ref -z --stdin < "$S42/ur-opt" ) > "$S42/o.g" 2>&1; grc=$?
+( cd "$S42/m/60-noderef" && "$BIN" update-ref -z --stdin < "$S42/ur-opt" ) > "$S42/o.m" 2>&1; mrc=$?
+check_rc 'стенд 42: option no-deref в -z — код' "$mrc" "$grc"
+same_str 'стенд 42: option no-deref — ссылка как у git' \
+    "$(cat "$S42/g/60-noderef/.git/refs/heads/sym")" \
+    "$(cat "$S42/m/60-noderef/.git/refs/heads/sym")"
+
+# --create-reflog принуждает журнал и при core.logAllRefUpdates=false (G5, G6).
+S42CR='git init -q . && printf "aaa\n" > a.txt && B=$(git hash-object -w a.txt) && T=$(printf "100644 blob %s\ta.txt\n" "$B" | git mktree) && C1=$(git commit-tree -m one $T) && git update-ref refs/heads/base $C1 && git config core.logAllRefUpdates false && rm -rf .git/logs && printf "%s\n" "$C1" > .git/commits.txt'
+rm -rf "$S42/g/70-reflog" "$S42/m/70-reflog"; mkdir -p "$S42/g/70-reflog" "$S42/m/70-reflog"
+( cd "$S42/g/70-reflog" && eval "$S42CR" ) > /dev/null 2>&1
+( cd "$S42/m/70-reflog" && eval "$S42CR" ) > /dev/null 2>&1
+read -r S42R1 < "$S42/g/70-reflog/.git/commits.txt"
+( cd "$S42/g/70-reflog" && git update-ref --create-reflog -m reason refs/heads/cr "$S42R1" ) > /dev/null 2>&1
+( cd "$S42/m/70-reflog" && "$BIN" update-ref --create-reflog -m reason refs/heads/cr "$S42R1" ) > /dev/null 2>&1
+same_file 'стенд 42: --create-reflog — журнал байт в байт' \
+    "$S42/g/70-reflog/.git/logs/refs/heads/cr" \
+    "$S42/m/70-reflog/.git/logs/refs/heads/cr"
+( cd "$S42/g/70-reflog" && git update-ref -m reason refs/heads/plain "$S42R1" ) > /dev/null 2>&1
+( cd "$S42/m/70-reflog" && "$BIN" update-ref -m reason refs/heads/plain "$S42R1" ) > /dev/null 2>&1
+same_str 'стенд 42: без --create-reflog журнала нет (ключ false)' 'нет' \
+    "$([ -e "$S42/m/70-reflog/.git/logs/refs/heads/plain" ] && echo да || echo нет)"
+
+# --- (д) bundle list-heads и unbundle ------------------------------------
+S42BND=$S42/bundle
+rm -rf "$S42BND"; mkdir -p "$S42BND/repo"
+( cd "$S42BND/repo" && git init -q . && printf "aaa\n" > a.txt && git add a.txt && git commit -q -m one && git tag -a -m tagmsg v1 && git branch side && git bundle create "$S42BND/all.bundle" --all ) > /dev/null 2>&1
+printf 'not a bundle\n' > "$S42BND/bad.bundle"
+mkdir -p "$S42BND/outside"
+s42_bundle_pair() { # метка argv...
+    local label=$1; shift
+    local grc mrc
+    ( cd "$S42BND/outside" && git "$@" ) > "$S42/o.g" 2> "$S42/e.g"; grc=$?
+    ( cd "$S42BND/outside" && "$BIN" "$@" ) > "$S42/o.m" 2> "$S42/e.m"; mrc=$?
+    check_rc "стенд 42: $label — код" "$mrc" "$grc"
+    s42_norm "$S42/o.g" "$S42/o.gn"
+    s42_norm "$S42/o.m" "$S42/o.mn"
+    same_file "стенд 42: $label — stdout" "$S42/o.gn" "$S42/o.mn"
+    s42_norm "$S42/e.g" "$S42/e.gn"
+    s42_norm "$S42/e.m" "$S42/e.mn"
+    same_file "стенд 42: $label — stderr" "$S42/e.gn" "$S42/e.mn"
+}
+s42_bundle_pair '80-list-heads' bundle list-heads "$S42BND/all.bundle"
+s42_bundle_pair '81-list-heads-filter' bundle list-heads "$S42BND/all.bundle" refs/tags/v1 HEAD
+s42_bundle_pair '82-list-heads-nomatch' bundle list-heads "$S42BND/all.bundle" refs/heads/nope
+s42_bundle_pair '83-list-heads-bad' bundle list-heads "$S42BND/bad.bundle"
+s42_bundle_pair '84-list-heads-missing' bundle list-heads "$S42BND/nope.bundle"
+s42_bundle_pair '85-list-heads-noarg' bundle list-heads
+s42_bundle_pair '86-list-heads-h' bundle list-heads -h
+s42_bundle_pair '87-subcommand-bogus' bundle bogus
+s42_bundle_pair '88-no-subcommand' bundle
+# unbundle ставит ВСЕ объекты пака: сверяется набор объектов, а не только вывод.
+rm -rf "$S42BND/gu" "$S42BND/mu"
+git init -q "$S42BND/gu"
+"$BIN" init -q "$S42BND/mu"
+( cd "$S42BND/gu" && git bundle unbundle "$S42BND/all.bundle" ) > "$S42/o.g" 2> "$S42/e.g"; grc=$?
+( cd "$S42BND/mu" && "$BIN" bundle unbundle "$S42BND/all.bundle" ) > "$S42/o.m" 2> "$S42/e.m"; mrc=$?
+check_rc 'стенд 42: unbundle — код' "$mrc" "$grc"
+same_file 'стенд 42: unbundle — stdout (шапка)' "$S42/o.g" "$S42/o.m"
+same_file 'стенд 42: unbundle — stderr' "$S42/e.g" "$S42/e.m"
+git -C "$S42BND/gu" cat-file --batch-all-objects --batch-check \
+    | sort > "$S42/objs.g"
+git -C "$S42BND/mu" cat-file --batch-all-objects --batch-check \
+    | sort > "$S42/objs.m"
+same_file 'стенд 42: unbundle положил те же объекты' "$S42/objs.g" "$S42/objs.m"
+mkdir -p "$S42BND/bare-dir"
+( cd "$S42BND/bare-dir" && git bundle unbundle "$S42BND/all.bundle" ) > "$S42/o.g" 2> "$S42/e.g"; grc=$?
+( cd "$S42BND/bare-dir" && "$BIN" bundle unbundle "$S42BND/all.bundle" ) > "$S42/o.m" 2> "$S42/e.m"; mrc=$?
+check_rc 'стенд 42: unbundle вне репозитория — код' "$mrc" "$grc"
+same_file 'стенд 42: unbundle вне репозитория — stderr' "$S42/e.g" "$S42/e.m"
+
+# --- (е) gc --prune=<абсолютная дата> ------------------------------------
+# Порог измеряется на объекте с ИЗВЕСТНЫМ mtime: у обоих репозиториев
+# висячему блобу ставится 2020-06-15T12:00:00Z, затем gc с разными датами.
+S42GC='git init -q . && printf "aaa\n" > a.txt && B=$(git hash-object -w a.txt) && T=$(printf "100644 blob %s\ta.txt\n" "$B" | git mktree) && C1=$(git commit-tree -m one $T) && git update-ref refs/heads/master $C1 && H=$(printf "dangling\n" | git hash-object -w --stdin) && touch -d @1592222400 ".git/objects/${H:0:2}/${H:2}" && printf "%s\n" "$H" > dangling.sha'
+s42_gc_case() { # метка значение
+    local label=$1 value=$2 g=$S42/g/gc-$label m=$S42/m/gc-$label grc mrc
+    rm -rf "$g" "$m"; mkdir -p "$g" "$m"
+    ( cd "$g" && eval "$S42GC" ) > /dev/null 2>&1
+    ( cd "$m" && eval "$S42GC" ) > /dev/null 2>&1
+    ( cd "$g" && git gc -q --no-cruft --prune="$value" ) > "$S42/o.g" 2> "$S42/e.g"; grc=$?
+    ( cd "$m" && "$BIN" gc -q --no-cruft --prune="$value" ) > "$S42/o.m" 2> "$S42/e.m"; mrc=$?
+    check_rc "стенд 42: gc --prune=$label — код" "$mrc" "$grc"
+    same_file "стенд 42: gc --prune=$label — stderr" "$S42/e.g" "$S42/e.m"
+    same_str "стенд 42: gc --prune=$label — висячий блоб" \
+        "$([ -e "$g/.git/objects/$(cut -c1-2 "$g/dangling.sha")/$(cut -c3-40 "$g/dangling.sha")" ] && echo жив || echo срезан)" \
+        "$([ -e "$m/.git/objects/$(cut -c1-2 "$m/dangling.sha")/$(cut -c3-40 "$m/dangling.sha")" ] && echo жив || echo срезан)"
+}
+s42_gc_case '01-2020-01-01' '2020-01-01'
+s42_gc_case '02-2020-06-15-000000' '2020-06-15 00:00:00'
+s42_gc_case '03-2020-06-15-115959' '2020-06-15 11:59:59'
+s42_gc_case '04-2020-06-15-120000' '2020-06-15 12:00:00'
+s42_gc_case '05-2020-06-15-120001' '2020-06-15 12:00:01'
+s42_gc_case '06-2020.06.15' '2020.06.15'
+s42_gc_case '07-iso-z' '2020-06-15T12:00:00Z'
+s42_gc_case '08-iso-offset' '2020-06-15T12:00:00+0300'
+s42_gc_case '09-rfc2822' 'Mon, 15 Jun 2020 12:00:00 +0300'
+s42_gc_case '10-rfc2822-zero' 'Mon, 15 Jun 2020 12:00:00 +0000'
+s42_gc_case '11-unixtime' '1592222400'
+s42_gc_case '12-at-unixtime' '@1592222400'
+s42_gc_case '13-unixtime-before' '1592222399'
+s42_gc_case '14-2999-01-01' '2999-01-01'
+s42_gc_case '15-1970-01-01' '1970-01-01'
+s42_gc_case '16-never' 'never'
+s42_gc_case '17-now' 'now'
+s42_gc_case '18-bogus' 'bogus'
+
+# --- (ж) init: сокращения длинных опций ----------------------------------
+S42TPL=$S42/tpl
+mkdir -p "$S42TPL"
+printf 'S42-TEMPLATE\n' > "$S42TPL/description"
+s42_init() { # метка argv...
+    local label=$1; shift
+    local g=$S42/g/init-$label m=$S42/m/init-$label grc mrc
+    rm -rf "$g" "$m"; mkdir -p "$g" "$m"
+    ( cd "$g" && git init "$@" repo42 ) > "$S42/o.g" 2> "$S42/e.g"; grc=$?
+    ( cd "$m" && "$BIN" init "$@" repo42 ) > "$S42/o.m" 2> "$S42/e.m"; mrc=$?
+    s42_norm "$S42/o.g" "$S42/o.gn"
+    s42_norm "$S42/o.m" "$S42/o.mn"
+    s42_norm "$S42/e.g" "$S42/e.gn"
+    s42_norm "$S42/e.m" "$S42/e.mn"
+    grep -v '^hint:' "$S42/e.gn" > "$S42/e.gnn" || true
+    grep -v '^hint:' "$S42/e.mn" > "$S42/e.mnn" || true
+    check_rc "стенд 42: init $label — код" "$mrc" "$grc"
+    same_file "стенд 42: init $label — stdout (без пути)" \
+        "$S42/o.gn" "$S42/o.mn"
+    same_file "стенд 42: init $label — stderr" "$S42/e.gnn" "$S42/e.mnn"
+}
+s42_init '01-tem' "--tem=$S42TPL"
+s42_init '02-te' "--te=$S42TPL"
+s42_init '03-init-trunk' --init=trunk
+s42_init '04-ini-trunk' --ini=trunk
+s42_init '05-b' --b
+s42_init '06-bar' --bar
+s42_init '07-q' --q
+s42_init '08-o-sha1' --o=sha1
+s42_init '09-re-files' --re=files
+s42_init '10-no-b' --no-b
+s42_init '11-no-q' --no-q
+s42_init '12-no-t' --no-t
+s42_init '13-no-o' --no-o
+s42_init '14-ambiguous' --s
+s42_init '15-ambiguous-value' --s=group
+s42_init '16-unknown' --bogus
+s42_init '17-help-short' --h
+s42_init '18-bare-value' --b=trunk
+s42_init '19-no-template-value' --no-t=1
+s42_init '20-no-shared' --no-shared
+
+# Значения по умолчанию у наших отказов: сокращение работает и для них.
+( cd "$S42/m" && "$BIN" init --sha=group repo-shared ) > /dev/null 2> "$S42/e.m"
+check_rc 'стенд 42: init --sha=group (сокращение --shared) — отказ 129' \
+    "$?" 129
+contains 'стенд 42: --sha=group — причина в тексте' "$S42/e.m" \
+    'is not supported by minigit'
+
+printf 'INFO: стенд 42: не поддержано и почему (129 с причиной, у git работает):\n'
+printf '      * hash-object --path и --filters — нужен разбор .gitattributes и\n'
+printf '        clean-фильтров; без них хеш был бы МОЛЧА другим (проба B9);\n'
+printf '      * hash-object -t <не-blob> -w с битым телом: git гоняет fsck и\n'
+printf '        отказывается писать, мини-гит пишет (долг C-8);\n'
+printf '      * commit-tree -Q: git 2.53.0 САМ его не знает — «unknown switch\n'
+printf '        Q» и 129 (проба D12), поэтому мини-гит повторяет отказ, а не\n'
+printf '        реализует флаг; -S/--gpg-sign — подпись делает gpg (у git без\n'
+printf '        ключа код 1 и текст gpg);\n'
+printf '      * gc --prune: approxidate-формы («yesterday», «2020» с\n'
+printf '        переполнением полей вроде «2020-13-45») не разбираются — 128\n'
+printf '        с текстом git, тогда как git их принимает; gc --detach,\n'
+printf '        --expire-to и --max-cruft-size — отказ 129 с причиной;\n'
+printf '      * update-ref --stdin: verify, start/prepare/commit/abort и\n'
+printf '        symref-* — отказ 129 с причиной (C-7 их не требует);\n'
+printf '      * bundle unbundle --progress: прогресс-метр не печатается (git\n'
+printf '        пишет «Unbundling objects: …» даже вне tty); stdout и код те же;\n'
+printf '      * init: у «--no» и «--no-» (голый префикс отрицания) git печатает\n'
+printf '        в сообщении одно и то же имя дважды — у нас обычная пара\n'
+printf '        последних совпадений; эти две формы здесь не сверяются.\n'
+
+unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE
 
 # ---------------------------------------------------------------- итог
 printf '\n'

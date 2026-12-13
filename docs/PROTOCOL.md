@@ -3422,6 +3422,52 @@ C-12 (нужен отдельный срез основного проекта: 
 проверкой настоящим git — это следующая (финальная по ядру) партия; после неё — ОС-цели
 (iOS/Windows/macOS) и настройка памяти под мобильные (A-3).
 
+## 80. Этап 70: порт AArch64 — партия 7 (capi, драйвер, интеграция, Android)
+
+Репозиторий `aarch64-kernel`, коммит 31c6f5c. Цель партии — драйвер основного проекта
+собирается под aarch64 БЕЗ ПРАВОК и работает. Выполнено и проверено оркестратором:
+
+| проверка | результат |
+|---|---|
+| 18 модульных харнессов (make test) | PASS |
+| check-tables | PASS |
+| diff-x86 (x86-64 против AArch64) | PASS, поток 2 072 704 байта |
+| check-frames (баланс кадра, 160 функций) | PASS |
+| capi (tests/capi.c — все 21 обёртка) | PASS, 188 случаев |
+| integration.sh под qemu (все формы gitsignals) | PASS, 100 сверок; git fsck --strict по репозиторию, который писал мини-гит, ЧИСТ |
+| device-test.sh на реальном Android (18 харнессов) | PASS |
+| android-build.sh --device (мини-гит на телефоне) | PASS, 17 сверок |
+
+`src/capi.S` — 710 строк, все 21 обёртка `*_s` из `capi.asm` (odb_idx_find_s, odb_idx_hash_find_s,
+tree_next_entry_s, ref_parse_loose_s, refs_next_packed_s, commit_next_parent_s, tag_field_s,
+ref_short_name_s, tag_target_s, odb_resolve_deref_s, inflate_lim_s, inflate_head_s,
+obj_parse_header_s, odb_gitidx_find_s, odb_gitidx_prefix_range_s, pack_read_header_s,
+pack_next_header_s, pack_read_ofs_s, pack_read_ref_delta_s, pack_inflate_entry_s, delta_varint_s).
+ AAPCS64: запрос — указатель в x0 (x86-64: RDI), результат — x0, поля результата ← x_i ядра
+(x86-64: RAX/RDX/RCX/R8/R9); коды 0/-1, нулевые проверки и порядок полей дословно как в capi.asm.
+
+Сборка: `scripts/bootstrap-driver.sh` ставит кросс-gcc-15 и libc6-dev-arm64-cross теми же .deb
+без root; `make driver` собирает minigit.c + kernel.h основного проекта без единой правки —
+статический ELF AArch64 1 307 328 байт; `scripts/android-build.sh` собирает через NDK 27.3
+(aarch64-linux-android21-clang) PIE/bionic бинарь 339 432 байта и гоняет его на телефоне.
+
+**Латентный баг порта, найденный драйвером (урок).** `ref_short_name` в `src/refs.S` выделяла
+кадр на 32 байта, а снимала 16 — порча стека вызывающего; ассемблерные харнессы этого НЕ видели
+(значения совпадали), а C-драйвер падал на stack smashing. Исправлено; добавлен статический
+чекер `tools/check_frames.py` (`make check-frames`): баланс кадра по каждому символу и
+обращения [sp,#K] за кадром, с пропуском «общего хвоста» (inflate_lim → inflate_body).
+Вывод: одного «значения совпали» недостаточно — кадр/стек проверяются отдельно.
+
+Android-грабли: статическая сборка NDK на ядре пользователя не запускается
+(bionic: «TLS segment is underaligned … needs 64»), поэтому Android-бинарь динамический;
+это надо помнить для мобильных сборок.
+
+Что осталось по цели A-1: iOS/macOS (Mach-O + libSystem), Windows/ARM64 (COFF, иное
+соглашение о вызовах), другие ARM32-платформы; Linux x86-64, Linux AArch64 (qemu) и Android
+arm64 (реальное устройство) — готовы. Плюс долги: A-3 (настраиваемая память под мобильные),
+C-12 (дефект x86-64 ядра odb_idx_hash_find, найденный дифференциалом), динамическая линковка
+драйвера под Linux (сейчас статическая).
+
 Не перенесено (следующий срез): deflate/inflate (модуль 7б) — count_tokens, build_clc,
 cost_*, emit_*, lz_token*, deflate_dyn/_lim/_multi; затем pack/objmodel, refs/odb/odbio/history/
 idxhash, packread/deltaapply/capi. Скорость не тюнинговалась; sha1/sha256 и хеш-таблицы

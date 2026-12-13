@@ -4132,9 +4132,9 @@ STDOUT и у незнакомого флага в stderr после `error: unkn
 (A7, A8).
 
 Заодно приняты `--no-filters` (это и есть наше поведение: фильтры не применяются никогда,
-A17) и `--literally` (у git снимает проверку fsck на запись, A11; мини-гит объектов при
-записи не проверяет и без него — долг C-8, поэтому поведение совпадает во всех случаях,
-где git вообще пишет объект). `--path` и `--filters` — честный отказ 129 с причиной: они
+A17) и `--literally` (у git снимает проверку fsck на запись, A11; тогда мини-гит этой
+проверки не делал вовсе — долг C-8, закрыт срезом 32, раздел 88: теперь флаг снимает
+проверку и у нас, а без него тело проверяется тем же правилом, что у git). `--path` и `--filters` — честный отказ 129 с причиной: они
 включают разбор `.gitattributes` и clean-фильтры, без которых хеш был бы МОЛЧА другим
 (B9: с `filter.up.clean` хеш с `--path` 5da849 против 8baef без него).
 
@@ -4278,3 +4278,147 @@ stdout, stderr и (для update-ref и unbundle) СОСТОЯНИЕ: ссылк
 4 расхождения и все три названы выше (имя программы в usage, fsck на `-t tree -w`,
 `-t bogus` — правило прежнего среза); mktree 21/0; gc 22/0; update-ref 25 сверок —
 1 расхождение (`verify` — названо).
+
+## 88. Этап 78: hash-object -t <тип> — проверка тела до записи (срез 32, долг C-8)
+
+Долг C-8 гласил: «`hash-object -t <битое> -w` пишет объект там, где git отказывает».
+Пробы git 2.53.0 (герметично: `LC_ALL=C`, пустой `HOME` и `XDG_CONFIG_HOME`,
+`GIT_CONFIG_NOSYSTEM=1`; скрипты и журналы `build/s32probe_a..k.sh/.log`, сверки —
+`build/s32cmp_b.sh/.log`) показали: долг РЕАЛЬНЫЙ, ложным срабатыванием (как C-12) он не
+оказался — git отказывает, причём не только с `-w`.
+
+### A. Что делает git — дословно
+
+git проверяет тело fsck-ом ПЕРЕД хешем и записью для любого типа, кроме `blob`: и с
+`-w`, и без него (проба A: `hash-object -t tree -w --stdin` и `-t tree --stdin` дают
+один и тот же отказ), и для позиционного файла, и для `--stdin-paths` (по телу на путь).
+На отказе:
+
+* код 128; stdout ПУСТ — SHA не печатается;
+* в stderr у коммита и тега одна строка `error: object fails fsck: <id>: <текст>`, у
+  дерева перед ней ещё строка разбора записи (`error: too-short tree object`,
+  `error: malformed mode in tree entry`, `error: empty filename in tree entry`),
+  затем `fatal: refusing to create malformed object`;
+* в `objects/` ничего не появляется: strace при отказе даёт НОЛЬ открытий внутри
+  `.git/objects`, а у записываемого объекта `tmp_obj_*` открывается уже ПОСЛЕ проверки
+  (проба E) — порядок «сначала проверка, потом запись»;
+* `--literally` проверку снимает: тело пишется как есть, и `git fsck --strict` на таком
+  объекте потом ругается (проба A, часть 3).
+
+Отдельный случай — `-t <незнакомый>`: `fatal: invalid object type "<имя>"` и 128, ещё до
+чтения тела; мини-гит по-прежнему отвечает 129 с usage — это отдельное названное
+расхождение стенда 4, к C-8 не относится.
+
+Каталог сообщений (наблюдены все; формат строки — `<id>: <текст>`):
+
+| id | текст |
+| --- | --- |
+| unterminatedHeader | unterminated header |
+| missingTree / missingAuthor / missingCommitter | invalid format - expected 'tree' / 'author' / 'committer' line |
+| missingObject / missingTypeEntry / missingTagEntry / missingTaggerEntry | invalid format - expected 'object' / 'type' / 'tag' / 'tagger' line |
+| badTreeSha1 / badParentSha1 / badObjectSha1 | invalid 'tree' / 'parent' / 'object' line format - bad sha1 |
+| multipleAuthors | invalid format - multiple 'author' lines |
+| badTree | cannot be parsed as a tree |
+| missingEmail / missingNameBeforeEmail / missingSpaceBeforeEmail | invalid author/committer line - missing email / missing space before email |
+| badName / badEmail / missingSpaceBeforeDate | invalid author/committer line - bad name / bad email / missing space before date |
+| badDate / badDateOverflow / zeroPaddedDate / badTimezone | invalid author/committer line - bad date / date causes integer overflow / zero-padded date / bad time zone |
+| badType | invalid 'type' value |
+| badTagName | invalid 'tag' name: <имя> |
+| nullSha1 / fullPathname / hasDot / hasDotdot / hasDotgit | contains entries pointing to null sha1 / contains full pathnames / contains '.' / contains '..' / contains '.git' |
+| zeroPaddedFilemode / badFilemode | contains zero-padded file modes / contains bad file modes |
+| duplicateEntries / treeNotSorted | contains duplicate file entries / not properly sorted |
+
+### B. Общие правила для трёх типов
+
+Тело должно заканчиваться переводом строки, иначе `unterminatedHeader` (проба G: пустое
+тело, `garbage` без `\n` и `tree <sha>` без `\n` дают эту строку, а `garbage\n` —
+уже missingTree). Проверка останавливается на ПЕРВОЙ ошибке — кроме дерева: там признаки
+копятся и печатаются разом, но отказ РАЗБОРА записи обрывает всё сразу, и увиденные до
+него признаки не печатаются (проба J: `.git` плюс мусор дают только badTree).
+
+### C. Дерево
+
+Запись — `<режим> <имя>\0<sha, 20 байт>`. Разбор (пробы I, J): в остатке ищется NUL; нет
+NUL или после него меньше 20 байт — `too-short tree object`; цифры режима —
+восьмеричные, без единой цифры или без пробела после них — `malformed mode in tree
+entry`; пустое имя — `empty filename in tree entry`; любая из трёх строк идёт вместе с
+`badTree`.
+
+Признаки копятся и печатаются в порядке (проба K): `nullSha1` (sha из нулей),
+`fullPathname` (в имени есть `/`), `hasDot`/`hasDotdot` (имя ровно `.`/`..`),
+`hasDotgit`, `zeroPaddedFilemode` (строка режима начинается с `0`), `badFilemode`
+(режим не из `100644`, `100755`, `120000`, `40000`, `160000`), `duplicateEntries` (имя
+повторило предыдущее, режим не важен), `treeNotSorted` (сортировка
+`base_name_compare`: каталог сравнивается так, будто имя кончается `/`; поэтому
+`40000 a` + `100644 a.txt` — не порядок, а `100644 a-b` + `100644 a.b` — порядок).
+
+`hasDotgit` ловит не только `.git`, но и `.Git`, `.git.`, `.git `, `.git::$DATA`,
+`.git\…` и короткое имя NTFS `git~1`, а `.git~1`, `.gitx`, `x.git`, `.git:/x` — нет
+(пробы F, K). HFS-варианты (невидимые U+200C…U+200F) не повторяются — в стенде их нет.
+
+### D. Коммит
+
+Порядок: `tree <40 hex>\n`, затем `parent <40 hex>\n` (сколько угодно), затем
+`author`, затем `committer`; второй `author` подряд — `multipleAuthors`, а второй
+`committer` и ЛЮБЫЕ строки после `committer` — норма (проба E: два committer,
+`bogus zz`, поздние parent/tree пишутся). Отсутствие строки — `missingTree` /
+`missingAuthor` / `missingCommitter`; битый sha — `badTreeSha1` / `badParentSha1`.
+Нулевой sha дерева и родителя, отсутствующий объект дерева — норма: связность на записи
+не проверяется (проба C).
+
+### E. Тег
+
+`object <40 hex>\n`, `type <значение>\n`, `tag <имя>\n`, `tagger <ident>\n` — в этом
+порядке; лишние заголовки после `tagger` не смотрятся. `type` — ровно `blob`, `tree`,
+`commit` или `tag` (`badType` на `bogus`, `Commit`, `commit `). Имя проверяется как имя
+ссылки с разрешённым одним уровнем: пустое, `.`, `..`, `a..b`, `.hidden`, `a.lock`,
+`a b`, имя с табуляцией — `badTagName` (текст печатается с именем), а `a/b`, `v1.0`,
+`a-b`, `@` — норма (проба K, 24 формы; тот же ответ даёт наш `ref_name_valid` с
+префиксом `refs/tags/`).
+
+### F. Строка автора/теггера (ident)
+
+`ident` = `<имя> <email> <дата> <пояс>`. Проверки идут так (пробы E, F, H):
+
+* `ident` начинается с `<` — `missingNameBeforeEmail`; `<` не после пробела —
+  `missingSpaceBeforeEmail` (текст у обоих один);
+* `>` раньше `<`, или `>` без `<` — `badName`; ни `<`, ни `>` — `missingEmail`;
+  незакрытая скобка и скобки внутри email — `badEmail`;
+* после `>` обязателен пробел, иначе `missingSpaceBeforeDate`;
+* дата: `0` при следующем не-пробеле — `zeroPaddedDate`; больше `INT64_MAX` —
+  `badDateOverflow`; нет цифр или после цифр не пробел — `badDate` (так git отвечает и
+  на дату без пояса);
+* пояс: ровно `+`/`-` и четыре цифры до конца строки, иначе `badTimezone` (поэтому
+  `+2400`, `-0000`, `+0060` проходят, а `+99`, `0000`, `+0000 x` — нет).
+
+Табуляция в имени и имя, ставшее пустым при двойном пробеле (`author  <a@e> …`), —
+норма.
+
+### G. Чего не повторяем
+
+Названо честно: HFS-невидимые символы в `.git`; проверки fsck, требующие базы объектов
+(связность и bad tree pointer) — их на записи нет и у git; `-t <незнакомый>` остаётся
+129 с usage (стенд 4); сообщения fsck, не достижимые на записи (внутренний признак
+`emptyName` — разбор записи ловит пустое имя раньше). Проверка применяется и к своему
+хранилищу (общий путь записи), и в `.git`-раскладке.
+
+### H. Стенд 43 (+500 сверок) и числа
+
+Пары «git против мини-гита» в одинаковых каталогах: 38 форм дерева (разбор записи,
+режимы, имена, нулевой sha, дубли, порядок, комбинации признаков), 34 формы коммита
+(tree/parent/author/committer, все поля ident, переполнение даты), 21 форма тега
+(object/type/tag/tagger, имена), плюс без `-w`, позиционный файл, `--stdin-paths` и
+`--literally`. Сверяются код, stdout, stderr и СОСТОЯНИЕ: набор объектов
+(`cat-file --batch-all-objects`) и вывод `git fsck --strict` (при отказе он пуст, при
+`--literally` ругается одинаково в обеих парах).
+
+| замер | до среза | после |
+| --- | ---: | ---: |
+| `make verify-minigit` | 7194 сверки | **7694 сверки, 0 провалов** (стенд 43: +500) |
+| `make test` | 3224 точки | **3224 точки, 0 F** |
+| `make check-c-call` | 21/0 | **21/0** |
+| `make bench-minigit` | 27/0 | **27/0** |
+| предупреждений при `-O2` | 0 | **0** |
+| `tools/minigit_negctl.sh` | OK | **OK** |
+| бинарь | 450 024 байта | **458 256 байт** |
+

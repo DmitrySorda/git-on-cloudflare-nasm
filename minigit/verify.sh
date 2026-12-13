@@ -35,6 +35,15 @@
 #     раскладках .git: рабочее дерево, голый репозиторий, worktree (commondir);
 #   * идемпотентность (тот же SHA, файл не тронут), отсутствие временных файлов.
 #
+# Срез 32 (долг C-8, стенд 43):
+#   * hash-object -t tree/commit/tag проверяет тело fsck-ом ДО хеша и записи, как
+#     git: отказ даёт 128, пустой stdout, строки `error: object fails fsck: …` и
+#     «fatal: refusing to create malformed object», в objects/ ничего не пишется;
+#   * пары «git против мини-гита» на всех формах из проб build/s32probe_*.log:
+#     разбор записей дерева и его признаки, заголовки коммита и тега, строка
+#     автора/теггера, --literally, --stdin-paths, позиционный файл, без -w;
+#   * состояние сверяется после каждой пары: набор объектов и `git fsck --strict`.
+#
 # Срез 10 (команды чтения ссылок и истории):
 #   * check-ref-format, rev-parse, for-each-ref, rev-list против git на
 #     хранилищах из фикстур mkfixture.py (история как в срезе history-1,
@@ -11169,8 +11178,7 @@ contains 'стенд 42: --sha=group — причина в тексте' "$S42/e
 printf 'INFO: стенд 42: не поддержано и почему (129 с причиной, у git работает):\n'
 printf '      * hash-object --path и --filters — нужен разбор .gitattributes и\n'
 printf '        clean-фильтров; без них хеш был бы МОЛЧА другим (проба B9);\n'
-printf '      * hash-object -t <не-blob> -w с битым телом: git гоняет fsck и\n'
-printf '        отказывается писать, мини-гит пишет (долг C-8);\n'
+printf '        (fsck-проверку тела -t <не-blob> срез 32 повторил — стенд 43.)\n'
 printf '      * commit-tree -Q: git 2.53.0 САМ его не знает — «unknown switch\n'
 printf '        Q» и 129 (проба D12), поэтому мини-гит повторяет отказ, а не\n'
 printf '        реализует флаг; -S/--gpg-sign — подпись делает gpg (у git без\n'
@@ -11186,6 +11194,198 @@ printf '        пишет «Unbundling objects: …» даже вне tty); std
 printf '      * init: у «--no» и «--no-» (голый префикс отрицания) git печатает\n'
 printf '        в сообщении одно и то же имя дважды — у нас обычная пара\n'
 printf '        последних совпадений; эти две формы здесь не сверяются.\n'
+
+# ------------------------------------------------ стенд 43 (срез 32, C-8)
+#
+# hash-object -t <тип>: git проверяет тело fsck-ом ДО хеша и записи. Срез 32
+# повторил проверку, поэтому стенд сверяет и ОТКАЗЫ (код 128, строки error:
+# и «fatal: refusing to create malformed object», пустой objects/), и удачные
+# записи — на всех формах, разобранных в пробах build/s32probe_*.log.
+section 'стенд 43: hash-object -t <тип> — fsck-проверка тела до записи (срез 32)'
+
+S43=$ROOT/s43
+S43BD=$S43/bodies
+mkdir -p "$S43BD"
+export GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'
+S43B=72943a16fb2c8f38f9dde202b7a70ccc19c52f34
+S43Z=0000000000000000000000000000000000000000
+S43T=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+s43_bin() { printf '%s' "$1" | xxd -r -p; }
+# запись дерева: «<режим> <имя>\0<sha, 20 байт>»
+s43_ent() { # файл режим имя sha-hex
+    { printf '%s %s' "$2" "$3"; printf '\000'; s43_bin "$4"; } > "$S43BD/$1"
+}
+s43_ent2() { # файл режим1 имя1 sha1 режим2 имя2 sha2
+    { printf '%s %s' "$2" "$3"; printf '\000'; s43_bin "$4"
+      printf '%s %s' "$5" "$6"; printf '\000'; s43_bin "$7"; } > "$S43BD/$1"
+}
+s43_body() { # файл printf-формат args...
+    local name=$1
+    shift
+    printf "$@" > "$S43BD/$name"
+}
+# --- тела: деревья ---
+s43_ent t-valid 100644 a.txt "$S43B"
+s43_ent2 t-valid2 100644 a.txt "$S43B" 100644 b.txt "$S43B"
+: > "$S43BD/t-empty"
+printf 'garbage\n' > "$S43BD/t-garbage"
+printf '\000' > "$S43BD/t-nul"
+{ printf '100644'; printf '\000'; s43_bin "$S43B"; } > "$S43BD/t-nulmode"
+{ printf '100644 a.txt'; printf '\000'; s43_bin "$S43B" | head -c 19; } \
+    > "$S43BD/t-shortsha"
+printf '100644 a.txt' > "$S43BD/t-nonul"
+s43_ent t-badmode 100648 a "$S43B"
+s43_ent t-leadspace '' a "$S43B"
+s43_ent t-100664 100664 a "$S43B"
+s43_ent t-100600 100600 a "$S43B"
+s43_ent t-160000 160000 a "$S43B"
+s43_ent t-40000 40000 a "$S43B"
+s43_ent t-120000 120000 a "$S43B"
+s43_ent t-zeropad 0100644 a "$S43B"
+s43_ent t-mode0 0 a "$S43B"
+s43_ent t-zeropad-bad 0170644 a "$S43B"
+s43_ent t-largemode 10064400 a "$S43B"
+s43_ent t-emptyname 100644 '' "$S43B"
+s43_ent t-dotgit 100644 .git "$S43B"
+s43_ent t-dotgit-case 100644 .GiT "$S43B"
+s43_ent t-dotgit-dot 100644 .git. "$S43B"
+s43_ent t-dotgit-ads 100644 '.git::$DATA' "$S43B"
+s43_ent t-dotgit-short 100644 'git~1' "$S43B"
+s43_ent t-dotgit-short-dot 100644 '.git~1' "$S43B"
+s43_ent t-dot 100644 . "$S43B"
+s43_ent t-dotdot 100644 .. "$S43B"
+s43_ent t-threedots 100644 ... "$S43B"
+s43_ent t-fullpath 100644 a/b "$S43B"
+s43_ent t-zerosha 100644 a "$S43Z"
+s43_ent2 t-dup 100644 a "$S43B" 100644 a "$S43B"
+s43_ent2 t-dup-modes 100644 a "$S43B" 40000 a "$S43B"
+s43_ent2 t-unsorted 100644 b.txt "$S43B" 100644 a.txt "$S43B"
+s43_ent2 t-tree-vs-file 40000 a "$S43B" 100644 a.txt "$S43B"
+s43_ent2 t-flags2 100644 .git "$S43B" 100644 .. "$S43B"
+s43_ent2 t-flags3 100644 . "$S43B" 100644 .git "$S43B"
+s43_ent2 t-zerosha-dotgit 100644 .git "$S43Z" 100644 a "$S43B"
+# --- тела: коммиты ---
+s43_body c-ok 'tree %s\nauthor A <a@e> 1700000000 +0000\ncommitter C <c@e> 1700000000 +0000\n\nm\n' "$S43T"
+s43_body c-nonl 'garbage'
+s43_body c-garbage 'garbage\n'
+s43_body c-empty ''
+s43_body c-nl '\n'
+s43_body c-treeonly 'tree %s\n' "$S43T"
+s43_body c-treeauthor 'tree %s\nauthor A <a@e> 1 +0000\n' "$S43T"
+s43_body c-nomsg 'tree %s\nauthor A <a@e> 1 +0000\ncommitter C <c@e> 1 +0000\n' "$S43T"
+s43_body c-badsha 'tree aaa\nauthor A <a@e> 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n'
+s43_body c-39hex 'tree 4b825dc642cb6eb9a060e54bf8d69288fbee49\nauthor A <a@e> 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n'
+s43_body c-upper 'tree 4B825DC642CB6EB9A060E54BF8D69288FBEE4904\nauthor A <a@e> 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n'
+s43_body c-badparent 'tree %s\nparent zzz\nauthor A <a@e> 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-zeroparent 'tree %s\nparent %s\nauthor A <a@e> 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T" "$S43Z"
+s43_body c-noauthor 'tree %s\n\nm\n' "$S43T"
+s43_body c-nocommitter 'tree %s\nauthor A <a@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-noemail 'tree %s\nauthor A 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-emptyname 'tree %s\nauthor <> 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-nospacespace 'tree %s\nauthor A<a@e> 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-gtfirst 'tree %s\nauthor A a@e> 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-leadlt 'tree %s\nauthor <a@e> 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-noclose 'tree %s\nauthor A <a@e 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-nodate 'tree %s\nauthor A <a@e>\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-nodateonly 'tree %s\nauthor A <a@e> 1700000000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-zeropad 'tree %s\nauthor A <a@e> 01700000000 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-badtz 'tree %s\nauthor A <a@e> 1700000000 +99\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-tz-nosign 'tree %s\nauthor A <a@e> 1700000000 0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-tz-extra 'tree %s\nauthor A <a@e> 1700000000 +0000 x\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-tz-big 'tree %s\nauthor A <a@e> 1700000000 +2400\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-overflow 'tree %s\nauthor A <a@e> 99999999999999999999 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-maxdate 'tree %s\nauthor A <a@e> 9223372036854775807 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-twoauthors 'tree %s\nauthor A <a@e> 1 +0000\nauthor B <b@e> 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-twocommitters 'tree %s\nauthor A <a@e> 1 +0000\ncommitter C <c@e> 1 +0000\ncommitter D <d@e> 1 +0000\n\nm\n' "$S43T"
+s43_body c-extra 'tree %s\nauthor A <a@e> 1 +0000\ncommitter C <c@e> 1 +0000\nbogus zz\n\nm\n' "$S43T"
+s43_body c-zerotree 'tree %s\nauthor A <a@e> 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43Z"
+s43_body c-emptyname2 'tree %s\nauthor  <a@e> 1 +0000\ncommitter C <c@e> 1 +0000\n\nm\n' "$S43T"
+# --- тела: теги ---
+s43_body g-ok 'object %s\ntype commit\ntag t1\ntagger A <a@e> 1700000000 +0000\n\nm\n' "$S43T"
+s43_body g-garbage 'garbage'
+s43_body g-empty ''
+s43_body g-badobj 'object aaa\ntype commit\ntag t1\ntagger A <a@e> 1 +0000\n\nm\n'
+s43_body g-41hex 'object 04b825dc642cb6eb9a060e54bf8d69288fbee4904\ntype commit\ntag t1\ntagger A <a@e> 1 +0000\n\nm\n'
+s43_body g-notype 'object %s\ntag t1\ntagger A <a@e> 1 +0000\n\nm\n' "$S43T"
+s43_body g-badtype 'object %s\ntype bogus\ntag t1\ntagger A <a@e> 1 +0000\n\nm\n' "$S43T"
+s43_body g-type-cap 'object %s\ntype Commit\ntag t1\ntagger A <a@e> 1 +0000\n\nm\n' "$S43T"
+s43_body g-noname 'object %s\ntype commit\ntagger A <a@e> 1 +0000\n\nm\n' "$S43T"
+s43_body g-name-empty 'object %s\ntype commit\ntag \ntagger A <a@e> 1 +0000\n\nm\n' "$S43T"
+s43_body g-name-space 'object %s\ntype commit\ntag a b\ntagger A <a@e> 1 +0000\n\nm\n' "$S43T"
+s43_body g-name-dotdot 'object %s\ntype commit\ntag a..b\ntagger A <a@e> 1 +0000\n\nm\n' "$S43T"
+s43_body g-name-hidden 'object %s\ntype commit\ntag .hidden\ntagger A <a@e> 1 +0000\n\nm\n' "$S43T"
+s43_body g-name-lock 'object %s\ntype commit\ntag a.lock\ntagger A <a@e> 1 +0000\n\nm\n' "$S43T"
+s43_body g-name-slash 'object %s\ntype commit\ntag a/b\ntagger A <a@e> 1 +0000\n\nm\n' "$S43T"
+s43_body g-name-version 'object %s\ntype commit\ntag v1.0\ntagger A <a@e> 1 +0000\n\nm\n' "$S43T"
+s43_body g-notagger 'object %s\ntype commit\ntag t1\n\nm\n' "$S43T"
+s43_body g-tagger-bare 'object %s\ntype commit\ntag t1\ntagger A\n\nm\n' "$S43T"
+s43_body g-tagger-noemail 'object %s\ntype commit\ntag t1\ntagger A 1 +0000\n\nm\n' "$S43T"
+s43_body g-tagger-baddate 'object %s\ntype commit\ntag t1\ntagger A <a@e> bad +0000\n\nm\n' "$S43T"
+s43_body g-zeroobj 'object %s\ntype commit\ntag t1\ntagger A <a@e> 1 +0000\n\nm\n' "$S43Z"
+printf 'a.txt\n' > "$S43BD/in-path"
+
+# Пара: одинаковые каталоги, одинаковый ввод; сверяются код, stdout, stderr и
+# СОСТОЯНИЕ — набор объектов (cat-file --batch-all-objects) и вывод
+# git fsck --strict (при отказе он пуст, при --literally ругается одинаково).
+s43_pair() { # метка тип тело argv...
+    local label=$1 type=$2 body=$3
+    shift 3
+    local g=$S43/g/$label m=$S43/m/$label grc mrc
+    rm -rf "$g" "$m"
+    mkdir -p "$g" "$m"
+    ( cd "$g" && git init -q . && printf 'aaa\n' > a.txt ) > /dev/null 2>&1
+    ( cd "$m" && git init -q . && printf 'aaa\n' > a.txt ) > /dev/null 2>&1
+    ( cd "$g" && git hash-object -t "$type" "$@" < "$S43BD/$body" ) \
+        > "$S43/o.g" 2> "$S43/e.g"; grc=$?
+    ( cd "$m" && "$BIN" hash-object -t "$type" "$@" < "$S43BD/$body" ) \
+        > "$S43/o.m" 2> "$S43/e.m"; mrc=$?
+    check_rc "стенд 43: $label — код" "$mrc" "$grc"
+    same_file "стенд 43: $label — stdout" "$S43/o.g" "$S43/o.m"
+    same_file "стенд 43: $label — stderr" "$S43/e.g" "$S43/e.m"
+    git -C "$g" cat-file --batch-all-objects --batch-check 2>/dev/null \
+        | sort > "$S43/s.g"
+    git -C "$m" cat-file --batch-all-objects --batch-check 2>/dev/null \
+        | sort > "$S43/s.m"
+    same_file "стенд 43: $label — набор объектов" "$S43/s.g" "$S43/s.m"
+    ( cd "$g" && git fsck --strict --no-progress 2>&1 ) | sort > "$S43/f.g"
+    ( cd "$m" && git fsck --strict --no-progress 2>&1 ) | sort > "$S43/f.m"
+    same_file "стенд 43: $label — git fsck --strict" "$S43/f.g" "$S43/f.m"
+}
+
+# --- (а) деревья: разбор записи и признаки fsck ---
+for f in t-valid t-valid2 t-empty t-garbage t-nul t-nulmode t-shortsha \
+         t-nonul t-badmode t-leadspace t-100664 t-100600 t-160000 t-40000 \
+         t-120000 t-zeropad t-mode0 t-zeropad-bad t-largemode t-emptyname \
+         t-dotgit t-dotgit-case t-dotgit-dot t-dotgit-ads t-dotgit-short \
+         t-dotgit-short-dot t-dot t-dotdot t-threedots t-fullpath \
+         t-zerosha t-dup t-dup-modes t-unsorted t-tree-vs-file t-flags2 \
+         t-flags3 t-zerosha-dotgit; do
+    s43_pair "tree/$f" tree "$f" -w --stdin
+done
+# --- (б) коммиты: tree/parent/author/committer и поля ident ---
+for f in c-ok c-nonl c-empty c-nl c-treeonly c-treeauthor c-nomsg c-badsha \
+         c-39hex c-upper c-badparent c-zeroparent c-noauthor c-nocommitter \
+         c-noemail c-emptyname c-nospacespace c-gtfirst c-leadlt c-noclose \
+         c-nodate c-nodateonly c-zeropad c-badtz c-tz-nosign c-tz-extra \
+         c-tz-big c-overflow c-maxdate c-twoauthors c-twocommitters c-extra \
+         c-zerotree c-emptyname2; do
+    s43_pair "commit/$f" commit "$f" -w --stdin
+done
+# --- (в) теги: object/type/tag/tagger ---
+for f in g-ok g-garbage g-empty g-badobj g-41hex g-notype g-badtype \
+         g-type-cap g-noname g-name-empty g-name-space g-name-dotdot \
+         g-name-hidden g-name-lock g-name-slash g-name-version g-notagger \
+         g-tagger-bare g-tagger-noemail g-tagger-baddate g-zeroobj; do
+    s43_pair "tag/$f" tag "$f" -w --stdin
+done
+# --- (г) без -w, позиционный файл, --stdin-paths, --literally ---
+s43_pair 'tree/без-w' tree t-garbage --stdin
+s43_pair 'commit/без-w' commit c-badsha --stdin
+s43_pair 'tree/позиционный-файл' tree t-garbage -w "$S43BD/t-garbage"
+s43_pair 'tree/--stdin-paths' tree in-path -w --stdin-paths
+s43_pair 'tree/--literally' tree t-garbage -w --literally --stdin
+s43_pair 'commit/--literally' commit c-garbage -w --literally --stdin
+s43_pair 'tag/--literally' tag g-garbage -w --literally --stdin
 
 unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE
 

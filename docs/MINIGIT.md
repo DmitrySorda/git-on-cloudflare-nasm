@@ -61,6 +61,7 @@ build/scan_git_forms.py с учётом продолжений строк по �
   раскладка .git как у git, своё хранилище — по --server; срез 31 добавил
   сокращения длинных опций — любой однозначный префикс, как у git),
   hash-object (-t, -w, --stdin; срез 31: --stdin-paths, --literally, --no-filters;
+  срез 32: тело tree/commit/tag проверяется fsck-ом до хеша и записи, как у git;
   --path и --filters — отказ 129 с причиной), cat-file (-t|-s|-p|-e|
   --batch|--batch-check|<тип> <объект>, <rev>:<path>, ^{…}), check-ref-format,
   rev-parse (--verify, -q, --short, ^{tree}/^{commit}, сокращённый SHA,
@@ -323,6 +324,17 @@ build/scan_git_forms.py с учётом продолжений строк по �
    commit-tree -S (gpg), update-ref --stdin verify/start/prepare/commit/abort/
    symref-*, gc --detach/--expire-to/--max-cruft-size и approxidate-формы дат,
    bundle unbundle --progress, голые префиксы --no/--no- у init.
+13. hash-object -t <тип>: проверка тела до записи (долг C-8) — ВЫПОЛНЕНО срезом 32
+   (раздел 88). Долг оказался РЕАЛЬНЫМ: git проверяет тело fsck-ом до хеша и
+   записи для tree/commit/tag (и с -w, и без), на отказе — 128, пустой stdout,
+   строки `error: object fails fsck: <id>: <текст>` и `fatal: refusing to create
+   malformed object`, в objects/ ничего; --literally проверку снимает.
+   Повторены разбор записей дерева и порядок его признаков, заголовки коммита и
+   тега, строка автора (имя/email/дата/пояс) и имя тега по правилам ссылки;
+   стенд 43 (+500 сверок) сверяет код, stdout, stderr, набор объектов и
+   git fsck --strict после каждой пары. Не повторяем и названо: HFS-невидимые
+   символы в .git, проверки, которым нужна база объектов, и -t <незнакомый>
+   (129 с usage — прежнее правило стенда 4).
 
 ## 5. Как проверяется
 

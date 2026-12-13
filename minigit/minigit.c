@@ -5778,14 +5778,567 @@ static int cmd_init(int argc, char **argv)
     return init_store_layout(dir, branch, quiet);
 }
 
+/* ---------- Срез 32 (долг C-8): fsck-проверка тела перед записью ----------
+ *
+ * git 2.53.0 проверяет тело ЛЮБОГО объекта, кроме blob, — ДО хеша и ДО
+ * записи, причём и с -w, и без него (пробы build/s32probe_a.log, часть 2):
+ * «hash-object -t tree -w --stdin» с мусорным телом отвечает 128, печатает
+ * в stderr строки проверки и «fatal: refusing to create malformed object»,
+ * SHA в stdout НЕ печатает, а в objects/ ничего не появляется. Порядок
+ * проверен strace (проба E): при отказе — ни одного открытия внутри
+ * .git/objects, у записываемого объекта tmp_obj_* открывается ПОСЛЕ
+ * проверки. --literally проверку снимает (A11: пишет и мусор, git fsck
+ * после этого ругается).
+ *
+ * Повторяются только достижимые на записи проверки, с теми же
+ * идентификаторами, текстами и порядком строк (PROTOCOL, раздел 88).
+ * fsck считает все отказы ошибками (как строгий режим: у git на этой
+ * дорожке и предупреждения fsck роняют запись).
+ *
+ * Общий для трёх типов признак отказа — строка git
+ *   error: object fails fsck: <id>: <текст>
+ * у дерева перед ней бывает ещё строка разбора записи («error: too-short
+ * tree object» и т. п.), у коммита и тега — нет. */
+
+/* Строка отказа fsck у git: «object fails fsck: <id>: <текст>». */
+static void fsck_error(const char *id, const char *text)
+{
+    fprintf(stderr, "error: object fails fsck: %s: %s\n", id, text);
+}
+
+/* Отказ разбора дерева: строка разбора записи плюс badTree, как у git. */
+static int fsck_bad_tree(const char *inner)
+{
+    fprintf(stderr, "error: %s\n", inner);
+    fsck_error("badTree", "cannot be parsed as a tree");
+    return -1;
+}
+
+static int fsck_hex_digit(unsigned char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+           || (c >= 'A' && c <= 'F');
+}
+
+static int fsck_sha1_hex40(const unsigned char *p)
+{
+    int i;
+
+    for (i = 0; i < 40; i++)
+        if (!fsck_hex_digit(p[i]))
+            return 0;
+    return 1;
+}
+
+/* Строка автора/теггера: «<имя> <email> <дата> <пояс>». Правила и порядок
+ * проверок сняты с git 2.53.0 (пробы build/s32probe_{e,f,h,k}.log):
+ *   * «<» в начале строки и «<» не после пробела — missingNameBeforeEmail и
+ *     missingSpaceBeforeEmail (текст у них один и тот же);
+ *   * «>» раньше «<» (или «>» без «<») — badName, а без обеих скобок —
+ *     missingEmail; незакрытая скобка и скобки внутри email — badEmail;
+ *   * после «>» обязателен пробел (missingSpaceBeforeDate);
+ *   * дата: ведущий «0» при следующем не-пробеле — zeroPaddedDate; больше
+ *     INT64_MAX — badDateOverflow; без цифр или без пробела после цифр —
+ *     badDate (так git отвечает и на «1700000000» без пояса);
+ *   * пояс: ровно «+|-» и четыре цифры до конца строки, иначе badTimezone.
+ * *pp переводится за завершающий «\n» строки. */
+static int fsck_ident(const unsigned char **pp, uint64_t *pleft)
+{
+    const unsigned char *p = *pp;
+    uint64_t left = *pleft;
+    uint64_t eol = 0;
+    uint64_t lt = 0;
+    uint64_t gt = 0;
+    uint64_t i;
+    uint64_t start;
+    uint64_t value = 0;
+    int have_lt = 0;
+    int have_gt = 0;
+    int overflow = 0;
+
+    while (eol < left && p[eol] != '\n')
+        eol++;
+    if (eol >= left) {
+        fsck_error("unterminatedHeader", "unterminated header");
+        return -1;
+    }
+    if (p[0] == '<') {
+        fsck_error("missingNameBeforeEmail",
+                   "invalid author/committer line - missing space before "
+                   "email");
+        return -1;
+    }
+    for (i = 0; i < eol; i++) {
+        if (!have_lt && p[i] == '<') {
+            have_lt = 1;
+            lt = i;
+        }
+        if (!have_gt && p[i] == '>') {
+            have_gt = 1;
+            gt = i;
+        }
+    }
+    if (!have_lt) {
+        if (have_gt) {
+            fsck_error("badName", "invalid author/committer line - bad name");
+            return -1;
+        }
+        fsck_error("missingEmail",
+                   "invalid author/committer line - missing email");
+        return -1;
+    }
+    if (have_gt && gt < lt) {
+        fsck_error("badName", "invalid author/committer line - bad name");
+        return -1;
+    }
+    /* lt > 0: случай p[0] == '<' разобран строкой выше. */
+    if (p[lt - 1] != ' ') {
+        fsck_error("missingSpaceBeforeEmail",
+                   "invalid author/committer line - missing space before "
+                   "email");
+        return -1;
+    }
+    if (!have_gt) {
+        fsck_error("badEmail", "invalid author/committer line - bad email");
+        return -1;
+    }
+    for (i = lt + 1; i < gt; i++) {
+        if (p[i] == '<' || p[i] == '>') {
+            fsck_error("badEmail", "invalid author/committer line - bad email");
+            return -1;
+        }
+    }
+    if (gt + 1 >= eol || p[gt + 1] != ' ') {
+        fsck_error("missingSpaceBeforeDate",
+                   "invalid author/committer line - missing space before "
+                   "date");
+        return -1;
+    }
+    i = gt + 2;
+    if (i < eol && p[i] == '0' && (i + 1 >= eol || p[i + 1] != ' ')) {
+        fsck_error("zeroPaddedDate",
+                   "invalid author/committer line - zero-padded date");
+        return -1;
+    }
+    start = i;
+    while (i < eol && p[i] >= '0' && p[i] <= '9') {
+        uint64_t digit = (uint64_t)(p[i] - '0');
+
+        if (value > (9223372036854775807ULL - digit) / 10)
+            overflow = 1;
+        else
+            value = value * 10 + digit;
+        i++;
+    }
+    if (i == start) {
+        fsck_error("badDate", "invalid author/committer line - bad date");
+        return -1;
+    }
+    if (overflow) {
+        fsck_error("badDateOverflow",
+                   "invalid author/committer line - date causes integer "
+                   "overflow");
+        return -1;
+    }
+    if (p[i] != ' ') {
+        fsck_error("badDate", "invalid author/committer line - bad date");
+        return -1;
+    }
+    i++;
+    if (i >= eol || (p[i] != '+' && p[i] != '-')) {
+        fsck_error("badTimezone",
+                   "invalid author/committer line - bad time zone");
+        return -1;
+    }
+    for (start = 1; start <= 4; start++) {
+        if (i + start >= eol || p[i + start] < '0' || p[i + start] > '9') {
+            fsck_error("badTimezone",
+                       "invalid author/committer line - bad time zone");
+            return -1;
+        }
+    }
+    if (i + 5 != eol) {
+        fsck_error("badTimezone",
+                   "invalid author/committer line - bad time zone");
+        return -1;
+    }
+    *pp = p + eol + 1;
+    *pleft = left - eol - 1;
+    return 0;
+}
+
+/* Значение строки «type» тега: ровно одно из blob/tree/commit/tag. */
+static int fsck_tag_type_ok(const unsigned char *p, uint64_t len)
+{
+    if (len == 6 && memcmp(p, "commit", 6) == 0)
+        return 1;
+    if (len == 4 && memcmp(p, "blob", 4) == 0)
+        return 1;
+    if (len == 4 && memcmp(p, "tree", 4) == 0)
+        return 1;
+    if (len == 3 && memcmp(p, "tag", 3) == 0)
+        return 1;
+    return 0;
+}
+
+/* Имя тега git проверяет как имя ссылки с разрешённым одним уровнем
+ * (check_refname_format + REFNAME_ALLOW_ONELEVEL): префикс refs/tags/
+ * даёт те же правила компонентов, и проба K (24 формы) совпала с git
+ * формой в форму. */
+static int fsck_tag_name_ok(const unsigned char *name, uint64_t len)
+{
+    char *full;
+    int ok;
+
+    if (len == 0 || len > (uint64_t)INT_MAX - 10)
+        return 0;
+    full = xmalloc((size_t)len + 11);
+    memcpy(full, "refs/tags/", 10);
+    memcpy(full + 10, name, (size_t)len);
+    full[10 + (size_t)len] = '\0';
+    ok = ref_name_valid(full, len + 10) == 1;
+    free(full);
+    return ok;
+}
+
+/* Тег: object, type, tag, tagger — в этом порядке, дальше заголовки не
+ * смотрятся (проба E: лишний «type» в хвосте не мешает). */
+static int fsck_body_tag(const unsigned char *body, uint64_t len)
+{
+    const unsigned char *p = body;
+    uint64_t left = len;
+    uint64_t eol;
+
+    if (len == 0 || body[len - 1] != '\n') {
+        fsck_error("unterminatedHeader", "unterminated header");
+        return -1;
+    }
+    if (left < 7 || memcmp(p, "object ", 7) != 0) {
+        fsck_error("missingObject", "invalid format - expected 'object' line");
+        return -1;
+    }
+    p += 7;
+    left -= 7;
+    if (left < 41 || !fsck_sha1_hex40(p) || p[40] != '\n') {
+        fsck_error("badObjectSha1", "invalid 'object' line format - bad sha1");
+        return -1;
+    }
+    p += 41;
+    left -= 41;
+    if (left < 5 || memcmp(p, "type ", 5) != 0) {
+        fsck_error("missingTypeEntry", "invalid format - expected 'type' line");
+        return -1;
+    }
+    p += 5;
+    left -= 5;
+    eol = 0;
+    while (eol < left && p[eol] != '\n')
+        eol++;
+    if (!fsck_tag_type_ok(p, eol)) {
+        fsck_error("badType", "invalid 'type' value");
+        return -1;
+    }
+    p += eol + 1;
+    left -= eol + 1;
+    if (left < 4 || memcmp(p, "tag ", 4) != 0) {
+        fsck_error("missingTagEntry", "invalid format - expected 'tag' line");
+        return -1;
+    }
+    p += 4;
+    left -= 4;
+    eol = 0;
+    while (eol < left && p[eol] != '\n')
+        eol++;
+    if (!fsck_tag_name_ok(p, eol)) {
+        fprintf(stderr, "error: object fails fsck: badTagName: invalid "
+                        "'tag' name: %.*s\n", (int)eol, (const char *)p);
+        return -1;
+    }
+    p += eol + 1;
+    left -= eol + 1;
+    if (left < 7 || memcmp(p, "tagger ", 7) != 0) {
+        fsck_error("missingTaggerEntry",
+                   "invalid format - expected 'tagger' line");
+        return -1;
+    }
+    p += 7;
+    left -= 7;
+    return fsck_ident(&p, &left);
+}
+
+/* Коммит: tree, parent*, author, committer. Второй author подряд — ошибка,
+ * второй committer и любые строки после committer — нет (проба E). */
+static int fsck_body_commit(const unsigned char *body, uint64_t len)
+{
+    const unsigned char *p = body;
+    uint64_t left = len;
+
+    if (len == 0 || body[len - 1] != '\n') {
+        fsck_error("unterminatedHeader", "unterminated header");
+        return -1;
+    }
+    if (left < 5 || memcmp(p, "tree ", 5) != 0) {
+        fsck_error("missingTree", "invalid format - expected 'tree' line");
+        return -1;
+    }
+    p += 5;
+    left -= 5;
+    if (left < 41 || !fsck_sha1_hex40(p) || p[40] != '\n') {
+        fsck_error("badTreeSha1", "invalid 'tree' line format - bad sha1");
+        return -1;
+    }
+    p += 41;
+    left -= 41;
+    while (left >= 7 && memcmp(p, "parent ", 7) == 0) {
+        p += 7;
+        left -= 7;
+        if (left < 41 || !fsck_sha1_hex40(p) || p[40] != '\n') {
+            fsck_error("badParentSha1",
+                       "invalid 'parent' line format - bad sha1");
+            return -1;
+        }
+        p += 41;
+        left -= 41;
+    }
+    if (left < 7 || memcmp(p, "author ", 7) != 0) {
+        fsck_error("missingAuthor", "invalid format - expected 'author' line");
+        return -1;
+    }
+    p += 7;
+    left -= 7;
+    if (fsck_ident(&p, &left) != 0)
+        return -1;
+    if (left >= 7 && memcmp(p, "author ", 7) == 0) {
+        fsck_error("multipleAuthors",
+                   "invalid format - multiple 'author' lines");
+        return -1;
+    }
+    if (left < 10 || memcmp(p, "committer ", 10) != 0) {
+        fsck_error("missingCommitter",
+                   "invalid format - expected 'committer' line");
+        return -1;
+    }
+    p += 10;
+    left -= 10;
+    return fsck_ident(&p, &left);
+}
+
+/* Сортировка записей дерева как у git (base_name_compare): каталог
+ * сравнивается так, будто его имя кончается «/». */
+static int fsck_name_compare(const unsigned char *n1, uint64_t l1,
+                             unsigned long m1, const unsigned char *n2,
+                             uint64_t l2, unsigned long m2)
+{
+    uint64_t len = l1 < l2 ? l1 : l2;
+    int cmp = memcmp(n1, n2, (size_t)len);
+    unsigned char c1;
+    unsigned char c2;
+
+    if (cmp != 0)
+        return cmp;
+    c1 = l1 > len ? n1[len] : 0;
+    c2 = l2 > len ? n2[len] : 0;
+    if (c1 == 0 && (m1 & 0170000UL) == 0040000UL)
+        c1 = '/';
+    if (c2 == 0 && (m2 & 0170000UL) == 0040000UL)
+        c2 = '/';
+    if (c1 < c2)
+        return -1;
+    if (c1 > c2)
+        return 1;
+    return 0;
+}
+
+/* Имя «.git» в том виде, в каком его ловит git (пробы F, K): «.git» с
+ * хвостом только из пробелов и точек (до разделителя NTFS ':' или слеша),
+ * плюс короткое имя NTFS «git~<цифры>». HFS-варианты (невидимые символы
+ * U+200C…U+200F) здесь не повторяются — в стенде их нет. */
+static int fsck_name_is_dotgit(const unsigned char *name, uint64_t len)
+{
+    uint64_t i;
+
+    if (len >= 4 && name[0] == '.' && (name[1] | 0x20) == 'g'
+        && (name[2] | 0x20) == 'i' && (name[3] | 0x20) == 't') {
+        for (i = 4; i < len; i++) {
+            unsigned char c = name[i];
+
+            if (c == ':' || c == '/' || c == '\\')
+                return 1;
+            if (c != ' ' && c != '.')
+                return 0;
+        }
+        return 1;
+    }
+    if (len >= 3 && (name[0] | 0x20) == 'g' && (name[1] | 0x20) == 'i'
+        && (name[2] | 0x20) == 't') {
+        int saw_tilde = 0;
+
+        for (i = 3; i < len; i++) {
+            unsigned char c = name[i];
+
+            if (c == ':' || c == '/' || c == '\\')
+                return saw_tilde;
+            if (c == '~') {
+                if (saw_tilde)
+                    return 0;
+                saw_tilde = 1;
+            } else if (c >= '0' && c <= '9') {
+                if (!saw_tilde)
+                    return 0;
+            } else {
+                return 0;
+            }
+        }
+        return saw_tilde;
+    }
+    return 0;
+}
+
+/* Дерево: записи «<режим> <имя>\0<sha 20 байт>». Разбор как у git (проба
+ * I/J): запись, в которой нет NUL или после NUL меньше 20 байт, — too-short;
+ * режим без октальных цифр или без пробела после них — malformed mode;
+ * пустое имя — empty filename. Признаки, увиденные до отказа разбора, НЕ
+ * печатаются (проба J: «.git» + мусор дают только badTree). */
+static int fsck_body_tree(const unsigned char *body, uint64_t len)
+{
+    const unsigned char *p = body;
+    uint64_t left = len;
+    const unsigned char *prev_name = NULL;
+    uint64_t prev_len = 0;
+    unsigned long prev_mode = 0;
+    int have_prev = 0;
+    int has_null_sha = 0;
+    int has_full_path = 0;
+    int has_dot = 0;
+    int has_dotdot = 0;
+    int has_dotgit = 0;
+    int has_zero_pad = 0;
+    int has_bad_mode = 0;
+    int has_dup = 0;
+    int not_sorted = 0;
+
+    while (left > 0) {
+        const unsigned char *nul = memchr(p, 0, (size_t)left);
+        const unsigned char *name;
+        uint64_t name_off;
+        uint64_t name_start;
+        uint64_t name_len;
+        uint64_t i;
+        unsigned long mode = 0;
+        int digits = 0;
+        int zero_sha = 1;
+
+        if (nul == NULL)
+            return fsck_bad_tree("too-short tree object");
+        name_off = (uint64_t)(nul - p);
+        if (name_off + 21 > left)
+            return fsck_bad_tree("too-short tree object");
+        for (i = 0; i < name_off; i++) {
+            if (p[i] < '0' || p[i] > '7')
+                break;
+            mode = (mode << 3) | (unsigned long)(p[i] - '0');
+            digits++;
+        }
+        if (digits == 0 || i >= name_off || p[i] != ' ')
+            return fsck_bad_tree("malformed mode in tree entry");
+        name_start = i + 1;
+        name_len = name_off - name_start;
+        name = p + name_start;
+        if (name_len == 0)
+            return fsck_bad_tree("empty filename in tree entry");
+        for (i = 0; i < 20; i++) {
+            if (nul[1 + i] != 0) {
+                zero_sha = 0;
+                break;
+            }
+        }
+        if (zero_sha)
+            has_null_sha = 1;
+        if (memchr(name, '/', (size_t)name_len) != NULL)
+            has_full_path = 1;
+        if (name_len == 1 && name[0] == '.')
+            has_dot = 1;
+        if (name_len == 2 && name[0] == '.' && name[1] == '.')
+            has_dotdot = 1;
+        if (fsck_name_is_dotgit(name, name_len))
+            has_dotgit = 1;
+        if (p[0] == '0')
+            has_zero_pad = 1;
+        if (mode != 0100644UL && mode != 0100755UL && mode != 0120000UL
+            && mode != 0040000UL && mode != 0160000UL)
+            has_bad_mode = 1;
+        if (have_prev) {
+            if (prev_len == name_len
+                && memcmp(prev_name, name, (size_t)name_len) == 0)
+                has_dup = 1;
+            if (fsck_name_compare(prev_name, prev_len, prev_mode, name,
+                                  name_len, mode) > 0)
+                not_sorted = 1;
+        }
+        prev_name = name;
+        prev_len = name_len;
+        prev_mode = mode;
+        have_prev = 1;
+        p = nul + 1 + 20;
+        left -= name_off + 21;
+    }
+    /* Порядок строк — как у git (проба K): nullSha1, fullPathname, hasDot,
+     * hasDotdot, hasDotgit, zeroPaddedFilemode, badFilemode,
+     * duplicateEntries, treeNotSorted. */
+    if (has_null_sha)
+        fsck_error("nullSha1", "contains entries pointing to null sha1");
+    if (has_full_path)
+        fsck_error("fullPathname", "contains full pathnames");
+    if (has_dot)
+        fsck_error("hasDot", "contains '.'");
+    if (has_dotdot)
+        fsck_error("hasDotdot", "contains '..'");
+    if (has_dotgit)
+        fsck_error("hasDotgit", "contains '.git'");
+    if (has_zero_pad)
+        fsck_error("zeroPaddedFilemode", "contains zero-padded file modes");
+    if (has_bad_mode)
+        fsck_error("badFilemode", "contains bad file modes");
+    if (has_dup)
+        fsck_error("duplicateEntries", "contains duplicate file entries");
+    if (not_sorted)
+        fsck_error("treeNotSorted", "not properly sorted");
+    if (has_null_sha || has_full_path || has_dot || has_dotdot || has_dotgit
+        || has_zero_pad || has_bad_mode || has_dup || not_sorted)
+        return -1;
+    return 0;
+}
+
+/* Срез 32: тело проверяется ПЕРЕД хешем и записью; отказ — строки error:
+ * и «fatal: refusing to create malformed object» с кодом 128, как у git. */
+static void fsck_body_before_write(int type, const unsigned char *body,
+                                   uint64_t len)
+{
+    int bad = 0;
+
+    if (type == (int)OBJ_TREE)
+        bad = fsck_body_tree(body, len);
+    else if (type == (int)OBJ_COMMIT)
+        bad = fsck_body_commit(body, len);
+    else if (type == (int)OBJ_TAG)
+        bad = fsck_body_tag(body, len);
+    if (bad != 0)
+        fatal("refusing to create malformed object");
+}
+
 /* SHA-1 одного тела (тип известен), печать hex и, если надо, запись в
  * хранилище — общий путь для --stdin и для файлов (срез 35). */
 static void hash_one_body(struct store *store, int type, int write,
-                          unsigned char *body, uint64_t len)
+                          int literally, unsigned char *body, uint64_t len)
 {
     unsigned char digest[20];
     char hex[41];
     object_sha_request sha;
+
+    /* Срез 32: как у git — сначала проверка тела, и только потом SHA в
+     * stdout и объект в objects/. --literally проверку снимает. */
+    if (!literally)
+        fsck_body_before_write(type, body, len);
 
     sha.type = (uint64_t)type;
     sha.body = (uint64_t)(uintptr_t)body;
@@ -5863,10 +6416,11 @@ static int cmd_hash_object(int argc, char **argv)
             no_filters = 1;
             continue;
         }
-        /* --literally снимает у git проверку fsck на запись (A11); мини-гит
-         * объектов при записи не проверяет и без него (долг C-8), поэтому
-         * флаг принимается как no-op — поведение совпадает с git во всех
-         * случаях, где git вообще пишет объект. */
+        /* --literally снимает у git проверку fsck на запись (A11). Срез 32
+         * (долг C-8) эту проверку повторяет, поэтому флаг перестал быть
+         * пустышкой: с ним тело хешируется и пишется как есть, даже если оно
+         * не разбирается как дерево/коммит/тег (проба A: --literally -w
+         * пишет объект, а git fsck --strict на нём потом ругается). */
         if (!end_opts && strcmp(arg, "--literally") == 0) {
             literally = 1;
             continue;
@@ -5907,7 +6461,6 @@ static int cmd_hash_object(int argc, char **argv)
         return 129;
     }
     (void)no_filters;
-    (void)literally;
     if (nfiles == 0 && !use_stdin && !stdin_paths) {
         usage_hash_object();
         return 129;
@@ -5936,7 +6489,7 @@ static int cmd_hash_object(int argc, char **argv)
         body = read_fd_all(STDIN_FILENO, &len);
         if (body == NULL)
             fatal("cannot read standard input: %s", strerror(errno));
-        hash_one_body(&store, type, write, body, len);
+        hash_one_body(&store, type, write, literally, body, len);
         free(body);
     }
     /* --stdin-paths: пути по строке, каждый хешируется (и пишется при -w)
@@ -5974,7 +6527,7 @@ static int cmd_hash_object(int argc, char **argv)
             if (body == NULL)
                 fatal("could not open '%s' for reading: %s", path,
                       strerror(errno));
-            hash_one_body(&store, type, write, body, body_len);
+            hash_one_body(&store, type, write, literally, body, body_len);
             free(body);
             free(path);
         }
@@ -5988,7 +6541,7 @@ static int cmd_hash_object(int argc, char **argv)
         if (body == NULL)
             fatal("could not open '%s' for reading: %s", files[i],
                   strerror(errno));
-        hash_one_body(&store, type, write, body, len);
+        hash_one_body(&store, type, write, literally, body, len);
         free(body);
     }
     if (store_ready)

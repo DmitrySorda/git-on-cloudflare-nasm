@@ -11389,6 +11389,141 @@ s43_pair 'tag/--literally' tag g-garbage -w --literally --stdin
 
 unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE
 
+# ------------------------------------------------- стенд 44: память и линковка
+# Срез 34 (долг A-3): предел кэша разжатых тел из core.deltaBaseCacheLimit
+# (байты, суффиксы k/m/g; форма записи и мусор — по пробам git 2.53.0,
+# build/s34probe_git.log), арена тел и THP — из окружения (MINIGIT_ARENA_MAX,
+# MINIGIT_THP), динамическая линковка драйвера. Рядом с каждым значением
+# сверяются код, stdout И stderr — и для «-c», и для файла config (у git
+# сообщение несёт « in file .git/config»: порядок «for '<ключ>' in file
+# <путь>: <причина>»).
+section 'стенд 44: память под мобильные и линковка (срез 34, долг A-3)'
+
+S44=$ROOT/s44
+S44R=$S44/repo
+mkdir -p "$S44"
+git init -q -b main "$S44R"
+python3 - "$S44R" <<'PY'
+import os
+import random
+import subprocess
+import sys
+
+repo = sys.argv[1]
+random.seed(34)
+lines = []
+for i in range(40):
+    lines.append(" ".join(str(random.randrange(10 ** 6)) for _ in range(120)))
+    with open(os.path.join(repo, "f.txt"), "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+    subprocess.run(["git", "-C", repo, "commit", "-qm", "c%d" % (i + 1)],
+                   check=True)
+PY
+git -C "$S44R" repack -adfq
+git -C "$S44R" prune-packed
+S44LIST=$S44/list
+( cd "$S44R" && git cat-file --batch-all-objects --batch-check \
+    | cut -d' ' -f1 ) > "$S44LIST"
+S44D=0
+S44D=$(git -C "$S44R" verify-pack -v "$S44R"/.git/objects/pack/*.idx \
+    | grep -c 'chain length' || true)
+printf 'INFO: стенд 44: объектов %s, строк с цепочкой дельт %s\n' \
+    "$(wc -l < "$S44LIST")" "$S44D"
+
+# (а) значение «-c»: форма и мусор — код, stdout и stderr дословно как у git.
+s44_parse() { # метка значение
+    local label=$1 value=$2 grc mrc
+    ( cd "$S44R" && git -c "core.deltaBaseCacheLimit=$value" rev-parse HEAD ) \
+        > "$S44/g.out" 2> "$S44/g.err"; grc=$?
+    ( cd "$S44R" && "$BIN" -c "core.deltaBaseCacheLimit=$value" \
+        rev-parse HEAD ) > "$S44/m.out" 2> "$S44/m.err"; mrc=$?
+    check_rc "стенд 44: $label — код" "$mrc" "$grc"
+    same_file "стенд 44: $label — stdout" "$S44/g.out" "$S44/m.out"
+    same_file "стенд 44: $label — stderr" "$S44/g.err" "$S44/m.err"
+}
+for v in 64m 1k 1K 1m 1g 2G 0 0x10 010 0b1 +1k ' 64m' 9223372036854775807 \
+         18446744073709551615; do
+    s44_parse "значение [$v]" "$v"
+done
+for v in abc 1kb 1.5k -1 -0 '' '64 m' '1m ' 1e3 2t 1KiB 18446744073709551616 \
+         9999999999g 9223372036854775807k; do
+    s44_parse "мусор [$v]" "$v"
+done
+
+# (б) то же значение, но из файла config: у git сообщение несёт « in file
+# .git/config», ключу без «=» печатается пустое значение.
+cp "$S44R/.git/config" "$S44/config.base"
+s44_file() { # метка config-строка
+    local label=$1 body=$2 grc mrc
+    cp "$S44/config.base" "$S44R/.git/config"
+    printf '[core]\n%s\n' "$body" >> "$S44R/.git/config"
+    ( cd "$S44R" && git rev-parse HEAD ) > "$S44/g.out" 2> "$S44/g.err"; grc=$?
+    ( cd "$S44R" && "$BIN" rev-parse HEAD ) > "$S44/m.out" 2> "$S44/m.err"
+    mrc=$?
+    cp "$S44/config.base" "$S44R/.git/config"
+    check_rc "стенд 44: файл $label — код" "$mrc" "$grc"
+    same_file "стенд 44: файл $label — stdout" "$S44/g.out" "$S44/m.out"
+    same_file "стенд 44: файл $label — stderr" "$S44/g.err" "$S44/m.err"
+}
+s44_file 'пустое значение' $'\tdeltaBaseCacheLimit ='
+s44_file 'ключ без значения' $'\tdeltaBaseCacheLimit'
+s44_file 'мусор' $'\tdeltaBaseCacheLimit = zzz'
+s44_file 'переполнение' $'\tdeltaBaseCacheLimit = 18446744073709551616'
+s44_file 'комментарий' $'\tdeltaBaseCacheLimit = 4m # хвост'
+s44_file 'капитализация' $'\tDeltaBaseCacheLimit = 1m'
+s44_file 'пробелы внутри' $'\tdeltaBaseCacheLimit = 4 m'
+s44_file 'hex' $'\tdeltaBaseCacheLimit = 0x40'
+s44_file 'кавычки' $'\tdeltaBaseCacheLimit = "4m"'
+
+# (в) малый предел НЕ меняет вывод: --batch по дельтовой фикстуре байт в байт
+# равен git при 64m, 4m, 1m и 0 (меняются только RSS и скорость).
+( cd "$S44R" && git cat-file --batch < "$S44LIST" ) > "$S44/g.batch" 2>&1
+check_rc 'стенд 44: git --batch по фикстуре — код 0' "$?" 0
+for lim in 64m 4m 1m 0; do
+    ( cd "$S44R" && "$BIN" -c "core.deltaBaseCacheLimit=$lim" \
+        cat-file --batch < "$S44LIST" ) > "$S44/m.batch" 2> "$S44/m.err"
+    check_rc "стенд 44: --batch при пределе $lim — код" "$?" 0
+    same_file "стенд 44: --batch при пределе $lim == git" \
+        "$S44/g.batch" "$S44/m.batch"
+done
+
+# (г) арена тел и THP — из окружения; вывод тот же, что у git.
+s44_envrun() { # метка VAR=значение...
+    local label=$1
+    shift
+    ( cd "$S44R" && env "$@" "$BIN" cat-file --batch < "$S44LIST" ) \
+        > "$S44/m.batch" 2> "$S44/m.err"
+    check_rc "стенд 44: $label — код" "$?" 0
+    same_file "стенд 44: $label == git" "$S44/g.batch" "$S44/m.batch"
+}
+s44_envrun 'MINIGIT_ARENA_MAX=0 (арена выключена)' MINIGIT_ARENA_MAX=0
+s44_envrun 'MINIGIT_ARENA_MAX=4m' MINIGIT_ARENA_MAX=4m
+s44_envrun 'MINIGIT_ARENA_MAX=1g' MINIGIT_ARENA_MAX=1g
+s44_envrun 'MINIGIT_ARENA_MAX=мусор (умолчание)' MINIGIT_ARENA_MAX=zzz
+s44_envrun 'MINIGIT_THP=0' MINIGIT_THP=0
+s44_envrun 'MINIGIT_THP=1' MINIGIT_THP=1
+
+# (д) линковка: динамический вариант рядом с рабочим — тот же вывод; сам факт
+# динамической линковки проверяется по ldd (ldd отвечает только у динамического).
+S44_SHARED=$REPO_ROOT/build/minigit-shared
+if [ -x "$S44_SHARED" ]; then
+    ( cd "$S44R" && "$S44_SHARED" cat-file --batch < "$S44LIST" ) \
+        > "$S44/m.batch" 2> "$S44/m.err"
+    check_rc 'стенд 44: minigit-shared --batch — код' "$?" 0
+    same_file 'стенд 44: minigit-shared == git' "$S44/g.batch" "$S44/m.batch"
+    n=0
+    n=$(ldd "$S44_SHARED" 2>/dev/null | grep -c 'libc\.so' || true)
+    if [ "$n" -ge 1 ]; then
+        check_condition 'стенд 44: minigit-shared динамически слинкован (ldd: libc.so.6)' 0
+    else
+        check_condition 'стенд 44: minigit-shared динамически слинкован (ldd: libc.so.6)' 1
+    fi
+else
+    printf 'INFO: стенд 44: %s нет — сверка линковки пропущена (make minigit-shared)\n' \
+        "$S44_SHARED"
+fi
+
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

@@ -9,7 +9,7 @@ BIN     := $(BUILD)/harness
 MINIGIT := $(BUILD)/minigit
 PREFIX  ?= /usr/local
 
-.PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate check-c-call minigit verify-minigit bench-minigit install uninstall clean
+.PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate check-c-call minigit minigit-shared minigit-static verify-minigit bench-minigit install uninstall clean
 
 all: build
 
@@ -188,6 +188,39 @@ $(MINIGIT): minigit/minigit.c minigit/kernel.h $(TEMPLATES) $(OBJS) Makefile \
 	$(CC) $(CFLAGS) -o $@ minigit/minigit.c $(OBJS)
 
 minigit: $(MINIGIT)
+
+# Срез 34 (долг A-3): линковка драйвера.
+#
+# «make minigit» собирает драйвер ДИНАМИЧЕСКИ (голая CC-команда без -static) —
+# так он и собирался; PIE невозможен, пока ядро собрано NASM-ом без PIC
+# (ld: «relocation R_X86_64_32S against .bss can not be used when making a
+# PIE object», проба build/s34probe_pie.log).
+#
+# minigit-shared — ЯВНАЯ динамическая линковка: флаги фиксированы, -static из
+# окружения или LDFLAGS не наследуется (мобильные кросс-сборки, где NDK по
+# умолчанию даёт статический ELF и «TLS segment underaligned»). Готовый файл:
+# build/minigit-shared.
+#
+# minigit-static — статический glibc-ELF для сверки: линковка предупреждает
+# «Using 'getpwuid' in statically linked applications requires at runtime the
+# shared libraries…» (проба build/s34probe_static.log), а getpwuid в статике
+# без libnss может и не ответить — поэтому рабочая сборка динамическая.
+SHARED_CFLAGS ?= -O2 -fno-stack-protector -fno-pie -no-pie -Wall -Wextra
+STATIC_CFLAGS ?= -O2 -fno-stack-protector -fno-pie -no-pie -static -Wall -Wextra
+MINIGIT_SHARED := $(BUILD)/minigit-shared
+MINIGIT_STATIC := $(BUILD)/minigit-static
+
+$(MINIGIT_SHARED): minigit/minigit.c minigit/kernel.h $(TEMPLATES) $(OBJS) \
+                   Makefile | $(DIR)
+	$(CC) $(SHARED_CFLAGS) -o $@ minigit/minigit.c $(OBJS)
+
+minigit-shared: $(MINIGIT_SHARED)
+
+$(MINIGIT_STATIC): minigit/minigit.c minigit/kernel.h $(TEMPLATES) $(OBJS) \
+                   Makefile | $(DIR)
+	$(CC) $(STATIC_CFLAGS) -o $@ minigit/minigit.c $(OBJS)
+
+minigit-static: $(MINIGIT_STATIC)
 
 # Стенд «мы против git»: git нужен только здесь, программа его не зовёт.
 verify-minigit: $(MINIGIT)

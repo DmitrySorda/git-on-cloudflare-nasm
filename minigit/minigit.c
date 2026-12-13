@@ -238,6 +238,9 @@ static size_t cfg_override_cap;
 static void cfg_override_add(const char *arg);
 /* Последнее значение ключа (регистр не важен) или NULL. */
 static const char *cfg_get(const char *name);
+/* Срез 34: разбор целого с суффиксами k/m/g, как у git (config.c). 1 —
+ * разобрано, 0 — отказ; *range = 1, если отказ по переполнению. */
+static int cfg_parse_size(const char *value, uint64_t *out, int *range);
 
 static void repo_detect(const char *base);
 static char *git_dir_at(const char *level);
@@ -955,13 +958,22 @@ static void MG_NORETURN git_object_hash_mismatch(const char *computed,
  * суммарного тела. Записи, которые сейчас читает цепочка (refs > 0), не
  * вытесняются: база живёт, пока к ней применяют дельту. Кэш нужен потому,
  * что цепочки длинные, а базы соседних объектов часто перекрываются.
+ *
+ * Срез 34 (долг A-3): предел кэша задаётся ключом core.deltaBaseCacheLimit
+ * (как у git: байты, суффиксы k/m/g), а число гнёзд — производное от него:
+ * байты / 32 КиБ, не меньше 512 и не больше 8192. При умолчании (64 МиБ)
+ * выходит ровно 2048 гнёзд — поведение среза 36 не меняется; таблицы кэша
+ * теперь берутся с кучи (гнёзд может быть меньше или больше), а не статикой.
  */
 #define PACK_HEADER_LEN  12u      /* PACK, версия, число объектов */
 #define PACK_TRAILER_LEN 20u      /* SHA-1 пака в конце файла */
 #define PACK_DEPTH_MAX   64u      /* предел глубины цепочки дельт */
 #define PACK_OBJ_CAP_MAX ((uint64_t)256 << 20)  /* предел тела, как в срезе 22 */
-#define PACK_CACHE_BYTES ((uint64_t)64 << 20)   /* предел кэша разжатых тел */
-#define PACK_CACHE_SLOTS 2048u                  /* гнёзд кэша (LRU) */
+#define PACK_CACHE_BYTES_DEFAULT ((uint64_t)64 << 20) /* предел, как в срезе 36 */
+#define PACK_CACHE_SLOTS_DEFAULT 2048u          /* гнёзд при умолчании */
+#define PACK_CACHE_SLOTS_MIN     512u           /* пол гнёзд (срез 34) */
+#define PACK_CACHE_SLOTS_MAX     8192u          /* потолок гнёзд (срез 34) */
+#define PACK_CACHE_SLOT_BYTES    ((uint64_t)32 << 10) /* байт на гнездо */
 
 /* Одна пара .idx + .pack в памяти. */
 struct git_pack {
@@ -995,9 +1007,11 @@ struct git_pobj {
     int arena;              /* 1 — тело из body_alloc, 0 — из malloc */
 };
 
-static struct git_pobj *git_pobj_slots[PACK_CACHE_SLOTS];
+static struct git_pobj **git_pobj_slots;   /* таблицы кэша — с кучи (срез 34) */
 static uint64_t git_pobj_bytes;
 static unsigned long long git_pobj_tick;
+static size_t git_pobj_slot_count = PACK_CACHE_SLOTS_DEFAULT;
+static uint64_t git_pobj_limit = PACK_CACHE_BYTES_DEFAULT;
 
 /* ---------- срез 36: арена тел упакованных объектов -----------------------
  *
@@ -1017,13 +1031,18 @@ static unsigned long long git_pobj_tick;
  * буферы вызывающего приходят из malloc) и решает, что с ним делать.
  *
  * Отказ mmap, отсутствие THP (ядро без MADV_HUGEPAGE, не Linux) или рост
- * арены выше BODY_ARENA_MAX — не повод менять поведение: блок берётся
- * обычным malloc и метится как чужой. Вывод и коды при этом те же.
+ * арены выше предела — не повод менять поведение: блок берётся обычным
+ * malloc и метится как чужой. Вывод и коды при этом те же.
+ *
+ * Срез 34 (долг A-3): предел арены и THP-подсказка настраиваются окружением —
+ * MINIGIT_ARENA_MAX (байты, суффиксы k/m/g; 0 — арена выключена, все тела
+ * через malloc) и MINIGIT_THP (0/1 — MADV_HUGEPAGE). Умолчания прежние:
+ * 256 МиБ и включённый THP; незнакомое значение переменной игнорируется.
  */
 #define BODY_ALIGN        64u                   /* выравнивание ёмкости */
 #define BODY_HDR_LEN      16u                   /* заголовок перед телом */
 #define BODY_CHUNK        ((size_t)2 << 20)     /* область арены = THP-страница */
-#define BODY_ARENA_MAX    ((size_t)256 << 20)   /* предел арены, дальше malloc */
+#define BODY_ARENA_MAX_DEFAULT ((size_t)256 << 20) /* предел по умолчанию */
 #define BODY_FREE_BUCKETS 256u
 #define BODY_MAGIC        0xB0D1B0D1B0D1B0D1ull /* метка блока арены */
 
@@ -1036,6 +1055,33 @@ static unsigned char *body_bump;        /* начало неразданной �
 static size_t body_bump_left;           /* сколько в ней осталось байт */
 static size_t body_arena_bytes;         /* всего занято ареной */
 static void *body_free_heads[BODY_FREE_BUCKETS];
+static size_t body_arena_limit = BODY_ARENA_MAX_DEFAULT; /* предел (срез 34) */
+static int body_thp = 1;                /* MADV_HUGEPAGE (срез 34) */
+static int body_env_done;               /* окружение уже прочитано */
+
+/* Срез 34: предел арены и THP — из окружения. Мусор не меняет умолчаний. */
+static void body_env_init(void)
+{
+    const char *max;
+    const char *thp;
+
+    if (body_env_done)
+        return;
+    body_env_done = 1;
+    max = getenv("MINIGIT_ARENA_MAX");
+    if (max != NULL) {
+        uint64_t bytes = 0;
+        int range = 0;
+
+        if (cfg_parse_size(max, &bytes, &range) && bytes <= (uint64_t)SIZE_MAX)
+            body_arena_limit = (size_t)bytes;
+    }
+    thp = getenv("MINIGIT_THP");
+    if (thp != NULL) {
+        if (strcmp(thp, "0") == 0 || strcmp(thp, "1") == 0)
+            body_thp = thp[0] == '1';
+    }
+}
 
 /* Область арены, выровненная по BODY_CHUNK: только у выровненной области
  * ядро вправе отдавать большие страницы (THP в режиме madvise). NULL — не
@@ -1058,8 +1104,10 @@ static unsigned char *body_map(size_t len)
         munmap(raw, head);
     if (tail > 0)
         munmap((void *)(base + len), tail);
-    /* Без THP арена работает так же, просто страницами по 4 КиБ. */
-    (void)madvise((void *)base, len, MADV_HUGEPAGE);
+    /* Без THP арена работает так же, просто страницами по 4 КиБ.
+     * Срез 34: MINIGIT_THP=0 снимает подсказку (поведение то же). */
+    if (body_thp)
+        (void)madvise((void *)base, len, MADV_HUGEPAGE);
     return (unsigned char *)base;
 }
 
@@ -1072,6 +1120,7 @@ static void *body_alloc(size_t need)
     struct body_block **link = (struct body_block **)&body_free_heads[bucket];
     struct body_block *block;
 
+    body_env_init();
     while (*link != NULL) {
         block = *link;
         if (block->cap == cap) {
@@ -1089,7 +1138,9 @@ static void *body_alloc(size_t need)
         block->magic = BODY_MAGIC;
         return (void *)(block + 1);
     }
-    if (body_arena_bytes + BODY_CHUNK <= BODY_ARENA_MAX) {
+    /* Срез 34: предел из MINIGIT_ARENA_MAX (0 — арена выключена). */
+    if (body_arena_limit >= BODY_CHUNK
+        && body_arena_bytes <= body_arena_limit - BODY_CHUNK) {
         size_t len = BODY_CHUNK;
         unsigned char *chunk;
 
@@ -1142,8 +1193,8 @@ static void body_free(void *ptr)
  * Раньше поиск был линейным проходом по 512 гнёздам на КАЖДОЕ обращение и на
  * каждую вставку: на цепочках дельт это давало 5 мс из 35 (фикстура big). */
 #define PACK_CACHE_BUCKETS 4096u
-static size_t git_pobj_bucket[PACK_CACHE_BUCKETS];  /* гнездо + 1, 0 — пусто */
-static size_t git_pobj_next[PACK_CACHE_SLOTS];      /* гнездо + 1, 0 — конец */
+static size_t *git_pobj_bucket;                     /* гнездо + 1, 0 — пусто */
+static size_t *git_pobj_next;                       /* гнездо + 1, 0 — конец */
 
 /* Срез 36: порядок вытеснения — нитями по гнёздам, а не проходом по всем
  * 2048 гнёздам на каждую вставку. Тот проход (искал и пустое гнездо, и самый
@@ -1151,11 +1202,46 @@ static size_t git_pobj_next[PACK_CACHE_SLOTS];      /* гнездо + 1, 0 — �
  * — 10 % прогона в git_pobj_acquire. Здесь тот же точный LRU: голова —
  * самая старая запись, хвост — самая свежая; вставка, обращение и снятие —
  * за O(1). Как и у цепочек гнёзд, значения хранятся «гнездо + 1», 0 — нет. */
-static size_t git_pobj_lru_prev[PACK_CACHE_SLOTS];
-static size_t git_pobj_lru_next[PACK_CACHE_SLOTS];
+static size_t *git_pobj_lru_prev;
+static size_t *git_pobj_lru_next;
 static size_t git_pobj_lru_head;   /* гнездо+1 самой старой записи, 0 — пусто */
 static size_t git_pobj_lru_tail;   /* гнездо+1 самой свежей записи */
 static size_t git_pobj_free_hint;  /* с какого гнезда искать пустое */
+
+/* Срез 34: число гнёзд — производное от предела кэша (байты / 32 КиБ),
+ * зажатое в [512, 8192]: при 64 МиБ выходит прежние 2048. */
+static void pack_cache_limits(uint64_t bytes, size_t *slots)
+{
+    uint64_t n = bytes / PACK_CACHE_SLOT_BYTES;
+
+    if (n < PACK_CACHE_SLOTS_MIN)
+        n = PACK_CACHE_SLOTS_MIN;
+    if (n > PACK_CACHE_SLOTS_MAX)
+        n = PACK_CACHE_SLOTS_MAX;
+    *slots = (size_t)n;
+}
+
+/* Таблицы кэша под текущий предел: заводятся при первом обращении и после
+ * сброса (gc_cache_drop) — заводятся снова. */
+static void pack_cache_ensure(void)
+{
+    size_t slots;
+
+    if (git_pobj_slots != NULL)
+        return;
+    pack_cache_limits(git_pobj_limit, &slots);
+    git_pobj_slot_count = slots;
+    git_pobj_slots = xmalloc(slots * sizeof(*git_pobj_slots));
+    memset(git_pobj_slots, 0, slots * sizeof(*git_pobj_slots));
+    git_pobj_next = xmalloc(slots * sizeof(*git_pobj_next));
+    memset(git_pobj_next, 0, slots * sizeof(*git_pobj_next));
+    git_pobj_lru_prev = xmalloc(slots * sizeof(*git_pobj_lru_prev));
+    memset(git_pobj_lru_prev, 0, slots * sizeof(*git_pobj_lru_prev));
+    git_pobj_lru_next = xmalloc(slots * sizeof(*git_pobj_lru_next));
+    memset(git_pobj_lru_next, 0, slots * sizeof(*git_pobj_lru_next));
+    git_pobj_bucket = xmalloc(PACK_CACHE_BUCKETS * sizeof(*git_pobj_bucket));
+    memset(git_pobj_bucket, 0, PACK_CACHE_BUCKETS * sizeof(*git_pobj_bucket));
+}
 
 static size_t git_pobj_bucket_of(size_t pack, uint64_t offset)
 {
@@ -1178,7 +1264,7 @@ static size_t git_pobj_find_slot(size_t pack, uint64_t offset)
             return node - 1;
         node = git_pobj_next[node - 1];
     }
-    return PACK_CACHE_SLOTS;
+    return git_pobj_slot_count;
 }
 
 static void git_pobj_link(size_t slot, size_t pack, uint64_t offset)
@@ -1362,6 +1448,39 @@ static void git_pobj_dispose(struct git_pobj *obj)
     free(obj);
 }
 
+/* Отпустить таблицы кэша целиком (срез 34: они с кучи). Записи
+ * освобождаются, порядок и индексы забываются; следующее обращение заводит
+ * таблицы заново под текущий предел. */
+static void pack_cache_drop(void)
+{
+    size_t i;
+
+    if (git_pobj_slots == NULL)
+        return;
+    for (i = 0; i < git_pobj_slot_count; i++) {
+        if (git_pobj_slots[i] != NULL) {
+            git_pobj_dispose(git_pobj_slots[i]);
+            git_pobj_slots[i] = NULL;
+        }
+    }
+    free(git_pobj_slots);
+    free(git_pobj_next);
+    free(git_pobj_lru_prev);
+    free(git_pobj_lru_next);
+    free(git_pobj_bucket);
+    git_pobj_slots = NULL;
+    git_pobj_next = NULL;
+    git_pobj_lru_prev = NULL;
+    git_pobj_lru_next = NULL;
+    git_pobj_bucket = NULL;
+    git_pobj_slot_count = PACK_CACHE_SLOTS_DEFAULT;
+    git_pobj_bytes = 0;
+    git_pobj_tick = 0;
+    git_pobj_lru_head = 0;
+    git_pobj_lru_tail = 0;
+    git_pobj_free_hint = 0;
+}
+
 /* Снять гнездо из порядка вытеснения (срез 36). */
 static void git_pobj_lru_unlink(size_t slot)
 {
@@ -1398,26 +1517,26 @@ static void git_pobj_lru_touch(size_t slot)
 }
 
 /* Пустое гнездо: подсказка бежит вперёд, при её исчерпании — с начала.
- * PACK_CACHE_SLOTS — свободных нет. */
+ * Число гнёзд — свободных нет. */
 static size_t git_pobj_take_free(void)
 {
     size_t i = git_pobj_free_hint;
 
-    while (i < PACK_CACHE_SLOTS && git_pobj_slots[i] != NULL)
+    while (i < git_pobj_slot_count && git_pobj_slots[i] != NULL)
         i++;
-    if (i == PACK_CACHE_SLOTS) {
+    if (i == git_pobj_slot_count) {
         i = 0;
         while (i < git_pobj_free_hint && git_pobj_slots[i] != NULL)
             i++;
         if (i == git_pobj_free_hint)
-            return PACK_CACHE_SLOTS;
+            return git_pobj_slot_count;
     }
     git_pobj_free_hint = i + 1;
     return i;
 }
 
 /* Гнездо под вытеснение — самая старая запись без читателей.
- * PACK_CACHE_SLOTS — вытеснять нечего. */
+ * Число гнёзд — вытеснять нечего. */
 static size_t git_pobj_take_victim(void)
 {
     size_t node = git_pobj_lru_head;
@@ -1429,7 +1548,7 @@ static size_t git_pobj_take_victim(void)
             return node - 1;
         node = git_pobj_lru_next[node - 1];
     }
-    return PACK_CACHE_SLOTS;
+    return git_pobj_slot_count;
 }
 
 /* Убрать запись из таблицы кэша и освободить её. */
@@ -1451,12 +1570,14 @@ static void git_pobj_uncache(struct git_pobj *obj, size_t slot)
 static int git_pobj_insert(struct git_pobj *obj)
 {
     for (;;) {
-        size_t free_slot = PACK_CACHE_SLOTS;
+        size_t free_slot = git_pobj_slot_count;
         size_t victim_slot;
 
-        if (git_pobj_bytes + obj->size <= PACK_CACHE_BYTES)
+        /* Срез 34: предел байтов — из core.deltaBaseCacheLimit. */
+        if (obj->size <= git_pobj_limit
+            && git_pobj_bytes <= git_pobj_limit - obj->size)
             free_slot = git_pobj_take_free();
-        if (free_slot != PACK_CACHE_SLOTS) {
+        if (free_slot != git_pobj_slot_count) {
             git_pobj_slots[free_slot] = obj;
             obj->live = 1;
             git_pobj_bytes += obj->size;
@@ -1465,7 +1586,7 @@ static int git_pobj_insert(struct git_pobj *obj)
             return 1;
         }
         victim_slot = git_pobj_take_victim();
-        if (victim_slot == PACK_CACHE_SLOTS)
+        if (victim_slot == git_pobj_slot_count)
             return 0;       /* вытеснять нечего: запись останется вне кэша */
         git_pobj_uncache(git_pobj_slots[victim_slot], victim_slot);
     }
@@ -2113,10 +2234,12 @@ static void git_pobj_acquire(const char *hex, size_t pack_index,
     size_t slot;
     struct git_pobj *fresh;
 
+    /* Таблицы кэша заводятся при первом обращении (срез 34: они с кучи). */
+    pack_cache_ensure();
     /* Индекс по ключу (пак, смещение) — срез 23c: раньше здесь был проход
      * по всем 512 гнёздам. */
     slot = git_pobj_find_slot(pack_index, offset);
-    if (slot < PACK_CACHE_SLOTS) {
+    if (slot < git_pobj_slot_count) {
         struct git_pobj *obj = git_pobj_slots[slot];
 
         obj->tick = ++git_pobj_tick;
@@ -3311,6 +3434,55 @@ static int cfg_same(const char *a, const char *b)
     return *a == '\0' && *b == '\0';
 }
 
+/* Срез 34 (долг A-3): целое из конфигурации — разбор как у git (config.c:
+ * git_parse_signed + get_unit_factor). Пробы build/s34probe_git.log:
+ *   * основание 0, как у strtoumax в git: «64», «0x10», «0b1», «010» (= 8);
+ *   * суффикс k/m/g на ВСЁ остальное, регистр не важен; «1kb», «1.5k»,
+ *     «64 m», «1e3», «2t» — отказ;
+ *   * отрицательное («-1», «-0») — отказ;
+ *   * переполнение 64 бит («18446744073709551616», «1g», умноженное за
+ *     предел) — отказ, у git это «out of range», прочее — «invalid unit».
+ * 1 — разобрано (в *out байты), 0 — отказ; *range = 1 у переполнения. */
+static int cfg_parse_size(const char *value, uint64_t *out, int *range)
+{
+    const char *p = value;
+    char *end = NULL;
+    unsigned long long val;
+    uint64_t factor = 1;
+
+    *range = 0;
+    if (value == NULL)
+        return 0;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p == '-')
+        return 0;               /* у git отрицательное — «invalid unit» */
+    errno = 0;
+    val = strtoull(p, &end, 0);
+    if (end == p)
+        return 0;               /* пусто или не число */
+    if (errno == ERANGE) {
+        *range = 1;
+        return 0;
+    }
+    if (*end != '\0') {
+        if (cfg_same(end, "k"))
+            factor = (uint64_t)1 << 10;
+        else if (cfg_same(end, "m"))
+            factor = (uint64_t)1 << 20;
+        else if (cfg_same(end, "g"))
+            factor = (uint64_t)1 << 30;
+        else
+            return 0;
+    }
+    if (factor != 1 && (uint64_t)val > UINT64_MAX / factor) {
+        *range = 1;
+        return 0;
+    }
+    *out = (uint64_t)val * factor;
+    return 1;
+}
+
 /* Символы имени ключа: буквы, цифры, «.», «-», «_» (проба K6: пробел внутри
  * ключа git не принимает). */
 static int cfg_key_char(char c)
@@ -3409,6 +3581,11 @@ static char *join_relative(const char *base, const char *value);
 struct cfg_entry {
     char *name;                 /* «секция[.подсекция].ключ»: секция и ключ строчными */
     char *value;                /* значение; «true» — ключ без «=» */
+    /* Срез 34: откуда значение — для сообщений «... in file <путь>» (у git
+     * так печатаются и отказы разбора чисел), и признак «ключ без =»
+     * (такому значению git в числовом сообщении печатает пустую строку). */
+    char *display;
+    int no_value;
 };
 
 struct cfg_table {
@@ -3544,7 +3721,8 @@ static void cfg_buf_free(struct cfg_buf *buf)
     buf->cap = 0;
 }
 
-static void cfg_table_add(const char *name, const char *value)
+static void cfg_table_add(const char *name, const char *value,
+                          const char *display, int no_value)
 {
     struct cfg_table *table = cfg_sink;
 
@@ -3555,6 +3733,9 @@ static void cfg_table_add(const char *name, const char *value)
     }
     table->items[table->count].name = xstrdup(name);
     table->items[table->count].value = xstrdup(value);
+    table->items[table->count].display =
+        display != NULL ? xstrdup(display) : NULL;
+    table->items[table->count].no_value = no_value;
     table->count++;
 }
 
@@ -4026,7 +4207,8 @@ static void cfg_scan_key(struct cfg_scan *st)
     cfg_buf_add(&name, st->section);
     cfg_buf_put(&name, '.');
     cfg_buf_add(&name, key.data);
-    cfg_table_add(name.data, has_value ? value.data : "true");
+    cfg_table_add(name.data, has_value ? value.data : "true", st->display,
+                  has_value ? 0 : 1);
     if (has_value)
         cfg_include_directive(st, name.data, value.data);
     cfg_buf_free(&key);
@@ -4220,6 +4402,64 @@ static const char *cfg_get(const char *name)
     return NULL;
 }
 
+/* Срез 34: откуда взялось значение — файл для сообщения «... in file <путь>»
+ * (у «-c» файла нет — NULL) и признак «ключ без =» (у git числовому ключу
+ * такое значение печатается пустой строкой). */
+static const char *cfg_get_file(const char *name, int *no_value)
+{
+    size_t i;
+
+    cfg_load_layers();
+    for (i = cfg_override_count; i > 0; i--) {
+        if (cfg_same(cfg_overrides[i - 1].name, name)) {
+            *no_value = 0;
+            return NULL;
+        }
+    }
+    for (i = cfg_files.count; i > 0; i--) {
+        if (cfg_same(cfg_files.items[i - 1].name, name)) {
+            *no_value = cfg_files.items[i - 1].no_value;
+            return cfg_files.items[i - 1].display;
+        }
+    }
+    *no_value = 0;
+    return NULL;
+}
+
+/* Срез 34 (долг A-3): core.deltaBaseCacheLimit — предел кэша разжатых тел.
+ * Разбор как у git (cfg_parse_size), мусор — отказ 128 с ЕГО текстом ДО
+ * работы команды, как у нас с core.bare (пробы build/s34probe_git.log):
+ * «bad numeric config value '<v>' for 'core.deltabasecachelimit': <unit>».
+ * git часть команд (hash-object без -w, check-ref-format, remote, count-
+ * objects) конфигурацию не читает вовсе и значение не проверяет — это
+ * расхождение названо в PROTOCOL §90.
+ * Предел байтов ставится здесь; число гнёзд (байты / 32 КиБ, в [512, 8192])
+ * считает pack_cache_ensure при заводе таблиц. */
+static void cfg_pack_cache_prepare(void)
+{
+    const char *value = cfg_get("core.deltaBaseCacheLimit");
+    uint64_t bytes = 0;
+    int range = 0;
+
+    if (value == NULL)
+        return;
+    if (!cfg_parse_size(value, &bytes, &range)) {
+        /* Текст git: из файла — «... in file <путь>:», из «-c» — без него;
+         * ключу без «=» числовое сообщение печатает пустое значение. */
+        int no_value = 0;
+        const char *file = cfg_get_file("core.deltaBaseCacheLimit",
+                                        &no_value);
+
+        fprintf(stderr, "fatal: bad numeric config value '%s' for "
+                "'core.deltabasecachelimit'%s%s: %s\n",
+                no_value ? "" : value,
+                file != NULL ? " in file " : "", file != NULL ? file : "",
+                range ? "out of range" : "invalid unit");
+        exit(128);
+    }
+    git_pobj_limit = bytes;
+}
+
 /* Файлы конфигурации читаются ДО работы команды, как у git: битый файл —
  * отказ 128 с текстом git (пробы 20, 21, 33). Заодно проверяется core.bare:
  * у git мусор в нём — «fatal: bad boolean config value» (проба 51). */
@@ -4233,6 +4473,7 @@ static void cfg_prepare(void)
         if (bare != NULL && !cfg_bool_value(bare, &value))
             fatal("bad boolean config value '%s' for 'core.bare'", bare);
     }
+    cfg_pack_cache_prepare();
 }
 
 /* init: слои system+global и config ЦЕЛЕВОГО каталога; config текущего
@@ -22091,13 +22332,15 @@ struct repo_ctx {
     size_t packs_cap;
     int packs_ready;
     uint64_t packed_objects;
-    struct git_pobj *slots[PACK_CACHE_SLOTS];
+    /* Срез 34: таблицы кэша с кучи — снимок ПЕРЕНОСИТ владение, как packs. */
+    struct git_pobj **slots;
     uint64_t pobj_bytes;
     unsigned long long pobj_tick;
-    size_t bucket[PACK_CACHE_BUCKETS];
-    size_t next[PACK_CACHE_SLOTS];
-    size_t lru_prev[PACK_CACHE_SLOTS];
-    size_t lru_next[PACK_CACHE_SLOTS];
+    size_t *bucket;
+    size_t *next;
+    size_t *lru_prev;
+    size_t *lru_next;
+    size_t pobj_slot_count;
     size_t lru_head;
     size_t lru_tail;
     size_t free_hint;
@@ -22127,13 +22370,15 @@ static void repo_ctx_clear(void)
     git_packs_cap = 0;
     git_packs_ready = 0;
     git_packed_objects = 0;
-    memset(git_pobj_slots, 0, sizeof(git_pobj_slots));
+    /* Таблицы кэша не освобождаются: их забирает снимок (repo_ctx_capture). */
+    git_pobj_slots = NULL;
+    git_pobj_next = NULL;
+    git_pobj_bucket = NULL;
+    git_pobj_lru_prev = NULL;
+    git_pobj_lru_next = NULL;
+    git_pobj_slot_count = PACK_CACHE_SLOTS_DEFAULT;
     git_pobj_bytes = 0;
     git_pobj_tick = 0;
-    memset(git_pobj_bucket, 0, sizeof(git_pobj_bucket));
-    memset(git_pobj_next, 0, sizeof(git_pobj_next));
-    memset(git_pobj_lru_prev, 0, sizeof(git_pobj_lru_prev));
-    memset(git_pobj_lru_next, 0, sizeof(git_pobj_lru_next));
     git_pobj_lru_head = 0;
     git_pobj_lru_tail = 0;
     git_pobj_free_hint = 0;
@@ -22164,13 +22409,14 @@ static void repo_ctx_capture(struct repo_ctx *ctx)
     ctx->packs_cap = git_packs_cap;
     ctx->packs_ready = git_packs_ready;
     ctx->packed_objects = git_packed_objects;
-    memcpy(ctx->slots, git_pobj_slots, sizeof(ctx->slots));
+    ctx->slots = git_pobj_slots;
     ctx->pobj_bytes = git_pobj_bytes;
     ctx->pobj_tick = git_pobj_tick;
-    memcpy(ctx->bucket, git_pobj_bucket, sizeof(ctx->bucket));
-    memcpy(ctx->next, git_pobj_next, sizeof(ctx->next));
-    memcpy(ctx->lru_prev, git_pobj_lru_prev, sizeof(ctx->lru_prev));
-    memcpy(ctx->lru_next, git_pobj_lru_next, sizeof(ctx->lru_next));
+    ctx->bucket = git_pobj_bucket;
+    ctx->next = git_pobj_next;
+    ctx->lru_prev = git_pobj_lru_prev;
+    ctx->lru_next = git_pobj_lru_next;
+    ctx->pobj_slot_count = git_pobj_slot_count;
     ctx->lru_head = git_pobj_lru_head;
     ctx->lru_tail = git_pobj_lru_tail;
     ctx->free_hint = git_pobj_free_hint;
@@ -22201,13 +22447,17 @@ static void repo_ctx_install(const struct repo_ctx *ctx)
     git_packs_cap = ctx->packs_cap;
     git_packs_ready = ctx->packs_ready;
     git_packed_objects = ctx->packed_objects;
-    memcpy(git_pobj_slots, ctx->slots, sizeof(git_pobj_slots));
+    /* Таблицы ПИРА отпускаются (снимок владеет своими), затем ставятся
+     * таблицы снимка — указатели переезжают, память не копируется. */
+    pack_cache_drop();
+    git_pobj_slots = ctx->slots;
     git_pobj_bytes = ctx->pobj_bytes;
     git_pobj_tick = ctx->pobj_tick;
-    memcpy(git_pobj_bucket, ctx->bucket, sizeof(git_pobj_bucket));
-    memcpy(git_pobj_next, ctx->next, sizeof(git_pobj_next));
-    memcpy(git_pobj_lru_prev, ctx->lru_prev, sizeof(git_pobj_lru_prev));
-    memcpy(git_pobj_lru_next, ctx->lru_next, sizeof(git_pobj_lru_next));
+    git_pobj_bucket = ctx->bucket;
+    git_pobj_next = ctx->next;
+    git_pobj_lru_prev = ctx->lru_prev;
+    git_pobj_lru_next = ctx->lru_next;
+    git_pobj_slot_count = ctx->pobj_slot_count;
     git_pobj_lru_head = ctx->lru_head;
     git_pobj_lru_tail = ctx->lru_tail;
     git_pobj_free_hint = ctx->free_hint;
@@ -26574,16 +26824,7 @@ static void gc_cache_drop(void)
     git_packs_cap = 0;
     git_packs_ready = 0;
     git_packed_objects = 0;
-    for (i = 0; i < PACK_CACHE_SLOTS; i++) {
-        if (git_pobj_slots[i] != NULL) {
-            git_pobj_dispose(git_pobj_slots[i]);
-            git_pobj_slots[i] = NULL;
-        }
-    }
-    git_pobj_bytes = 0;
-    git_pobj_tick = 0;
-    memset(git_pobj_bucket, 0, sizeof(git_pobj_bucket));
-    memset(git_pobj_next, 0, sizeof(git_pobj_next));
+    pack_cache_drop();          /* срез 34: таблицы с кучи — снять целиком */
     memset(git_metas, 0, sizeof(git_metas));
     git_object_cache_reset();
 }

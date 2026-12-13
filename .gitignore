@@ -3,3 +3,4 @@ reports/
 *.o
 __pycache__/
 *.pyc
+aarch64-kernel/

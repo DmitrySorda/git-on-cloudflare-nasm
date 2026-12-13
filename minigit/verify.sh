@@ -10131,10 +10131,12 @@ s39_roots_case() { # метка: объект живёт ТОЛЬКО в жур�
     local label=$1 script=$2 grc mrc
     local g=$S39GIT/$label m=$S39MG/$label
 
+    local s39fresh
+    s39fresh=$(date +%s)
     for pair in "$g" "$m"; do
         s39_mk "$pair"
         ( cd "$pair" || exit 1
-          GIT_COMMITTER_DATE="$(date +%s) +0000" \
+          GIT_COMMITTER_DATE="$s39fresh +0000" \
               git update-ref refs/heads/tmp "$S39SIDESHA" || exit 1
           git update-ref refs/heads/tmp "$(git rev-parse HEAD)" || exit 1
           rm -f refs_keep ) > /dev/null 2>&1
@@ -10219,9 +10221,8 @@ s40_ggc() { # каталог аргументы... - код gc настояще�
     git -C "$dir" gc "$@" > "$S40ROOT/g.out" 2> "$S40ROOT/g.err"
     printf '%s' "$?"
 }
-s40_prep() { # каталог: свежий (1 час) и старый (40 суток) недостижимые
-    local dir=$1 now y o
-    now=$(date +%s)
+s40_prep() { # каталог [секунды]: свежий (1 час) и старый (40 суток) недостижимые
+    local dir=$1 now=${2:-$(date +%s)} y o
     ( cd "$dir" || exit 1
       y=$(printf 's40-young\n' | git hash-object -w --stdin) || exit 1
       o=$(printf 's40-old\n' | git hash-object -w --stdin) || exit 1
@@ -10286,8 +10287,9 @@ rm -rf "$S40A"
 mkdir -p "$S40A"
 s36_mk "$S40A/g" || exit 1
 cp -a "$S40A/g" "$S40A/m" || exit 1
-S40SHA=$(s40_prep "$S40A/g") || exit 1
-S40SHM=$(s40_prep "$S40A/m") || exit 1
+S40NOW=$(date +%s)
+S40SHA=$(s40_prep "$S40A/g" "$S40NOW") || exit 1
+S40SHM=$(s40_prep "$S40A/m" "$S40NOW") || exit 1
 same_str 'стенд 40: пары собраны из одинаковых недостижимых' \
     "$S40SHA" "$S40SHM"
 S40Y=$(printf '%s' "$S40SHA" | cut -d' ' -f1)
@@ -10324,8 +10326,9 @@ rm -rf "$S40B"
 mkdir -p "$S40B"
 s36_mk "$S40B/g" || exit 1
 cp -a "$S40B/g" "$S40B/m" || exit 1
-S40SHB=$(s40_prep "$S40B/g") || exit 1
-( s40_prep "$S40B/m" > /dev/null ) || exit 1
+S40NOWB=$(date +%s)
+S40SHB=$(s40_prep "$S40B/g" "$S40NOWB") || exit 1
+( s40_prep "$S40B/m" "$S40NOWB" > /dev/null ) || exit 1
 S40YB=$(printf '%s' "$S40SHB" | cut -d' ' -f1)
 S40OB=$(printf '%s' "$S40SHB" | cut -d' ' -f2)
 S40YT=$(stat -c %Y "$(s36_path "$S40B/m" "$S40YB")")
@@ -10360,8 +10363,9 @@ rm -rf "$S40C"
 mkdir -p "$S40C"
 s36_mk "$S40C/g" || exit 1
 cp -a "$S40C/g" "$S40C/m" || exit 1
-( s40_prep "$S40C/g" > /dev/null ) || exit 1
-( s40_prep "$S40C/m" > /dev/null ) || exit 1
+S40NOWC=$(date +%s)
+( s40_prep "$S40C/g" "$S40NOWC" > /dev/null ) || exit 1
+( s40_prep "$S40C/m" "$S40NOWC" > /dev/null ) || exit 1
 S40MRC=$(s40_mgc_c "$S40C/m" -c gc.cruftPacks=false gc -q)
 ( cd "$S40C/g" && git -c gc.cruftPacks=false gc -q ) > /dev/null 2>&1
 S40GRC=$?
@@ -10378,8 +10382,9 @@ rm -rf "$S40E"
 mkdir -p "$S40E"
 s36_mk "$S40E/g" || exit 1
 cp -a "$S40E/g" "$S40E/m" || exit 1
-( s40_prep "$S40E/g" > /dev/null ) || exit 1
-( s40_prep "$S40E/m" > /dev/null ) || exit 1
+S40NOWE=$(date +%s)
+( s40_prep "$S40E/g" "$S40NOWE" > /dev/null ) || exit 1
+( s40_prep "$S40E/m" "$S40NOWE" > /dev/null ) || exit 1
 S40GRC=$(s40_ggc "$S40E/g" -q --no-cruft)
 S40MRC=$(s40_mgc "$S40E/m" -q --no-cruft)
 check_rc 'стенд 40: пара 4: gc --no-cruft — код' "$S40MRC" "$S40GRC"

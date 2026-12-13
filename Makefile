@@ -170,9 +170,21 @@ $(BUILD)/call_from_c: tests/call_from_c.c $(OBJS) | $(DIR)
 check-c-call: $(BUILD)/call_from_c
 	$(BUILD)/call_from_c
 
+# Шаблоны init (срез 30, долг C-6): содержимое hooks/<имя>.sample,
+# description и info/exclude берётся у НАСТОЯЩИХ шаблонов git и вшивается в
+# драйвер байт в байт — жёсткой привязки к /usr/share в коде нет (каталог
+# ищется tools/gen_templates.py по GIT_TEMPLATE_DIR, $(git --exec-path)/.. и
+# стандартным местам). Шаблонов на машине нет — генерируются прежние
+# заглушки, сборка не падает, отметка в шапке файла.
+TEMPLATES := minigit/templates.h
+
+$(TEMPLATES): tools/gen_templates.py | $(DIR)
+	$(PYTHON) tools/gen_templates.py --out $@
+
 # Мини-git: программа на C поверх ядра (minigit/). Ядро подключается теми
 # же ссылочными объектниками, что и в check-c-call; ABI — System V AMD64.
-$(MINIGIT): minigit/minigit.c minigit/kernel.h $(OBJS) Makefile | $(DIR)
+$(MINIGIT): minigit/minigit.c minigit/kernel.h $(TEMPLATES) $(OBJS) Makefile \
+             | $(DIR)
 	$(CC) $(CFLAGS) -o $@ minigit/minigit.c $(OBJS)
 
 minigit: $(MINIGIT)

@@ -56,8 +56,9 @@ build/scan_git_forms.py с учётом продолжений строк по �
 
 ## 3. Состояние на 2026-12-10
 
-- Команды: init (-q, --bare, -b/--initial-branch; по умолчанию раскладка .git как
-  у git, своё хранилище — по --server), hash-object (-t, -w, --stdin), cat-file (-t|-s|-p|-e|
+- Команды: init (-q, --bare/--no-bare, -b/--initial-branch, --template/--no-template
+  и $GIT_TEMPLATE_DIR, --object-format=sha1, --ref-format=files; по умолчанию
+  раскладка .git как у git, своё хранилище — по --server), hash-object (-t, -w, --stdin), cat-file (-t|-s|-p|-e|
   --batch|--batch-check|<тип> <объект>, <rev>:<path>, ^{…}), check-ref-format,
   rev-parse (--verify, -q, --short, ^{tree}/^{commit}, сокращённый SHA,
   <rev>:<path>), for-each-ref (--format с %(contents)/%(contents:body)/
@@ -134,6 +135,22 @@ build/scan_git_forms.py с учётом продолжений строк по �
   сверяет НАБЛЮДАЕМОЕ: набор файлов пака, `count-objects -v`, времена из
   `.mtimes`, `info/packs`, `fsck --strict` у обоих, `verify-pack` и то, что git
   читает наш пак.
+- init догнал git (срез 30, долг C-6 закрыт): содержимое шаблонов — БАЙТЫ
+  настоящих шаблонов git, вшитые на сборке (tools/gen_templates.py →
+  minigit/templates.h): description 73 байта, info/exclude 240 и четырнадцать
+  hooks/<имя>.sample на 25 827 байт, права по исполняемости источника;
+  --template=<каталог> и $GIT_TEMPLATE_DIR заменяют шаблон целиком, пустой
+  --template= даёт репозиторий без description/hooks/info, как у git.
+  Повторный init ПРАВИТ существующий config как git (repositoryformatversion,
+  filemode и bare ставятся всегда, logallrefupdates — только если его нет и
+  репозиторий не голый; ключ переписывается канонически, недостающий
+  дописывается после последней строки ключа секции, повтор ключа — 128), файл
+  пишется только при изменении байтов. core.filemode определяется ПРОБОЙ ФС
+  (файл 0777 в gitdir), usage init — полный список из 21 строки у -h (в stdout)
+  и короткая форма у лишнего аргумента, путь в сообщении — realpath(3), то есть
+  симлинки разворачиваются, как у git. Не поддержано (названо): сокращения
+  длинных опций, --separate-git-dir, --shared, --object-format кроме sha1,
+  --ref-format кроме files. Байт в байт сверено стендом 41 (+274 сверки).
 - Конфигурация (срез 71, долг C-1 закрыт): драйвер читает ФАЙЛЫ, как git, и
   слоями — системный (`$GIT_CONFIG_SYSTEM` или `/etc/gitconfig`, отменяется
   `GIT_CONFIG_NOSYSTEM`), глобальный (`$XDG_CONFIG_HOME/git/config`, затем
@@ -154,16 +171,18 @@ build/scan_git_forms.py с учётом продолжений строк по �
 - Платформа: ядро — NASM, -f elf64, System V AMD64 (5595 инструкций);
   драйвер — portable C без __asm__, ввод-вывод через pread/pwrite; сборка
   make + nasm -f elf64; драйвер собирается gcc -O2 -fno-stack-protector -fno-pie
-  -no-pie -Wall -Wextra (срез 61; было -O0), бинарник build/minigit — 398 568 байт (срез 71 добавил 9 КБ читателя
-  конфигурации, срез 28 — 17 КБ журналов ссылок и reflog expire, срез 29 —
-  4 КБ дельт, cruft-пака и .rev),
+  -no-pie -Wall -Wextra (срез 61; было -O0), бинарник build/minigit — 436 872 байта
+  (срез 71 добавил 9 КБ читателя конфигурации, срез 28 — 17 КБ журналов ссылок и
+  reflog expire, срез 29 — 4 КБ дельт, cruft-пака и .rev, срез 30 — 38 КБ вшитых
+  шаблонов git),
   ELF x86-64, glibc. Установка: `make install [PREFIX=/usr/local]` кладёт бинарь в
   `$(PREFIX)/bin/minigit` (удаление — `make uninstall`). Целей под aarch64,
   Android, iOS, Windows, macOS нет ни одной.
-- Стенд и проверки: make verify-minigit — PASS 6641 сверка (стенды срезов
-  16–40; стенд 27 держит пороги массовой выдачи, стенд 38 — чтение файлов
+- Стенд и проверки: make verify-minigit — PASS 6915 сверок (стенды срезов
+  16–41; стенд 27 держит пороги массовой выдачи, стенд 38 — чтение файлов
   конфигурации, +283 сверки, стенд 39 — журналы ссылок и reflog expire,
-  +725 сверок, стенд 40 — cruft-паки, дельты и .rev, +106 сверок);
+  +725 сверок, стенд 40 — cruft-паки, дельты и .rev, +106 сверок, стенд 41 —
+  init: шаблоны байт в байт, слияние config, filemode, usage, симлинки, +274);
   make test — 3224 точки, 0 F;
   make check-c-call — 21/0; make fuzz —
   121 случай, 0 провалов; make gate по reports/coverage.md — 6596 из 6596
@@ -211,8 +230,9 @@ build/scan_git_forms.py с учётом продолжений строк по �
   срез 35 (дроп-ин `git` для gitsignals), срез 61 (-O2), срез 62 (кэш тел) и срез 36
   (арена и O(1)-LRU; в истории он идёт 63-м этапом), срез 71 (чтение файлов
   конфигурации, долг C-1), срез 28 (журналы ссылок и reflog expire, долг C-2),
-  срез 29 (cruft-паки с .mtimes, дельты в паке и .rev; долги C-3 и C-11);
-  документация — разделы 44–85 PROTOCOL.
+  срез 29 (cruft-паки с .mtimes, дельты в паке и .rev; долги C-3 и C-11),
+  срез 30 (init: шаблоны git, слияние config, проба filemode, usage, симлинки;
+  долг C-6); документация — разделы 44–86 PROTOCOL.
 
 ## 4. Порядок закрытия разрыва
 
@@ -276,7 +296,13 @@ build/scan_git_forms.py с учётом продолжений строк по �
    перенесены и проверены (python-эталоны + дифференциал с x86-64 ядром: таблицы и
    поток результатов совпадают байт в байт); спецификация среза —
    `tasks/minigit-26.md`, план модулей — `aarch64-kernel/docs/PORTING.md`.
-10. gc догоняет git по наблюдаемому состоянию — ВЫПОЛНЕНО срезом 29
+10. init догоняет git (долг C-6) — ВЫПОЛНЕНО срезом 30 (раздел 86): шаблоны
+    git вшиты на сборке байт в байт, повторный init правит config как git,
+    core.filemode — по пробе ФС, usage как у git, путь в сообщении через
+    realpath; стенд 41 (+274 сверки). Не поддержано и названо: сокращения
+    длинных опций, --separate-git-dir, --shared, --object-format кроме sha1,
+    --ref-format кроме files.
+11. gc догоняет git по наблюдаемому состоянию — ВЫПОЛНЕНО срезом 29
    (раздел 85): долги C-3 и C-11 закрыты — cruft-пак с .mtimes (умолчание
    git 2.53), OFS-дельты в паке, .rev; стенд 40 (+106 сверок). Не поддержано и
    названо: objects/info/commit-graph, --max-cruft-size (разбиение cruft-пака

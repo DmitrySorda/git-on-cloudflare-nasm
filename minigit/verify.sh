@@ -10541,6 +10541,305 @@ printf '      * дельта-политика проще git: окно 8 тел 
 printf '        база не длиннее 256 КиБ (предел ядра delta_create);\n'
 printf '      * cruft-пак один: --max-cruft-size (разбиение по размеру) и\n'
 printf '        --expire-to не поддержаны, --detach тоже.\n'
+# ================= срез 30: init — шаблоны, merge config, filemode ========
+#
+# Долг C-6 (PROTOCOL §86): срез 30 довёл init до git по четырём пунктам,
+# снятым пробами build/s30probe1..14 (git 2.53.0, LC_ALL=C, пустой HOME,
+# GIT_CONFIG_NOSYSTEM=1):
+#   * шаблоны: содержимое hooks/<имя>.sample, description и info/exclude
+#     берётся у настоящих шаблонов git НА СБОРКЕ (tools/gen_templates.py →
+#     minigit/templates.h) и пишется байт в байт; $GIT_TEMPLATE_DIR и
+#     --template=<каталог> заменяют шаблон, пустой --template= оставляет
+#     репозиторий без description/hooks/info, несуществующий каталог даёт
+#     предупреждение git (P1, P9a-P9b, P11a-P11c);
+#   * повторный init: существующий config ПРАВИТСЯ (repositoryformatversion,
+#     filemode, bare ставятся всегда, logallrefupdates — только если его нет
+#     и репозиторий не голый; ключ переписывается канонически, недостающий
+#     дописывается после последней строки ключа секции, повтор ключа — 128);
+#   * core.filemode — по пробе файловой системы;
+#   * usage: полный список опций у -h (в stdout) и у незнакомого флага,
+#     короткая форма у лишнего аргумента; -h и ошибки разбора — 129;
+#   * путь в сообщении — realpath, символические ссылки разворачиваются.
+#
+# Сверяется «git против мини-гита» в ОДИНАКОВЫХ каталогах: код выхода,
+# stdout и stderr (абсолютные пути приводятся к ROOT, имя программы в
+# usage — к minigit), дерево путей и прав целиком и БАЙТЫ КАЖДОГО файла,
+# включая все четырнадцать hooks/*.sample.
+section 'стенд 41: init — шаблоны, повторный init, filemode, usage (срез 30)'
+
+S41=$ROOT/s41
+S41HOME=$S41/home
+S41TPL=$S41/tpl
+mkdir -p "$S41HOME" "$S41/tpl/hooks" "$S41/tpl/sub/deep" "$S41/tpl/info"
+s41git() { env HOME="$S41HOME" GIT_CONFIG_NOSYSTEM=1 git "$@"; }
+s41mg() { env HOME="$S41HOME" GIT_CONFIG_NOSYSTEM=1 "$BIN" "$@"; }
+
+# Свой каталог шаблона для --template и $GIT_TEMPLATE_DIR: description,
+# info/exclude, исполняемый и неисполняемый файлы, подкаталог и симлинк.
+printf 'Custom description\n' > "$S41TPL/description"
+printf 'custom-exclude\n' > "$S41TPL/info/exclude"
+printf '#!/bin/sh\necho custom\n' > "$S41TPL/hooks/my-hook.sample"
+chmod 0755 "$S41TPL/hooks/my-hook.sample"
+printf 'plain\n' > "$S41TPL/sub/plain.txt"
+chmod 0600 "$S41TPL/sub/plain.txt"
+printf 'exec\n' > "$S41TPL/sub/exec.bin"
+chmod 0700 "$S41TPL/sub/exec.bin"
+printf 'deep\n' > "$S41TPL/sub/deep/d.txt"
+ln -sfn description "$S41TPL/sub/link"
+
+# Вшиты ли в бинарник настоящие шаблоны git или заглушки (отметка
+# minigit_templates_origin из minigit/templates.h).
+S41STUBS=0
+if strings "$BIN" | grep -qF 'minigit templates: builtin-stubs'; then
+    S41STUBS=1
+    printf 'INFO: стенд 41: в бинарник вшиты ЗАГЛУШКИ шаблонов (на машине\n'
+    printf '      сборки не было шаблонов git) — байты hooks/*.sample не\n'
+    printf '      сверяются, сверяются имена и права.\n'
+fi
+
+# Приведение вывода git к выводу мини-гита: имя программы в строках usage и
+# отступ продолжения шапки usage (у git 16 пробелов, у «minigit» — 20).
+s41_norm() { # вход, выход
+    awk '{
+        if ($0 ~ /^usage: git init /)
+            sub(/^usage: git init /, "usage: minigit init ")
+        if ($0 ~ /^                \[/) {
+            line = $0
+            sub(/^                /, "", line)
+            $0 = "                    " line
+        }
+        print
+    }' "$1" > "$2"
+}
+
+# Пара «git и мини-гит в одинаковых каталогах»: префикс подготовки (в обоих
+# каталогах, с подстановкой ROOT), затем один и тот же вызов.
+s41_pair() { # метка prep argv...
+    local label=$1 prep=$2; shift 2
+    local g=$S41/g/$label m=$S41/m/$label grc mrc bad f
+
+    mkdir -p "$g" "$m"
+    if [ -n "$prep" ]; then
+        ( cd "$g" && eval "$prep" ) > /dev/null 2>&1
+        ( cd "$m" && eval "$prep" ) > /dev/null 2>&1
+    fi
+    ( cd "$g" && s41git "$@" ) > "$S41/o.g" 2> "$S41/e.g"; grc=$?
+    ( cd "$m" && s41mg "$@" ) > "$S41/o.m" 2> "$S41/e.m"; mrc=$?
+    sed -e "s|$S41/g|ROOT|g" "$S41/o.g" > "$S41/o.g.n"
+    sed -e "s|$S41/m|ROOT|g" "$S41/o.m" > "$S41/o.m.n"
+    s41_norm "$S41/o.g.n" "$S41/o.g.nn"
+    s41_norm "$S41/o.m.n" "$S41/o.m.nn"
+    sed -e "s|$S41/g|ROOT|g" "$S41/e.g" > "$S41/e.g.n"
+    sed -e "s|$S41/m|ROOT|g" "$S41/e.m" > "$S41/e.m.n"
+    s41_norm "$S41/e.g.n" "$S41/e.g.nn"
+    s41_norm "$S41/e.m.n" "$S41/e.m.nn"
+    check_rc "стенд 41: $label: код" "$mrc" "$grc"
+    same_file "стенд 41: $label: stdout" "$S41/o.g.nn" "$S41/o.m.nn"
+    same_file "стенд 41: $label: stderr" "$S41/e.g.nn" "$S41/e.m.nn"
+    ( cd "$g" && find . -mindepth 1 -printf '%m %y %p\n' | sort ) > "$S41/t.g"
+    ( cd "$m" && find . -mindepth 1 -printf '%m %y %p\n' | sort ) > "$S41/t.m"
+    same_file "стенд 41: $label: дерево путей и прав" "$S41/t.g" "$S41/t.m"
+    # Байты каждого файла (заглушки шаблонов, если они вшиты, пропускаем).
+    bad=""
+    while IFS= read -r f; do
+        case "$f" in
+            */hooks/*) [ "$S41STUBS" = 1 ] && continue ;;
+        esac
+        cmp -s "$g/$f" "$m/$f" || bad="$bad $f"
+    done < <( cd "$g" && find . -type f | sort )
+    checks=$((checks + 1))
+    if [ -z "$bad" ]; then
+        :
+    else
+        fails=$((fails + 1))
+        printf 'FAIL: стенд 41: %s: байты файлов отличаются:%s\n' \
+            "$label" "$bad"
+    fi
+}
+
+echo '  — шаблоны, свежий init, повторный init (байты всех файлов)'
+s41_pair 01-fresh '' init
+s41_pair 02-quiet '' init -q
+s41_pair 03-b-main '' init -b main
+s41_pair 04-bare '' init --bare
+s41_pair 05-bare-b '' init --bare -b trunk
+s41_pair 06-no-bare '' init --no-bare
+s41_pair 07-no-quiet '' init -q --no-quiet
+s41_pair 08-no-template '' init --no-template
+s41_pair 09-two-dirs '' init a b
+s41_pair 10-b-no-value '' init -b
+s41_pair 11-bare-value '' init --bare=1
+s41_pair 12-empty-dir '' init ''
+s41_pair 13-template '' init --template "$S41TPL"
+s41_pair 14-template-eq '' init --template="$S41TPL"
+s41_pair 15-template-empty '' init --template=
+s41_pair 16-template-none '' init --template="$S41/no-such-templates"
+s41_pair 17-template-bare '' init --bare --template "$S41TPL"
+
+echo '  — $GIT_TEMPLATE_DIR вместо --template'
+mkdir -p "$S41/envg" "$S41/envm"
+( cd "$S41/envg" && env HOME="$S41HOME" GIT_CONFIG_NOSYSTEM=1 \
+    GIT_TEMPLATE_DIR="$S41TPL" git init ) > "$S41/o.g" 2> "$S41/e.g"; grc=$?
+( cd "$S41/envm" && env HOME="$S41HOME" GIT_CONFIG_NOSYSTEM=1 \
+    GIT_TEMPLATE_DIR="$S41TPL" "$BIN" init ) > "$S41/o.m" 2> "$S41/e.m"; mrc=$?
+sed -e "s|$S41/envg|ROOT|g" "$S41/o.g" > "$S41/o.g.n"
+sed -e "s|$S41/envm|ROOT|g" "$S41/o.m" > "$S41/o.m.n"
+sed -e "s|$S41/envg|ROOT|g" "$S41/e.g" > "$S41/e.g.n"
+sed -e "s|$S41/envm|ROOT|g" "$S41/e.m" > "$S41/e.m.n"
+check_rc 'стенд 41: 18-template-env: код' "$mrc" "$grc"
+same_file 'стенд 41: 18-template-env: stdout' "$S41/o.g.n" "$S41/o.m.n"
+same_file 'стенд 41: 18-template-env: stderr' "$S41/e.g.n" "$S41/e.m.n"
+( cd "$S41/envg" && find . -mindepth 1 -printf '%m %y %p\n' | sort ) \
+    > "$S41/t.g"
+( cd "$S41/envm" && find . -mindepth 1 -printf '%m %y %p\n' | sort ) \
+    > "$S41/t.m"
+same_file 'стенд 41: 18-template-env: дерево и права' "$S41/t.g" "$S41/t.m"
+same_file 'стенд 41: 18-template-env: description из каталога' \
+    "$S41/envg/.git/description" "$S41/envm/.git/description"
+same_file 'стенд 41: 18-template-env: info/exclude из каталога' \
+    "$S41/envg/.git/info/exclude" "$S41/envm/.git/info/exclude"
+same_file 'стенд 41: 18-template-env: хук из каталога' \
+    "$S41/envg/.git/hooks/my-hook.sample" "$S41/envm/.git/hooks/my-hook.sample"
+same_file 'стенд 41: 18-template-env: подкаталог шаблона' \
+    "$S41/envg/.git/sub/deep/d.txt" "$S41/envm/.git/sub/deep/d.txt"
+
+echo '  — повторный init: слияние config как у git'
+s41_pair 20-reinit 's41git init -q' init
+s41_pair 21-reinit-b 's41git init -q' init -b other
+s41_pair 22-merge-bare 's41git init -q && printf "[core]\n\tbare = false\n" > .git/config' init
+s41_pair 23-merge-empty 's41git init -q && : > .git/config' init
+s41_pair 24-merge-none 's41git init -q && rm -f .git/config' init
+s41_pair 25-merge-case 's41git init -q && printf "[core]\n   Bare   =   false\nFileMode = true\nrepositoryformatversion=0\nlogallrefupdates=true\n" > .git/config' init
+s41_pair 26-merge-comment 's41git init -q && printf "[core]\n\tbare = false # c\n\tfilemode = true\n\trepositoryformatversion = 0\n\tlogallrefupdates = true\n" > .git/config' init
+s41_pair 27-merge-dup 's41git init -q && printf "[core]\n\trepositoryformatversion = 0\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n" > .git/config' init
+s41_pair 28-merge-after 's41git init -q && printf "[core]\n\tbare = false\n\n# note\n[user]\n\tname = x\n" > .git/config' init
+s41_pair 29-merge-onlyuser 's41git init -q && printf "[user]\n\tname = x\n" > .git/config' init
+s41_pair 30-merge-nonl 's41git init -q && printf "[core]\n\tbare = false" > .git/config' init
+s41_pair 31-merge-tailcomment 's41git init -q && printf "# c\n[core]\n\tbare = false\n\n# t\n" > .git/config' init
+s41_pair 32-merge-emptysec 's41git init -q && printf "[core]\n[user]\n\tname = x\n" > .git/config' init
+s41_pair 33-merge-blanks 's41git init -q && printf "\n\n" > .git/config' init
+s41_pair 34-merge-filemode 's41git init -q && printf "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n\tlogallrefupdates = true\n" > .git/config' init
+s41_pair 35-merge-no-mode 's41git init -q && printf "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tlogallrefupdates = true\n" > .git/config' init
+s41_pair 36-merge-bare-true 's41git init -q && printf "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n\tlogallrefupdates = true\n" > .git/config' init
+s41_pair 37-merge-no-log 's41git init -q && printf "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n" > .git/config' init
+s41_pair 38-merge-log-false 's41git init -q && printf "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = false\n" > .git/config' init
+s41_pair 39-merge-subsec 's41git init -q && printf "[core \"x\"]\n\tbare = false\n" > .git/config' init
+s41_pair 40-reinit-bare 's41git init -q --bare' init --bare
+s41_pair 41-reinit-hooks-gone 's41git init -q && rm -rf .git/hooks .git/description .git/info' init
+
+echo '  — filemode: проба файловой системы'
+# Значение filemode у мини-гита совпадает с git (на этой ФС — true), а
+# временного файла пробы в репозитории не остаётся (дерево уже сверено).
+contains 'стенд 41: filemode = true пишется по пробе ФС' \
+    "$S41/m/01-fresh/.git/config" '	filemode = true'
+n=$(find "$S41/m/01-fresh" -name 'fm[0-9]*' | wc -l)
+same_str 'стенд 41: временных файлов пробы не осталось' "$n" "0"
+
+echo '  — путь в сообщении: символические ссылки разворачиваются'
+mkdir -p "$S41/sym.g/real" "$S41/sym.m/real"
+ln -sfn "$S41/sym.g/real" "$S41/sym.g/link"
+ln -sfn "$S41/sym.m/real" "$S41/sym.m/link"
+( cd "$S41/sym.g" && s41git init link ) > "$S41/o.g" 2> "$S41/e.g"; grc=$?
+( cd "$S41/sym.m" && s41mg init link ) > "$S41/o.m" 2> "$S41/e.m"; mrc=$?
+sed -e "s|$S41/sym.g|ROOT|g" "$S41/o.g" > "$S41/o.g.n"
+sed -e "s|$S41/sym.m|ROOT|g" "$S41/o.m" > "$S41/o.m.n"
+check_rc 'стенд 41: симлинк: код' "$mrc" "$grc"
+same_file 'стенд 41: симлинк: сообщение (реальный путь)' "$S41/o.g.n" \
+    "$S41/o.m.n"
+contains 'стенд 41: симлинк: в сообщении реальный путь, а не ссылка' \
+    "$S41/o.m" "/sym.m/real/.git/"
+grep -qF -- "/sym.m/link/.git/" "$S41/o.m"
+check_condition 'стенд 41: симлинк: и НЕ путь через ссылку' "$([ $? -ne 0 ] && echo 0 || echo 1)"
+( cd "$S41/sym.g" && s41git init link ) > "$S41/o.g" 2> "$S41/e.g"; grc=$?
+( cd "$S41/sym.m" && s41mg init link ) > "$S41/o.m" 2> "$S41/e.m"; mrc=$?
+sed -e "s|$S41/sym.g|ROOT|g" "$S41/o.g" > "$S41/o.g.n"
+sed -e "s|$S41/sym.m|ROOT|g" "$S41/o.m" > "$S41/o.m.n"
+check_rc 'стенд 41: симлинк, повторный init: код' "$mrc" "$grc"
+same_file 'стенд 41: симлинк, повторный init: сообщение' "$S41/o.g.n" \
+    "$S41/o.m.n"
+mkdir -p "$S41/sym.g/bare" "$S41/sym.m/bare"
+ln -sfn "$S41/sym.g/bare" "$S41/sym.g/blink"
+ln -sfn "$S41/sym.m/bare" "$S41/sym.m/blink"
+( cd "$S41/sym.g" && s41git init --bare blink ) > "$S41/o.g" 2> "$S41/e.g"
+grc=$?
+( cd "$S41/sym.m" && s41mg init --bare blink ) > "$S41/o.m" 2> "$S41/e.m"
+mrc=$?
+sed -e "s|$S41/sym.g|ROOT|g" "$S41/o.g" > "$S41/o.g.n"
+sed -e "s|$S41/sym.m|ROOT|g" "$S41/o.m" > "$S41/o.m.n"
+check_rc 'стенд 41: симлинк, голый: код' "$mrc" "$grc"
+same_file 'стенд 41: симлинк, голый: сообщение' "$S41/o.g.n" "$S41/o.m.n"
+# «..» и «.» в пути
+mkdir -p "$S41/dot.g/x/y" "$S41/dot.m/x/y"
+( cd "$S41/dot.g/x/y" && s41git init ../../up/./b ) > "$S41/o.g" 2> "$S41/e.g"
+grc=$?
+( cd "$S41/dot.m/x/y" && s41mg init ../../up/./b ) > "$S41/o.m" 2> "$S41/e.m"
+mrc=$?
+sed -e "s|$S41/dot.g|ROOT|g" "$S41/o.g" > "$S41/o.g.n"
+sed -e "s|$S41/dot.m|ROOT|g" "$S41/o.m" > "$S41/o.m.n"
+check_rc 'стенд 41: «..» в пути: код' "$mrc" "$grc"
+same_file 'стенд 41: «..» в пути: сообщение без «.» и «..»' "$S41/o.g.n" \
+    "$S41/o.m.n"
+
+echo '  — usage: полный список опций, короткая форма, отказы разбора'
+s41_pair 50-help-usage '' init -h
+s41_pair 51-unknown-opt '' init -Q
+s41_pair 52-long-unknown '' init --bogus
+s41_pair 53-b-value '' init --initial-branch
+s41_pair 54-template-value '' init --template
+s41_pair 55-quiet-value '' init --quiet=1
+( cd "$S41/g/50-help-usage" && s41git init -h ) > "$S41/h.g" 2>/dev/null
+( cd "$S41/m/50-help-usage" && s41mg init -h ) > "$S41/h.m" 2>/dev/null
+s41_norm "$S41/h.g" "$S41/h.g.n"
+s41_norm "$S41/h.m" "$S41/h.m.n"
+same_file 'стенд 41: -h: полный текст usage как у git' "$S41/h.g.n" "$S41/h.m.n"
+contains 'стенд 41: -h печатает полный список опций' "$S41/h.m.n" \
+    '--[no-]ref-format <format>'
+contains 'стенд 41: -h: шапка usage' "$S41/h.m.n" \
+    'usage: minigit init [-q | --quiet] [--bare]'
+# Код 129 у -h и у ошибок разбора (у git тоже 129, но сверяется отдельно:
+# usage уходит в stdout, а сверка выше уже прошла).
+( cd "$S41/g/50-help-usage" && s41git init -h ) > /dev/null 2>&1
+check_rc 'стенд 41: -h у git — код 129' "$?" 129
+( cd "$S41/m/50-help-usage" && s41mg init -h ) > /dev/null 2>&1
+check_rc 'стенд 41: -h у мини-гита — код 129' "$?" 129
+
+echo '  — не поддержано: причина в тексте, код 129'
+s41_refuse() { # метка argv...
+    local label=$1; shift
+    local d=$S41/m/refuse-$label
+
+    mkdir -p "$d"
+    ( cd "$d" && s41mg "$@" ) > "$S41/o.m" 2> "$S41/e.m"; mrc=$?
+    check_rc "стенд 41: $label — отказ 129" "$mrc" "129"
+    contains "стенд 41: $label — причина в тексте" "$S41/e.m" \
+        'is not supported by minigit'
+    same_str "стенд 41: $label — репозиторий не создан" \
+        "$(ls -A "$d" | wc -l)" "0"
+}
+s41_refuse 60-separate-git-dir init --separate-git-dir "$S41/sepdir"
+s41_refuse 61-shared init --shared
+s41_refuse 62-object-format-sha256 init --object-format=sha256
+s41_refuse 63-ref-format-reftable init --ref-format=reftable
+# Значения по умолчанию git принимаются и дают обычную раскладку.
+s41_pair 64-object-sha1 '' init --object-format=sha1
+s41_pair 65-ref-files '' init --ref-format=files
+
+echo '  — сокращения длинных опций (не поддержаны)'
+( cd "$S41/m" && s41mg init --tem="$S41TPL" abbrev ) > "$S41/o.m" 2> "$S41/e.m"
+check_rc 'стенд 41: сокращение --tem= — отказ 129 (у git 0)' "$?" "129"
+contains 'стенд 41: сокращение: текст unknown option' "$S41/e.m" \
+    'unknown option'
+
+printf 'INFO: стенд 41: осознанные расхождения (названы в отчёте среза):\n'
+printf '      * сокращения длинных опций (--tem=, --init=) git принимает, у\n'
+printf '        мини-гита это 129 с usage (разбор опций без префиксов);\n'
+printf '      * --separate-git-dir, --shared, --object-format (кроме sha1) и\n'
+printf '        --ref-format (кроме files) — отказ 129 с причиной, у git они\n'
+printf '        работают;\n'
+printf '      * недопустимый boolean в core.bare (-c-файлы) роняет git-init\n'
+printf '        текстом «bad boolean config value», у нас чтение мягче;\n'
+printf '      * блокировки config.lock при правке config нет (пишем O_TRUNC).\n'
+
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

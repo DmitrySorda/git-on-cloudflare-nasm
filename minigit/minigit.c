@@ -144,6 +144,10 @@
 #endif
 
 #include "kernel.h"
+/* Срез 30 (долг C-6): шаблоны init — из шаблонов настоящего git, вшиты
+ * на сборке (tools/gen_templates.py). Без шаблонов на машине там прежние
+ * заглушки, отметка — MINIGIT_TPL_ORIGIN/MINIGIT_TPL_BUILTIN_STUBS. */
+#include "templates.h"
 
 #define PROGRAM "minigit"
 #define LINE_BUF 128            /* строка objects.idx: 45 + цифры(смещение) + цифры(размер) */
@@ -322,10 +326,51 @@ static void usage_cat_file(void)
           "   or: " PROGRAM " cat-file <type> <object>\n", stderr);
 }
 
-static void usage_init(void)
+/* usage init — ДВЕ формы, как у git 2.53.0 (пробы P4a, P4b, P13, P14):
+ *   * полная (21 строка: шапка и блок описаний опций) — у «-h» в STDOUT и у
+ *     незнакомого флага в stderr после строки ошибки; отступ продолжения
+ *     шапки — 16 пробелов, ровно как печатает git (в исходнике git там
+ *     девять, парсер git их выравнивает по «usage: git init »);
+ *   * короткая (пять строк, отступ продолжения 9) — у лишнего аргумента:
+ *     у git это отдельная строка usage без блока опций и без строки ошибки.
+ * Текст отличается от git только именем программы. */
+static void usage_init_short(void)
 {
-    fputs("usage: " PROGRAM " init [-q|--quiet] [--bare] [-b <branch>]"
-          " [--server] [<directory>]\n", stderr);
+    fputs("usage: " PROGRAM " init [-q | --quiet] [--bare]"
+          " [--template=<template-directory>]\n"
+          "         [--separate-git-dir <git-dir>] [--object-format=<format>]\n"
+          "         [--ref-format=<format>]\n"
+          "         [-b <branch-name> | --initial-branch=<branch-name>]\n"
+          "         [--shared[=<permissions>]] [<directory>]\n", stderr);
+}
+
+static void usage_init_full(FILE *out)
+{
+    fputs("usage: " PROGRAM " init [-q | --quiet] [--bare]"
+          " [--template=<template-directory>]\n"
+          "                [--separate-git-dir <git-dir>]"
+          " [--object-format=<format>]\n"
+          "                [--ref-format=<format>]\n"
+          "                [-b <branch-name> | --initial-branch=<branch-name>]\n"
+          "                [--shared[=<permissions>]] [<directory>]\n"
+          "\n"
+          "    --[no-]template <template-directory>\n"
+          "                          directory from which templates will be"
+          " used\n"
+          "    --[no-]bare           create a bare repository\n"
+          "    --shared[=<permissions>]\n"
+          "                          specify that the git repository is to be"
+          " shared amongst several users\n"
+          "    -q, --[no-]quiet      be quiet\n"
+          "    --[no-]separate-git-dir <gitdir>\n"
+          "                          separate git dir from working tree\n"
+          "    -b, --[no-]initial-branch <name>\n"
+          "                          override the name of the initial branch\n"
+          "    --[no-]object-format <hash>\n"
+          "                          specify the hash algorithm to use\n"
+          "    --[no-]ref-format <format>\n"
+          "                          specify the reference format to use\n"
+          "\n", out);
 }
 
 static void usage_main(void)
@@ -4302,75 +4347,102 @@ static int cfg_peer_value(const char *root, const char *gitdir,
  *   * «-c core.bare=true» на config не влияет (P6b): init пишет свой
  *     config заново.
  *
- * Названные расхождения (перечислены и в стенде 35): содержимое
- * hooks/<имя>.sample — короткая заглушка (git кладёт туда примеры на 24 КБ,
- * имена и права те же); config не читается, поэтому init.defaultBranch
- * берётся только из -c; повторный init с --bare не переписывает
- * «bare = …» в существующем config (у git переписывает, проба Z8);
- * filemode = true пишется всегда (git пробует файловую систему).
+ * Срез 30 (долг C-6) довёл init до git по всем четырём пунктам. Правила
+ * сняты пробами build/s30probe1..14 (git 2.53.0, LC_ALL=C, пустой HOME,
+ * GIT_CONFIG_NOSYSTEM=1):
+ *   * ШАБЛОНЫ (A). git кладёт в новый репозиторий содержимое каталога
+ *     шаблонов байт в байт: description (73 байта), info/exclude (240) и
+ *     hooks/<имя>.sample (14 файлов, 25 827 байт). Права у файлов два
+ *     вида: исполняемые источники — 0777 & ~umask, прочие — 0666 & ~umask
+ *     (P1: хуки 775, config 664 при umask 002). Теперь это вшито на сборке
+ *     (tools/gen_templates.py → minigit/templates.h); при наличии шаблонов
+ *     на машине — байты git, иначе прежние заглушки и отметка
+ *     MINIGIT_TPL_BUILTIN_STUBS. $GIT_TEMPLATE_DIR и --template=<каталог>
+ *     заменяют шаблон целиком (P1d, P9a), пустой --template= оставляет
+ *     репозиторий БЕЗ description, hooks/ и info/ (P11b), несуществующий
+ *     каталог — «warning: templates not found in <путь>» и тоже без них
+ *     (P1f);
+ *   * ПОВТОРНЫЙ INIT (B). Существующий config не выбрасывается: git СТАВИТ
+ *     четыре ключа — core.repositoryformatversion=0, core.filemode (по пробе
+ *     ФС), core.bare (по флагу --bare) и core.logallrefupdates=true только
+ *     если ключа ЕЩЁ НЕТ и репозиторий не голый (P2a-P2k, P3a-P3g, P8a-P8e).
+ *     Найденный в секции [core] ключ переписывается канонической строкой
+ *     «\tключ = значение» (P12a: «   Bare   =   false» → «\tbare = false»,
+ *     комментарий в строке при этом теряется — P12b); недостающий
+ *     дописывается сразу после ПОСЛЕДНЕЙ строки ключа секции, до пустых
+ *     строк и комментариев (P13a-P13b), а если секции [core] нет — заводится
+ *     в конце файла (P8c); файл без завершающего перевода строки получает
+ *     его (P8d); повтор ключа в секции — «warning: core.<ключ> has multiple
+ *     values» и «fatal: could not set 'core.<ключ>' to '<значение>'», 128
+ *     (P12c); пустой файл и отсутствующий получают канонический текст
+ *     (P2c, P2d);
+ *   * CORE.FILEMODE (C). Проба файловой системы: создать в gitdir файл с
+ *     правами 0777 и посмотреть, остался ли бит исполнения. Значение из -c и
+ *     из глобального config git ИГНОРИРУЕТ (P6a, P6b), а прежнее значение в
+ *     config переписывает (P2h: false → true). Замер strace (450 системных
+ *     вызовов свежего init): сам git 2.53.0 на Linux пробы исполняемости НЕ
+ *     делает и пишет true — у него она осталась в clone; наш драйвер пробу
+ *     делает, на этой ФС результат тот же (true), а на ФС без бита
+ *     исполнения мы напишем false;
+ *   * ПУТЬ В СООБЩЕНИИ (E). realpath(3): символические ссылки
+ *     РАЗВОРАЧИВАЮТСЯ — init через симлинк на каталог печатает реальный путь,
+ *     и при свежем init (P7a), и при повторном (P7b, P7d), и у голого
+ *     репозитория (P7e); «..» и «.» убираются (P7h);
+ *   * USAGE (D). «git init -h» — 21 строка списка опций в stdout и код 129
+ *     (P4a); незнакомый флаг — «error: unknown option `…'» и ТО ЖЕ usage в
+ *     stderr (P4b); лишний аргумент — КОРОТКАЯ форма из пяти строк с
+ *     отступом в девять пробелов, без блока опций и без строки ошибки
+ *     (P13, P14); «--bare=1» — «error: option `bare' takes no value» (P9e);
+ *     «--template» без значения — «error: option `template' requires a
+ *     value» (P13); пустое имя каталога — «fatal: cannot mkdir : No such file
+ *     or directory», 128 (P14).
+ *
+ * Осталось расхождением (названо в отчёте среза 30 и в стенде 41):
+ * сокращения длинных опций (git принимает --tem=, --init=, P9c) не
+ * поддержаны, они дают 129; --separate-git-dir, --object-format (кроме sha1),
+ * --ref-format (кроме files) и --shared — отказ 129 с причиной; недопустимый
+ * boolean в core.bare роняет git-init («fatal: bad boolean config value»,
+ * P10a), у нас чтение config мягче; блокировки config.lock при правке нет.
  */
 
 /* Каталоги раскладки git init — в порядке создания (родители раньше).
- * Разделены так же, как у git: шаблон (refs/, info/, hooks/) ставится ДО
- * проверки имени ветки, objects/ — ПОСЛЕ (проба build/minigit-24_probe_a,
- * случай 22-b-invalid: при недопустимом имени git успевает создать .git,
- * config, description, hooks/, info/exclude и refs/{heads,tags}, а objects/
- * и HEAD — уже нет). */
-static const char *const init_dirs_template[] = {
-    "refs", "refs/heads", "refs/tags", "info", "hooks", NULL
+ * refs/ git создаёт сам, а info/ и hooks/ приходят из шаблона (поэтому
+ * разделены); objects/ ставится ПОСЛЕ проверки имени ветки (проба
+ * build/minigit-24_probe_a, случай 22-b-invalid: при недопустимом имени git
+ * успевает создать .git, config, description, hooks/, info/exclude и
+ * refs/{heads,tags}, а objects/ и HEAD — уже нет). */
+static const char *const init_dirs_refs[] = {
+    "refs", "refs/heads", "refs/tags", NULL
 };
 
 static const char *const init_dirs_objects[] = {
     "objects", "objects/info", "objects/pack", NULL
 };
 
-/* Четырнадцать примеров хуков git 2.53.0 (P26): имена и права те же,
- * содержимое — короткая заглушка вместо примеров git (см. шапку выше). */
-static const char *const init_hooks[] = {
-    "applypatch-msg.sample", "commit-msg.sample", "fsmonitor-watchman.sample",
-    "post-update.sample", "pre-applypatch.sample", "pre-commit.sample",
-    "pre-merge-commit.sample", "pre-push.sample", "pre-rebase.sample",
-    "pre-receive.sample", "prepare-commit-msg.sample",
-    "push-to-checkout.sample", "sendemail-validate.sample", "update.sample",
-    NULL
-};
+/* Текст config для отсутствующего или ПУСТОГО файла: 92 байта у рабочего
+ * каталога, 66 у голого (пробы P1, P7b) — с подставленным filemode. */
+static char *init_config_text(int bare, int filemode, size_t *out_len)
+{
+    const char *fm = filemode ? "true" : "false";
+    char *text = xmalloc(256);
+    int n;
 
-static const char init_hook_stub[] =
-    "#!/bin/sh\n"
-    "#\n"
-    "# Sample hook created by minigit init.  git ships a full example script\n"
-    "# under this name; minigit creates the same name (and the same 0775\n"
-    "# permissions) with this short stub.\n"
-    "#\n"
-    "# To enable this hook, rename this file so that it does not end in\n"
-    "# \".sample\".\n"
-    "exit 0\n";
-
-static const char init_description[] =
-    "Unnamed repository; edit this file 'description' to name the repository.\n";
-
-static const char init_exclude[] =
-    "# git ls-files --others --exclude-from=.git/info/exclude\n"
-    "# Lines that start with '#' are comments.\n"
-    "# For a project mostly in C, the following would be a good set of\n"
-    "# exclude patterns (uncomment them if you want to use them):\n"
-    "# *.[oa]\n"
-    "# *~\n";
-
-/* 92 байта: config рабочего каталога (проба P1). */
-static const char init_config_worktree[] =
-    "[core]\n"
-    "\trepositoryformatversion = 0\n"
-    "\tfilemode = true\n"
-    "\tbare = false\n"
-    "\tlogallrefupdates = true\n";
-
-/* 66 байт: config голого репозитория — без logallrefupdates (проба P7b). */
-static const char init_config_bare[] =
-    "[core]\n"
-    "\trepositoryformatversion = 0\n"
-    "\tfilemode = true\n"
-    "\tbare = true\n";
+    if (bare)
+        n = snprintf(text, 256,
+                     "[core]\n"
+                     "\trepositoryformatversion = 0\n"
+                     "\tfilemode = %s\n"
+                     "\tbare = true\n", fm);
+    else
+        n = snprintf(text, 256,
+                     "[core]\n"
+                     "\trepositoryformatversion = 0\n"
+                     "\tfilemode = %s\n"
+                     "\tbare = false\n"
+                     "\tlogallrefupdates = true\n", fm);
+    *out_len = (size_t)n;
+    return text;
+}
 
 /* Совет про имя начальной ветки — 586 байт, тринадцать строк (P23). */
 static const char init_hint[] =
@@ -4388,13 +4460,10 @@ static const char init_hint[] =
     "hint:\n"
     "hint: Disable this message with \"git config set advice.defaultBranchName false\"\n";
 
-/* Абсолютный путь для сообщения git: относительный путь и «.»/«..»
- * приводятся к абсолютному виду (пробы P32, Z4, Z12: git печатает
- * «Initialized empty Git repository in /abs/dir/.git/»). Символические
- * ссылки в пути НЕ разворачиваются — realpath в этой сборке недоступен;
- * расхождение возможно только когда каталог репозитория лежит под
- * символической ссылкой, и названо в стенде 35. */
-static char *init_abs_path(const char *path)
+/* Лексическая нормализация абсолютного пути: «.» и «..» убираются, ничего
+ * больше не трогается. Это ЗАПАСНОЙ путь — realpath не смог (например,
+ * каталога ещё нет). */
+static char *init_lexical_path(const char *path)
 {
     char cwd[PATH_MAX];
     char *full;
@@ -4468,6 +4537,48 @@ static char *init_abs_path(const char *path)
     return out;
 }
 
+/* Абсолютный путь для сообщения git: realpath(3). Символические ссылки в
+ * пути РАЗВОРАЧИВАЮТСЯ — так делает git (пробы P7a, P7b, P7d, P7e: init
+ * через симлинк на каталог печатает реальный путь, а не тот, что передан),
+ * «.» и «..» убираются (P7h). К моменту печати каталог уже создан, поэтому
+ * realpath успевает; если всё же не смог (путь исчез, нет прав), работает
+ * лексическая нормализация. */
+static char *init_abs_path(const char *path)
+{
+    char *resolved = realpath(path, NULL);
+
+    if (resolved != NULL)
+        return resolved;
+    return init_lexical_path(path);
+}
+
+/* mkdir -p с ТЕКСТОМ git init: «fatal: cannot mkdir <путь>: <причина>»
+ * (без кавычек вокруг пути — проба P11/P14: «cannot mkdir : No such file or
+ * directory» на пустом имени). */
+static void init_mkdir_p(const char *path)
+{
+    char *copy;
+    char *p;
+
+    if (path[0] == '\0')
+        fatal("cannot mkdir %s: %s", path, strerror(ENOENT));
+    copy = xstrdup(path);
+    for (p = copy + 1; ; p++) {
+        char saved;
+
+        if (*p != '/' && *p != '\0')
+            continue;
+        saved = *p;
+        *p = '\0';
+        if (mkdir(copy, 0777) != 0 && errno != EEXIST)
+            fatal("cannot mkdir %s: %s", copy, strerror(errno));
+        *p = saved;
+        if (saved == '\0')
+            break;
+    }
+    free(copy);
+}
+
 /* Имя начальной ветки по правилам git: refs/heads/<имя> проходит
  * ref_name_valid (правила check_refname_format без флагов), плюс git не
  * принимает одиночный «@» и пустое имя (пробы P15, P38-P40). */
@@ -4533,62 +4644,584 @@ static char *init_head_text(const char *branch, size_t *len)
     return text;
 }
 
+/* ------------------------------------------------- шаблоны init (срез 30)
+ *
+ * Содержимое шаблона (description, info/exclude, hooks/<имя>.sample) git
+ * байт в байт из каталога шаблонов, а права файлов зависят от исполняемости
+ * ИСТОЧНИКА: 0777 & ~umask у исполняемых, 0666 & ~umask у прочих (проба P1:
+ * хуки 775 и config 664 при umask 002; P11a: файл шаблона 0600 → 664, 0700 →
+ * 775). Каталоги — 0777 & ~umask; симлинки копируются симлинками (P11a).
+ * Каталог info/ появляется только вместе с info/exclude, hooks/ — только со
+ * своими файлами: с пустым --template= их у git НЕТ (проба P11b).
+ */
+
+/* Файл шаблона; существующий не трогаем (как git, проба P11c). */
+static void init_tpl_file(const char *path, const char *data, unsigned long len,
+                          int exec)
+{
+    create_with_mode(path, data, (size_t)len, exec ? 0777 : 0666);
+}
+
+/* info/exclude из шаблона. */
+static void init_tpl_info(const char *gitdir, const char *data,
+                          unsigned long len)
+{
+    char *dir = join_path(gitdir, "info");
+    char *path;
+
+    if (mkdir(dir, 0777) != 0 && errno != EEXIST)
+        fatal("cannot mkdir %s: %s", dir, strerror(errno));
+    path = join_path(dir, "exclude");
+    init_tpl_file(path, data, len, 0);
+    free(path);
+    free(dir);
+}
+
+/* Хуки из таблицы встроенного шаблона. */
+static void init_tpl_hooks(const char *gitdir, const struct mg_tpl_file *hooks)
+{
+    char *dir;
+    char *path;
+    size_t i;
+
+    if (hooks[0].name == NULL)
+        return;
+    dir = join_path(gitdir, "hooks");
+    if (mkdir(dir, 0777) != 0 && errno != EEXIST)
+        fatal("cannot mkdir %s: %s", dir, strerror(errno));
+    for (i = 0; hooks[i].name != NULL; i++) {
+        path = join_path(dir, hooks[i].name);
+        init_tpl_file(path, hooks[i].data, hooks[i].len, hooks[i].exec);
+        free(path);
+    }
+    free(dir);
+}
+
+/* Встроенный шаблон: байты шаблонов git, вшитые на сборке
+ * (minigit/templates.h). Пустая часть (нет description или info/exclude в
+ * шаблонах машины) просто пропускается. */
+static void init_tpl_builtin(const char *gitdir)
+{
+    char *path;
+
+    if (MINIGIT_TPL_DESCRIPTION_LEN > 0) {
+        path = join_path(gitdir, "description");
+        init_tpl_file(path, mg_tpl_description, MINIGIT_TPL_DESCRIPTION_LEN, 0);
+        free(path);
+    }
+    if (MINIGIT_TPL_EXCLUDE_LEN > 0)
+        init_tpl_info(gitdir, mg_tpl_exclude, MINIGIT_TPL_EXCLUDE_LEN);
+    init_tpl_hooks(gitdir, mg_tpl_hooks);
+}
+
+/* Файл целиком; NULL — файла нет (errno сохранён). */
+static char *init_read_file(const char *path, size_t *out_len)
+{
+    struct stat st;
+    char *data;
+    size_t done = 0;
+    int fd = open(path, O_RDONLY);
+
+    if (fd < 0)
+        return NULL;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return NULL;
+    }
+    data = xmalloc((size_t)st.st_size + 1);
+    while (done < (size_t)st.st_size) {
+        ssize_t n = read(fd, data + done, (size_t)st.st_size - done);
+
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            free(data);
+            return NULL;
+        }
+        if (n == 0)
+            break;
+        done += (size_t)n;
+    }
+    close(fd);
+    data[done] = '\0';
+    *out_len = done;
+    return data;
+}
+
+/* Один файл каталога шаблона → в gitdir. */
+static void init_tpl_copy_file(const char *src, const char *dst)
+{
+    struct stat st;
+    char *data;
+    size_t len = 0;
+
+    if (lstat(src, &st) != 0)
+        return;
+    if (S_ISLNK(st.st_mode)) {
+        char *target = xmalloc((size_t)st.st_size + 2);
+        ssize_t n = readlink(src, target, (size_t)st.st_size + 1);
+
+        if (n >= 0) {
+            target[n] = '\0';
+            if (symlink(target, dst) != 0 && errno != EEXIST)
+                fatal("cannot create symlink '%s': %s", dst, strerror(errno));
+        }
+        free(target);
+        return;
+    }
+    if (!S_ISREG(st.st_mode))
+        return;
+    data = init_read_file(src, &len);
+    if (data == NULL)
+        return;
+    init_tpl_file(dst, data, (unsigned long)len, (st.st_mode & 0111) != 0);
+    free(data);
+}
+
+/* Каталог шаблона целиком: обход каталога, подкаталоги — рекурсивно. */
+static void init_tpl_copy_dir(const char *src, const char *dst)
+{
+    DIR *dirp = opendir(src);
+    struct dirent *de;
+
+    if (dirp == NULL)
+        return;
+    if (mkdir(dst, 0777) != 0 && errno != EEXIST) {
+        closedir(dirp);
+        fatal("cannot mkdir %s: %s", dst, strerror(errno));
+    }
+    while ((de = readdir(dirp)) != NULL) {
+        struct stat st;
+        char *sp;
+        char *dp;
+        int is_dir;
+
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        sp = join_path(src, de->d_name);
+        dp = join_path(dst, de->d_name);
+        is_dir = lstat(sp, &st) == 0 && S_ISDIR(st.st_mode);
+        if (is_dir)
+            init_tpl_copy_dir(sp, dp);
+        else
+            init_tpl_copy_file(sp, dp);
+        free(sp);
+        free(dp);
+    }
+    closedir(dirp);
+}
+
+/* Шаблон целиком. tpl == NULL — встроенный (сборка), "" — шаблона нет
+ * (--template=; у git тогда ни description, ни hooks/, ни info/ — P11b),
+ * иначе каталог: несуществующий даёт предупреждение git и тоже ничего не
+ * копирует (P1f). */
+static void init_write_templates(const char *gitdir, const char *tpl)
+{
+    struct stat st;
+
+    if (tpl == NULL) {
+        init_tpl_builtin(gitdir);
+        return;
+    }
+    if (tpl[0] == '\0')
+        return;
+    if (stat(tpl, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "warning: templates not found in %s\n", tpl);
+        return;
+    }
+    init_tpl_copy_dir(tpl, gitdir);
+}
+
+/* --------------------------------------------- повторный init: config (срез 30)
+ *
+ * git не выбрасывает существующий config, а ПРАВИТ его: ключи
+ * core.repositoryformatversion, core.filemode и core.bare ставятся всегда,
+ * core.logallrefupdates — только если его ещё нет и репозиторий не голый
+ * (пробы P2a-P2k, P3a-P3g, P8a-P8e). Строка ключа в секции [core]
+ * переписывается канонически — «\tключ = значение» (P12a: «   Bare   =
+ * false» → «\tbare = false», комментарий в строке теряется — P12b);
+ * недостающий ключ дописывается сразу ПОСЛЕ последней строки ключа секции,
+ * до пустых строк и комментариев (P13a, P13b); нет секции [core] — она
+ * заводится в конце файла (P8c); файл без завершающего перевода строки его
+ * получает (P8d); повтор ключа — предупреждение, отказ 128, файл не меняется
+ * (P12c).
+ */
+struct init_cfg {
+    char **lines;               /* строки без '\n' */
+    size_t count;
+    size_t cap;
+};
+
+static void init_cfg_insert(struct init_cfg *c, size_t at, char *line)
+{
+    if (c->count == c->cap) {
+        c->cap = c->cap > 0 ? c->cap * 2 : 16;
+        c->lines = xrealloc(c->lines, c->cap * sizeof(*c->lines));
+    }
+    if (at < c->count)
+        memmove(c->lines + at + 1, c->lines + at,
+                (c->count - at) * sizeof(*c->lines));
+    c->lines[at] = line;
+    c->count++;
+}
+
+static void init_cfg_push(struct init_cfg *c, const char *line, size_t len)
+{
+    char *copy = xmalloc(len + 1);
+
+    memcpy(copy, line, len);
+    copy[len] = '\0';
+    init_cfg_insert(c, c->count, copy);
+}
+
+static void init_cfg_release(struct init_cfg *c)
+{
+    size_t i;
+
+    for (i = 0; i < c->count; i++)
+        free(c->lines[i]);
+    free(c->lines);
+    c->lines = NULL;
+    c->count = 0;
+    c->cap = 0;
+}
+
+/* Деление файла на строки: последняя может быть без '\n'. */
+static void init_cfg_parse(struct init_cfg *c, const char *data, size_t len)
+{
+    size_t pos = 0;
+
+    while (pos < len) {
+        const char *nl = memchr(data + pos, '\n', len - pos);
+        size_t end = nl != NULL ? (size_t)(nl - data) : len;
+
+        init_cfg_push(c, data + pos, end - pos);
+        pos = end + 1;
+    }
+}
+
+static int init_cfg_ci_equal(const char *a, const char *b)
+{
+    while (*a != '\0' && *b != '\0') {
+        char ca = *a;
+        char cb = *b;
+
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (char)(cb - 'A' + 'a');
+        if (ca != cb)
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+/* Заголовок секции: «[core]» → "core"; подсекция — отдельным флагом. */
+static int init_cfg_header(const char *line, char *name, size_t cap, int *sub)
+{
+    const char *p = line;
+    size_t n = 0;
+
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p != '[')
+        return 0;
+    p++;
+    while (*p != '\0' && *p != ']' && *p != ' ' && *p != '\t') {
+        if (n + 1 < cap)
+            name[n++] = *p;
+        p++;
+    }
+    name[n] = '\0';
+    *sub = *p != ']';
+    return 1;
+}
+
+/* Имя ключа строки: до «=», пробела или конца строки (0 — это не ключ). */
+static int init_cfg_key(const char *line, char *name, size_t cap)
+{
+    const char *p = line;
+    size_t n = 0;
+
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p == '\0' || *p == '#' || *p == ';' || *p == '[')
+        return 0;
+    while (*p != '\0' && *p != '=' && *p != ' ' && *p != '\t') {
+        if (n + 1 < cap)
+            name[n++] = *p;
+        p++;
+    }
+    name[n] = '\0';
+    return n > 0;
+}
+
+/* Где ключ в секции [core] и куда дописывать недостающий. */
+struct init_cfg_loc {
+    int have_section;
+    size_t insert_at;
+    int have_key;
+    size_t first;
+    int multiple;
+};
+
+static void init_cfg_locate(struct init_cfg *c, const char *key,
+                            struct init_cfg_loc *loc)
+{
+    char name[128];
+    int sub = 0;
+    int in_core = 0;
+    size_t i;
+
+    memset(loc, 0, sizeof(*loc));
+    loc->insert_at = c->count;
+    for (i = 0; i < c->count; i++) {
+        if (init_cfg_header(c->lines[i], name, sizeof(name), &sub)) {
+            if (in_core)
+                break;                  /* секция [core] кончилась */
+            if (!sub && init_cfg_ci_equal(name, "core")) {
+                in_core = 1;
+                loc->have_section = 1;
+                loc->insert_at = i + 1; /* пустая секция: сразу за заголовком */
+            }
+            continue;
+        }
+        if (!in_core)
+            continue;
+        if (!init_cfg_key(c->lines[i], name, sizeof(name)))
+            continue;
+        loc->insert_at = i + 1;         /* после последней строки ключа */
+        if (!init_cfg_ci_equal(name, key))
+            continue;
+        if (!loc->have_key) {
+            loc->have_key = 1;
+            loc->first = i;
+        } else {
+            loc->multiple = 1;
+        }
+    }
+}
+
+/* Поставить core.<key> = <value>: 0 — успех, 128 — повтор ключа (как git). */
+static int init_cfg_set(struct init_cfg *c, const char *key, const char *value)
+{
+    struct init_cfg_loc loc;
+    char *line;
+    size_t need;
+
+    init_cfg_locate(c, key, &loc);
+    if (loc.have_key && loc.multiple) {
+        fprintf(stderr, "warning: core.%s has multiple values\n", key);
+        fprintf(stderr, "fatal: could not set 'core.%s' to '%s'\n", key, value);
+        return 128;
+    }
+    need = strlen(key) + strlen(value) + 8;
+    line = xmalloc(need);
+    snprintf(line, need, "\t%s = %s", key, value);
+    if (!loc.have_section) {
+        init_cfg_push(c, "[core]", 6);
+        init_cfg_insert(c, c->count, line);
+    } else if (loc.have_key) {
+        free(c->lines[loc.first]);
+        c->lines[loc.first] = line;
+    } else {
+        init_cfg_insert(c, loc.insert_at, line);
+    }
+    return 0;
+}
+
+/* Запись файла целиком (существующие права сохраняются: O_TRUNC). */
+static void init_write_file(const char *path, const char *data, size_t len)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    size_t done = 0;
+
+    if (fd < 0)
+        fatal("cannot create '%s': %s", path, strerror(errno));
+    while (done < len) {
+        ssize_t n = write(fd, data + done, len - done);
+
+        if (n < 0) {
+            int saved = errno;
+
+            if (saved == EINTR)
+                continue;
+            close(fd);
+            fatal("cannot write '%s': %s", path, strerror(saved));
+        }
+        done += (size_t)n;
+    }
+    close(fd);
+}
+
+/* config целиком: 0 — успех, 128 — повтор ключа. */
+static int init_config_merge(const char *path, int bare, int filemode)
+{
+    const char *fm = filemode ? "true" : "false";
+    struct init_cfg c;
+    char *data;
+    size_t len = 0;
+    size_t i;
+    int rc = 0;
+
+    data = init_read_file(path, &len);
+    if (data == NULL || len == 0) {
+        size_t tlen = 0;
+        char *text = init_config_text(bare, filemode, &tlen);
+
+        if (data == NULL)
+            create_with(path, text, tlen);  /* файла нет — O_EXCL */
+        else
+            init_write_file(path, text, tlen);
+        free(text);
+        free(data);
+        return 0;
+    }
+    memset(&c, 0, sizeof(c));
+    init_cfg_parse(&c, data, len);
+    if ((rc = init_cfg_set(&c, "repositoryformatversion", "0")) == 0
+            && (rc = init_cfg_set(&c, "filemode", fm)) == 0
+            && (rc = init_cfg_set(&c, "bare", bare ? "true" : "false")) == 0
+            && !bare) {
+        struct init_cfg_loc loc;
+
+        init_cfg_locate(&c, "logallrefupdates", &loc);
+        if (!loc.have_key)
+            rc = init_cfg_set(&c, "logallrefupdates", "true");
+    }
+    if (rc == 0) {
+        size_t total = 0;
+        size_t pos = 0;
+        char *out;
+
+        for (i = 0; i < c.count; i++)
+            total += strlen(c.lines[i]) + 1;
+        out = xmalloc(total + 1);
+        for (i = 0; i < c.count; i++) {
+            size_t l = strlen(c.lines[i]);
+
+            memcpy(out + pos, c.lines[i], l);
+            pos += l;
+            out[pos++] = '\n';
+        }
+        out[pos] = '\0';
+        /* Байты не изменились — файл не трогаем: повторный init на готовом
+         * репозитории тогда не меняет .git (стенд 24 сверяет слепок). */
+        if (pos != len || memcmp(out, data, len) != 0)
+            init_write_file(path, out, pos);
+        free(out);
+    }
+    init_cfg_release(&c);
+    free(data);
+    return rc;
+}
+
+/* Время каталога обратно: проба — временный файл, а повторный init на
+ * готовом репозитории не должен менять .git (стенд 24 сверяет слепок путей,
+ * размеров и mtime ДО и ПОСЛЕ). Содержимое каталога после пробы то же. */
+static void init_restore_time(const char *path, const struct stat *before)
+{
+    struct timespec times[2];
+
+    times[0] = before->st_atim;
+    times[1] = before->st_mtim;
+    utimensat(AT_FDCWD, path, times, 0);
+}
+
+/* Проба файловой системы на бит исполнения (долг C-6, пункт C): файл с
+ * правами 0777 в gitdir; остался бит — filemode = true. Временный файл и
+ * время каталога убираются за собой. Не удалось создать файл — считаем, что
+ * бит держится (умолчание git на POSIX). */
+static int init_filemode_probe(const char *gitdir)
+{
+    struct stat before;
+    int have_before = stat(gitdir, &before) == 0;
+    char name[64];
+    int i;
+    int result = 1;
+
+    for (i = 0; i < 16; i++) {
+        struct stat st;
+        char *path;
+        int fd;
+
+        snprintf(name, sizeof(name), "fm%ld.%d", (long)getpid(), i);
+        path = join_path(gitdir, name);
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0777);
+        if (fd < 0) {
+            int saved = errno;
+
+            free(path);
+            if (saved != EEXIST)
+                break;
+            continue;
+        }
+        if (fstat(fd, &st) == 0)
+            result = (st.st_mode & S_IXUSR) != 0;
+        close(fd);
+        unlink(path);
+        free(path);
+        break;
+    }
+    if (have_before)
+        init_restore_time(gitdir, &before);
+    return result;
+}
+
 /* Раскладка git: <dir>/.git (или сам <dir> у голого репозитория). */
 static int init_git_layout(const char *dir, const char *branch_arg,
-                           const char *cfg_branch, int bare, int quiet)
+                           const char *cfg_branch, int bare, int quiet,
+                           const char *tpl)
 {
     struct stat st;
     char *gitdir = bare ? xstrdup(dir) : join_path(dir, ".git");
     char *head_path;
     char *config_path;
     char *path;
-    char *hook_dir;
     char *head_text;
     const char *branch;
     size_t head_len = 0;
     int reinit = 0;
     int show_hint = 0;
+    int filemode;
     size_t i;
 
-    /* Каталог занят файлом: у git «fatal: cannot mkdir <путь>: File exists»
-     * и код 128 (проба P11). */
-    if (stat(dir, &st) == 0 && !S_ISDIR(st.st_mode)) {
+    /* Каталог занят файлом или висячим симлинком: у git «fatal: cannot mkdir
+     * <путь>: File exists» и код 128 (пробы P11, P13f, P13g). */
+    if (lstat(dir, &st) == 0 && (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode))) {
         fprintf(stderr, "fatal: cannot mkdir %s: File exists\n", dir);
         free(gitdir);
         return 128;
     }
-    mkdir_p(gitdir);
+    init_mkdir_p(dir);
+    if (!bare && mkdir(gitdir, 0777) != 0 && errno != EEXIST)
+        fatal("cannot mkdir %s: %s", gitdir, strerror(errno));
     head_path = join_path(gitdir, "HEAD");
     if (stat(head_path, &st) == 0)
         reinit = 1;
-    /* Шаблон (refs/, info/, hooks/) — как у git, ДО проверки имени ветки. */
-    for (i = 0; init_dirs_template[i] != NULL; i++) {
-        path = join_path(gitdir, init_dirs_template[i]);
+    /* Шаблон — как у git, ДО проверки имени ветки: байты git (или каталог
+     * --template/$GIT_TEMPLATE_DIR). refs/ git создаёт сам. */
+    init_write_templates(gitdir, tpl);
+    for (i = 0; init_dirs_refs[i] != NULL; i++) {
+        path = join_path(gitdir, init_dirs_refs[i]);
         if (mkdir(path, 0777) != 0 && errno != EEXIST)
-            fatal("cannot mkdir '%s': %s", path, strerror(errno));
+            fatal("cannot mkdir %s: %s", path, strerror(errno));
         free(path);
     }
+    /* config: канонический текст свежего репозитория либо правка
+     * существующего (долг C-6, пункт B). filemode — по пробе ФС (пункт C). */
+    filemode = init_filemode_probe(gitdir);
     config_path = join_path(gitdir, "config");
-    if (bare)
-        create_with(config_path, init_config_bare,
-                    sizeof(init_config_bare) - 1);
-    else
-        create_with(config_path, init_config_worktree,
-                    sizeof(init_config_worktree) - 1);
-    path = join_path(gitdir, "description");
-    create_with(path, init_description, sizeof(init_description) - 1);
-    free(path);
-    path = join_path(gitdir, "info/exclude");
-    create_with(path, init_exclude, sizeof(init_exclude) - 1);
-    free(path);
-    /* Примеры хуков — права 0777 & ~umask, как у git (P26, P28). */
-    hook_dir = join_path(gitdir, "hooks");
-    for (i = 0; init_hooks[i] != NULL; i++) {
-        path = join_path(hook_dir, init_hooks[i]);
-        create_with_mode(path, init_hook_stub, sizeof(init_hook_stub) - 1,
-                         0777);
-        free(path);
+    if (init_config_merge(config_path, bare, filemode) != 0) {
+        free(config_path);
+        free(head_path);
+        free(gitdir);
+        return 128;
     }
+    free(config_path);
     /* Имя ветки проверяется ПОСЛЕ шаблона и config, но ДО objects/ и HEAD —
      * так же, как у git (проба 22-b-invalid: часть раскладки уже на диске).
      * На готовом репозитории не проверяется вовсе: «-b» там игнорируется с
@@ -4602,8 +5235,6 @@ static int init_git_layout(const char *dir, const char *branch_arg,
         if (!init_branch_valid(branch_arg)) {
             fprintf(stderr, "fatal: invalid initial branch name: '%s'\n",
                     branch_arg);
-            free(hook_dir);
-            free(config_path);
             free(head_path);
             free(gitdir);
             return 128;
@@ -4614,8 +5245,6 @@ static int init_git_layout(const char *dir, const char *branch_arg,
             fprintf(stderr,
                     "fatal: invalid branch name: init.defaultBranch = %s\n",
                     cfg_branch);
-            free(hook_dir);
-            free(config_path);
             free(head_path);
             free(gitdir);
             return 128;
@@ -4645,8 +5274,6 @@ static int init_git_layout(const char *dir, const char *branch_arg,
      * не задано ни -b, ни init.defaultBranch; -q глушит и его (P3, S1). */
     if (show_hint && !quiet)
         fputs(init_hint, stderr);
-    free(hook_dir);
-    free(config_path);
     free(head_path);
     free(gitdir);
     return 0;
@@ -4707,13 +5334,58 @@ static int init_store_layout(const char *dir, const char *branch, int quiet)
     return rc;
 }
 
-/* minigit init [-q|--quiet] [--bare] [-b <ветка>] [--server] [<каталог>]
+static void unsupported(const char *what, const char *why) MG_NORETURN;
+
+/* Опция, которая принимает значение: «--имя=значение» или «--имя значение».
+ * Возвращает 1, если аргумент ей соответствует; значение кладётся в value.
+ * Без значения — одна строка ошибки и код 129, без usage (проба P13). */
+static int init_opt_value(const char *arg, int argc, char **argv, int *index,
+                          const char *name, const char **value)
+{
+    size_t len = strlen(name);
+
+    if (strncmp(arg, name, len) != 0)
+        return 0;
+    if (arg[len] == '=') {
+        *value = arg + len + 1;
+        return 1;
+    }
+    if (arg[len] != '\0')
+        return 0;
+    if (*index + 1 >= argc) {
+        fprintf(stderr, "error: option `%s' requires a value\n", name + 2);
+        exit(129);
+    }
+    *value = argv[++*index];
+    return 1;
+}
+
+/* boolean-опция с «=значением»: у git «error: option <имя> takes no value»
+ * и код 129 без usage (проба P9e). */
+static int init_opt_has_value(const char *arg, const char *name)
+{
+    size_t len = strlen(name);
+
+    return strncmp(arg, name, len) == 0 && arg[len] == '=';
+}
+
+/* minigit init [-q|--quiet] [--bare] [--template=<каталог>]
+ *               [-b <ветка>] [--object-format=sha1] [--ref-format=files]
+ *               [--server] [<каталог>]
  *
  * -q/--quiet (срез 17) подавляет печать: у git — и «Initialized empty …», и
- * «Reinitialized existing …», и совет про имя ветки (P3, P36, S1).
- * --bare — раскладка голого репозитория прямо в <каталоге> (без слоя .git).
+ * «Reinitialized existing …», и совет про имя ветки (P3, P36, S1);
+ * --no-quiet его снимает (P9f: git принимает --[no-]quiet).
+ * --bare/--no-bare — раскладка голого репозитория прямо в <каталоге> (без
+ * слоя .git); --no-bare то же, что отсутствие флага (пробы P2g, P14).
  * -b/--initial-branch и -c init.defaultBranch меняют имя начальной ветки,
  * встроенное имя — master (P4, P5b, P23, P40).
+ * --template=<каталог>, --no-template и $GIT_TEMPLATE_DIR — источник
+ * шаблонов (срез 30): флаг перекрывает переменную, переменная — встроенные
+ * шаблоны; «--template=» — БЕЗ шаблона (P11b), --no-template ничего не
+ * меняет (P9b).
+ * --object-format и --ref-format принимаются только со значениями, которые
+ * мини-гит умеет (sha1 и files); прочие — «не поддержано» 129.
  * --server — СВОЁ хранилище мини-гита (objects.idx + objects.bin +
  * refs.list) вместо раскладки git: им пользуются стенды и инструменты,
  * которые работают с хранилищем сервера.
@@ -4725,6 +5397,9 @@ static int cmd_init(int argc, char **argv)
     const char *cfg_branch;
     const char *dir;
     const char *branch;
+    const char *tpl_arg = NULL;
+    const char *value;
+    int tpl_given = 0;
     int bare = 0;
     int quiet = 0;
     int server = 0;
@@ -4738,8 +5413,17 @@ static int cmd_init(int argc, char **argv)
             end_opts = 1;
             continue;
         }
+        if (!end_opts && strcmp(arg, "-h") == 0) {
+            /* У git usage уходит в STDOUT и код 129 (проба P4a). */
+            usage_init_full(stdout);
+            return 129;
+        }
         if (!end_opts && strcmp(arg, "--bare") == 0) {
             bare = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-bare") == 0) {
+            bare = 0;
             continue;
         }
         if (!end_opts && strcmp(arg, "--server") == 0) {
@@ -4751,8 +5435,37 @@ static int cmd_init(int argc, char **argv)
             quiet = 1;
             continue;
         }
-        if (!end_opts && (strcmp(arg, "-b") == 0
-                          || strcmp(arg, "--initial-branch") == 0)) {
+        if (!end_opts && strcmp(arg, "--no-quiet") == 0) {
+            quiet = 0;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-template") == 0) {
+            /* Как у git: шаблон по умолчанию, поведение не меняется (P9b). */
+            tpl_arg = NULL;
+            tpl_given = 0;
+            continue;
+        }
+        if (!end_opts && (init_opt_has_value(arg, "--bare")
+                          || init_opt_has_value(arg, "--no-bare")
+                          || init_opt_has_value(arg, "--quiet")
+                          || init_opt_has_value(arg, "--no-quiet")
+                          || init_opt_has_value(arg, "--no-template"))) {
+            /* У git — одна строка ошибки без usage (пробы P9e, P9f). */
+            size_t n = 0;
+
+            while (arg[2 + n] != '=')
+                n++;
+            fprintf(stderr, "error: option `%.*s' takes no value\n",
+                    (int)n, arg + 2);
+            return 129;
+        }
+        if (!end_opts && init_opt_value(arg, argc, argv, &i, "--template",
+                                        &value)) {
+            tpl_arg = value;
+            tpl_given = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "-b") == 0) {
             if (i + 1 >= argc) {
                 /* У git — только эта строка и код 129, без usage (P41). */
                 fputs("error: switch `b' requires a value\n", stderr);
@@ -4761,24 +5474,52 @@ static int cmd_init(int argc, char **argv)
             branch_arg = argv[++i];
             continue;
         }
+        if (!end_opts && init_opt_value(arg, argc, argv, &i,
+                                        "--initial-branch", &value)) {
+            branch_arg = value;
+            continue;
+        }
         if (!end_opts && strncmp(arg, "--initial-branch=", 17) == 0) {
             branch_arg = arg + 17;
             continue;
         }
+        if (!end_opts && init_opt_value(arg, argc, argv, &i, "--object-format",
+                                        &value)) {
+            if (strcmp(value, "sha1") != 0)
+                unsupported("--object-format=<hash>",
+                            "ядро считает SHA-1: формат объекта пишется в "
+                            "config и меняет всю базу объектов");
+            continue;
+        }
+        if (!end_opts && init_opt_value(arg, argc, argv, &i, "--ref-format",
+                                        &value)) {
+            if (strcmp(value, "files") != 0)
+                unsupported("--ref-format=<format>",
+                            "ссылки лежат файлами (refs/ и packed-refs): "
+                            "reftable требует своего формата базы");
+            continue;
+        }
+        if (!end_opts && init_opt_value(arg, argc, argv, &i,
+                                        "--separate-git-dir", &value))
+            unsupported("--separate-git-dir",
+                        "раскладка .git внутри каталога: файл-указатель .git "
+                        "и вынесенный gitdir не поддержаны");
+        if (!end_opts && strncmp(arg, "--shared", 8) == 0
+                && (arg[8] == '\0' || arg[8] == '='))
+            unsupported("--shared",
+                        "права группы и core.sharedRepository не меняются: "
+                        "файлы пишутся по umask");
         if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
             unknown_flag(arg);
-            usage_init();
+            usage_init_full(stderr);
             return 129;
         }
         if (dir_arg != NULL) {
-            usage_init();
+            /* У git — короткая форма usage без строки ошибки (P14). */
+            usage_init_short();
             return 129;
         }
         dir_arg = arg;
-    }
-    if (dir_arg != NULL && dir_arg[0] == '\0') {
-        usage_init();
-        return 129;
     }
     /* Каталог не назван — «здесь»: у git это текущий каталог (P31, Z12), а у
      * мини-гита его роль играет store_dir() (-C, иначе MINIGIT_DIR, иначе
@@ -4789,8 +5530,17 @@ static int cmd_init(int argc, char **argv)
      * целевого каталога), «-c» по-прежнему поверх, «-b» — поверх всего. */
     cfg_init_target(dir, bare || server);
     cfg_branch = cfg_get("init.defaultBranch");
+    /* Источник шаблонов: --template (флаг) → $GIT_TEMPLATE_DIR → встроенные
+     * байты шаблонов git, вшитые при сборке. Пустая строка флага —
+     * «без шаблона» (P11b). */
+    if (!tpl_given) {
+        const char *env = getenv("GIT_TEMPLATE_DIR");
+
+        tpl_arg = env;
+    }
     if (!server)
-        return init_git_layout(dir, branch_arg, cfg_branch, bare, quiet);
+        return init_git_layout(dir, branch_arg, cfg_branch, bare, quiet,
+                               tpl_arg);
     /* Своё хранилище: повторный init здесь по-прежнему отказ (правило среза
      * 8), поэтому имя ветки проверяется всегда. */
     if (branch_arg != NULL) {

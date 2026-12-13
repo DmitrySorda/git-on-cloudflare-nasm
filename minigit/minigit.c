@@ -855,7 +855,7 @@ static void MG_NORETURN git_object_hash_mismatch(const char *computed,
  *     «размер базы + размер дельты» и удваивается до успеха, общий предел —
  *     256 МиБ, как у свободных объектов (срез 22).
  *
- * Кэш разжатых объектов — LRU по ключу (пак, смещение): 512 гнёзд и 32 МиБ
+ * Кэш разжатых объектов — LRU по ключу (пак, смещение): 2048 гнёзд и 64 МиБ
  * суммарного тела. Записи, которые сейчас читает цепочка (refs > 0), не
  * вытесняются: база живёт, пока к ней применяют дельту. Кэш нужен потому,
  * что цепочки длинные, а базы соседних объектов часто перекрываются.
@@ -864,8 +864,8 @@ static void MG_NORETURN git_object_hash_mismatch(const char *computed,
 #define PACK_TRAILER_LEN 20u      /* SHA-1 пака в конце файла */
 #define PACK_DEPTH_MAX   64u      /* предел глубины цепочки дельт */
 #define PACK_OBJ_CAP_MAX ((uint64_t)256 << 20)  /* предел тела, как в срезе 22 */
-#define PACK_CACHE_BYTES ((uint64_t)32 << 20)   /* предел кэша разжатых тел */
-#define PACK_CACHE_SLOTS 512u                   /* гнёзд кэша (LRU) */
+#define PACK_CACHE_BYTES ((uint64_t)64 << 20)   /* предел кэша разжатых тел */
+#define PACK_CACHE_SLOTS 2048u                  /* гнёзд кэша (LRU) */
 
 /* Одна пара .idx + .pack в памяти. */
 struct git_pack {
@@ -905,7 +905,7 @@ static unsigned long long git_pobj_tick;
 /* Срез 23c: индекс кэша по ключу (пак, смещение) — цепочки в гнёздах.
  * Раньше поиск был линейным проходом по 512 гнёздам на КАЖДОЕ обращение и на
  * каждую вставку: на цепочках дельт это давало 5 мс из 35 (фикстура big). */
-#define PACK_CACHE_BUCKETS 1024u
+#define PACK_CACHE_BUCKETS 4096u
 static size_t git_pobj_bucket[PACK_CACHE_BUCKETS];  /* гнездо + 1, 0 — пусто */
 static size_t git_pobj_next[PACK_CACHE_SLOTS];      /* гнездо + 1, 0 — конец */
 

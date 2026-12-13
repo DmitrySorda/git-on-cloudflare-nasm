@@ -3298,6 +3298,42 @@ x86-64 ядром: поток вырос с 372 до 141651 байта и сов
 в `delta_apply` курсор после varint-хелпера не переносился в основной регистр. Ловились
 трассировкой `qemu-aarch64 -one-insn-per-tb -d in_asm,cpu`.
 
+## 76. Этап 66: порт на AArch64 — партия 4 (deflate и inflate целиком)
+
+Репозиторий `aarch64-kernel`, коммит b0adca7. Перенесено: `src/deflate.S` (1597 строк) — сжатие
+целиком (put_bits/put_huff/put_literal/put_match, LZ77-цепочки с хешем 13 бит и кольцом 32768,
+lz_tokenize с отложенным совпадением, count_tokens, build_clc, cost_fixed/cost_dynamic,
+emit_block/emit_dynamic, deflate_fixed/deflate_dyn/deflate_dyn_lim/deflate_multi, таблицы
+len/dist — 237 байт .rodata байт в байт как в x86-64) и `src/inflate.S` (1381 строка) —
+разжатие целиком (BTYPE 00/01/10, обрезка, NLEN, канонические коды и быстрые таблицы на 9 бит,
+копирование совпадений, Adler-32, коды inf_err 1..9, inflate_lim с проверкой предела до записи).
+
+Стенд модулей (независимая пересборка оркестратором с нуля): crc32 16, adler32 43, sha1 33,
+sha256 33, b64 93, ofsdelta 23, delta 155, huff 48, deflate 264, inflate 615 — все PASS;
+check-tables PASS; дифференциал с x86-64 ядром: поток вырос с 141 651 до 2 023 047 байт и
+совпадает байт в байт (сжатие, разжатие, частичный вывод при отказах, inf_err, адрес первого
+байта за zlib-потоком). `make X86DIR=/nonexistent` — честный SKIP.
+
+Векторы: deflate — модель компрессора на 33 входах × 4 режима (132 прогона; каждый поток
+разжат zlib; на границах 0/1/2/3/55/56/63/64/65, 32767/32768/65535/65536, нули, повторы,
+случайные, предел блока 4096 и 100); inflate — 470 потоков, 615 проверок (уровни zlib 0/1/6/9,
+stored с LEN=0 и 65535, Z_FIXED, смешанные блоки, обрезка на каждом байте первых 64 байт,
+16 ручных битых потоков, 332 фаззинг-случая).
+
+Грабли (повторились — поставлен барьер): `bl` затирает lr (в huff_decode и inf_fast_decode
+правило из партии 3 пришлось применить снова) и callee-saved, которые функция использует, но
+не сохраняет (x25/x26 в deflate_fixed, x23 в deflate_dyn_lim); теперь все функции с `bl`
+имеют кадр. Ловились трассировкой `qemu -one-insn-per-tb` и дифференциалом.
+
+Ограничения партии: скорость не тюнилась (побайтовые сравнение и копирование вместо SIMD);
+модули нереентерабельны (состояние в .bss, как в x86-64); только user-mode qemu; BE не цель;
+`deflate_stored` в x86-64 ядре не существует — блоки BTYPE=00 проверяются со стороны разжатия.
+
+Осталось по порту: модули 8–9 (pack, objmodel, refs, idxhash — в работе; затем odb, odbio,
+history, packread, deltaapply), 10 (capi под AAPCS64), сборка драйвера под aarch64 (NDK 27.3
+проверен: aarch64-linux-android21-clang собирает Android-ELF) и прогоны на подключённом
+Android-устройстве (харнессы статически собраны без libc; подготовлен `build/device-pack.tgz`).
+
 Не перенесено (следующий срез): deflate/inflate (модуль 7б) — count_tokens, build_clc,
 cost_*, emit_*, lz_token*, deflate_dyn/_lim/_multi; затем pack/objmodel, refs/odb/odbio/history/
 idxhash, packread/deltaapply/capi. Скорость не тюнинговалась; sha1/sha256 и хеш-таблицы

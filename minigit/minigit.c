@@ -117,6 +117,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <pwd.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -217,9 +218,9 @@ static char *repo_override_dir;
  *     меняет HEAD), неизвестные ключи принимаются молча (P21);
  *   * порядок с -C не важен: подмены применяются к тому каталогу, в котором
  *     команда оказалась после всех -C (Z9).
- * Чтение ФАЙЛОВ конфигурации мини-гиту по-прежнему недоступно (срез 29):
- * карта подмен — единственный источник «конфигурации», и она живёт только
- * внутри одного вызова. */
+ * Срез 71 добавил ЧТЕНИЕ ФАЙЛОВ конфигурации (system → global → local →
+ * config.worktree → «-c», с include/includeIf): теперь это НИЖНИЕ слои, а
+ * карта подмен «-c» — верхний, см. «файлы конфигурации git (срез 71)» ниже. */
 struct cfg_override {
     char *name;
     char *value;
@@ -357,10 +358,14 @@ static void usage_main(void)
           "   gc                Cleanup unnecessary files and optimize the local repository\n"
           "\n"
           "with -C <path> the repository is searched from that directory, as git\n"
-          "does; a real .git is read and written (slices 20-35).  -c <name>=<value>\n"
-          "overrides configuration for one run, as git does: only init.defaultBranch\n"
-          "(init) and user.*/author.*/committer.* (commit-tree) are looked at;\n"
-          "other keys are accepted and ignored, as git ignores unknown ones.\n"
+          "does; a real .git is read and written (slices 20-35).  Configuration\n"
+          "is read from FILES as git does (system, global, .git/config,\n"
+          "config.worktree, include/includeIf), and -c <name>=<value> overrides\n"
+          "them for one run.  Looked at: init.defaultBranch (init),\n"
+          "user.*/author.*/committer.* (commit-tree, fast-import),\n"
+          "receive.denyCurrentBranch and core.bare (push receiver),\n"
+          "gc.pruneExpire/gc.cruftPacks (gc), push.followTags (push); other keys\n"
+          "are accepted and ignored, as git ignores unknown ones.\n"
           "init writes a real git layout (<dir>/.git) by default; --server creates\n"
           "minigit's own store (objects.idx + objects.bin + refs.list).\n",
           stderr);
@@ -3281,18 +3286,980 @@ static void cfg_override_add(const char *arg)
     cfg_override_count++;
 }
 
-/* Последнее значение ключа: повторы побеждают в порядке появления (P19). */
+/* ================= файлы конфигурации git (срез 71) ====================
+ *
+ * До этого среза единственным источником настроек была глобальная опция
+ * «-c». Настоящий git читает ФАЙЛЫ; порядок слоёв (побеждает последний),
+ * снятый пробами build/minigit-27_probe_*.log (git 2.53.0, LC_ALL=C):
+ *
+ *   1. системный: $GIT_CONFIG_SYSTEM, иначе /etc/gitconfig; при заданном
+ *      GIT_CONFIG_NOSYSTEM не читается вовсе — даже если GIT_CONFIG_SYSTEM
+ *      назван (проба 26);
+ *   2. глобальный: $GIT_CONFIG_GLOBAL, если задан, — ВМЕСТО пары ниже;
+ *      иначе $XDG_CONFIG_HOME/git/config (или ~/.config/git/config), затем
+ *      ~/.gitconfig: читаются оба, второй побеждает (проба 3);
+ *   3. локальный: <общий каталог репозитория>/config — обычно .git/config;
+ *   4. рабочего дерева: <gitdir>/config.worktree, только при
+ *      extensions.worktreeConfig = true (проба 27);
+ *   5. «-c» — поверх всего, что в файлах (проба 11).
+ *
+ * Битый файл — не мелочь: ЛЮБАЯ команда git падает РАНЬШЕ дела с текстом
+ * «fatal: bad config line <N> in file <путь>» и кодом 128 (пробы 20, 21, 33).
+ * Путь у локального файла относительный, от корня рабочего дерева —
+ * «.git/config» даже из подкаталога (проба 28), у голого репозитория
+ * «./config» (проба 41). Правила разбора — проба A: секции и подсекции
+ * (секция и ключ в нижнем регистре, подсекция как написана), кавычки с
+ * экранированием \n \t \b \\ \", комментарии «#» и «;» вне кавычек,
+ * продолжение строки обратным слэшем, ключ без «=» — истина.
+ *
+ * include/includeIf: include.path читается НА МЕСТЕ директивы (порядок
+ * «последний побеждает» как у git), глубина — до 10, на 11-м отказ
+ * «fatal: exceeded maximum include depth (10) while including …», так же
+ * ловится цикл (пробы 13, 14); отсутствующий файл молча пропускается
+ * (проба 15); «~» и относительный путь считаются от каталога включающего
+ * файла. Условие includeIf «gitdir:<шаблон>» сравнивается с абсолютным
+ * путём git-каталога (шаблон с «/» на конце — префикс, иначе точное
+ * совпадение; пробы 12, 29).
+ *
+ * НЕ поддержано (названо в отчёте среза): includeIf с условиями onbranch и
+ * hasconfig, подстановочные знаки (*, ?, []) в gitdir, «~user»,
+ * GIT_CONFIG_PARAMETERS, core.worktree/core.fileMode, gc.reflogExpire*.
+ */
+
+#define CFG_MAX_INCLUDE_DEPTH 10
+
+static unsigned char *read_file_if_exists(const char *path, uint64_t *out_len);
+static char *dir_part(const char *path);
+static char *join_relative(const char *base, const char *value);
+
+struct cfg_entry {
+    char *name;                 /* «секция[.подсекция].ключ»: секция и ключ строчными */
+    char *value;                /* значение; «true» — ключ без «=» */
+};
+
+struct cfg_table {
+    struct cfg_entry *items;
+    size_t count;
+    size_t cap;
+};
+
+struct cfg_buf {
+    char *data;
+    size_t len;
+    size_t cap;
+};
+
+/* Файлы одного процесса: все слои подряд, в порядке git. */
+static struct cfg_table cfg_files;
+static struct cfg_table *cfg_sink = &cfg_files;
+static int cfg_files_done;      /* слои уже прочитаны */
+static int cfg_skip_local;      /* init: config текущего каталога не читается */
+static size_t cfg_global_count; /* записей до локального слоя: для приёмника */
+static char *cfg_condition_gitdir; /* git-каталог init: для includeIf */
+static jmp_buf cfg_fail_jmp;    /* мягкий режим: config чужого репозитория */
+static int cfg_soft_error;
+
+static int cfg_alpha(int c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static int cfg_alnum(int c)
+{
+    return cfg_alpha(c) || (c >= '0' && c <= '9');
+}
+
+static int cfg_lower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
+}
+
+/* Префикс и суффикс без учёта регистра: имена директив у git нечувствительны
+ * к регистру, путь в условии includeIf — чувствителен. */
+static int cfg_prefix_ci(const char *text, const char *prefix, size_t len)
+{
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        if (text[i] == '\0'
+            || cfg_lower((unsigned char)text[i])
+               != cfg_lower((unsigned char)prefix[i]))
+            return 0;
+    }
+    return 1;
+}
+
+static int cfg_suffix_ci(const char *text, const char *suffix)
+{
+    size_t text_len = strlen(text);
+    size_t suffix_len = strlen(suffix);
+
+    if (text_len < suffix_len)
+        return 0;
+    return cfg_prefix_ci(text + text_len - suffix_len, suffix, suffix_len);
+}
+
+static const char *cfg_env(const char *name)
+{
+    const char *value = getenv(name);
+
+    return (value != NULL && value[0] != '\0') ? value : NULL;
+}
+
+/* Логическое значение как у git: true/yes/on/1, false/no/off/0, пусто —
+ * ложь, число — истина, если не ноль (проба 4). 0 — значение не булево. */
+static int cfg_bool_value(const char *value, int *out)
+{
+    const char *p;
+
+    if (value == NULL)
+        return 0;
+    if (value[0] == '\0') {
+        *out = 0;
+        return 1;
+    }
+    if (cfg_same(value, "true") || cfg_same(value, "yes")
+        || cfg_same(value, "on")) {
+        *out = 1;
+        return 1;
+    }
+    if (cfg_same(value, "false") || cfg_same(value, "no")
+        || cfg_same(value, "off")) {
+        *out = 0;
+        return 1;
+    }
+    if (value[0] < '0' || value[0] > '9')
+        return 0;
+    *out = 0;
+    for (p = value; *p >= '0' && *p <= '9'; p++) {
+        if (*p != '0')
+            *out = 1;
+    }
+    return 1;
+}
+
+static void cfg_buf_init(struct cfg_buf *buf)
+{
+    buf->cap = 32;
+    buf->len = 0;
+    buf->data = xmalloc(buf->cap);
+    buf->data[0] = '\0';
+}
+
+static void cfg_buf_put(struct cfg_buf *buf, int c)
+{
+    if (buf->len + 2 > buf->cap) {
+        buf->cap *= 2;
+        buf->data = xrealloc(buf->data, buf->cap);
+    }
+    buf->data[buf->len++] = (char)c;
+    buf->data[buf->len] = '\0';
+}
+
+static void cfg_buf_add(struct cfg_buf *buf, const char *text)
+{
+    while (*text != '\0')
+        cfg_buf_put(buf, (unsigned char)*text++);
+}
+
+static void cfg_buf_free(struct cfg_buf *buf)
+{
+    free(buf->data);
+    buf->data = NULL;
+    buf->len = 0;
+    buf->cap = 0;
+}
+
+static void cfg_table_add(const char *name, const char *value)
+{
+    struct cfg_table *table = cfg_sink;
+
+    if (table->count == table->cap) {
+        table->cap = table->cap > 0 ? table->cap * 2 : 16;
+        table->items = xrealloc(table->items,
+                                table->cap * sizeof(*table->items));
+    }
+    table->items[table->count].name = xstrdup(name);
+    table->items[table->count].value = xstrdup(value);
+    table->count++;
+}
+
+/* -------------------------------------------- разбор одного файла --- */
+
+struct cfg_scan {
+    const char *display;        /* путь в сообщениях об ошибке */
+    char *dir;                  /* каталог файла: include и «./»-шаблоны */
+    const char *gitdir;         /* абсолютный git-каталог для includeIf */
+    const unsigned char *text;
+    size_t len;
+    size_t pos;
+    int line;
+    int depth;
+    char *section;
+};
+
+static int cfg_peek(struct cfg_scan *st)
+{
+    return st->pos < st->len ? (int)st->text[st->pos] : -1;
+}
+
+static void cfg_step(struct cfg_scan *st)
+{
+    if (st->pos < st->len) {
+        if (st->text[st->pos] == '\n')
+            st->line++;
+        st->pos++;
+    }
+}
+
+/* «fatal: bad config line <N> in file <путь>» и 128 — текст git (пробы A,
+ * 20). В мягком режиме (config чужого репозитория) разбор файла просто
+ * бросается: push продолжается, как прежний мини-гит (расхождение названо).
+ */
+static void cfg_bad(struct cfg_scan *st, int line) MG_NORETURN;
+static void cfg_bad(struct cfg_scan *st, int line)
+{
+    if (cfg_soft_error)
+        longjmp(cfg_fail_jmp, 1);
+    fatal("bad config line %d in file %s", line, st->display);
+}
+
+static void cfg_scan_file(const char *path, const char *display, int depth,
+                          const char *gitdir);
+
+static int cfg_escape(int c, int *out)
+{
+    switch (c) {
+    case 'n':
+        *out = '\n';
+        return 1;
+    case 't':
+        *out = '\t';
+        return 1;
+    case 'b':
+        *out = '\b';
+        return 1;
+    case '\\':
+        *out = '\\';
+        return 1;
+    case '"':
+        *out = '"';
+        return 1;
+    default:
+        return 0;               /* прочие escape у git — та же ошибка разбора */
+    }
+}
+
+/* Значение: куски в кавычках и вне них; «#» и «;» вне кавычек начинают
+ * комментарий; обратный слэш перед переводом строки — продолжение строки
+ * (пробы c3b, c3c, J). */
+static void cfg_scan_value(struct cfg_scan *st, struct cfg_buf *out)
+{
+    size_t keep = 0;            /* ПРОКАВЫЧЕННАЯ часть не обрезается по краям */
+    int c;
+
+    out->len = 0;
+    out->data[0] = '\0';
+    while ((c = cfg_peek(st)) == ' ' || c == '\t')
+        cfg_step(st);
+    for (;;) {
+        c = cfg_peek(st);
+        if (c < 0 || c == '\n' || c == '\r' || c == '#' || c == ';')
+            break;
+        if (c == '"') {
+            int start_line = st->line;
+
+            cfg_step(st);
+            for (;;) {
+                c = cfg_peek(st);
+                if (c < 0 || c == '\n')
+                    cfg_bad(st, start_line);
+                if (c == '"') {
+                    cfg_step(st);
+                    break;
+                }
+                if (c == '\\') {
+                    int translated = 0;
+
+                    cfg_step(st);
+                    if (cfg_peek(st) == '\n') {
+                        cfg_step(st);
+                        continue;
+                    }
+                    if (!cfg_escape(cfg_peek(st), &translated))
+                        cfg_bad(st, start_line);
+                    cfg_buf_put(out, translated);
+                    cfg_step(st);
+                    continue;
+                }
+                cfg_buf_put(out, c);
+                cfg_step(st);
+            }
+            keep = out->len;
+            continue;
+        }
+        if (c == '\\') {
+            cfg_step(st);
+            if (cfg_peek(st) == '\n') {
+                cfg_step(st);
+                continue;
+            }
+            cfg_buf_put(out, '\\');
+            continue;
+        }
+        cfg_buf_put(out, c);
+        cfg_step(st);
+    }
+    while (out->len > keep) {
+        char last = out->data[out->len - 1];
+
+        if (last != ' ' && last != '\t')
+            break;
+        out->len--;
+    }
+    out->data[out->len] = '\0';
+}
+
+/* Подсекция в кавычках: до закрывающей кавычки, с экранированием. */
+static void cfg_scan_quoted(struct cfg_scan *st, struct cfg_buf *out,
+                            int start_line)
+{
+    int c;
+
+    cfg_step(st);               /* открывающая кавычка */
+    for (;;) {
+        c = cfg_peek(st);
+        if (c < 0 || c == '\n')
+            cfg_bad(st, start_line);
+        if (c == '"') {
+            cfg_step(st);
+            return;
+        }
+        if (c == '\\') {
+            int translated = 0;
+
+            cfg_step(st);
+            if (cfg_peek(st) == '\n') {
+                cfg_step(st);
+                continue;
+            }
+            if (!cfg_escape(cfg_peek(st), &translated))
+                cfg_bad(st, start_line);
+            cfg_buf_put(out, translated);
+            cfg_step(st);
+            continue;
+        }
+        cfg_buf_put(out, c);
+        cfg_step(st);
+    }
+}
+
+/* Заголовок секции: «[имя]», «[имя "подсекция"]» или «[имя.подсекция]».
+ * Имя секции и ключ у git строчными, подсекция — как написана (пробы A, 31). */
+static void cfg_scan_section(struct cfg_scan *st)
+{
+    int start_line = st->line;
+    struct cfg_buf name;
+    int c;
+
+    cfg_buf_init(&name);
+    cfg_step(st);               /* «[» */
+    while ((c = cfg_peek(st)) == ' ' || c == '\t')
+        cfg_step(st);
+    while ((c = cfg_peek(st)) >= 0 && (cfg_alnum(c) || c == '-')) {
+        cfg_buf_put(&name, cfg_lower(c));
+        cfg_step(st);
+    }
+    if (name.len == 0) {
+        cfg_buf_free(&name);
+        cfg_bad(st, start_line);
+    }
+    while ((c = cfg_peek(st)) == ' ' || c == '\t')
+        cfg_step(st);
+    if (c == '"') {
+        struct cfg_buf sub;
+
+        cfg_buf_init(&sub);
+        cfg_scan_quoted(st, &sub, start_line);
+        cfg_buf_put(&name, '.');
+        cfg_buf_add(&name, sub.data);
+        cfg_buf_free(&sub);
+        while ((c = cfg_peek(st)) == ' ' || c == '\t')
+            cfg_step(st);
+        if (c != ']') {
+            cfg_buf_free(&name);
+            cfg_bad(st, start_line);
+        }
+        cfg_step(st);
+    } else if (c == '.') {
+        /* старый вид: подсекция до «]», целиком строчными */
+        cfg_step(st);
+        for (;;) {
+            c = cfg_peek(st);
+            if (c < 0 || c == '\n' || c == '"' || c == '[' || c == '#'
+                || c == ';') {
+                cfg_buf_free(&name);
+                cfg_bad(st, start_line);
+            }
+            if (c == ']')
+                break;
+            cfg_buf_put(&name, cfg_lower(c));
+            cfg_step(st);
+        }
+        while (name.len > 0
+               && (name.data[name.len - 1] == ' '
+                   || name.data[name.len - 1] == '\t')) {
+            name.len--;
+            name.data[name.len] = '\0';
+        }
+        cfg_step(st);
+    } else if (c == ']') {
+        cfg_step(st);
+    } else {
+        cfg_buf_free(&name);
+        cfg_bad(st, start_line);
+    }
+    free(st->section);
+    st->section = xstrdup(name.data);
+    cfg_buf_free(&name);
+}
+
+/* ---------------------------------------------- пути и условия include --- */
+
+/* «~» в начале → $HOME, абсолютный — как есть, относительный — от каталога
+ * файла (проба 20). */
+static char *cfg_expand_path(const char *dir, const char *value)
+{
+    const char *home = cfg_env("HOME");
+
+    if (value[0] == '~' && (value[1] == '/' || value[1] == '\0')) {
+        size_t home_len;
+        size_t rest_len;
+        char *out;
+
+        if (home == NULL)
+            return xstrdup(value);
+        home_len = strlen(home);
+        rest_len = strlen(value + 1);
+        out = xmalloc(home_len + rest_len + 1);
+        memcpy(out, home, home_len);
+        memcpy(out + home_len, value + 1, rest_len + 1);
+        return out;
+    }
+    if (value[0] == '/')
+        return xstrdup(value);
+    return join_relative(dir, value);
+}
+
+/* Лексическая нормализация абсолютного пути: «//», «/./», «/../» — чтобы
+ * сравнение в includeIf не зависело от формы записи. */
+static char *cfg_normalize(const char *path)
+{
+    char *out;
+    size_t len = 0;
+    size_t i = 0;
+
+    if (path == NULL)
+        return NULL;
+    if (path[0] != '/')
+        return xstrdup(path);
+    out = xmalloc(strlen(path) + 2);
+    while (path[i] != '\0') {
+        size_t start;
+        size_t part;
+
+        while (path[i] == '/')
+            i++;
+        if (path[i] == '\0')
+            break;
+        start = i;
+        while (path[i] != '\0' && path[i] != '/')
+            i++;
+        part = i - start;
+        if (part == 1 && path[start] == '.')
+            continue;
+        if (part == 2 && path[start] == '.' && path[start + 1] == '.') {
+            while (len > 0 && out[len - 1] != '/')
+                len--;
+            if (len > 0)
+                len--;
+            continue;
+        }
+        out[len++] = '/';
+        memcpy(out + len, path + start, part);
+        len += part;
+    }
+    if (len == 0)
+        out[len++] = '/';
+    out[len] = '\0';
+    return out;
+}
+
+/* Абсолютный вид пути относительно текущего каталога (для сообщений init). */
+static char *cfg_absolute(const char *path)
+{
+    char cwd[PATH_MAX];
+    char *joined;
+    char *out;
+
+    if (path[0] == '/')
+        return cfg_normalize(path);
+    if (getcwd(cwd, sizeof(cwd)) == NULL)
+        return cfg_normalize(path);
+    joined = join_relative(cwd, path);
+    out = cfg_normalize(joined);
+    free(joined);
+    return out;
+}
+
+/* «gitdir:<шаблон>» и «gitdir/i:<шаблон>»: сравнение с абсолютным путём
+ * git-каталога. Шаблон с «/» на конце — префикс, иначе точное совпадение
+ * (пробы 12, 29). Подстановочные знаки не поддержаны — шаблон дословный. */
+static int cfg_match_gitdir(struct cfg_scan *st, const char *pattern,
+                            int fold_case)
+{
+    char *expanded = NULL;
+    int matched = 0;
+    size_t n;
+
+    if (st->gitdir == NULL)
+        return 0;
+    if (pattern[0] == '~' && (pattern[1] == '/' || pattern[1] == '\0'))
+        expanded = cfg_expand_path(st->dir, pattern);
+    else if (pattern[0] == '/')
+        expanded = xstrdup(pattern);
+    else if (pattern[0] == '.' && pattern[1] == '/')
+        expanded = cfg_expand_path(st->dir, pattern + 2);
+    else
+        return 0;               /* прочие относительные шаблоны не поддержаны */
+    n = strlen(expanded);
+    if (n > 0 && expanded[n - 1] == '/') {
+        size_t k;
+
+        matched = 1;
+        for (k = 0; k < n; k++) {
+            int a = (unsigned char)st->gitdir[k];
+            int b = (unsigned char)expanded[k];
+
+            if (a == '\0') {
+                matched = 0;
+                break;
+            }
+            if (fold_case) {
+                a = cfg_lower(a);
+                b = cfg_lower(b);
+            }
+            if (a != b) {
+                matched = 0;
+                break;
+            }
+        }
+    } else if (fold_case) {
+        matched = cfg_same(st->gitdir, expanded);
+    } else {
+        matched = strcmp(st->gitdir, expanded) == 0;
+    }
+    free(expanded);
+    return matched;
+}
+
+static void cfg_include_file(struct cfg_scan *st, const char *value)
+{
+    char *path = cfg_expand_path(st->dir, value);
+
+    if (st->depth + 1 > CFG_MAX_INCLUDE_DEPTH) {
+        fprintf(stderr,
+                "fatal: exceeded maximum include depth (%d) while including\n"
+                "\t%s\nfrom\n\t%s\nThis might be due to circular includes.\n",
+                CFG_MAX_INCLUDE_DEPTH, path, st->display);
+        free(path);
+        exit(128);
+    }
+    cfg_scan_file(path, NULL, st->depth + 1, st->gitdir);
+    free(path);
+}
+
+/* Директива включается СРАЗУ, на месте: так порядок «последний побеждает»
+ * совпадает с git (проба 5). Условия includeIf, кроме gitdir, не
+ * поддержаны — файл не читается. */
+static void cfg_include_directive(struct cfg_scan *st, const char *name,
+                                  const char *value)
+{
+    static const char *const conditions[] = {"gitdir:", "gitdir/i:"};
+    size_t name_len = strlen(name);
+    size_t cond_start = 10;     /* «includeif.» */
+    size_t cond_len;
+    size_t i;
+
+    if (cfg_same(name, "include.path")) {
+        cfg_include_file(st, value);
+        return;
+    }
+    if (name_len <= cond_start + 5
+        || !cfg_prefix_ci(name, "includeif.", cond_start)
+        || !cfg_suffix_ci(name, ".path"))
+        return;
+    cond_len = name_len - cond_start - 5;
+    for (i = 0; i < sizeof(conditions) / sizeof(conditions[0]); i++) {
+        size_t prefix_len = strlen(conditions[i]);
+        char *cond;
+
+        if (cond_len <= prefix_len)
+            continue;
+        if (!cfg_prefix_ci(name + cond_start, conditions[i], prefix_len))
+            continue;
+        cond = xmalloc(cond_len - prefix_len + 1);
+        memcpy(cond, name + cond_start + prefix_len, cond_len - prefix_len);
+        cond[cond_len - prefix_len] = '\0';
+        if (cfg_match_gitdir(st, cond, i == 1))
+            cfg_include_file(st, value);
+        free(cond);
+        return;
+    }
+}
+
+/* Строка «ключ = значение» внутри секции (и «ключ» без «=» — истина). */
+static void cfg_scan_key(struct cfg_scan *st)
+{
+    int start_line = st->line;
+    struct cfg_buf key;
+    struct cfg_buf value;
+    struct cfg_buf name;
+    int has_value = 0;
+    int c;
+
+    cfg_buf_init(&key);
+    cfg_buf_init(&value);
+    cfg_buf_init(&name);
+    c = cfg_peek(st);
+    if (!cfg_alpha(c))
+        cfg_bad(st, start_line);
+    while ((c = cfg_peek(st)) >= 0 && (cfg_alnum(c) || c == '-')) {
+        cfg_buf_put(&key, cfg_lower(c));
+        cfg_step(st);
+    }
+    while ((c = cfg_peek(st)) == ' ' || c == '\t')
+        cfg_step(st);
+    if (c == '=') {
+        cfg_step(st);
+        cfg_scan_value(st, &value);
+        has_value = 1;
+    } else if (c < 0 || c == '\n' || c == '\r' || c == '#' || c == ';') {
+        /* ключ без «=» — истина (пробы A, 32) */
+    } else {
+        cfg_bad(st, start_line);
+    }
+    cfg_buf_add(&name, st->section);
+    cfg_buf_put(&name, '.');
+    cfg_buf_add(&name, key.data);
+    cfg_table_add(name.data, has_value ? value.data : "true");
+    if (has_value)
+        cfg_include_directive(st, name.data, value.data);
+    cfg_buf_free(&key);
+    cfg_buf_free(&value);
+    cfg_buf_free(&name);
+}
+
+static void cfg_scan_text(struct cfg_scan *st)
+{
+    for (;;) {
+        int c = cfg_peek(st);
+
+        if (c < 0)
+            return;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            cfg_step(st);
+            continue;
+        }
+        if (c == '#' || c == ';') {
+            while ((c = cfg_peek(st)) >= 0 && c != '\n')
+                cfg_step(st);
+            continue;
+        }
+        if (c == '[') {
+            cfg_scan_section(st);
+            continue;
+        }
+        /* ключ вне секции git молча пропускает (проба A: «x = 1» выше секции) */
+        if (st->section == NULL) {
+            while ((c = cfg_peek(st)) >= 0 && c != '\n')
+                cfg_step(st);
+            continue;
+        }
+        cfg_scan_key(st);
+    }
+}
+
+static void cfg_scan_file(const char *path, const char *display, int depth,
+                          const char *gitdir)
+{
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    struct cfg_scan st;
+
+    if (content == NULL)
+        return;                 /* нет файла — молча (проба 15) */
+    memset(&st, 0, sizeof(st));
+    st.display = display != NULL ? display : path;
+    st.dir = dir_part(path);
+    st.gitdir = gitdir;
+    st.text = content;
+    st.len = (size_t)len;
+    st.line = 1;
+    st.depth = depth;
+    cfg_scan_text(&st);
+    free(st.section);
+    free(st.dir);
+    free(content);
+}
+
+/* ------------------------------------------------ слои конфигурации --- */
+
+static void cfg_load_file(const char *path, const char *display,
+                          const char *gitdir)
+{
+    cfg_scan_file(path, display, 0, gitdir);
+}
+
+static const char *cfg_last_component(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+
+    return slash != NULL ? slash + 1 : path;
+}
+
+/* Локальный слой: config репозитория и (при extensions.worktreeConfig)
+ * config.worktree. У голого репозитория путь в сообщениях — «./config», у
+ * рабочего дерева — «.git/config» (пробы 28, 41). */
+static void cfg_load_local_layer(void)
+{
+    if (backend == BACKEND_GIT && git_common != NULL) {
+        char *path = join_path(git_common, "config");
+        char *abs = cfg_normalize(git_dir);
+        const char *display =
+            strcmp(cfg_last_component(git_common), ".git") == 0
+            ? ".git/config" : "./config";
+
+        cfg_load_file(path, display, abs);
+        free(path);
+        if (git_dir != NULL) {
+            char *wt = join_path(git_dir, "config.worktree");
+            const char *flag = cfg_get("extensions.worktreeConfig");
+            int enabled = 0;
+
+            if (flag != NULL && cfg_bool_value(flag, &enabled) && enabled) {
+                cfg_load_file(wt, "config.worktree", abs);
+            }
+            free(wt);
+        }
+        free(abs);
+        return;
+    }
+    if (backend == BACKEND_STORE) {
+        char *path = join_path(store_dir(), "config");
+
+        cfg_load_file(path, "config", NULL);
+        free(path);
+    }
+}
+
+/* Слои в порядке git. Читаются ОДИН раз на процесс: первый cfg_get или
+ * cfg_prepare. */
+static void cfg_load_layers(void)
+{
+    const char *env;
+    char *abs;
+
+    if (cfg_files_done)
+        return;
+    cfg_files_done = 1;
+    cfg_sink = &cfg_files;
+    /* Абсолютный путь git-каталога нужен КАЖДОМУ слою: условие
+     * includeIf.gitdir сравнивается с ним (проба 12, 29) — и в глобальном
+     * файле тоже, а не только в локальном. */
+    if (backend == BACKEND_GIT && git_dir != NULL)
+        abs = cfg_normalize(git_dir);
+    else if (cfg_condition_gitdir != NULL)
+        abs = xstrdup(cfg_condition_gitdir);
+    else
+        abs = NULL;
+    env = cfg_env("GIT_CONFIG_NOSYSTEM");
+    {
+        int skip = 0;
+
+        if (env != NULL) {
+            int flag = 0;
+
+            skip = !cfg_bool_value(env, &flag) || flag;
+        }
+        if (!skip) {
+            const char *sys = cfg_env("GIT_CONFIG_SYSTEM");
+
+            cfg_load_file(sys != NULL ? sys : "/etc/gitconfig", NULL, abs);
+        }
+    }
+    env = cfg_env("GIT_CONFIG_GLOBAL");
+    if (env != NULL) {
+        cfg_load_file(env, NULL, abs);
+    } else {
+        const char *home = cfg_env("HOME");
+        const char *xdg = cfg_env("XDG_CONFIG_HOME");
+        char *path;
+
+        if (xdg != NULL) {
+            path = join_path(xdg, "git/config");
+            cfg_load_file(path, NULL, abs);
+            free(path);
+        } else if (home != NULL) {
+            path = join_path(home, ".config/git/config");
+            cfg_load_file(path, NULL, abs);
+            free(path);
+        }
+        if (home != NULL) {
+            path = join_path(home, ".gitconfig");
+            cfg_load_file(path, NULL, abs);
+            free(path);
+        }
+    }
+    cfg_global_count = cfg_files.count;
+    if (!cfg_skip_local)
+        cfg_load_local_layer();
+    free(abs);
+}
+
+/* Последнее значение ключа: «-c» поверх файлов, внутри файлов — последний
+ * слой и последний повтор (пробы 5, 11, 19).
+ */
 static const char *cfg_get(const char *name)
 {
     size_t i;
 
+    cfg_load_layers();
     for (i = cfg_override_count; i > 0; i--) {
         if (cfg_same(cfg_overrides[i - 1].name, name))
             return cfg_overrides[i - 1].value;
     }
+    for (i = cfg_files.count; i > 0; i--) {
+        if (cfg_same(cfg_files.items[i - 1].name, name))
+            return cfg_files.items[i - 1].value;
+    }
     return NULL;
 }
 
+/* Файлы конфигурации читаются ДО работы команды, как у git: битый файл —
+ * отказ 128 с текстом git (пробы 20, 21, 33). Заодно проверяется core.bare:
+ * у git мусор в нём — «fatal: bad boolean config value» (проба 51). */
+static void cfg_prepare(void)
+{
+    cfg_load_layers();
+    if (backend == BACKEND_GIT && git_dir != NULL) {
+        const char *bare = cfg_get("core.bare");
+        int value = 0;
+
+        if (bare != NULL && !cfg_bool_value(bare, &value))
+            fatal("bad boolean config value '%s' for 'core.bare'", bare);
+    }
+}
+
+/* init: слои system+global и config ЦЕЛЕВОГО каталога; config текущего
+ * каталога НЕ читается (проба 40). */
+static void cfg_init_target(const char *dir, int bare)
+{
+    char *gitdir;
+    char *path;
+    char *shown;
+
+    if (cfg_files_done)
+        return;
+    gitdir = bare ? xstrdup(dir) : join_path(dir, ".git");
+    /* Условия includeIf.gitdir у git сравниваются с каталогом, который
+     * инициализируется, даже если репозитория ещё нет (проба 29). */
+    free(cfg_condition_gitdir);
+    cfg_condition_gitdir = cfg_absolute(gitdir);
+    cfg_skip_local = 1;
+    cfg_load_layers();
+    path = join_path(gitdir, "config");
+    shown = cfg_absolute(path);
+    cfg_scan_file(path, shown, 0, NULL);
+    cfg_files_done = 1;         /* локальный слой текущего каталога не нужен */
+    free(shown);
+    free(path);
+    free(gitdir);
+}
+
+/* Значение ключа для ЧУЖОГО репозитория (приёмник push): его собственный
+ * config поверх системного и глобального. Наши «-c» сюда НЕ попадают: git
+ * не передаёт их приёмнику (проба 50). Ошибка разбора чужого config не
+ * роняет нас — push идёт как раньше (осознанное расхождение этого среза).
+ */
+/* Разбор файла в мягком режиме: точка возврата setjmp вынесена в свою
+ * функцию, чтобы longjmp не заставал живые переменные вызывающего. */
+static void cfg_scan_file_soft(const char *path, const char *gitdir,
+                               struct cfg_table *table)
+{
+    struct cfg_table *saved_sink = cfg_sink;
+    int saved_soft = cfg_soft_error;
+
+    cfg_sink = table;
+    cfg_soft_error = 1;
+    if (setjmp(cfg_fail_jmp) == 0) {
+        char *norm = cfg_normalize(gitdir);
+
+        cfg_scan_file(path, path, 0, norm);
+        free(norm);
+    }
+    cfg_soft_error = saved_soft;
+    cfg_sink = saved_sink;
+}
+
+static int cfg_peer_value(const char *root, const char *gitdir,
+                          const char *name, char *out, size_t cap)
+{
+    struct cfg_table peer;
+    char *path;
+    const char *found = NULL;
+    size_t i;
+    int ok;
+
+    cfg_load_layers();
+    memset(&peer, 0, sizeof(peer));
+    path = join_path(root, "config");
+    cfg_scan_file_soft(path, gitdir, &peer);
+    free(path);
+    for (i = peer.count; i > 0; i--) {
+        if (cfg_same(peer.items[i - 1].name, name)) {
+            found = peer.items[i - 1].value;
+            break;
+        }
+    }
+    if (found == NULL) {
+        for (i = cfg_global_count; i > 0; i--) {
+            if (cfg_same(cfg_files.items[i - 1].name, name)) {
+                found = cfg_files.items[i - 1].value;
+                break;
+            }
+        }
+    }
+    ok = found != NULL;
+    if (ok) {
+        size_t len = strlen(found);
+
+        if (cap == 0)
+            len = 0;
+        else if (len >= cap)
+            len = cap - 1;
+        memcpy(out, found, len);
+        out[len] = '\0';
+    } else {
+        out[0] = '\0';
+    }
+    for (i = 0; i < peer.count; i++) {
+        free(peer.items[i].name);
+        free(peer.items[i].value);
+    }
+    free(peer.items);
+    return ok;
+}
 /* ----------------------------------------------------------- init ---
  *
  * Срез 35: init создаёт НАСТОЯЩУЮ раскладку git — <dir>/.git с HEAD,
@@ -3818,6 +4785,9 @@ static int cmd_init(int argc, char **argv)
      * «.»), иначе «-C <каталог> init» без аргумента (как у gitsignals) не
      * совпал бы с местом, куда смотрит остальная программа. */
     dir = dir_arg != NULL ? dir_arg : store_dir();
+    /* Срез 71: init.defaultBranch берётся из ФАЙЛОВ (system, global и config
+     * целевого каталога), «-c» по-прежнему поверх, «-b» — поверх всего. */
+    cfg_init_target(dir, bare || server);
     cfg_branch = cfg_get("init.defaultBranch");
     if (!server)
         return init_git_layout(dir, branch_arg, cfg_branch, bare, quiet);
@@ -11979,7 +12949,8 @@ static void ident_resolve(const char *prefix, const char *who,
     /* Срез 35: подмены из глобальной опции -c — ФОЛБЭК после окружения, как
      * у git (проба build/minigit-24_probe_c.log, C3: GIT_AUTHOR_NAME/EMAIL
      * побеждают «-c user.name/email»). Порядок ключей у git: <роль>.имя, затем
-     * user.* (C6, C6b, C9). Файлы конфигурации по-прежнему не читаются. */
+     * user.* (C6, C6b, C9). Срез 71: и файлы конфигурации читаются — слои
+     * system, global, local и «-c» поверх (см. cfg_get). */
     if (raw_name == NULL) {
         char role_key[32];
         const char *cfg_name;
@@ -18582,6 +19553,11 @@ static char *transport_file_url_path(const char *spec)
     return xstrdup(rest);
 }
 
+/* Значение ключа из конфигурации ПРИЁМНИКА (слои system+global+его config);
+ * объявлено заранее: peer_begin читает core.bare, а описана функция ниже. */
+static int peer_config_get(struct peer *peer, const char *section,
+                           const char *key, char *out, size_t cap);
+
 static void peer_begin(struct peer *peer, const char *spec, int is_dst)
 {
     struct stat st;
@@ -18630,8 +19606,20 @@ static void peer_begin(struct peer *peer, const char *spec, int is_dst)
                 peer->common = path_absolute(common_dir_for(found));
                 peer->refs_dir = peer->common;
                 /* Рабочее дерево — каталог, отличный от каталога
-                 * метаданных: у голого репозитория каталог один. */
+                 * метаданных: у голого репозитория каталог один. Срез 71:
+                 * главнее этого — core.bare из СЛОЁВ конфигурации
+                 * приёмника, как у git (проба 50: приёмник с
+                 * «core.bare = true» пускает push в проверенную ветку). */
                 peer->nonbare = strcmp(peer->git_dir, peer->path) != 0;
+                {
+                    char bare_value[64];
+                    int bare_flag = 0;
+
+                    if (peer_config_get(peer, "core", "bare", bare_value,
+                                        sizeof(bare_value))
+                        && cfg_bool_value(bare_value, &bare_flag))
+                        peer->nonbare = !bare_flag;
+                }
                 free(found);
                 free(open_path);
                 return;
@@ -19530,122 +20518,20 @@ static int tag_chain_build_local(struct store *store, const char *tag_sha,
     return 0;
 }
 
-/* Значение ключа из config ПРИЁМНИКА (секция без подсекции). Нужно для
- * receive.denyCurrentBranch: по умолчанию refuse, ignore/warn разрешают
- * (проба q2). 1 — ключ найден. */
+/* Значение ключа из config ПРИЁМНИКА. Срез 71: это те же СЛОИ, что у git
+ * читает receive-pack, — системный, глобальный и собственный config
+ * приёмника (с include и includeIf), но БЕЗ наших «-c»: по локальному
+ * транспорту git их приёмнику не передаёт (проба 50). Нужно для
+ * receive.denyCurrentBranch и core.bare: по умолчанию refuse, ignore/warn
+ * разрешают (проба q2). 1 — ключ найден. */
 static int peer_config_get(struct peer *peer, const char *section,
                            const char *key, char *out, size_t cap)
 {
     const char *root = peer->common != NULL ? peer->common : peer->path;
-    char *path;
-    uint64_t len = 0;
-    unsigned char *content;
-    size_t pos = 0;
-    int in_section = 0;
-    int found = 0;
+    char name[128];
 
-    out[0] = '\0';
-    path = join_path(root, "config");
-    content = read_file_if_exists(path, &len);
-    free(path);
-    if (content == NULL)
-        return 0;
-    while (pos < (size_t)len) {
-        size_t start = pos;
-        size_t end;
-        size_t at;
-
-        while (pos < (size_t)len && content[pos] != '\n')
-            pos++;
-        end = pos;
-        if (pos < (size_t)len)
-            pos++;
-        if (end > start && content[end - 1] == '\r')
-            end--;
-        at = start;
-        while (at < end && (content[at] == ' ' || content[at] == '\t'))
-            at++;
-        if (at == end || content[at] == '#' || content[at] == ';')
-            continue;
-        if (content[at] == '[') {
-            size_t name_end = at + 1;
-            size_t name_start;
-            size_t name_len;
-
-            while (name_end < end && (content[name_end] == ' '
-                                      || content[name_end] == '\t'))
-                name_end++;
-            name_start = name_end;
-            while (name_end < end && content[name_end] != ' '
-                   && content[name_end] != '\t' && content[name_end] != ']'
-                   && content[name_end] != '.')
-                name_end++;
-            name_len = name_end - name_start;
-            /* «[receive]» — без подсекции: после имени только пробелы и «]». */
-            {
-                size_t k = name_end;
-
-                while (k < end && (content[k] == ' ' || content[k] == '\t'))
-                    k++;
-                in_section = mg_word_is((const char *)content + name_start,
-                                        name_len, section)
-                    && k < end && content[k] == ']';
-            }
-            continue;
-        }
-        if (!in_section)
-            continue;
-        {
-            size_t key_end = at;
-            size_t key_len;
-            size_t value_start;
-
-            while (key_end < end && content[key_end] != '='
-                   && content[key_end] != ' ' && content[key_end] != '\t')
-                key_end++;
-            key_len = key_end - at;
-            value_start = key_end;
-            while (value_start < end && content[value_start] != '=')
-                value_start++;
-            if (value_start >= end)
-                continue;       /* строка без «=» — не пара ключ=значение */
-            if (!mg_word_is((const char *)content + at, key_len, key))
-                continue;
-            {
-                size_t vstart = value_start + 1;
-                size_t vend = end;
-                size_t k;
-
-                while (vstart < vend && (content[vstart] == ' '
-                                         || content[vstart] == '\t'))
-                    vstart++;
-                if (vstart < vend && content[vstart] == '"') {
-                    vstart++;
-                    vend = vstart;
-                    while (vend < end && content[vend] != '"')
-                        vend++;
-                } else {
-                    for (k = vstart; k < end; k++) {
-                        if (content[k] == '#' || content[k] == ';') {
-                            vend = k;
-                            break;
-                        }
-                    }
-                    while (vend > vstart
-                           && (content[vend - 1] == ' '
-                               || content[vend - 1] == '\t'))
-                        vend--;
-                }
-                if (vend >= vstart && (size_t)(vend - vstart) < cap) {
-                    memcpy(out, content + vstart, vend - vstart);
-                    out[vend - vstart] = '\0';
-                    found = 1;
-                }
-            }
-        }
-    }
-    free(content);
-    return found;
+    snprintf(name, sizeof(name), "%s.%s", section, key);
+    return cfg_peer_value(root, peer->git_dir, name, out, cap);
 }
 
 /* Имя ветки, на которую смотрит HEAD пира («refs/heads/main»): нужен
@@ -20515,12 +21401,18 @@ static void push_failed(const char *spec, int fetch_first, int rejected,
 /* Пуш в проверенную ветку не-голого приёмника: git отказывает блоком
  * «remote: error: …» (проба E16). Блок повторён дословно; хвостовые пробелы
  * sideband-передачи у нас не воспроизводятся — расхождение названо в отчёте. */
-static void push_denied_checked_out(const char *refname)
+static void push_denied_checked_out(const char *refname, int advice)
 {
     /* Блок приёма git 2.53.0 дословно, вместе с хвостовыми пробелами
-     * sideband-передачи (8 у непустой строки, одна у пустой; проба R5). */
+     * sideband-передачи (8 у непустой строки, одна у пустой; проба R5).
+     * Длинный СОВЕТ git печатает, только когда receive.denyCurrentBranch НЕ
+     * задан (действует умолчание); если значение задано явно — хоть в файле,
+     * хоть в «-c», — только первая строка (проба 50, случай «local refuse
+     * поверх global ignore»). */
     fprintf(stderr, "remote: error: refusing to update checked out branch: "
             "%s        \n", refname);
+    if (!advice)
+        return;
     fputs("remote: error: By default, updating the current branch in a "
           "non-bare repository        \n"
           "remote: is denied, because it will make the index and work tree "
@@ -20559,7 +21451,12 @@ static int cmd_push(int argc, char **argv)
 {
     int quiet = 0;
     int force = 0;
-    int follow_tags = 1;
+    /* Срез 71: автоследование тегов по умолчанию ВЫКЛЮЧЕНО, как у git;
+     * ключ push.followTags из файлов (или «-c») его включает. До среза
+     * поведение было «всегда включено» — это совпадало с git только там, где
+     * у машины стояло push.followTags=true (проба: стенд 35 зелёный лишь
+     * благодаря ~/.gitconfig машины). */
+    int follow_tags = -1;
     const char *spec = NULL;
     char **refargs;
     size_t refarg_count = 0;
@@ -20657,6 +21554,14 @@ static int cmd_push(int argc, char **argv)
     if (spec == NULL)
         unsupported("push without a repository",
                     "gitsignals always names the receiving directory");
+    /* Ключ из файлов конфигурации (или -c), когда флаг не назван. */
+    if (follow_tags < 0) {
+        const char *cfg_follow = cfg_get("push.followTags");
+        int flag = 0;
+
+        follow_tags = cfg_follow != NULL && cfg_bool_value(cfg_follow, &flag)
+                      && flag;
+    }
     if (refarg_count == 0)
         unsupported("push without a refspec",
                     "gitsignals always passes explicit <src>:<dst> refspecs; "
@@ -20825,7 +21730,7 @@ static int cmd_push(int argc, char **argv)
             if (have_head && strcmp(head_ref, match->dst) == 0
                 && (!have_old || strcmp(old, match->sha) != 0)) {
                 if (!deny_allow) {
-                    push_denied_checked_out(match->dst);
+                    push_denied_checked_out(match->dst, deny[0] == '\0');
                     op = ops_push(&ops);
                     op->code = '!';
                     snprintf(op->summary, sizeof(op->summary),
@@ -22145,10 +23050,23 @@ static int cmd_gc(int argc, char **argv)
                           "no packs and is compacted by rewriting");
     if (prune_never)
         prune_at = GC_PRUNE_NEVER;
-    else if (prune_text == NULL)    /* gc [--prune] без значения — умолчание */
-        prune_at = (int64_t)time(NULL)
-                   - (int64_t)GC_DEFAULT_PRUNE_DAYS * 86400;
-    else if (!gc_prune_parse(prune_text, &prune_at)) {
+    else if (prune_text == NULL) {
+        /* Срез 71: без --prune порог берётся из gc.pruneExpire (слой файлов
+         * или -c), умолчание — 2.weeks.ago (пробы 24, 44, 45). */
+        const char *configured = cfg_get("gc.pruneExpire");
+
+        if (configured != NULL) {
+            if (!gc_prune_parse(configured, &prune_at)) {
+                fprintf(stderr,
+                        "fatal: failed to parse prune expiry value %s\n",
+                        configured);
+                return 128;
+            }
+        } else {
+            prune_at = (int64_t)time(NULL)
+                       - (int64_t)GC_DEFAULT_PRUNE_DAYS * 86400;
+        }
+    } else if (!gc_prune_parse(prune_text, &prune_at)) {
         fprintf(stderr, "fatal: failed to parse prune expiry value %s\n",
                 prune_text);
         return 128;
@@ -22304,6 +23222,12 @@ int main(int argc, char **argv)
     /* Бэкенд определяется один раз до команды: от него зависит, откуда
      * читаются ссылки и что команде доступно (срез 20). */
     repo_detect(store_dir());
+    /* Срез 71: файлы конфигурации читаются ДЛЯ КАЖДОЙ команды и ДО её
+     * работы, как у git: битый файл — отказ 128 с текстом git ещё до дела
+     * (пробы 20, 21, 33). init — исключение: он читает config ЦЕЛЕВОГО
+     * каталога, а не текущего (проба 40), поэтому грузится в cmd_init. */
+    if (strcmp(command, "init") != 0)
+        cfg_prepare();
     if (strcmp(command, "init") == 0)
         return cmd_init(argc, argv);
     if (strcmp(command, "hash-object") == 0)

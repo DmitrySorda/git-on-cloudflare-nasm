@@ -67,6 +67,32 @@ fi
 
 ROOT=$(mktemp -d) || exit 1
 trap 'rm -rf "$ROOT"' EXIT
+
+# Срез 71: драйвер читает ФАЙЛЫ конфигурации (системный, глобальный,
+# локальный .git/config и рабочего дерева), как настоящий git. Значит стенд
+# обязан дать ОБОИМ одну и ту же и заведомо пустую конфигурацию: иначе
+# init.defaultBranch=main или user.name из ~/.gitconfig машины подменит
+# ожидания стенда (а системный /etc/gitconfig сделает прогон неповторимым).
+# Пустой HOME, пустой XDG_CONFIG_HOME, системный конфиг выключен.
+export GIT_CONFIG_NOSYSTEM=1
+unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+export HOME="$ROOT/home"
+export XDG_CONFIG_HOME="$ROOT/home/.config"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME"
+# Подпись автора: часть стендов делает «git commit» без -c, и раньше это
+# работало только потому, что user.name/user.email лежали в ~/.gitconfig
+# МАШИНЫ. Теперь подпись задана стендом явно и одинаково для git и мини-гита
+# (правила, у кого какой приоритет, проверяет стенд 38).
+cat > "$HOME/.gitconfig" <<'GITCONFIG'
+[user]
+	name = minigit stand
+	email = stand@example.invalid
+[init]
+	defaultBranch = main
+[push]
+	followTags = true
+GITCONFIG
+
 OUT=$ROOT/last.out
 ERR=$ROOT/last.err
 MISS=0000000000000000000000000000000000000000
@@ -265,7 +291,10 @@ printf 'INFO: git 2.53.0 трактует "-" как имя файла (код %
 section 'стенд 2: init, hash-object -w, cat-file в хранилище minigit'
 
 STORE=$ROOT/store
-"$BIN" init --server "$STORE" > "$OUT" 2> "$ERR"
+# Встроенное имя ветки (master) проверяется без ФАЙЛОВ конфигурации: стенд
+# держит в своём HOME init.defaultBranch=main (см. начало файла), а здесь
+# нужен именно встроенный ответ — GIT_CONFIG_GLOBAL=/dev/null его даёт.
+GIT_CONFIG_GLOBAL=/dev/null "$BIN" init --server "$STORE" > "$OUT" 2> "$ERR"
 check_rc 'init: код 0' "$?" 0
 [ -f "$STORE/objects.idx" ]; check_condition 'init: objects.idx создан' $?
 [ -f "$STORE/objects.bin" ]; check_condition 'init: objects.bin создан' $?
@@ -9059,9 +9088,13 @@ mkdir -p "$S37HOME" "$S37GIT" "$S37MG"
 unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 unset EMAIL GIT_CONFIG_HOME GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
 s37git() { env HOME="$S37HOME" GIT_CONFIG_NOSYSTEM=1 git "$@"; }
+# Срез 71: драйвер тоже читает ФАЙЛЫ, поэтому мини-гит в этом стенде
+# запускается с тем же ПУСТЫМ HOME, что и git (иначе он подхватил бы
+# init.defaultBranch=main из общего HOME стенда).
+s37mg() { env HOME="$S37HOME" GIT_CONFIG_NOSYSTEM=1 "$BIN" "$@"; }
 s37_either() {
     if [ "${S37PROG:-g}" = "g" ]; then s37git -C "${g:?}" "$@";
-    else "${BIN:?}" -C "${m:?}" "$@"; fi
+    else s37mg -C "${m:?}" "$@"; fi
 }
 S37PREP=""
 
@@ -9077,7 +9110,7 @@ s37_pair() { # метка argv...
         ( cd "$m" && S37PROG=m && eval "$S37PREP" ) > /dev/null 2>&1
     fi
     s37git -C "$g" "$@" > "$ROOT/s37g.out" 2> "$ROOT/s37g.err"; grc=$?
-    "$BIN" -C "$m" "$@" > "$ROOT/s37m.out" 2> "$ROOT/s37m.err"; mrc=$?
+    s37mg -C "$m" "$@" > "$ROOT/s37m.out" 2> "$ROOT/s37m.err"; mrc=$?
     sed -e "s|$S37GIT|ROOT|g" -e "s|$S37MG|ROOT|g" \
         "$ROOT/s37g.out" > "$ROOT/s37g.out.n"
     sed -e "s|$S37GIT|ROOT|g" -e "s|$S37MG|ROOT|g" \
@@ -9157,7 +9190,7 @@ s37_code_first() { # метка argv...
 
     mkdir -p "$g" "$m"
     s37git -C "$g" "$@" > "$ROOT/s37g.out" 2> "$ROOT/s37g.err"; grc=$?
-    "$BIN" -C "$m" "$@" > "$ROOT/s37m.out" 2> "$ROOT/s37m.err"; mrc=$?
+    s37mg -C "$m" "$@" > "$ROOT/s37m.out" 2> "$ROOT/s37m.err"; mrc=$?
     check_rc "стенд 37: $label: код" "$mrc" "$grc"
     same_str "стенд 37: $label: первая строка отказа" \
         "$(head -1 "$ROOT/s37g.err")" "$(head -1 "$ROOT/s37m.err")"
@@ -9171,7 +9204,7 @@ s37_code_only() { # метка argv...
 
     mkdir -p "$g" "$m"
     s37git -C "$g" "$@" > "$ROOT/s37g.out" 2> "$ROOT/s37g.err"; grc=$?
-    "$BIN" -C "$m" "$@" > "$ROOT/s37m.out" 2> "$ROOT/s37m.err"; mrc=$?
+    s37mg -C "$m" "$@" > "$ROOT/s37m.out" 2> "$ROOT/s37m.err"; mrc=$?
     check_rc "стенд 37: $label: код" "$mrc" "$grc"
 }
 s37_code_first 30-unknown-opt init -Q
@@ -9193,16 +9226,16 @@ s37_ct() { # метка argv...
 
     mkdir -p "$g" "$m"
     s37git -C "$g" init -q > /dev/null 2>&1
-    "$BIN" -C "$m" init -q > /dev/null 2>&1
+    s37mg -C "$m" init -q > /dev/null 2>&1
     # Пустое дерево кладём в ОБА хранилища: у git оно встроено, мини-гит
     # требует объект, как при любой другой ссылке на дерево.
     s37git -C "$g" mktree < /dev/null > /dev/null 2>&1
-    "$BIN" -C "$m" mktree < /dev/null > /dev/null 2>&1
+    s37mg -C "$m" mktree < /dev/null > /dev/null 2>&1
     ( cd "$g" && export "${S37DATES[@]}"; if [ ${#S37CTENV[@]} -gt 0 ];
         then export "${S37CTENV[@]}"; fi; s37git "$@" ) \
         > "$ROOT/s37g.out" 2> "$ROOT/s37g.err"; grc=$?
     ( cd "$m" && export "${S37DATES[@]}"; if [ ${#S37CTENV[@]} -gt 0 ];
-        then export "${S37CTENV[@]}"; fi; "$BIN" "$@" ) \
+        then export "${S37CTENV[@]}"; fi; s37mg "$@" ) \
         > "$ROOT/s37m.out" 2> "$ROOT/s37m.err"; mrc=$?
     check_rc "стенд 37: $label: код" "$mrc" "$grc"
     same_file "стенд 37: $label: SHA и stdout" "$ROOT/s37g.out" \
@@ -9269,7 +9302,7 @@ s37_realgit 08-bare
 
 # Своё хранилище — только по явному флагу --server (его и проверяем).
 S37SERVER=$ROOT/s37server
-"$BIN" init --server "$S37SERVER" > "$OUT" 2> "$ERR"
+s37mg init --server "$S37SERVER" > "$OUT" 2> "$ERR"
 check_rc 'стенд 37: init --server: код' "$?" 0
 # Сам текст сообщения своего хранилища сверяется в стенде 20 (это якорь
 # отрицательного контроля tools/minigit_negctl.sh, он должен встречаться
@@ -9288,7 +9321,7 @@ check_condition 'стенд 37: init --server НЕ создаёт .git' $?
 printf 'ref: refs/heads/master\n' > "$ROOT/s37head.expected"
 same_file 'стенд 37: init --server: HEAD по умолчанию master' \
     "$ROOT/s37head.expected" "$S37SERVER/HEAD"
-"$BIN" init --server -b trunk "$ROOT/s37server2" > /dev/null 2>&1
+s37mg init --server -b trunk "$ROOT/s37server2" > /dev/null 2>&1
 printf 'ref: refs/heads/trunk\n' > "$ROOT/s37head2.expected"
 same_file 'стенд 37: init --server -b trunk: HEAD' \
     "$ROOT/s37head2.expected" "$ROOT/s37server2/HEAD"
@@ -9309,6 +9342,406 @@ printf '      * символические ссылки в пути в сооб�
 printf '        (realpath в этой сборке недоступен, путь нормализуется лексически).\n'
 
 
+# ================= срез 71: чтение ФАЙЛОВ конфигурации ====================
+#
+# Задача среза: закрыть долг C-1 (PROTOCOL §70) — драйвер не читал НИКАКИХ
+# файлов конфигурации, единственным источником настроек была глобальная «-c».
+# Правила сняты пробами настоящего git 2.53.0 (LC_ALL=C) —
+# build/minigit-27_probe_{a..i}.log:
+#   * слои и порядок: system < global (XDG, затем ~/.gitconfig) < local
+#     < config.worktree < «-c»; $GIT_CONFIG_GLOBAL заменяет пару глобальных,
+#     $GIT_CONFIG_SYSTEM называет системный, GIT_CONFIG_NOSYSTEM его отменяет;
+#   * формат: секции и подсекции, кавычки с экранированием, комментарии «#» и
+#     «;», продолжение строки, ключ без «=» = истина, регистр имён;
+#   * include.path (глубина до 10, «~», относительный путь, отсутствующий файл
+#     молча) и includeIf.gitdir;
+#   * битый файл — «fatal: bad config line <N> in file <путь>» и 128 У ЛЮБОЙ
+#     команды, ещё до её работы;
+#   * что читают наши команды: init.defaultBranch, user./author./committer.,
+#     receive.denyCurrentBranch приёмника, core.bare приёмника,
+#     gc.pruneExpire и gc.cruftPacks.
+#
+# Всё сверяется «git против мини-гита» в ОДИНАКОВЫХ каталогах с ОДИНАКОВЫМИ
+# файлами конфигурации: код выхода, stdout, stderr, дерево путей и байты
+# HEAD/config. Слои задаются ТОЛЬКО стендом: HOME, XDG_CONFIG_HOME и
+# GIT_CONFIG_SYSTEM подменяются на каталоги стенда.
+section 'стенд 38: чтение файлов конфигурации (срез 71)'
+
+S38=$ROOT/s38
+S38HOME=$S38/home
+S38XDG=$S38/xdg
+S38SYS=$S38/system.cfg
+S38G=$S38/works/git
+S38M=$S38/works/mg
+mkdir -p "$S38HOME" "$S38XDG/git" "$S38G" "$S38M"
+: > "$S38SYS"
+S38SYSPATH=$S38SYS
+S38NOSYSTEM=""
+S38ENVV=""
+S38PREP=""
+S38NOCONFIG=""
+S38PUSHOPTS=""
+unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL EMAIL
+
+# Чистые слои: пустой HOME, пустой XDG, пустой системный файл.
+s38_reset() {
+    rm -rf "$S38HOME" "$S38XDG"
+    mkdir -p "$S38HOME" "$S38XDG/git"
+    : > "$S38SYS"
+    S38SYSPATH=$S38SYS
+    S38NOSYSTEM=""
+    S38ENVV=""
+    S38PREP=""
+    S38NOCONFIG=""
+    S38PUSHOPTS=""
+}
+
+s38_git() { env HOME="$S38HOME" XDG_CONFIG_HOME="$S38XDG" \
+    GIT_CONFIG_SYSTEM="$S38SYSPATH" GIT_CONFIG_NOSYSTEM="$S38NOSYSTEM" \
+    $S38ENVV git "$@"; }
+s38_mg() { env HOME="$S38HOME" XDG_CONFIG_HOME="$S38XDG" \
+    GIT_CONFIG_SYSTEM="$S38SYSPATH" GIT_CONFIG_NOSYSTEM="$S38NOSYSTEM" \
+    $S38ENVV "$BIN" "$@"; }
+s38_either() {
+    if [ "${S38PROG:-g}" = "g" ]; then s38_git "$@"; else s38_mg "$@"; fi
+}
+s38_mklocal() { mkdir -p .git; printf '[init]\n\tdefaultBranch = %s\n' "$1" > .git/config; }
+s38_mkbroken() { mkdir -p .git; printf '[init]\n\tdefaultBranch = "broken\n' > .git/config; }
+s38_mkbroken_core() { printf '[core]\n\tbad = "x\n' >> .git/config; }
+s38_mkbroken_repo() { s38_either init -q; s38_mkbroken_core; mkdir -p sub; }
+
+# Пара «git и мини-гит в одинаковых каталогах». $1 — метка, дальше argv.
+# Пути каталогов в выводе приводятся к ROOT (каталоги разные, содержимое —
+# одинаковое).
+s38_pair() { # метка argv...
+    local label=$1; shift
+    local g=$S38G/$label m=$S38M/$label grc mrc f
+
+    mkdir -p "$g" "$m"
+    if [ -n "$S38PREP" ]; then
+        ( cd "$g" && S38PROG=g && eval "$S38PREP" ) > /dev/null 2>&1
+        ( cd "$m" && S38PROG=m && eval "$S38PREP" ) > /dev/null 2>&1
+    fi
+    ( cd "$g" && s38_git "$@" ) > "$S38/out.g" 2> "$S38/err.g"; grc=$?
+    ( cd "$m" && s38_mg "$@" ) > "$S38/out.m" 2> "$S38/err.m"; mrc=$?
+    sed -e "s|$S38G|ROOT|g" -e "s|$S38M|ROOT|g" "$S38/out.g" > "$S38/out.g.n"
+    sed -e "s|$S38G|ROOT|g" -e "s|$S38M|ROOT|g" "$S38/out.m" > "$S38/out.m.n"
+    sed -e "s|$S38G|ROOT|g" -e "s|$S38M|ROOT|g" "$S38/err.g" > "$S38/err.g.n"
+    sed -e "s|$S38G|ROOT|g" -e "s|$S38M|ROOT|g" "$S38/err.m" > "$S38/err.m.n"
+    check_rc "стенд 38: $label: код" "$mrc" "$grc"
+    same_file "стенд 38: $label: stdout" "$S38/out.g.n" "$S38/out.m.n"
+    same_file "стенд 38: $label: stderr" "$S38/err.g.n" "$S38/err.m.n"
+    ( cd "$g" && find . -mindepth 1 -printf '%m %y %p\n' | sort ) > "$S38/tree.g"
+    ( cd "$m" && find . -mindepth 1 -printf '%m %y %p\n' | sort ) > "$S38/tree.m"
+    same_file "стенд 38: $label: дерево путей и прав" "$S38/tree.g" \
+        "$S38/tree.m"
+    for f in .git/HEAD .git/config HEAD config; do
+        if [ "$f" = .git/config ] && [ -n "$S38NOCONFIG" ]; then continue; fi
+        if [ -f "$g/$f" ] || [ -f "$m/$f" ]; then
+            same_file "стенд 38: $label: байты $f" "$g/$f" "$m/$f"
+        fi
+    done
+}
+
+echo '  — init.defaultBranch: слои, приоритеты, отсутствие файлов'
+s38_reset; s38_pair 01-nofiles init -q
+s38_reset; printf '[init]\n\tdefaultBranch = g-main\n' > "$S38HOME/.gitconfig"
+    s38_pair 02-global init -q
+s38_reset; printf '[init]\n\tdefaultBranch = x-main\n' > "$S38XDG/git/config"
+    s38_pair 03-xdg-only init -q
+s38_reset; printf '[init]\n\tdefaultBranch = x-main\n' > "$S38XDG/git/config"
+    printf '[init]\n\tdefaultBranch = g-main\n' > "$S38HOME/.gitconfig"
+    s38_pair 04-xdg-then-home init -q
+s38_reset; printf '[init]\n\tdefaultBranch = s-main\n' > "$S38SYS"
+    s38_pair 05-system-only init -q
+s38_reset; printf '[init]\n\tdefaultBranch = s-main\n' > "$S38SYS"
+    printf '[init]\n\tdefaultBranch = g-main\n' > "$S38HOME/.gitconfig"
+    s38_pair 06-system-then-global init -q
+s38_reset; printf '[init]\n\tdefaultBranch = g-main\n' > "$S38HOME/.gitconfig"
+    S38PREP='s38_mklocal l-main'; S38NOCONFIG=1
+    s38_pair 07-local-wins init -q
+s38_reset; printf '[init]\n\tdefaultBranch = g-main\n' > "$S38HOME/.gitconfig"
+    s38_pair 08-c-wins -c init.defaultBranch=cli-main init -q
+s38_reset; printf '[init]\n\tdefaultBranch = g-main\n' > "$S38HOME/.gitconfig"
+    s38_pair 09-b-wins init -q -b b-main
+s38_reset; printf '[init]\n\tdefaultBranch = g-main\n' > "$S38HOME/.gitconfig"
+    s38_pair 10-bare init -q --bare
+s38_reset; s38_pair 11-bare-nofiles init -q --bare
+s38_reset; printf '[init]\n\tdefaultBranch = g-main\n' > "$S38HOME/.gitconfig"
+    s38_pair 12-c-and-b -c init.defaultBranch=cli init -q -b b-wins
+
+echo '  — GIT_CONFIG_GLOBAL и GIT_CONFIG_NOSYSTEM'
+s38_reset
+printf '[init]\n\tdefaultBranch = global-main\n' > "$S38HOME/.gitconfig"
+printf '[init]\n\tdefaultBranch = named-main\n' > "$S38/named.cfg"
+S38ENVV="GIT_CONFIG_GLOBAL=$S38/named.cfg"
+    s38_pair 13-config-global-env init -q
+s38_reset
+printf '[init]\n\tdefaultBranch = s-main\n' > "$S38SYS"
+printf '[init]\n\tdefaultBranch = g-main\n' > "$S38HOME/.gitconfig"
+S38NOSYSTEM=1
+    s38_pair 14-nosystem init -q
+s38_reset
+printf '[init]\n\tdefaultBranch = s-main\n' > "$S38SYS"
+printf '[init]\n\tdefaultBranch = g-main\n' > "$S38HOME/.gitconfig"
+S38NOSYSTEM=0
+    s38_pair 15-nosystem-zero init -q
+echo '  — формат файла: кавычки, комментарии, регистр, CRLF, ключ без «=»'
+s38_reset; printf '[init]\n\tdefaultBranch = "q-main"   # комментарий\n' > "$S38HOME/.gitconfig"
+    s38_pair 16-format-quoted init -q
+s38_reset; printf '[Init]\n\tDEFAULTBRANCH = case-main ; хвост\n' > "$S38HOME/.gitconfig"
+    s38_pair 17-format-case init -q
+s38_reset; printf '[init]\r\n\tdefaultBranch = crlf-main\r\n' > "$S38HOME/.gitconfig"
+    s38_pair 18-format-crlf init -q
+s38_reset; printf '[init]\n\tsomekey\n\tdefaultBranch = keytoval\n' > "$S38HOME/.gitconfig"
+    s38_pair 19-format-key-no-value init -q
+s38_reset; printf '[init.sub]\n\tjunk = 1\n[init]\n\tdefaultBranch = after-subsection\n' > "$S38HOME/.gitconfig"
+    s38_pair 20-format-subsection init -q
+s38_reset; printf '[init]\n\tdefaultBranch = cont-\\\nmain\n' > "$S38HOME/.gitconfig"
+    s38_pair 20b-format-continuation init -q
+
+echo '  — include и includeIf'
+s38_reset; printf '[include]\n\tpath = %s/inc.cfg\n' "$S38" > "$S38HOME/.gitconfig"
+    printf '[init]\n\tdefaultBranch = inc-main\n' > "$S38/inc.cfg"
+    s38_pair 21-include init -q
+s38_reset; printf '[include]\n\tpath = ~/mid.cfg\n' > "$S38HOME/.gitconfig"
+    printf '[include]\n\tpath = leaf.cfg\n' > "$S38HOME/mid.cfg"
+    printf '[init]\n\tdefaultBranch = leaf-main\n' > "$S38HOME/leaf.cfg"
+    s38_pair 22-include-tilde-relative init -q
+s38_reset; printf '[include]\n\tpath = %s/nope.cfg\n[init]\n\tdefaultBranch = after-missing\n' "$S38" > "$S38HOME/.gitconfig"
+    s38_pair 23-include-missing init -q
+s38_reset
+    printf '[include]\n\tpath = %s/cyc-a.cfg\n' "$S38" > "$S38HOME/.gitconfig"
+    printf '[include]\n\tpath = %s/cyc-b.cfg\n' "$S38" > "$S38/cyc-a.cfg"
+    printf '[include]\n\tpath = %s/cyc-a.cfg\n' "$S38" > "$S38/cyc-b.cfg"
+    s38_pair 24-include-cycle init -q
+s38_reset
+    i=1
+    while [ "$i" -le 5 ]; do
+        j=$((i + 1))
+        printf '[include]\n\tpath = %s/deep%d.cfg\n' "$S38" "$j" > "$S38/deep$i.cfg"
+        i=$j
+    done
+    printf '[init]\n\tdefaultBranch = deep-main\n' > "$S38/deep6.cfg"
+    printf '[include]\n\tpath = %s/deep1.cfg\n' "$S38" > "$S38HOME/.gitconfig"
+    s38_pair 25-include-depth5 init -q
+s38_reset
+    printf '[includeIf "gitdir:%s/"]\n\tpath = %s/if.cfg\n' "$S38/works" "$S38" > "$S38HOME/.gitconfig"
+    printf '[init]\n\tdefaultBranch = if-main\n' > "$S38/if.cfg"
+    s38_pair 26-includeif-match init -q
+s38_reset
+    printf '[includeIf "gitdir:%s/nowhere/"]\n\tpath = %s/if2.cfg\n' "$S38" "$S38" > "$S38HOME/.gitconfig"
+    printf '[init]\n\tdefaultBranch = if-main\n' > "$S38/if2.cfg"
+    printf '[init]\n\tdefaultBranch = base-main\n' >> "$S38HOME/.gitconfig"
+    s38_pair 27-includeif-nomatch init -q
+
+echo '  — битый файл: код и текст, ещё до работы команды'
+s38_reset
+    printf '[init]\n\tdefaultBranch = "unterminated\n' > "$S38HOME/.gitconfig"
+    s38_pair 28-broken-global-init init -q
+s38_reset
+    printf '[init]\n\tdefaultBranch = "unterminated\n' > "$S38HOME/.gitconfig"
+    s38_pair 29-broken-global-hash-object hash-object --stdin
+s38_reset; printf '[init]\n\tdefaultBranch = ok\n' > "$S38HOME/.gitconfig"
+    S38PREP='s38_mkbroken'; S38NOCONFIG=1
+    s38_pair 30-broken-local-init init -q
+s38_reset
+    S38PREP='s38_mkbroken_repo'; S38NOCONFIG=1
+    s38_pair 31-broken-local-read rev-parse --git-dir
+s38_reset
+    S38PREP='s38_mkbroken_repo'; S38NOCONFIG=1
+    s38_pair 32-broken-local-subdir -C sub rev-parse --git-dir
+s38_reset
+    printf '[core]\n\tbad = "x\n' > "$S38SYS"
+    s38_pair 33-broken-system init -q
+
+echo '  — подпись автора: файлы против -c'
+S38TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+s38_ct_pair() { # метка argv...
+    local label=$1; shift
+    local g=$S38G/$label m=$S38M/$label grc mrc sha
+
+    mkdir -p "$g" "$m"
+    ( cd "$g" && s38_git init -q > /dev/null 2>&1; s38_git mktree < /dev/null > /dev/null 2>&1 )
+    ( cd "$m" && s38_mg init -q > /dev/null 2>&1; s38_mg mktree < /dev/null > /dev/null 2>&1 )
+    if [ -n "$S38PREP" ]; then
+        ( cd "$g" && S38PROG=g && eval "$S38PREP" ) > /dev/null 2>&1
+        ( cd "$m" && S38PROG=m && eval "$S38PREP" ) > /dev/null 2>&1
+    fi
+    ( cd "$g" && export GIT_AUTHOR_DATE='@1112911993 +0000' GIT_COMMITTER_DATE='@1112911993 +0000' && s38_git "$@" ) > "$S38/out.g" 2> "$S38/err.g"; grc=$?
+    ( cd "$m" && export GIT_AUTHOR_DATE='@1112911993 +0000' GIT_COMMITTER_DATE='@1112911993 +0000' && s38_mg "$@" ) > "$S38/out.m" 2> "$S38/err.m"; mrc=$?
+    check_rc "стенд 38: $label: код" "$mrc" "$grc"
+    same_file "стенд 38: $label: SHA и stdout" "$S38/out.g" "$S38/out.m"
+    same_file "стенд 38: $label: stderr" "$S38/err.g" "$S38/err.m"
+    if [ "$mrc" = 0 ]; then
+        sha=$(head -1 "$S38/out.m")
+        s38_git -C "$g" cat-file -p "$sha" > "$S38/b1" 2>&1
+        s38_git -C "$m" cat-file -p "$sha" > "$S38/b2" 2>&1
+        same_file "стенд 38: $label: git читает тело коммита" \
+            "$S38/b1" "$S38/b2"
+        s38_git -C "$m" fsck --strict --no-dangling > "$S38/f" 2>&1
+        check_condition "стенд 38: $label: git fsck --strict" $?
+    fi
+}
+s38_add_local_ident() { printf '[user]\n\tname = LocalUser\n\temail = local@example.invalid\n' >> .git/config; }
+s38_reset; printf '[user]\n\tname = FileUser\n\temail = file@example.invalid\n' > "$S38HOME/.gitconfig"
+    s38_ct_pair 40-ident-user-global commit-tree -m body "$S38TREE"
+s38_reset; printf '[user]\n\tname = FileUser\n\temail = file@example.invalid\n[author]\n\tname = FileAuthor\n\temail = author@example.invalid\n' > "$S38HOME/.gitconfig"
+    s38_ct_pair 41-ident-author commit-tree -m body "$S38TREE"
+s38_reset; printf '[user]\n\tname = FileUser\n\temail = file@example.invalid\n[committer]\n\tname = FileCommitter\n\temail = committer@example.invalid\n' > "$S38HOME/.gitconfig"
+    s38_ct_pair 42-ident-committer commit-tree -m body "$S38TREE"
+s38_reset; printf '[user]\n\tname = FileUser\n\temail = file@example.invalid\n' > "$S38HOME/.gitconfig"
+    S38PREP='s38_add_local_ident'
+    s38_ct_pair 43-ident-local-over-global commit-tree -m body "$S38TREE"
+s38_reset; printf '[user]\n\tname = FileUser\n\temail = file@example.invalid\n' > "$S38HOME/.gitconfig"
+    S38PREP='s38_add_local_ident'
+    s38_ct_pair 44-ident-c-over-local -c user.name=CLIUser -c user.email=cli@example.invalid commit-tree -m body "$S38TREE"
+s38_reset; printf '[user]\n\tname = FileUser\n\temail = file@example.invalid\n' > "$S38HOME/.gitconfig"
+    s38_ct_pair 45-ident-c-empty-name -c user.name= -c user.email=e@example.invalid commit-tree -m body "$S38TREE"
+s38_reset
+    s38_ct_pair 46-ident-none commit-tree -m body "$S38TREE"
+
+echo '  — gc: gc.pruneExpire из файлов и поверхность «-c»'
+s38_gc_prep() { # каталог
+    local dir=$1
+    rm -rf "$dir"; mkdir -p "$dir"
+    ( cd "$dir" && s38_git init -q -b main . ) > /dev/null 2>&1
+    ( cd "$dir" && printf 'x\n' > f && s38_git add f > /dev/null 2>&1 && \
+        GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a \
+        GIT_COMMITTER_EMAIL=a@b s38_git commit -qm one > /dev/null 2>&1 )
+    ( cd "$dir" && printf 'loose\n' | s38_git hash-object -w --stdin > /dev/null )
+}
+s38_gc_pair() { # метка слой(global|local|none) значение [доп. аргументы gc]
+    local label=$1 layer=$2 value=$3 grc mrc
+    shift 3
+    local g=$S38G/$label m=$S38M/$label
+
+    s38_gc_prep "$g"; s38_gc_prep "$m"
+    case "$layer" in
+        global) printf '[gc]\n\tpruneExpire = %s\n' "$value" > "$S38HOME/.gitconfig" ;;
+        local)  printf '\n[gc]\n\tpruneExpire = %s\n' "$value" >> "$g/.git/config"
+                printf '\n[gc]\n\tpruneExpire = %s\n' "$value" >> "$m/.git/config" ;;
+    esac
+    ( cd "$g" && s38_git gc --no-cruft "$@" ) > "$S38/o.g" 2> "$S38/e.g"; grc=$?
+    ( cd "$m" && s38_mg gc "$@" ) > "$S38/o.m" 2> "$S38/e.m"; mrc=$?
+    check_rc "стенд 38: $label: код" "$mrc" "$grc"
+    same_str "стенд 38: $label: свободных осталось" \
+        "$(s38_git -C "$g" count-objects | cut -d' ' -f1)" \
+        "$(s38_git -C "$m" count-objects | cut -d' ' -f1)"
+    same_str "стенд 38: $label: объектов в паках" \
+        "$(s38_git -C "$g" count-objects -v | awk '/^in-pack/{print $2}')" \
+        "$(s38_git -C "$m" count-objects -v | awk '/^in-pack/{print $2}')"
+}
+s38_reset; s38_gc_pair 50-gc-default none ''
+s38_reset; s38_gc_pair 51-gc-local-now local now
+s38_reset; s38_gc_pair 52-gc-global-now global now
+s38_reset; s38_gc_pair 53-gc-global-never global never
+# «-c» поверх файла: в файле never, в командной строке now — решает now.
+s38_reset
+S38HOME_CFG=$S38HOME/.gitconfig
+rm -rf "$S38G/54-gc-c-over-local" "$S38M/54-gc-c-over-local"
+s38_gc_prep "$S38G/54-gc-c-over-local"; s38_gc_prep "$S38M/54-gc-c-over-local"
+printf '\n[gc]\n\tpruneExpire = never\n' >> "$S38G/54-gc-c-over-local/.git/config"
+printf '\n[gc]\n\tpruneExpire = never\n' >> "$S38M/54-gc-c-over-local/.git/config"
+    ( cd "$S38G/54-gc-c-over-local" && s38_git -c gc.pruneExpire=now gc --no-cruft ) > /dev/null 2>&1
+    ( cd "$S38M/54-gc-c-over-local" && s38_mg -c gc.pruneExpire=now gc ) > /dev/null 2>&1
+same_str 'стенд 38: 54-gc-c-over-local: свободных осталось' \
+    "$(s38_git -C "$S38G/54-gc-c-over-local" count-objects | cut -d' ' -f1)" \
+    "$(s38_git -C "$S38M/54-gc-c-over-local" count-objects | cut -d' ' -f1)"
+# gc.cruftPacks: читается (в файле и в «-c»), но cruft-паков мини-гит не
+# пишет — он всегда ведёт себя как gc.cruftPacks=false (названо в INFO).
+s38_reset; s38_gc_pair 55-gc-cruftpacks-false none '' -c gc.cruftPacks=false
+
+echo '  — приёмник push: receive.denyCurrentBranch и core.bare из его файлов'
+s38_push_pair() { # метка «config приёмника» «config глобальный» argv после dst
+    local label=$1 rcvr_cfg=$2 global_cfg=$3 grc mrc
+    shift 3
+    local base=$S38/push/$label
+
+    rm -rf "$base"; mkdir -p "$base"
+    ( cd "$base" && s38_git init -q -b main seed ) > /dev/null 2>&1
+    ( cd "$base/seed" && printf 'a\n' > f && s38_git add f > /dev/null 2>&1 && \
+        GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a \
+        GIT_COMMITTER_EMAIL=a@b s38_git commit -qm one > /dev/null 2>&1 )
+    cp -a "$base/seed" "$base/dg"; cp -a "$base/seed" "$base/dm"
+    cp -a "$base/seed" "$base/sg"; cp -a "$base/seed" "$base/sm"
+    for d in sg sm; do
+        ( cd "$base/$d" && printf 'b\n' > g && s38_git add g > /dev/null 2>&1 && \
+            GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a \
+            GIT_COMMITTER_EMAIL=a@b s38_git commit -qm two > /dev/null 2>&1 )
+        # annotated тег на первом коммите: от него зависит автоследование
+        ( cd "$base/$d" && GIT_COMMITTER_DATE='@1112911993 +0000' \
+            GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@b \
+            s38_git tag -a -m 'тег один' t1 HEAD~1 > /dev/null 2>&1 )
+    done
+    if [ -n "$rcvr_cfg" ]; then
+        printf '%s\n' "$rcvr_cfg" >> "$base/dg/.git/config"
+        printf '%s\n' "$rcvr_cfg" >> "$base/dm/.git/config"
+    fi
+    if [ -n "$global_cfg" ]; then printf '%s\n' "$global_cfg" > "$S38HOME/.gitconfig"; fi
+    ( cd "$base/sg" && s38_git $S38PUSHOPTS push "$base/dg" "$@" ) > "$S38/o.g" 2> "$S38/e.g"; grc=$?
+    ( cd "$base/sm" && s38_mg $S38PUSHOPTS push "$base/dm" "$@" ) > "$S38/o.m" 2> "$S38/e.m"; mrc=$?
+    sed -i "s|$base/dg|DST|g" "$S38/e.g"
+    sed -i "s|$base/dm|DST|g" "$S38/e.m"
+    sed -i "s|$base/dg|DST|g" "$S38/o.g"
+    sed -i "s|$base/dm|DST|g" "$S38/o.m"
+    check_rc "стенд 38: $label: код" "$mrc" "$grc"
+    same_file "стенд 38: $label: stderr" "$S38/e.g" "$S38/e.m"
+    same_str "стенд 38: $label: ссылки приёмника" \
+        "$(s38_git -C "$base/dg" for-each-ref \
+            --format='%(refname) %(objectname)' 2> /dev/null)" \
+        "$(s38_git -C "$base/dm" for-each-ref \
+            --format='%(refname) %(objectname)' 2> /dev/null)"
+    s38_git -C "$base/dm" fsck --strict --no-dangling > "$S38/f" 2>&1
+    check_condition "стенд 38: $label: git fsck --strict на приёмнике" $?
+}
+s38_reset; s38_push_pair 60-push-refuse '' '' main
+s38_reset; s38_push_pair 61-push-file-ignore '[receive]
+	denyCurrentBranch = ignore' '' main
+s38_reset; s38_push_pair 62-push-file-warn '[receive]
+	denyCurrentBranch = warn' '' main
+s38_reset; s38_push_pair 63-push-global-ignore '' '[receive]
+	denyCurrentBranch = ignore' main
+s38_reset; s38_push_pair 64-push-core-bare '[core]
+	bare = true' '' main
+s38_reset; s38_push_pair 65-push-local-over-global '[receive]
+	denyCurrentBranch = refuse' '[receive]
+	denyCurrentBranch = ignore' main
+# отрицательный контроль приёма: «-c» приёмнику НЕ передаётся (проба 50) —
+# push остаётся отказом и у git, и у мини-гита.
+s38_reset; S38PUSHOPTS='-c receive.denyCurrentBranch=ignore'
+    s38_push_pair 66-push-c-not-propagated '' '' main
+S38PUSHOPTS=''
+
+# push.followTags: ключ решает, едет ли annotated тег вместе с веткой.
+s38_reset; s38_push_pair 67-followtags-unset '' '' main
+s38_reset; s38_push_pair 68-followtags-true '[push]
+	followTags = true' '' main
+s38_reset; s38_push_pair 69-followtags-global-true '' '[push]
+	followTags = true' main
+s38_reset; S38PUSHOPTS='-c push.followTags=false'
+    s38_push_pair 70-followtags-c-false '' '[push]
+	followTags = true' main
+S38PUSHOPTS=''
+
+echo '  — своё хранилище читает те же слои'
+s38_reset; printf '[init]\n\tdefaultBranch = store-main\n' > "$S38HOME/.gitconfig"
+rm -rf "$S38G/70-store" "$S38M/70-store"
+mkdir -p "$S38G/70-store" "$S38M/70-store"
+s38_git init -q "$S38G/70-store/repo" > /dev/null 2>&1
+s38_mg init --server "$S38M/70-store/repo" > /dev/null 2>&1
+same_file 'стенд 38: 70-store: HEAD у своего хранилища как у git' \
+    "$S38G/70-store/repo/.git/HEAD" "$S38M/70-store/repo/HEAD"
+printf 'INFO: стенд 38: осознанные расхождения (названы в отчёте среза):\n'
+printf '      * includeIf поддержан только для условия gitdir; условия onbranch\n'
+printf '        и hasconfig не читаются, подстановочные знаки (*, ?, []) в\n'
+printf '        шаблоне не разворачиваются — шаблон берётся дословно;\n'
+printf '      * gc.cruftPacks читается, но cruft-паков и файла .mtimes мини-гит\n'
+printf '        не пишет: он всегда ведёт себя как gc.cruftPacks=false (долг C-3);\n'
+printf '      * битый config ПРИЁМНИКА push не роняет (git в этом случае отказывает\n'
+printf '        в приёме) — ключи приёмника просто считаются незаданными;\n'
+printf '      * GIT_CONFIG_PARAMETERS (передача -c дочерним процессам) не поддержан;\n'
+printf '        core.worktree, core.fileMode, gc.reflogExpire* не читаются.\n'
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

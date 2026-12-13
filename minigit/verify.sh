@@ -8622,8 +8622,9 @@ same_str 'стенд 36: gc на базе: все объекты в паке' \
     "$(s36_field "$S36BASE" in-pack)" "$(s36_total "$S36BASE")"
 same_str 'стенд 36: gc на базе: ровно один пак' \
     "$(s36_field "$S36BASE" packs)" "1"
-same_str 'стенд 36: gc на базе: в objects/pack .idx и .pack' \
-    "$(s36_pack_kinds "$S36BASE")" "$(printf 'pack-X.idx\npack-X.pack')"
+same_str 'стенд 36: gc на базе: в objects/pack .idx, .pack и .rev' \
+    "$(s36_pack_kinds "$S36BASE")" \
+    "$(printf 'pack-X.idx\npack-X.pack\npack-X.rev')"
 s36_fsck 'стенд 36: gc на базе: git fsck --strict' "$S36BASE"
 
 rm -rf "$S36ROOT/g" "$S36ROOT/m"
@@ -8698,11 +8699,17 @@ same_str 'стенд 36: свежий недостижимый на месте �
     "$(git -C "$S36ROOT/m" cat-file -t "$S36MNEW" 2>/dev/null)"
 same_str 'стенд 36: свежий недостижимый - блоб' \
     "$(git -C "$S36ROOT/m" cat-file -t "$S36MNEW" 2>/dev/null)" "blob"
-same_str 'стенд 36: info/packs: «P <имя>.pack» и пустая строка' \
-    "$(tr '\n' '|' < "$S36ROOT/m/.git/objects/info/packs")" \
-    "P $(cd "$S36ROOT/m/.git/objects/pack" && ls *.pack | head -1)||"
-same_str 'стенд 36: у нас ровно один пак (.idx+.pack)' \
-    "$(s36_pack_kinds "$S36ROOT/m")" "$(printf 'pack-X.idx\npack-X.pack')"
+same_str 'стенд 36: info/packs перечисляет ровно наши паки' \
+    "$(sed -n 's/^P //p' "$S36ROOT/m/.git/objects/info/packs" | sort)" \
+    "$(cd "$S36ROOT/m/.git/objects/pack" && ls *.pack | sort)"
+check_condition 'стенд 36: info/packs: пустая строка в конце' \
+    "$([ -z "$(tail -n 1 "$S36ROOT/m/.git/objects/info/packs")" ] \
+        && echo 0 || echo 1)"
+# Срез 29: при умолчаниях у git ДВА пака — главный и cruft со свежим
+# недостижимым; наш gc теперь делает так же, поэтому набор файлов совпадает
+# целиком (.idx/.pack/.rev/.mtimes) — имена паков, разумеется, свои.
+same_str 'стенд 36: набор файлов пака как у git (умолчание — cruft)' \
+    "$(s36_pack_kinds "$S36ROOT/g")" "$(s36_pack_kinds "$S36ROOT/m")"
 same_str 'стенд 36: git log --all в приёмнике мини-гита' \
     "$(s36_log "$S36ROOT/g")" "$(s36_log "$S36ROOT/m")"
 S36IDX=$(ls "$S36ROOT/m/.git/objects/pack"/*.idx 2>/dev/null | head -1)
@@ -8719,6 +8726,9 @@ for d in ncg ncm; do
     ( cd "$S36ROOT/$d" && printf 's36-5\n' >> a.txt && git commit -qam 'пять' \
       && printf 'свежий-2\n' | git hash-object -w --stdin > /dev/null ) || exit 1
 done
+# Срез 29: прежнее поведение мини-гита (недостижимое остаётся СВОБОДНЫМ)
+# теперь включается ключом gc.cruftPacks=false — ровно как у git.
+printf '\n[gc]\n\tcruftPacks = false\n' >> "$S36ROOT/ncm/.git/config"
 git -C "$S36ROOT/ncg" -c gc.cruftPacks=false gc -q > /dev/null 2>&1
 S36NCRC=$(printf '%s' "$?")
 S36NMRC=$(s36_mgc "$S36ROOT/ncm" -q)
@@ -8730,8 +8740,8 @@ same_str 'стенд 36: in-pack при --no-cruft совпал' \
     "$(s36_field "$S36ROOT/ncg" in-pack)" "$(s36_field "$S36ROOT/ncm" in-pack)"
 same_str 'стенд 36: packs при --no-cruft совпал' \
     "$(s36_field "$S36ROOT/ncg" packs)" "$(s36_field "$S36ROOT/ncm" packs)"
-same_str 'стенд 36: файлы пака при --no-cruft (у git ещё .rev)' \
-    "$(s36_pack_kinds "$S36ROOT/ncg" | grep -v '\.rev$')" \
+same_str 'стенд 36: файлы пака при --no-cruft (у обоих .idx+.pack+.rev)' \
+    "$(s36_pack_kinds "$S36ROOT/ncg")" \
     "$(s36_pack_kinds "$S36ROOT/ncm")"
 same_str 'стенд 36: info/packs при --no-cruft' \
     "$(s36_info_packs "$S36ROOT/ncg")" "$(s36_info_packs "$S36ROOT/ncm")"
@@ -8953,11 +8963,23 @@ same_str 'стенд 36: рефлог держит коммит удалённо
     "$(git -C "$S36ROOT/rl" cat-file -t "$S36RL" 2>/dev/null)" "commit"
 git -C "$S36ROOT/rl" reflog expire --expire=now --expire-unreachable=now --all \
     > /dev/null 2>&1
-touch -d '100 days ago' "$(s36_path "$S36ROOT/rl" "$S36RL")" 2>/dev/null
+# Объект уже в паке, свободного файла нет: touch создал бы ПУСТОЙ файл
+# объекта (стенд срезов 34/28 так и делал — и получал «битый объект»).
+if [ -f "$(s36_path "$S36ROOT/rl" "$S36RL")" ]; then
+    touch -d '100 days ago' "$(s36_path "$S36ROOT/rl" "$S36RL")"
+fi
 S36RC=$(s36_mgc "$S36ROOT/rl" -q)
 check_rc 'стенд 36: после истечения рефлога — код' "$S36RC" "0"
-same_str 'стенд 36: после истечения рефлога коммит удалён' \
-    "$(git -C "$S36ROOT/rl" cat-file -t "$S36RL" 2>/dev/null || echo нет)" "нет"
+# Срез 29: у git объект из свежего пака не исчезает — он уезжает в cruft-пак
+# с временем пака (проба D: gc --prune=2.weeks сохранил объект, у которого
+# время взялось из пака). Мини-гит теперь делает так же; раньше объект
+# пропадал вместе со сносом пака.
+same_str 'стенд 36: после истечения рефлога коммит в cruft-паке' \
+    "$(git -C "$S36ROOT/rl" cat-file -t "$S36RL" 2>/dev/null || echo нет)" \
+    "commit"
+check_condition 'стенд 36: после истечения рефлога появился cruft-пак' \
+    "$(ls "$S36ROOT/rl/.git/objects/pack"/*.mtimes > /dev/null 2>&1 \
+        && echo 0 || echo 1)"
 s36_fsck 'стенд 36: рефлоги: fsck' "$S36ROOT/rl"
 
 # ---------------------------------------------------------------- .keep-пак
@@ -9635,8 +9657,11 @@ s38_gc_pair() { # метка слой(global|local|none) значение [до�
         local)  printf '\n[gc]\n\tpruneExpire = %s\n' "$value" >> "$g/.git/config"
                 printf '\n[gc]\n\tpruneExpire = %s\n' "$value" >> "$m/.git/config" ;;
     esac
+    # Срез 29: у git cruft-паки есть, у нас умолчание тоже cruft — пара
+    # выключает их С ОБЕИХ сторон, иначе сравнение показывало бы разницу
+    # паков, а не работу gc.pruneExpire.
     ( cd "$g" && s38_git gc --no-cruft "$@" ) > "$S38/o.g" 2> "$S38/e.g"; grc=$?
-    ( cd "$m" && s38_mg gc "$@" ) > "$S38/o.m" 2> "$S38/e.m"; mrc=$?
+    ( cd "$m" && s38_mg -c gc.cruftPacks=false gc "$@" ) > "$S38/o.m" 2> "$S38/e.m"; mrc=$?
     check_rc "стенд 38: $label: код" "$mrc" "$grc"
     same_str "стенд 38: $label: свободных осталось" \
         "$(s38_git -C "$g" count-objects | cut -d' ' -f1)" \
@@ -9657,7 +9682,7 @@ s38_gc_prep "$S38G/54-gc-c-over-local"; s38_gc_prep "$S38M/54-gc-c-over-local"
 printf '\n[gc]\n\tpruneExpire = never\n' >> "$S38G/54-gc-c-over-local/.git/config"
 printf '\n[gc]\n\tpruneExpire = never\n' >> "$S38M/54-gc-c-over-local/.git/config"
     ( cd "$S38G/54-gc-c-over-local" && s38_git -c gc.pruneExpire=now gc --no-cruft ) > /dev/null 2>&1
-    ( cd "$S38M/54-gc-c-over-local" && s38_mg -c gc.pruneExpire=now gc ) > /dev/null 2>&1
+    ( cd "$S38M/54-gc-c-over-local" && s38_mg -c gc.pruneExpire=now -c gc.cruftPacks=false gc ) > /dev/null 2>&1
 same_str 'стенд 38: 54-gc-c-over-local: свободных осталось' \
     "$(s38_git -C "$S38G/54-gc-c-over-local" count-objects | cut -d' ' -f1)" \
     "$(s38_git -C "$S38M/54-gc-c-over-local" count-objects | cut -d' ' -f1)"
@@ -10154,6 +10179,363 @@ printf '        --verbose у «reflog expire» печатается в том ж
 printf '        (HEAD, затем ссылки по алфавиту), но worktree-ссылки не разделяются;\n'
 printf '      * reflog show/list/exists/write/delete/drop, --rewrite, --updateref,\n'
 printf '        --stale-fix не поддержаны — отказ 129 с причиной.\n'
+# ============================================================================
+# Стенд 40 (срез 29): gc догоняет git по НАБЛЮДАЕМОМУ состоянию — cruft-пак с
+# файлом .mtimes, дельты в паке, .rev. Правила сняты пробами настоящего git
+# 2.53.0 (build/minigit-29_probe_{a..f}.sh, build/minigit-29_amb2.sh):
+#   * при умолчаниях (gc.cruftPacks=true) свежие НЕдостижимые уходят во второй
+#     пак; рядом .mtimes: шапка MTME, версия 1, версия хеша 1, по 4 байта на
+#     объект В ПОРЯДКЕ .idx, SHA-1 пака и SHA-1 самого файла;
+#   * .mtimes переживает поколения gc: время свободного файла, время прежнего
+#     cruft-пака — из его .mtimes, прочих паков — mtime пака;
+#   * gc.cruftPacks=false и --no-cruft возвращают прежнее поведение (свежие
+#     недостижимые остаются СВОБОДНЫМИ);
+#   * .rev есть у каждого пака: шапка RIDX, версия 1, версия хеша 1, по 4 байта
+#     «позиция в паке → номер в .idx», SHA-1 пака и SHA-1 файла;
+#   * дельты: git держит OFS-дельты, наш пак — delta_create + pack_entry_delta.
+# Сверка — состояние: count-objects -v, набор файлов пака, .mtimes по порядку
+# .idx, objects/info/packs, rev-list --objects --all, git fsck --strict у ОБОИХ,
+# git verify-pack нашего пака и приёмка настоящим git (git gc поверх нашего).
+section 'стенд 40: gc — cruft-паки, .mtimes, дельты и .rev (срез 29)'
+
+S40ROOT=$ROOT/s40
+mkdir -p "$S40ROOT" || exit 1
+
+s40_mgc() { # каталог аргументы... - код gc мини-гита, потоки в m.out/m.err
+    local dir=$1
+    shift
+    ( cd "$dir" && "$BIN" gc "$@" ) > "$S40ROOT/m.out" 2> "$S40ROOT/m.err"
+    printf '%s' "$?"
+}
+s40_mgc_c() { # каталог ключ -c ... аргументы gc: глобальные опции ДО команды
+    local dir=$1
+    shift
+    ( cd "$dir" && "$BIN" "$@" ) > "$S40ROOT/m.out" 2> "$S40ROOT/m.err"
+    printf '%s' "$?"
+}
+s40_ggc() { # каталог аргументы... - код gc настоящего git
+    local dir=$1
+    shift
+    git -C "$dir" gc "$@" > "$S40ROOT/g.out" 2> "$S40ROOT/g.err"
+    printf '%s' "$?"
+}
+s40_prep() { # каталог: свежий (1 час) и старый (40 суток) недостижимые
+    local dir=$1 now y o
+    now=$(date +%s)
+    ( cd "$dir" || exit 1
+      y=$(printf 's40-young\n' | git hash-object -w --stdin) || exit 1
+      o=$(printf 's40-old\n' | git hash-object -w --stdin) || exit 1
+      touch -d "@$((now - 3600))" "$(s36_path . "$y")" || exit 1
+      touch -d "@$((now - 40*86400))" "$(s36_path . "$o")" || exit 1
+      printf '%s %s\n' "$y" "$o" )
+}
+s40_mtimes() { # каталог: времена из cruft-пака в порядке .idx (пусто — нет файла)
+    local dir=$1 f
+    for f in "$dir"/.git/objects/pack/*.mtimes; do
+        [ -f "$f" ] || continue
+        python3 - "$f" <<'PY40M'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+count = (len(data) - 52) // 4
+print(" ".join(str(struct.unpack(">I", data[12 + 4 * i:16 + 4 * i])[0])
+               for i in range(count)))
+PY40M
+    done
+}
+s40_pack_bytes() { # каталог: сумма размеров .pack в байтах
+    local total=0 f
+    for f in "$1"/.git/objects/pack/*.pack; do
+        [ -f "$f" ] || continue
+        total=$((total + $(wc -c < "$f")))
+    done
+    printf '%s' "$total"
+}
+s40_cmp() { # метка каталог-git каталог-минигит: сверка наблюдаемого состояния
+    local label=$1 g=$2 m=$3
+    same_str "стенд 40: $label: count" \
+        "$(s36_field "$g" count)" "$(s36_field "$m" count)"
+    same_str "стенд 40: $label: in-pack" \
+        "$(s36_field "$g" in-pack)" "$(s36_field "$m" in-pack)"
+    same_str "стенд 40: $label: packs" \
+        "$(s36_field "$g" packs)" "$(s36_field "$m" packs)"
+    same_str "стенд 40: $label: набор файлов пака" \
+        "$(s36_pack_kinds "$g")" "$(s36_pack_kinds "$m")"
+    same_str "стенд 40: $label: objects/info/packs" \
+        "$(s36_info_packs "$g")" "$(s36_info_packs "$m")"
+    same_str "стенд 40: $label: .mtimes (времена в порядке .idx)" \
+        "$(s40_mtimes "$g")" "$(s40_mtimes "$m")"
+    same_str "стенд 40: $label: rev-list --objects --all" \
+        "$(s36_objects "$g")" "$(s36_objects "$m")"
+    s36_fsck "стенд 40: $label: git fsck --strict у мини-гита" "$m"
+    s36_fsck "стенд 40: $label: git fsck --strict у git" "$g"
+}
+s40_verify() { # метка каталог: git verify-pack по КАЖДОМУ нашему паку
+    local label=$1 dir=$2 idx pack
+    for idx in "$dir"/.git/objects/pack/*.idx; do
+        [ -f "$idx" ] || continue
+        pack=$(printf '%s' "$idx" | sed 's/\.idx$/.pack/')
+        git verify-pack -v "$idx" > "$S40ROOT/vp.out" 2>&1
+        check_condition "$label: git verify-pack $(basename "$pack")" \
+            "$(grep -qF "$pack: ok" "$S40ROOT/vp.out" && echo 0 || echo 1)"
+    done
+}
+
+# ------------------------------------------------- пара 1: умолчания (cruft)
+S40A=$S40ROOT/a
+rm -rf "$S40A"
+mkdir -p "$S40A"
+s36_mk "$S40A/g" || exit 1
+cp -a "$S40A/g" "$S40A/m" || exit 1
+S40SHA=$(s40_prep "$S40A/g") || exit 1
+S40SHM=$(s40_prep "$S40A/m") || exit 1
+same_str 'стенд 40: пары собраны из одинаковых недостижимых' \
+    "$S40SHA" "$S40SHM"
+S40Y=$(printf '%s' "$S40SHA" | cut -d' ' -f1)
+S40O=$(printf '%s' "$S40SHA" | cut -d' ' -f2)
+S40COUNT_BEFORE=$(s36_field "$S40A/g" count)
+S40GRC=$(s40_ggc "$S40A/g" -q)
+S40MRC=$(s40_mgc "$S40A/m" -q)
+check_rc 'стенд 40: пара 1: код gc мини-гита' "$S40MRC" "$S40GRC"
+s40_cmp 'пара 1 (умолчание — cruft)' "$S40A/g" "$S40A/m"
+same_str 'стенд 40: пара 1: .mtimes только у одного пака' \
+    "$(ls "$S40A/g/.git/objects/pack" | grep -c '\.mtimes$')" \
+    "$(ls "$S40A/m/.git/objects/pack" | grep -c '\.mtimes$')"
+check_condition 'стенд 40: пара 1: .mtimes есть (свежий недостижимый)' \
+    "$([ "$(ls "$S40A/m/.git/objects/pack" | grep -c '\.mtimes$')" = 1 ] \
+        && echo 0 || echo 1)"
+same_str 'стенд 40: пара 1: свободных не осталось у нас' \
+    "$(s36_field "$S40A/m" count)" "0"
+check_condition 'стенд 40: пара 1: count уменьшился' \
+    "$([ "$(s36_field "$S40A/m" count)" -lt "$S40COUNT_BEFORE" ] && echo 0 || echo 1)"
+same_str 'стенд 40: пара 1: старый недостижимый удалён' \
+    "$(git -C "$S40A/g" cat-file -t "$S40O" 2> /dev/null || echo нет)" \
+    "$(git -C "$S40A/m" cat-file -t "$S40O" 2> /dev/null || echo нет)"
+same_str 'стенд 40: пара 1: свежий недостижимый жив' \
+    "$(git -C "$S40A/g" cat-file -t "$S40Y" 2> /dev/null || echo нет)" \
+    "$(git -C "$S40A/m" cat-file -t "$S40Y" 2> /dev/null || echo нет)"
+s40_verify 'стенд 40: пара 1' "$S40A/m"
+same_str 'стенд 40: пара 1: git gc поверх нашего — код' \
+    "$(s40_ggc "$S40A/m" -q)" "0"
+s36_fsck 'стенд 40: пара 1: fsck после git gc поверх нашего' "$S40A/m"
+
+# ------------------------------------- пара 2: два поколения с --prune=never
+S40B=$S40ROOT/b
+rm -rf "$S40B"
+mkdir -p "$S40B"
+s36_mk "$S40B/g" || exit 1
+cp -a "$S40B/g" "$S40B/m" || exit 1
+S40SHB=$(s40_prep "$S40B/g") || exit 1
+( s40_prep "$S40B/m" > /dev/null ) || exit 1
+S40YB=$(printf '%s' "$S40SHB" | cut -d' ' -f1)
+S40OB=$(printf '%s' "$S40SHB" | cut -d' ' -f2)
+S40YT=$(stat -c %Y "$(s36_path "$S40B/m" "$S40YB")")
+S40GRC=$(s40_ggc "$S40B/g" -q --prune=never)
+S40MRC=$(s40_mgc "$S40B/m" -q --prune=never)
+check_rc 'стенд 40: пара 2: --prune=never — код' "$S40MRC" "$S40GRC"
+s40_cmp 'пара 2 (--prune=never: оба недостижимых в cruft-паке)' \
+    "$S40B/g" "$S40B/m"
+S40GRC=$(s40_ggc "$S40B/g" -q --prune=2.weeks)
+S40MRC=$(s40_mgc "$S40B/m" -q --prune=2.weeks)
+check_rc 'стенд 40: пара 2: второе поколение — код' "$S40MRC" "$S40GRC"
+s40_cmp 'пара 2 (второе поколение --prune=2.weeks)' "$S40B/g" "$S40B/m"
+same_str 'стенд 40: пара 2: старый истёк по .mtimes' \
+    "$(git -C "$S40B/g" cat-file -t "$S40OB" 2> /dev/null || echo нет)" \
+    "$(git -C "$S40B/m" cat-file -t "$S40OB" 2> /dev/null || echo нет)"
+same_str 'стенд 40: пара 2: молодой жив' \
+    "$(git -C "$S40B/g" cat-file -t "$S40YB" 2> /dev/null || echo нет)" \
+    "$(git -C "$S40B/m" cat-file -t "$S40YB" 2> /dev/null || echo нет)"
+same_str 'стенд 40: пара 2: время молодого не изменилось' \
+    "$S40YT" "$(s40_mtimes "$S40B/m")"
+S40GRC=$(s40_ggc "$S40B/g" -q --prune=now)
+S40MRC=$(s40_mgc "$S40B/m" -q --prune=now)
+check_rc 'стенд 40: пара 2: третье поколение — код' "$S40MRC" "$S40GRC"
+s40_cmp 'пара 2 (--prune=now: cruft-пака нет)' "$S40B/g" "$S40B/m"
+same_str 'стенд 40: пара 2: .mtimes исчез' \
+    "$(ls "$S40B/g/.git/objects/pack" | grep -c '\.mtimes$')" \
+    "$(ls "$S40B/m/.git/objects/pack" | grep -c '\.mtimes$')"
+
+# ------------------------- пара 3 и 4: gc.cruftPacks=false и gc --no-cruft
+S40C=$S40ROOT/c
+rm -rf "$S40C"
+mkdir -p "$S40C"
+s36_mk "$S40C/g" || exit 1
+cp -a "$S40C/g" "$S40C/m" || exit 1
+( s40_prep "$S40C/g" > /dev/null ) || exit 1
+( s40_prep "$S40C/m" > /dev/null ) || exit 1
+S40MRC=$(s40_mgc_c "$S40C/m" -c gc.cruftPacks=false gc -q)
+( cd "$S40C/g" && git -c gc.cruftPacks=false gc -q ) > /dev/null 2>&1
+S40GRC=$?
+check_rc 'стенд 40: пара 3: gc.cruftPacks=false — код' "$S40MRC" "$S40GRC"
+s40_cmp 'пара 3 (gc.cruftPacks=false)' "$S40C/g" "$S40C/m"
+same_str 'стенд 40: пара 3: свежий недостижимый остался свободным' \
+    "$(s36_field "$S40C/g" count)" "$(s36_field "$S40C/m" count)"
+check_condition 'стенд 40: пара 3: .mtimes не пишется' \
+    "$([ "$(ls "$S40C/m/.git/objects/pack" | grep -c '\.mtimes$')" = 0 ] \
+        && echo 0 || echo 1)"
+
+S40E=$S40ROOT/e
+rm -rf "$S40E"
+mkdir -p "$S40E"
+s36_mk "$S40E/g" || exit 1
+cp -a "$S40E/g" "$S40E/m" || exit 1
+( s40_prep "$S40E/g" > /dev/null ) || exit 1
+( s40_prep "$S40E/m" > /dev/null ) || exit 1
+S40GRC=$(s40_ggc "$S40E/g" -q --no-cruft)
+S40MRC=$(s40_mgc "$S40E/m" -q --no-cruft)
+check_rc 'стенд 40: пара 4: gc --no-cruft — код' "$S40MRC" "$S40GRC"
+s40_cmp 'пара 4 (gc --no-cruft)' "$S40E/g" "$S40E/m"
+
+# ------------------------------------------ пара 5: дельта-корпус
+# 21 коммит одного и того же файла (200 строк, по одной правке на версию):
+# у git такой корпус упаковывается дельтами в разы плотнее суммы тел.
+S40F=$S40ROOT/f
+rm -rf "$S40F"
+mkdir -p "$S40F"
+s40_delta_mk() { # каталог: дельта-корпус
+    local dir=$1
+    git init -q "$dir" || exit 1
+    git -C "$dir" config user.name s40
+    git -C "$dir" config user.email s40@example.invalid
+    ( cd "$dir" || exit 1
+      export GIT_COMMITTER_DATE="2020-01-01T00:00:00 +0000" \
+             GIT_AUTHOR_DATE="2020-01-01T00:00:00 +0000"
+      python3 - <<'PY40D'
+lines = ["payload line %04d: the quick brown fox jumps over %d\n" % (i, i)
+         for i in range(200)]
+open("big.txt", "w").writelines(lines)
+PY40D
+      git add big.txt || exit 1
+      git commit -qm v0 || exit 1
+      i=1
+      while [ $i -le 20 ]; do
+        python3 - "$i" <<'PY40E' || exit 1
+import sys
+i = int(sys.argv[1])
+lines = open("big.txt").readlines()
+k = (i * 3) % len(lines)
+lines[k] = "payload line %04d: CHANGED in rev %d\n" % (k, i)
+open("big.txt", "w").writelines(lines)
+PY40E
+        git add big.txt || exit 1
+        git commit -qm "v$i" || exit 1
+        i=$((i + 1))
+      done
+      for d in a b; do
+        mkdir -p "dir$d"
+        printf 'shared %s\n' "$d" > "dir$d/s.txt"
+        seq 1 40 > "dir$d/n.txt"
+      done
+      git add -A || exit 1
+      git commit -qm files || exit 1 )
+}
+s40_delta_mk "$S40F/g" || exit 1
+cp -a "$S40F/g" "$S40F/m" || exit 1
+S40GRC=$(s40_ggc "$S40F/g" -q)
+S40MRC=$(s40_mgc "$S40F/m" -q)
+check_rc 'стенд 40: пара 5: дельта-корпус — код' "$S40MRC" "$S40GRC"
+s40_cmp 'пара 5 (дельта-корпус)' "$S40F/g" "$S40F/m"
+S40SIZEG=$(s40_pack_bytes "$S40F/g")
+S40SIZEM=$(s40_pack_bytes "$S40F/m")
+printf 'INFO: стенд 40: дельта-корпус: пак git %s байт, пак мини-гита %s байт\n' \
+    "$S40SIZEG" "$S40SIZEM"
+check_condition 'стенд 40: пара 5: размер пака не больше 1.5x пака git' \
+    "$([ "$S40SIZEM" -le $((S40SIZEG * 3 / 2)) ] && echo 0 || echo 1)"
+S40IDX=$(ls "$S40F/m/.git/objects/pack"/*.idx 2> /dev/null | head -1)
+git verify-pack -v "$S40IDX" > "$S40ROOT/vp5.out" 2>&1
+check_condition 'стенд 40: пара 5: в нашем паке есть дельты (цепочки)' \
+    "$(grep -q 'chain length' "$S40ROOT/vp5.out" && echo 0 || echo 1)"
+check_condition 'стенд 40: пара 5: git verify-pack ok' \
+    "$(grep -q '\.pack: ok' "$S40ROOT/vp5.out" && echo 0 || echo 1)"
+same_str 'стенд 40: пара 5: git читает наш дельта-пак объект в объект' \
+    "$(git -C "$S40F/g" cat-file --batch-all-objects --batch-check | sort)" \
+    "$(git -C "$S40F/m" cat-file --batch-all-objects --batch-check | sort)"
+same_str 'стенд 40: пара 5: содержимое каждого объекта совпало' \
+    "$(git -C "$S40F/g" cat-file --batch-all-objects --batch | sha1sum)" \
+    "$(git -C "$S40F/m" cat-file --batch-all-objects --batch | sha1sum)"
+
+# --------------------------------------- .rev и .mtimes: формат и контрольные суммы
+s40_checksums() { # метка каталог: шапки, размер и SHA-1 .rev/.mtimes
+    local label=$1 dir=$2
+    python3 - "$dir" "$label" <<'PY40S'
+import hashlib, os, struct, sys
+root, label = sys.argv[1], sys.argv[2]
+packdir = os.path.join(root, ".git", "objects", "pack")
+for name in sorted(os.listdir(packdir)):
+    if not name.endswith(".rev") and not name.endswith(".mtimes"):
+        continue
+    path = os.path.join(packdir, name)
+    data = open(path, "rb").read()
+    body, trailer = data[:-20], data[-20:]
+    ok_hash = hashlib.sha1(body).hexdigest() == trailer.hex()
+    magic = data[0:4]
+    version = struct.unpack(">I", data[4:8])[0]
+    hashver = struct.unpack(">I", data[8:12])[0]
+    count = (len(data) - 52) // 4
+    packhash = data[-40:-20].hex()
+    packname = name.rsplit(".", 1)[0][5:]
+    fields = [magic.decode("ascii", "replace"), str(version), str(hashver)]
+    extra = ""
+    if name.endswith(".rev"):
+        entries = [struct.unpack(">I", data[12 + 4 * i:16 + 4 * i])[0]
+                   for i in range(count)]
+        extra = "перестановка=" + ("да" if sorted(entries) == list(range(count))
+                                   else "нет")
+    print(label, name.rsplit(".", 1)[1], "|".join(fields),
+          "sha1" if ok_hash else "SHA1-ОШИБКА",
+          "packhash" if packhash == packname else "ИМЯ-ОШИБКА", extra)
+PY40S
+}
+same_str 'стенд 40: .rev/.mtimes: шапки, контрольные суммы и перестановка' \
+    "$(s40_checksums 'git' "$S40A/g" | sed 's/^git //')" \
+    "$(s40_checksums 'наши' "$S40A/m" | sed 's/^наши //')"
+check_condition 'стенд 40: .rev и .mtimes мини-гита прошли проверку формата' \
+    "$([ "$(s40_checksums 'наши' "$S40A/m" | grep -c 'ОШИБКА')" = 0 ] \
+        && echo 0 || echo 1)"
+
+# ------------------------------------- наш gc читает СВОЙ cruft-пак и время хранит
+S40G=$S40ROOT/g
+rm -rf "$S40G"
+mkdir -p "$S40G"
+s36_mk "$S40G" || exit 1
+S40SHG=$(s40_prep "$S40G") || exit 1
+S40GRC=$(s40_mgc "$S40G" -q --prune=never)
+check_rc 'стенд 40: свой cruft-пак — первый gc' "$S40GRC" "0"
+S40MTG=$(s40_mtimes "$S40G")
+S40BEFORE=$(ls "$S40G/.git/objects/pack" | sort | tr '\n' ' ')
+S40GRC=$(s40_mgc "$S40G" -q --prune=never)
+check_rc 'стенд 40: свой cruft-пак — второй gc' "$S40GRC" "0"
+same_str 'стенд 40: свой cruft-пак: времена сохранены' \
+    "$S40MTG" "$(s40_mtimes "$S40G")"
+same_str 'стенд 40: свой cruft-пак: имена файлов те же (идемпотентность)' \
+    "$S40BEFORE" "$(ls "$S40G/.git/objects/pack" | sort | tr '\n' ' ')"
+same_str 'стенд 40: свой cruft-пак: git gc поверх — код' \
+    "$(s40_ggc "$S40G" -q --prune=never)" "0"
+s36_fsck 'стенд 40: свой cruft-пак: fsck' "$S40G"
+
+# ---------------------------------------------- не поддержано: названные отказы
+echo '  — не поддержано (названо в отчёте среза)'
+S40U=$S40ROOT/u
+rm -rf "$S40U"
+mkdir -p "$S40U"
+s36_mk "$S40U" || exit 1
+( cd "$S40U" && "$BIN" gc --max-cruft-size=1m ) > "$S40ROOT/u.out" 2> "$S40ROOT/u.err"
+check_rc 'стенд 40: gc --max-cruft-size — отказ 129' "$?" "129"
+contains 'стенд 40: gc --max-cruft-size — причина в тексте' \
+    "$S40ROOT/u.err" 'is not supported by'
+( cd "$S40U" && "$BIN" gc --expire-to="$S40ROOT/x" ) > /dev/null 2> "$S40ROOT/u2.err"
+check_rc 'стенд 40: gc --expire-to — отказ 129' "$?" "129"
+( cd "$S40U" && "$BIN" gc --detach ) > /dev/null 2>&1
+check_rc 'стенд 40: gc --detach — отказ 129' "$?" "129"
+printf 'INFO: стенд 40: осознанные расхождения (названы в отчёте среза):\n'
+printf '      * objects/info/commit-graph не пишется (у git gc его делает):\n'
+printf '        fsck --strict, verify-pack и rev-list его не требуют;\n'
+printf '      * имя пака своё (SHA содержимого зависит от порядка записей и\n'
+printf '        выбора базы дельты), поэтому сверяются НАБОР файлов, набор\n'
+printf '        объектов и времена .mtimes, а не имена;\n'
+printf '      * дельта-политика проще git: окно 8 тел по типу, глубина 12,\n'
+printf '        база не длиннее 256 КиБ (предел ядра delta_create);\n'
+printf '      * cruft-пак один: --max-cruft-size (разбиение по размеру) и\n'
+printf '        --expire-to не поддержаны, --detach тоже.\n'
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

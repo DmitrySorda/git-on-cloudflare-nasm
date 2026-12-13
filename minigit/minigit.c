@@ -6828,10 +6828,72 @@ static int path_resolve(struct store *store, struct refset *set,
  * без него разные строки до fatal, а с -q первая строка не печатается. */
 static int prefix_ambiguous;
 
+static void ident_fill(const unsigned char *body, uint64_t len,
+                       const char *keyword, int *has, int64_t *when,
+                       int64_t *off, int *off_set);
+static long calendar_text(int64_t seconds, int64_t offset, int has_offset,
+                          int format, char out[64]);
+
+/* Строка кандидата в диагностике неоднозначного префикса. У git для коммита она
+ * длиннее, чем у блоба или дерева: после типа идёт дата автора (YYYY-MM-DD),
+ * тире и тема коммита — снято пробой build/minigit-29_amb2.sh (у коммита
+ * git печатает «commit 2021-04-13 - тема 84 — с тире», у блоба только «blob»). */
+static void prefix_candidate_line(struct store *store, const char *hex,
+                                  unsigned type, size_t abbrev)
+{
+    struct kernel_idx_entry entry;
+    unsigned char *buf = NULL;
+    size_t cap = 0;
+    uint64_t body_len;
+    const char *name = type_name(type);
+
+    if (type != OBJ_COMMIT) {
+        fprintf(stderr, "hint:   %.*s %s\n", (int)abbrev, hex, name);
+        return;
+    }
+    store_lookup(store, hex, &entry);
+    if (entry.found != 1) {
+        fprintf(stderr, "hint:   %.*s %s\n", (int)abbrev, hex, name);
+        return;
+    }
+    body_len = store_body(store, hex, entry.size, &buf, &cap);
+    if (body_len > 0) {
+        int has = 0;
+        int off_set = 0;
+        int64_t when = 0;
+        int64_t off = 0;
+        char date[64];
+        uint64_t pos = 0;
+        uint64_t end = 0;
+
+        ident_fill(buf, body_len, "author", &has, &when, &off, &off_set);
+        if (has && when >= 0 && calendar_text(when, off, off_set, 1, date) > 0) {
+            /* тема: первый абзац после заголовков, до перевода строки */
+            while (pos + 1 < body_len
+                   && !(buf[pos] == '\n' && buf[pos + 1] == '\n'))
+                pos++;
+            if (pos + 1 < body_len) {
+                pos += 2;
+                while (pos < body_len && buf[pos] == '\n')
+                    pos++;
+                end = pos;
+                while (end < body_len && buf[end] != '\n')
+                    end++;
+                fprintf(stderr, "hint:   %.*s %s %s - %.*s\n", (int)abbrev,
+                        hex, name, date, (int)(end - pos), (const char *)buf + pos);
+                free(buf);
+                return;
+            }
+        }
+    }
+    free(buf);
+    fprintf(stderr, "hint:   %.*s %s\n", (int)abbrev, hex, name);
+}
+
 /* Диагностика неоднозначного префикса — как у git 2.53.0:
  *   error: short object ID <префикс> is ambiguous
  *   hint: The candidates are:
- *   hint:   <abbrev> <тип>            (по строке на кандидата, все, по SHA)
+ *   hint:   <abbrev> <тип>[ <YYYY-MM-DD автора> - <тема>]  (все, по SHA)
  * Кандидатов находит ядро (odb_prefix_candidates) в отсортированном наборе;
  * сокращение — odb_shortest_prefix по тому же набору. */
 static void prefix_ambiguous_message(struct store *store, const char *prefix)
@@ -6864,8 +6926,9 @@ static void prefix_ambiguous_message(struct store *store, const char *prefix)
                 continue;
             length = git_abbrev_length(hex, 0);
             store_lookup(store, hex, &entry);
-            fprintf(stderr, "hint:   %.*s %s\n", (int)length, hex,
-                    entry.found == 1 ? type_name(entry.type) : "unknown");
+            prefix_candidate_line(store, hex,
+                                  entry.found == 1 ? (unsigned)entry.type : 0,
+                                  length);
         }
         free(candidates);
         return;
@@ -22747,76 +22810,240 @@ static void gc_put_be32(unsigned char *p, uint32_t value)
     p[3] = (unsigned char)value;
 }
 
-/* Запись пака: имя, смещение в .pack, конец записи и CRC-32 — то, что нужно
- * .idx версии 2. */
+/* Запись пака: имя, тип и размер тела (порядок записей и выбор базы
+ * дельты), смещение в .pack, конец записи, CRC-32 и время изменения — то, что
+ * нужно .idx версии 2 (имя, CRC, смещение), .rev (позиция в паке) и
+ * cruft-файлу .mtimes (срез 29). */
 struct gc_item {
     char hex[41];
     uint64_t offset;
     uint64_t end;
     uint32_t crc;
+    unsigned type;              /* 1 commit, 2 tree, 3 blob, 4 tag */
+    uint64_t size;              /* размер тела до сжатия */
+    int64_t mtime;              /* cruft-пак: время изменения объекта */
+    int depth;                  /* 0 — тело, >0 — длина цепочки дельт */
 };
 
-/* Готовый пак в памяти: байты, записи по возрастанию SHA и имя пака (SHA-1
- * содержимого, как у git — «pack-<hex>»). */
+/* Готовый пак в памяти: байты, записи и имя пака (SHA-1 содержимого, как у
+ * git — «pack-<hex>»). Записи лежат в порядке ПАКА (по возрастанию смещения —
+ * этого требуют дельты: база обязана идти раньше); в .idx и .rev они
+ * переставляются по возрастанию SHA (срез 29). */
 struct gc_pack {
     unsigned char *buf;
     size_t len;
     struct gc_item *items;
     size_t count;
     char hex[41];
+    int cruft;                  /* 1 — cruft-пак: к нему пишется .mtimes */
 };
 
-/* Один пак из набора объектов: писатель пака среза 32 (pack_header,
- * pack_entry, pack_trailer — тела сжимает deflate_dyn ядра), плюс границы и
- * CRC-32 каждой записи. Порядок — по возрастанию SHA (bundle_pack среза 32
- * поступает так же); дельт нет: байтового равенства пакету git не требуем. */
-static void gc_pack_build(struct store *store, struct bundle_objs *objs,
-                          struct gc_pack *out)
+/* Дельты в паке (срез 29): ядро умеет обе половины — delta_create строит поток
+ * инструкций git из базы и цели (src/delta.asm), pack_entry_delta пишет запись
+ * типа 6 (OFS_DELTA) с расстоянием до базового объекта в паке (src/pack.asm).
+ * В minigit/kernel.h этих объявлений нет (как и sha1/crc32 выше): прототипы
+ * дословно по docs/CONTRACT.md — результат в RAX, аргументы System V AMD64. */
+extern long delta_create(const void *base, uint64_t base_len,
+                         const void *target, uint64_t target_len, void *out);
+extern long pack_entry_delta(unsigned delta_len, unsigned distance,
+                             const void *data, void *buf);
+
+#define GC_DELTA_MIN_SIZE 64        /* мельче — не материал для дельты */
+#define GC_DELTA_MAX_BASE 262144    /* DELTA_MAX_BASE ядра: длиннее — не база */
+#define GC_DELTA_MAX_TARGET 2097152 /* цель крупнее — дельту не ищем */
+#define GC_DELTA_WINDOW 8           /* сколько последних тел держим базами */
+#define GC_DELTA_MAX_DEPTH 12       /* предел цепочки (у git pack.depth 50) */
+#define GC_DELTA_MIN_GAIN 48        /* меньшая экономия — пишем тело целиком */
+#define GC_DELTA_SIZE_RATIO 8       /* база не длиннее цели больше чем в 8 раз */
+
+/* База-кандидат: тело объекта и смещение его записи в паке. */
+struct gc_base {
+    unsigned char *body;
+    uint64_t len;
+    uint64_t offset;
+    unsigned type;
+    int depth;
+};
+
+/* Порядок записей пака: по типу (commit, tree, blob, tag — как у git), внутри
+ * типа крупные первыми, при равном размере — по SHA. Крупные первыми нужны
+ * дельтам: база обязана идти РАНЬШЕ цели (OFS_DELTA), а дельта от тела
+ * сравнимого размера короче. При равных входах порядок детерминирован,
+ * поэтому имя пака не «плавает» между прогонами. */
+static int gc_item_cmp(const void *left, const void *right)
 {
+    const struct gc_item *a = (const struct gc_item *)left;
+    const struct gc_item *b = (const struct gc_item *)right;
+
+    if (a->type != b->type)
+        return a->type < b->type ? -1 : 1;
+    if (a->size != b->size)
+        return a->size > b->size ? -1 : 1;
+    return strcmp(a->hex, b->hex);
+}
+
+/* Лучшая дельта цели от окна баз: длина дельта-потока, а байты победителя
+ * кладутся в best (delta_create пишет в delta и затирает прежнего кандидата).
+ * Ноль — дельту не берём.
+ *
+ * Порог GC_DELTA_MIN_GAIN: у git дельта тоже принимается, только если она
+ * короче тела, иначе пишется тело. Предел базы (262144) — ограничение самого
+ * delta_create: индекс базы он строит на 256 КиБ, а на большей длине
+ * отвечает «0 — базу не индексирую».
+ *
+ * Кэш последней базы в delta_create сверяется по паре (указатель, длина) и при
+ * повторе индекс не перестраивает. Слот окна может достаться другому объекту
+ * ТОГО ЖЕ размера, и тогда индекс окажется от прежнего тела. На корректность
+ * это не влияет: кандидаты в дельте проверяются сравнением байт
+ * (delta_match_len), поэтому худший исход — менее выгодная дельта, а не
+ * битый пак. */
+static size_t gc_delta_try(const struct gc_base *bases, unsigned type,
+                           const unsigned char *body, uint64_t len,
+                           unsigned char *delta, unsigned char *best,
+                           size_t cap, size_t *best_base)
+{
+    size_t best_len = 0;
+    size_t best_index = 0;
+    size_t i;
+
+    if (len < GC_DELTA_MIN_SIZE || len > GC_DELTA_MAX_TARGET)
+        return 0;
+    for (i = 0; i < GC_DELTA_WINDOW; i++) {
+        long got;
+
+        if (bases[i].body == NULL || bases[i].type != type)
+            continue;
+        if (bases[i].len > GC_DELTA_MAX_BASE
+            || bases[i].len > len * GC_DELTA_SIZE_RATIO)
+            continue;
+        got = delta_create(bases[i].body, bases[i].len, body, len, delta);
+        if (got <= 0 || (size_t)got > cap)
+            continue;
+        if (best_len == 0 || (size_t)got < best_len) {
+            best_len = (size_t)got;
+            best_index = i;
+            memcpy(best, delta, best_len);
+        }
+    }
+    if (best_len == 0 || best_len + GC_DELTA_MIN_GAIN >= (size_t)len)
+        return 0;
+    *best_base = best_index;
+    return best_len;
+}
+
+/* Один пак из набора объектов: писатель пака среза 32 (pack_header,
+ * pack_entry, pack_trailer — тела сжимает deflate_dyn ядра) для тел и
+ * pack_entry_delta для OFS-дельт, плюс границы и CRC-32 каждой записи.
+ * Записи идут в порядке gc_item_cmp, база дельты выбирается из окна
+ * GC_DELTA_WINDOW последних тел того же типа. Байтового равенства пакету git
+ * не требуем (у git свой порядок по путям и своё окно/глубина): сверяются
+ * набор объектов и размер — стенд 40.
+ *
+ * mtimes — времена изменения в порядке objs->items (cruft-пак), NULL — нет.
+ * Тела читаются двумя проходами: первый узнаёт типы и размеры (без них не
+ * выстроить порядок, а база дельты обязана идти раньше цели), второй пишет
+ * записи. */
+static void gc_pack_build(struct store *store, struct bundle_objs *objs,
+                          const int64_t *mtimes, struct gc_pack *out)
+{
+    struct gc_base bases[GC_DELTA_WINDOW];
+    unsigned char *delta = NULL;
+    unsigned char *best = NULL;
+    size_t delta_cap = 0;
+    size_t window_used = 0;
+    size_t window_next = 0;
     size_t cap;
     size_t written;
     size_t i;
 
     if (objs->count > 0xFFFFFFFFu)
         fatal("too many objects for a pack");
-    if (objs->count > 1)
-        qsort(objs->items, objs->count, sizeof(*objs->items),
-              bundle_obj_cmp);
+    memset(bases, 0, sizeof(bases));
     cap = 12 + 20 + objs->count * 64;
     out->buf = xmalloc(cap);
     out->items = xmalloc((objs->count > 0 ? objs->count : 1)
                          * sizeof(*out->items));
+    memset(out->items, 0, (objs->count > 0 ? objs->count : 1)
+           * sizeof(*out->items));
     out->count = objs->count;
-    if (pack_header((unsigned)objs->count, out->buf) != 12)
-        fatal("pack_header failed");
-    written = 12;
     for (i = 0; i < objs->count; i++) {
         unsigned type = 0;
         unsigned char *body = NULL;
         uint64_t len = 0;
-        uint64_t need;
-        long got;
 
         if (!bundle_load(store, objs->items[i].hex, &type, &body, &len))
             fatal("bad object %s", objs->items[i].hex);
+        free(body);
+        memcpy(out->items[i].hex, objs->items[i].hex, 41);
+        out->items[i].type = type;
+        out->items[i].size = len;
+        out->items[i].mtime = mtimes != NULL ? mtimes[i] : 0;
+    }
+    if (out->count > 1)
+        qsort(out->items, out->count, sizeof(*out->items), gc_item_cmp);
+    if (pack_header((unsigned)out->count, out->buf) != 12)
+        fatal("pack_header failed");
+    written = 12;
+    for (i = 0; i < out->count; i++) {
+        unsigned char *body = NULL;
+        unsigned type = 0;
+        uint64_t len = 0;
+        uint64_t need;
+        uint64_t base_offset = 0;
+        size_t best_base = 0;
+        size_t delta_len = 0;
+        long got;
+
+        if (!bundle_load(store, out->items[i].hex, &type, &body, &len))
+            fatal("bad object %s", out->items[i].hex);
         if (len > 0xFFFFFFFFu) {
             free(body);
-            fatal("object %s is too large for a pack", objs->items[i].hex);
+            fatal("object %s is too large for a pack", out->items[i].hex);
+        }
+        out->items[i].type = type;
+        out->items[i].size = len;
+        out->items[i].depth = 0;
+        if (delta_cap < (size_t)len + (size_t)len / 127 + 64) {
+            delta_cap = (size_t)len + (size_t)len / 127 + 64;
+            delta = xrealloc(delta, delta_cap);
+            best = xrealloc(best, delta_cap);
+        }
+        if (window_used > 0) {
+            delta_len = gc_delta_try(bases, type, body, len, delta, best,
+                                     delta_cap, &best_base);
+            if (delta_len > 0) {
+                base_offset = bases[best_base].offset;
+                /* Расстояние до базы 32-битное (так его пишет
+                 * pack_entry_delta): пак больше 4 ГиБ не поддержан. */
+                if (base_offset >= (uint64_t)written
+                    || (uint64_t)written - base_offset > 0xFFFFFFFFu
+                    || bases[best_base].depth >= GC_DELTA_MAX_DEPTH)
+                    delta_len = 0;
+            }
         }
         /* Запас 2*len + 1024 + 32 — тот же, что у zlib_pack свободного
-         * объекта и у bundle_pack среза 32. */
-        need = (uint64_t)len * 2 + 1024 + 32;
+         * объекта и у bundle_pack среза 32; для дельты он считается от её
+         * длины. */
+        need = (uint64_t)(delta_len > 0 ? delta_len : (size_t)len) * 2
+               + 1024 + 32;
         if ((uint64_t)written + need + 20 > (uint64_t)cap) {
             while ((uint64_t)written + need + 20 > (uint64_t)cap)
                 cap = cap > 0 ? cap * 2 : 1024;
             out->buf = xrealloc(out->buf, cap);
         }
-        memcpy(out->items[i].hex, objs->items[i].hex, 41);
         out->items[i].offset = (uint64_t)written;
-        got = pack_entry(type, (unsigned)len, body, out->buf + written);
-        free(body);
-        if (got <= 0)
-            fatal("pack_entry failed for %s", objs->items[i].hex);
+        if (delta_len > 0) {
+            got = pack_entry_delta((unsigned)delta_len,
+                                   (unsigned)((uint64_t)written - base_offset),
+                                   best, out->buf + written);
+            out->items[i].depth = bases[best_base].depth + 1;
+        } else {
+            got = pack_entry(type, (unsigned)len, body, out->buf + written);
+        }
+        if (got <= 0) {
+            free(body);
+            fatal("pack entry failed for %s", out->items[i].hex);
+        }
         written += (size_t)got;
         out->items[i].end = (uint64_t)written;
         /* CRC-32 записи: накопление начинается со ВСЕХ единиц и
@@ -22825,6 +23052,21 @@ static void gc_pack_build(struct store *store, struct bundle_objs *objs,
         out->items[i].crc = (uint32_t)crc32_finish((unsigned)crc32_update(
             0xFFFFFFFFu, out->buf, out->items[i].offset,
             out->items[i].end));
+        /* Окно баз: только то, что ещё может служить базой. */
+        if (len >= GC_DELTA_MIN_SIZE && len <= GC_DELTA_MAX_BASE
+            && out->items[i].depth < GC_DELTA_MAX_DEPTH) {
+            if (window_used < GC_DELTA_WINDOW)
+                window_used++;
+            free(bases[window_next].body);
+            bases[window_next].body = xmalloc((size_t)len);
+            memcpy(bases[window_next].body, body, (size_t)len);
+            bases[window_next].len = len;
+            bases[window_next].offset = out->items[i].offset;
+            bases[window_next].type = type;
+            bases[window_next].depth = out->items[i].depth;
+            window_next = (window_next + 1) % GC_DELTA_WINDOW;
+        }
+        free(body);
     }
     if (pack_trailer(out->buf, (uint64_t)written, out->buf + written) != 20)
         fatal("pack_trailer failed");
@@ -22833,6 +23075,35 @@ static void gc_pack_build(struct store *store, struct bundle_objs *objs,
     if (sha_bin_to_hex(out->buf + written - 20, out->hex) != 1)
         fatal("sha_bin_to_hex failed");
     out->hex[40] = '\0';
+    for (i = 0; i < GC_DELTA_WINDOW; i++)
+        free(bases[i].body);
+    free(delta);
+    free(best);
+}
+
+/* Порядок имён: по возрастанию SHA. В ПАКЕ записи лежат иначе (срез 29: по
+ * типу и размеру — этого требуют дельты), а .idx и .rev обязаны идти по SHA. */
+static int gc_item_name_cmp(const void *left, const void *right)
+{
+    const struct gc_item *a = *(const struct gc_item *const *)left;
+    const struct gc_item *b = *(const struct gc_item *const *)right;
+
+    return strcmp(a->hex, b->hex);
+}
+
+/* Указатели на записи пака в порядке возрастания SHA (освобождать free). */
+static struct gc_item **gc_name_order(const struct gc_pack *pack)
+{
+    struct gc_item **order;
+    size_t count = pack->count;
+    size_t i;
+
+    order = xmalloc((count > 0 ? count : 1) * sizeof(*order));
+    for (i = 0; i < count; i++)
+        order[i] = &pack->items[i];
+    if (count > 1)
+        qsort(order, count, sizeof(*order), gc_item_name_cmp);
+    return order;
 }
 
 /* .idx версии 2: шапка \377tOc и версия 2, fanout (256 счётчиков), имена по
@@ -22849,12 +23120,13 @@ static unsigned char *gc_idx_build(const struct gc_pack *pack, size_t *out_len)
     unsigned char bin[20];
     uint32_t fanout[256];
     uint32_t total = 0;
+    struct gc_item **order = gc_name_order(pack);
     size_t i;
 
     for (i = 0; i < count; i++) {
-        if (sha_hex_to_bin(pack->items[i].hex, bin) != 1)
-            fatal("bad object name in pack: %s", pack->items[i].hex);
-        if (pack->items[i].offset >= 0x80000000u)
+        if (sha_hex_to_bin(order[i]->hex, bin) != 1)
+            fatal("bad object name in pack: %s", order[i]->hex);
+        if (order[i]->offset >= 0x80000000u)
             large_count++;
     }
     len = 8 + 256 * 4 + count * 20 + count * 4 + count * 4 + large_count * 8
@@ -22867,8 +23139,8 @@ static unsigned char *gc_idx_build(const struct gc_pack *pack, size_t *out_len)
     gc_put_be32(buf + 4, 2u);
     memset(fanout, 0, sizeof(fanout));
     for (i = 0; i < count; i++) {
-        if (sha_hex_to_bin(pack->items[i].hex, bin) != 1)
-            fatal("bad object name in pack: %s", pack->items[i].hex);
+        if (sha_hex_to_bin(order[i]->hex, bin) != 1)
+            fatal("bad object name in pack: %s", order[i]->hex);
         fanout[bin[0]]++;
     }
     for (i = 0; i < 256; i++) {
@@ -22877,31 +23149,31 @@ static unsigned char *gc_idx_build(const struct gc_pack *pack, size_t *out_len)
     }
     pos = (size_t)(8 + 256 * 4);
     for (i = 0; i < count; i++) {
-        if (sha_hex_to_bin(pack->items[i].hex, bin) != 1)
-            fatal("bad object name in pack: %s", pack->items[i].hex);
+        if (sha_hex_to_bin(order[i]->hex, bin) != 1)
+            fatal("bad object name in pack: %s", order[i]->hex);
         memcpy(buf + pos, bin, 20);
         pos += 20;
     }
     for (i = 0; i < count; i++) {
-        gc_put_be32(buf + pos, pack->items[i].crc);
+        gc_put_be32(buf + pos, order[i]->crc);
         pos += 4;
     }
     {
         uint32_t large = 0;
 
         for (i = 0; i < count; i++) {
-            if (pack->items[i].offset >= 0x80000000u) {
+            if (order[i]->offset >= 0x80000000u) {
                 gc_put_be32(buf + pos, 0x80000000u | large);
                 pos += 4;
                 large++;
             } else {
-                gc_put_be32(buf + pos, (uint32_t)pack->items[i].offset);
+                gc_put_be32(buf + pos, (uint32_t)order[i]->offset);
                 pos += 4;
             }
         }
     }
     for (i = 0; i < count; i++) {
-        uint64_t offset = pack->items[i].offset;
+        uint64_t offset = order[i]->offset;
         int k;
 
         if (offset < 0x80000000u)
@@ -22914,6 +23186,80 @@ static unsigned char *gc_idx_build(const struct gc_pack *pack, size_t *out_len)
     pos += 20;
     sha1(buf, (uint64_t)pos, buf + pos);
     pos += 20;
+    free(order);
+    *out_len = pos;
+    return buf;
+}
+
+/* .rev (обратный индекс, git 2.31+): шапка RIDX, версия 1, версия хеша 1
+ * (SHA-1), затем по 4 байта на объект. Запись p (p — ПОРЯДКОВЫЙ НОМЕР записи в
+ * паке, считая от 0 по возрастанию смещений) хранит номер того же объекта в
+ * .idx (по возрастанию SHA), то есть это перестановка, обратная к «на этом
+ * месте в .idx стоит объект с позицией p». В конце SHA-1 пака и SHA-1 самого
+ * файла. Формат снят пробами build/minigit-29_probe_{b,f} (шапка, размер,
+ * контрольная сумма), а направление перестановки — сообщением самого git:
+ * сетка проверки .rev печатает «invalid rev-index position» и сверяет именно
+ * пару «позиция в паке → номер в .idx». */
+static unsigned char *gc_rev_build(const struct gc_pack *pack, size_t *out_len)
+{
+    struct gc_item **order = gc_name_order(pack);
+    size_t count = pack->count;
+    size_t len = 12 + count * 4 + 20 + 20;
+    unsigned char *buf = xmalloc(len);
+    size_t pos = 12;
+    size_t i;
+
+    memcpy(buf, "RIDX", 4);
+    gc_put_be32(buf + 4, 1u);
+    gc_put_be32(buf + 8, 1u);       /* версия хеша: 1 — SHA-1 */
+    /* order[j] — запись, стоящая j-й по SHA; её номер в паке и есть место,
+     * куда кладётся j. */
+    for (i = 0; i < count; i++)
+        gc_put_be32(buf + 12 + 4 * (size_t)(order[i] - pack->items),
+                    (uint32_t)i);
+    pos = 12 + count * 4;
+    memcpy(buf + pos, pack->buf + pack->len - 20, 20);
+    pos += 20;
+    sha1(buf, (uint64_t)pos, buf + pos);
+    pos += 20;
+    free(order);
+    *out_len = pos;
+    return buf;
+}
+
+/* .mtimes cruft-пака: шапка MTME, версия 1, версия хеша 1, затем по 4 байта
+ * (uint32 big-endian) времени изменения объекта — в порядке .idx (по SHA),
+ * SHA-1 пака и SHA-1 самого файла. Формат снят пробами
+ * build/minigit-29_probe_{b,f}: объектам стенд ставил РАЗНЫЕ mtime, и они
+ * легли в файл именно в порядке .idx, по 4 байта на объект. */
+static unsigned char *gc_mtimes_build(const struct gc_pack *pack,
+                                      size_t *out_len)
+{
+    struct gc_item **order = gc_name_order(pack);
+    size_t count = pack->count;
+    size_t len = 12 + count * 4 + 20 + 20;
+    unsigned char *buf = xmalloc(len);
+    size_t pos = 12;
+    size_t i;
+
+    memcpy(buf, "MTME", 4);
+    gc_put_be32(buf + 4, 1u);
+    gc_put_be32(buf + 8, 1u);       /* версия хеша: 1 — SHA-1 */
+    for (i = 0; i < count; i++) {
+        int64_t when = order[i]->mtime;
+
+        if (when < 0)
+            when = 0;
+        if (when > 0xFFFFFFFFll)
+            when = 0xFFFFFFFFll;
+        gc_put_be32(buf + pos, (uint32_t)when);
+        pos += 4;
+    }
+    memcpy(buf + pos, pack->buf + pack->len - 20, 20);
+    pos += 20;
+    sha1(buf, (uint64_t)pos, buf + pos);
+    pos += 20;
+    free(order);
     *out_len = pos;
     return buf;
 }
@@ -22928,21 +23274,33 @@ static void gc_file_write(const char *dir, const char *name,
     free(path);
 }
 
-/* Пак и его .idx в objects/pack: сначала .pack, потом .idx — пак без индекса
- * читатели пропускают, а .idx без пака мусор (git его сносит, проба D9). */
+/* Пак и его спутники в objects/pack: сначала .pack, потом .idx — пак без
+ * индекса читатели пропускают, а .idx без пака мусор (git его сносит, проба
+ * D9); затем .rev и, у cruft-пака, .mtimes. Так же поступает git (проба A:
+ * .rev есть у каждого пака, .mtimes — только у cruft-пака). */
 static void gc_write_pack(const char *objects_root, struct gc_pack *pack)
 {
     char *pack_dir = join_path(objects_root, "pack");
     char name[64];
-    unsigned char *idx;
-    size_t idx_len = 0;
+    unsigned char *extra;
+    size_t extra_len = 0;
 
     snprintf(name, sizeof(name), "pack-%s.pack", pack->hex);
     gc_file_write(pack_dir, name, pack->buf, pack->len);
-    idx = gc_idx_build(pack, &idx_len);
+    extra = gc_idx_build(pack, &extra_len);
     snprintf(name, sizeof(name), "pack-%s.idx", pack->hex);
-    gc_file_write(pack_dir, name, idx, idx_len);
-    free(idx);
+    gc_file_write(pack_dir, name, extra, extra_len);
+    free(extra);
+    extra = gc_rev_build(pack, &extra_len);
+    snprintf(name, sizeof(name), "pack-%s.rev", pack->hex);
+    gc_file_write(pack_dir, name, extra, extra_len);
+    free(extra);
+    if (pack->cruft) {
+        extra = gc_mtimes_build(pack, &extra_len);
+        snprintf(name, sizeof(name), "pack-%s.mtimes", pack->hex);
+        gc_file_write(pack_dir, name, extra, extra_len);
+        free(extra);
+    }
     free(pack_dir);
 }
 
@@ -23168,14 +23526,22 @@ static void gc_doomed_packs(const char *pack_dir, const char *keep_hex,
 }
 
 /* Снос пака целиком: сначала .idx, потом .pack, затем .rev и .mtimes —
- * так у читателей не бывает .pack без .idx. */
-static void gc_delete_packs(const char *pack_dir, const struct mg_list *doomed)
+ * так у читателей не бывает .pack без .idx. skip1/skip2 — hex только что
+ * записанных паков (срез 29: паков стало два, главный и cruft): список
+ * сносимых собран по каталогу ДО записи, и без пропуска пак, совпавший по
+ * содержимому с новым, был бы снят сразу после записи. */
+static void gc_delete_packs(const char *pack_dir, const struct mg_list *doomed,
+                            const char *skip1, const char *skip2)
 {
     static const char *const suffixes[] = {".idx", ".pack", ".rev", ".mtimes"};
     size_t i;
     size_t k;
 
     for (i = 0; i < doomed->count; i++) {
+        if (skip1 != NULL && strcmp(doomed->items[i] + 5, skip1) == 0)
+            continue;
+        if (skip2 != NULL && strcmp(doomed->items[i] + 5, skip2) == 0)
+            continue;
         for (k = 0; k < sizeof(suffixes) / sizeof(suffixes[0]); k++) {
             size_t need = strlen(pack_dir) + strlen(doomed->items[i])
                           + strlen(suffixes[k]) + 2;
@@ -23328,6 +23694,209 @@ static void gc_skip_kept(struct bundle_objs *objs, const char *pack_dir,
 }
 
 
+/* ---- cruft-пак: свежее недостижимое с временами (срез 29) ------------- */
+
+/* Список выживших недостижимых объектов вместе с их временем изменения: из
+ * него собирается cruft-пак и из него же берутся времена для .mtimes. Время
+ * свободного объекта — mtime его файла, время упакованного — запись из
+ * .mtimes прежнего cruft-пака, а если её нет — mtime самого пака (так
+ * распаковывает недостижимое repack -A, проба H1). */
+struct gc_cruft {
+    struct fsck_set set;
+    char (*hex)[41];
+    int64_t *mtime;
+    size_t count;
+    size_t cap;
+};
+
+static void gc_cruft_begin(struct gc_cruft *cruft)
+{
+    memset(cruft, 0, sizeof(*cruft));
+    fsck_set_init(&cruft->set);
+}
+
+static void gc_cruft_free(struct gc_cruft *cruft)
+{
+    free(cruft->hex);
+    free(cruft->mtime);
+    fsck_set_free(&cruft->set);
+    memset(cruft, 0, sizeof(*cruft));
+}
+
+/* Объект в списке выживших: повтор не добавляется, первое время и остаётся. */
+static void gc_cruft_add(struct gc_cruft *cruft, const char *hex, int64_t when)
+{
+    if (fsck_set_add(&cruft->set, hex) != 0)
+        return;
+    if (cruft->count == cruft->cap) {
+        cruft->cap = cruft->cap > 0 ? cruft->cap * 2 : 64;
+        cruft->hex = xrealloc(cruft->hex,
+                              cruft->cap * sizeof(*cruft->hex));
+        cruft->mtime = xrealloc(cruft->mtime,
+                                cruft->cap * sizeof(*cruft->mtime));
+    }
+    memcpy(cruft->hex[cruft->count], hex, 41);
+    cruft->mtime[cruft->count] = when;
+    cruft->count++;
+}
+
+/* Времена из .mtimes пака по порядку .idx: 1 — файл прочитан и годен. Формат
+ * (проба B): "MTME", версия 1, версия хеша 1, count uint32 big-endian, SHA-1
+ * пака, SHA-1 файла. Несходство размера или собственного хеша — файла как
+ * будто нет (git в таком случае пишет .mtimes заново). */
+static int gc_mtimes_read(const char *path, size_t count, int64_t *out)
+{
+    uint64_t len = 0;
+    unsigned char *data = read_file_if_exists(path, &len);
+    unsigned char sha[20];
+    size_t i;
+
+    if (data == NULL)
+        return 0;
+    if (len != 12 + (uint64_t)count * 4 + 40
+        || memcmp(data, "MTME", 4) != 0 || gc_get_be32(data + 4) != 1u
+        || gc_get_be32(data + 8) != 1u) {
+        free(data);
+        return 0;
+    }
+    sha1(data, (uint64_t)(len - 20), sha);
+    if (memcmp(sha, data + len - 20, 20) != 0) {
+        free(data);
+        return 0;
+    }
+    for (i = 0; i < count; i++)
+        out[i] = (int64_t)gc_get_be32(data + 12 + 4 * i);
+    free(data);
+    return 1;
+}
+
+/* Свободные объекты при cruft-режиме: копия упакованного снимается, истёкшее
+ * (mtime строго меньше порога) удаляется, выжившее недостижимое идёт в cruft
+ * со своим mtime. У git после такого gc свободных не остаётся вовсе
+ * (count 0, проба C1). Снос файлов отложен до записи новых паков: иначе
+ * между сносом и записью объект не лежал бы нигде. */
+static void gc_loose_cruft(struct bundle_objs *objs,
+                           const struct fsck_set *kept, int64_t prune_at,
+                           struct gc_cruft *cruft, struct mg_list *drop,
+                           uint64_t *packed_gone, uint64_t *pruned)
+{
+    size_t i;
+
+    git_objects_scan();
+    for (i = 0; i < git_keys_count; i++) {
+        char hex[41];
+        char *path;
+        struct stat st;
+
+        if (sha_bin_to_hex(git_keys + 20 * i, hex) != 1)
+            continue;
+        hex[40] = '\0';
+        path = git_object_path(hex);
+        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+            free(path);
+            continue;
+        }
+        free(path);
+        if (fsck_set_has(&objs->set, hex)
+            || (kept != NULL && fsck_set_has(kept, hex))) {
+            mg_list_add(drop, hex);
+            (*packed_gone)++;
+        } else if (prune_at != GC_PRUNE_NEVER
+                   && (int64_t)st.st_mtime < prune_at) {
+            mg_list_add(drop, hex);
+            (*pruned)++;
+        } else {
+            /* Свободная копия снимается и у выжившего: объект теперь лежит в
+             * cruft-паке (у git после gc свободных нет вовсе, проба C1). */
+            gc_cruft_add(cruft, hex, (int64_t)st.st_mtime);
+            mg_list_add(drop, hex);
+        }
+    }
+}
+
+/* Недостижимое в паках при cruft-режиме. Время — из .mtimes этого пака (если
+ * он сам был cruft-паком), иначе mtime пака. Истёкшие в новый cruft-пак не
+ * попадают: их пак всё равно будет снесён — у git это repack -A с
+ * выбрасыванием старых записей (пробы C1, D2). */
+static void gc_cruft_packed(struct bundle_objs *objs,
+                            const struct fsck_set *kept,
+                            const struct mg_list *doomed, int64_t prune_at,
+                            struct gc_cruft *cruft)
+{
+    size_t p;
+
+    git_packs_scan();
+    for (p = 0; p < git_packs_count; p++) {
+        const char *idx_path = git_packs[p].idx_path;
+        const char *slash = strrchr(idx_path, '/');
+        char base[48];
+        struct stat st;
+        uint64_t count;
+        uint64_t k;
+        int64_t pack_when;
+        int64_t *mtimes = NULL;
+        char *mtimes_path;
+
+        if (slash == NULL)
+            continue;
+        slash++;
+        if (strlen(slash) != 49 || strcmp(slash + 45, ".idx") != 0)
+            continue;
+        memcpy(base, slash, 45);
+        base[45] = '\0';
+        if (!gc_list_has(doomed, base))
+            continue;           /* пак с .keep не сносится — его не трогаем */
+        if (stat(git_packs[p].pack_path, &st) != 0)
+            continue;
+        pack_when = (int64_t)st.st_mtime;
+        count = git_idx_names(&git_packs[p]);
+        mtimes_path = xmalloc(strlen(idx_path) + 8);
+        sprintf(mtimes_path, "%.*s.mtimes", (int)(strlen(idx_path) - 4),
+                idx_path);
+        if (count > 0) {
+            mtimes = xmalloc((size_t)count * sizeof(*mtimes));
+            if (!gc_mtimes_read(mtimes_path, (size_t)count, mtimes)) {
+                free(mtimes);
+                mtimes = NULL;
+            }
+        }
+        free(mtimes_path);
+        for (k = 0; k < count; k++) {
+            char hex[41];
+            int64_t when;
+
+            if (git_packs[p].idx_len < 8 + 1024 + 20 * (k + 1))
+                break;
+            if (sha_bin_to_hex(git_packs[p].idx + 8 + 1024 + 20 * k,
+                               hex) != 1)
+                break;
+            hex[40] = '\0';
+            if (fsck_set_has(&objs->set, hex)
+                || (kept != NULL && fsck_set_has(kept, hex)))
+                continue;
+            when = mtimes != NULL ? mtimes[k] : pack_when;
+            if (prune_at != GC_PRUNE_NEVER && when < prune_at)
+                continue;       /* истёк: уйдёт вместе с паком */
+            gc_cruft_add(cruft, hex, when);
+        }
+        free(mtimes);
+    }
+}
+
+/* Снос отложенных свободных файлов (cruft-режим). */
+static void gc_loose_drop(const struct mg_list *drop)
+{
+    size_t i;
+
+    for (i = 0; i < drop->count; i++) {
+        char *path = git_object_path(drop->items[i]);
+
+        if (unlink(path) != 0 && errno != ENOENT)
+            fatal("cannot delete '%s': %s", path, strerror(errno));
+        free(path);
+    }
+}
+
 /* ---- свободные объекты и info/packs ------------------------------------ */
 
 /* Свободные объекты: упакованные снимаются (копия теперь в новом паке),
@@ -23367,14 +23936,22 @@ static void gc_loose_prune(struct bundle_objs *objs,
     }
 }
 
-static int gc_name_cmp(const void *left, const void *right)
+static int gc_names_cmp(const void *left, const void *right)
 {
     return strcmp(*(const char *const *)left, *(const char *const *)right);
 }
 
 /* objects/info/packs: строка P <имя>.pack на пак и пустая строка в конце; у
- * пустого репозитория файл — один перевод строки (пробы D10, F7, F8). */
-static void gc_info_packs(const char *objects_root)
+ * пустого репозитория файл — один перевод строки (пробы D10, F7, F8).
+ *
+ * Порядок строк у git — порядок его собственного списка паков, а не
+ * алфавит: главный пак идёт первым, cruft-пак за ним (проба D: главный
+ * f75b38, cruft 4f1817 — по алфавиту было бы наоборот). Поэтому first и
+ * second (hex только что записанных паков) печатаются в этом порядке, а
+ * остальные — по возрастанию имени. Стенд сверяет множество строк (имена
+ * паков у нас свои), порядок назван в отчёте среза. */
+static void gc_info_packs(const char *objects_root, const char *first,
+                          const char *second)
 {
     char *pack_dir = join_path(objects_root, "pack");
     char *info_dir = join_path(objects_root, "info");
@@ -23402,8 +23979,37 @@ static void gc_info_packs(const char *objects_root)
         closedir(dir);
     }
     if (names.count > 1)
-        qsort(names.items, names.count, sizeof(*names.items), gc_name_cmp);
+        qsort(names.items, names.count, sizeof(*names.items), gc_names_cmp);
+    for (i = 0; i < 2; i++) {
+        const char *hex = i == 0 ? first : second;
+        char want[48];
+        size_t j;
+
+        if (hex == NULL)
+            continue;
+        snprintf(want, sizeof(want), "pack-%.40s", hex);
+        for (j = 0; j < names.count; j++)
+            if (strcmp(names.items[j], want) == 0)
+                break;
+        if (j == names.count)
+            continue;
+        bytebuf_add(&body, "P ", 2);
+        bytebuf_add(&body, names.items[j], strlen(names.items[j]));
+        bytebuf_add(&body, ".pack\n", 6);
+    }
     for (i = 0; i < names.count; i++) {
+        char want[48];
+
+        if (first != NULL) {
+            snprintf(want, sizeof(want), "pack-%.40s", first);
+            if (strcmp(names.items[i], want) == 0)
+                continue;
+        }
+        if (second != NULL) {
+            snprintf(want, sizeof(want), "pack-%.40s", second);
+            if (strcmp(names.items[i], want) == 0)
+                continue;
+        }
         bytebuf_add(&body, "P ", 2);
         bytebuf_add(&body, names.items[i], strlen(names.items[i]));
         bytebuf_add(&body, ".pack\n", 6);
@@ -24055,14 +24661,20 @@ static int cmd_gc(int argc, char **argv)
     int quiet = 0;
     int prune_never = 0;
     int end_opts = 0;
+    int cruft_flag = -1;        /* --cruft/--no-cruft; -1 — решает конфигурация */
+    int cruft_mode;
     const char *prune_text = NULL;
     int64_t prune_at;
     struct mg_list roots;
+    struct mg_list doomed;
+    struct mg_list drop;
     struct refset set;
     struct store store;
     struct bundle_objs objs;
     struct fsck_set kept_objects;
     struct gc_pack pack;
+    struct gc_pack cruft_pack;
+    struct gc_cruft cruft;
     char *pack_dir;
     char *refs_path;
     struct reflog_expire cfg_logged;
@@ -24102,16 +24714,25 @@ static int cmd_gc(int argc, char **argv)
             prune_never = 1;
             continue;
         }
-        /* Флаги, принятые без изменения поведения: у мини-гита один пак,
-         * cruft-паков и автопорогов нет (названо в отчёте среза). */
+        /* Срез 29: --cruft/--no-cruft перекрывают ключ gc.cruftPacks так же,
+         * как у git (умолчание git 2.53 — cruft-паки ВКЛЮЧЕНЫ). */
+        if (!end_opts && strcmp(arg, "--cruft") == 0) {
+            cruft_flag = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-cruft") == 0) {
+            cruft_flag = 0;
+            continue;
+        }
+        /* Флаги, принятые без изменения поведения: у мини-гита один главный
+         * пак, автопорогов и разделения cruft-пака по размеру нет (названо в
+         * отчёте среза). */
         if (!end_opts && (strcmp(arg, "--aggressive") == 0
                           || strcmp(arg, "--no-aggressive") == 0
                           || strcmp(arg, "--auto") == 0
                           || strcmp(arg, "--no-auto") == 0
                           || strcmp(arg, "--force") == 0
                           || strcmp(arg, "--no-force") == 0
-                          || strcmp(arg, "--cruft") == 0
-                          || strcmp(arg, "--no-cruft") == 0
                           || strcmp(arg, "--keep-largest-pack") == 0
                           || strcmp(arg, "--no-keep-largest-pack") == 0))
             continue;
@@ -24123,7 +24744,8 @@ static int cmd_gc(int argc, char **argv)
                         "pruned objects are not written to a separate pack");
         if (!end_opts && (strcmp(arg, "--max-cruft-size") == 0
                           || strncmp(arg, "--max-cruft-size=", 17) == 0))
-            unsupported("gc --max-cruft-size", "cruft packs are not written");
+            unsupported("gc --max-cruft-size",
+                        "the cruft pack is not split by size");
         if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
             fprintf(stderr, "error: unknown option \x60%s'\n",
                     skip_dashes(arg));
@@ -24239,28 +24861,77 @@ static int cmd_gc(int argc, char **argv)
      * а дубликат в двух паках сбил бы count-objects. */
     fsck_set_init(&kept_objects);
     gc_skip_kept(&objs, pack_dir, &kept_objects);
+    /* Срез 29: cruft-паки. У git 2.53 они включены по умолчанию
+     * (gc.cruftPacks=true): свежее недостижимое уезжает во ВТОРОЙ пак с
+     * файлом .mtimes. --cruft/--no-cruft перекрывают ключ, ключ —
+     * поведение среза 28 (недостижимое остаётся свободным). */
+    cruft_mode = 1;
+    if (cruft_flag >= 0) {
+        cruft_mode = cruft_flag;
+    } else {
+        const char *configured = cfg_get("gc.cruftPacks");
+
+        if (configured != NULL) {
+            int flag = 0;
+
+            if (cfg_bool_value(configured, &flag))
+                cruft_mode = flag;
+        }
+    }
     memset(&pack, 0, sizeof(pack));
+    memset(&cruft_pack, 0, sizeof(cruft_pack));
+    memset(&doomed, 0, sizeof(doomed));
+    memset(&drop, 0, sizeof(drop));
+    gc_cruft_begin(&cruft);
+    /* Список сносимых паков собирается ДО записи новых: паки с .keep не
+     * сносятся, а их объекты не трогаются (пробы D11b, H5). */
+    gc_doomed_packs(pack_dir, NULL, &doomed);
+    if (cruft_mode) {
+        gc_loose_cruft(&objs, &kept_objects, prune_at, &cruft, &drop,
+                       &packed_gone, &pruned);
+        gc_cruft_packed(&objs, &kept_objects, &doomed, prune_at, &cruft);
+    }
     if (objs.count > 0) {
-        gc_pack_build(&store, &objs, &pack);
-        gc_write_pack(git_objects_root(), &pack);
+        gc_pack_build(&store, &objs, NULL, &pack);
     } else if (!quiet) {
         fputs("Nothing new to pack.\n", stdout);
     }
-    {
-        struct mg_list doomed;
+    if (cruft.count > 0) {
+        struct bundle_objs survivors;
+        size_t s;
 
-        memset(&doomed, 0, sizeof(doomed));
-        if (objs.count > 0) {
-            gc_doomed_packs(pack_dir, pack.hex, &doomed);
-            gc_loosen_packed(&store, &objs, &doomed, prune_at, &loosened);
-            gc_delete_packs(pack_dir, &doomed);
-        }
-        mg_list_free(&doomed);
+        bundle_objs_begin(&survivors);
+        for (s = 0; s < cruft.count; s++)
+            bundle_objs_add(&survivors, cruft.hex[s], 0);
+        gc_pack_build(&store, &survivors, cruft.mtime, &cruft_pack);
+        cruft_pack.cruft = 1;
+        bundle_objs_free(&survivors);
     }
-    gc_loose_prune(&objs, &kept_objects, prune_at, &packed_gone,
-                   &pruned);
+    /* Запись паков — ДО сноса старых: обрыв посередине не теряет объектов. */
+    if (pack.count > 0)
+        gc_write_pack(git_objects_root(), &pack);
+    if (cruft_pack.count > 0)
+        gc_write_pack(git_objects_root(), &cruft_pack);
+    if (cruft_mode) {
+        gc_loose_drop(&drop);
+        gc_delete_packs(pack_dir, &doomed,
+                        pack.count > 0 ? pack.hex : NULL,
+                        cruft_pack.count > 0 ? cruft_pack.hex : NULL);
+    } else {
+        /* Прежний режим (gc.cruftPacks=false): недостижимое распаковывается в
+         * свободные при свежем паке и исчезает вместе со старым, свободные
+         * копии упакованного снимаются. gc_loose_prune зовётся и когда
+         * упаковывать нечего (пустой репозиторий): истёкший мусор уходит. */
+        if (objs.count > 0) {
+            gc_loosen_packed(&store, &objs, &doomed, prune_at, &loosened);
+            gc_delete_packs(pack_dir, &doomed, pack.hex, NULL);
+        }
+        gc_loose_prune(&objs, &kept_objects, prune_at, &packed_gone,
+                       &pruned);
+    }
     fsck_set_free(&kept_objects);
-    gc_info_packs(git_objects_root());
+    gc_info_packs(git_objects_root(), pack.count > 0 ? pack.hex : NULL,
+                  cruft_pack.count > 0 ? cruft_pack.hex : NULL);
     gc_cache_drop();
     {
         char *refs_args[1];
@@ -24272,9 +24943,14 @@ static int cmd_gc(int argc, char **argv)
     (void)pruned;
     (void)loosened;
     mg_list_free(&roots);
+    mg_list_free(&doomed);
+    mg_list_free(&drop);
+    gc_cruft_free(&cruft);
     bundle_objs_free(&objs);
     free(pack.buf);
     free(pack.items);
+    free(cruft_pack.buf);
+    free(cruft_pack.items);
     free(pack_dir);
     store_close(&store);
     free(store.idx_path);

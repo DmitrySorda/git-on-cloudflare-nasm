@@ -4616,3 +4616,125 @@ Makefile на бинарь не влияют).
 вариантах линковки; `make bench-minigit` — 27/0; `tools/minigit_negctl.sh` — OK
 (контроль 1 валит ровно 1 сверку в испорченной копии стенда); `git fsck --strict` — 0 строк
 вывода; `git status --short` — только `minigit/*` и `Makefile` этого среза.
+
+## 91. Этап 81: слой ОС в драйвере — Apple и Windows (задача `tasks/minigit-35.md`)
+
+ОС-цели (iOS/macOS, Windows/ARM64) упирались в то, что драйвер звал POSIX по месту:
+`pread`, `pwrite`, `mmap`, `munmap`, `rename`, `unlink`, `mkdir`, `rmdir`,
+`opendir`/`readdir`, `stat`/`lstat`, `readlink`, `getcwd`, `realpath`, а также
+`getpwuid`/`getuid`, `gethostname`, `sysconf`, `localtime_r`, `getline`, `writev`. На Windows
+половины этих имён нет вовсе; у Apple тот же POSIX, но важно, чтобы Linux-специфика не
+расползалась по коду мимо одного места. Срез ввёл внутренний слой ОС и перевёл на него
+драйвер. Ядро (`src/*`) не тронуто ни строкой; Win32-реализация НЕ написана (нет
+тулчейна) — сделан интерфейс и документация `docs/OS-PORT.md`.
+
+### 91.1. Инвентарь: сколько и чего звал драйвер
+
+Перед правкой все обращения к ОС пересчитаны по имени (`build/s35_sites.txt` — 258
+мест). Переписано на `os_*`:
+
+| Что | Сколько |
+| --- | --- |
+| вызовы POSIX | 275: `close` 63, `lstat` 26, `unlink` 24, `stat` 21, `open` 19, `closedir` 18, `opendir` 15, `readdir` 15, `mkdir` 10, `write` 10, `getcwd` 8, `rename` 6, `munmap` 4, `fstat` 4, `getpid` 3, `getpwuid`/`getuid` 3, `pread` 2, `pwrite` 2, `read` 2, `getline` 2, `gethostname` 2, `mmap` 2, `rmdir` 2, остальные по одному (`writev`, `madvise`, `readlink`, `symlink`, `chdir`, `realpath`, `utimensat`, `utimes`, `sysconf`, `localtime`, `localtime_r`, `gmtime`) |
+| POSIX-типы и макросы | 213: `struct stat` 43, `S_IS*` 43, `ssize_t` 21, `struct dirent` 15, `DIR *` 15, `STD*_FILENO` 10, `PATH_MAX` 8, флаги `O_*` 50, `off_t` 4, `struct passwd` 3, `struct iovec` 1 |
+| заголовки POSIX | 8 (`dirent.h`, `fcntl.h`, `pwd.h`, `sys/mman.h`, `sys/stat.h`, `sys/types.h`, `sys/uio.h`, `unistd.h`) — перенесены внутрь слоя; `sys/time.h` больше не нужен (`timeval` ушёл в слой) |
+
+Замена сделана скриптом с проверкой якорей (`build/s35_apply.py`, `build/s35_apply2.py`,
+`build/s35_apply3.py`, `build/s35_apply5.py`; правило E-7): каждая замена сверялась по числу
+совпадений, расхождение останавливало прогон и файл не писался. Мелкие правки (mmap и `madvise`,
+`utimensat`, `getpwuid` в трёх местах, `localtime`) — якорями в том же скрипте.
+
+### 91.2. Что такое слой
+
+Слой — это ~440 строк в начале `minigit/minigit.c` (строки 171–610): заголовки POSIX, типы
+(`struct os_stat`, `struct os_dirent`, `struct os_dir`, `struct os_iovec`, `enum os_open_flag`,
+`OS_STD*_FD`, `OS_PATH_MAX`, `OS_MODE_*`) и функции `os_*` — тонкие обёртки над POSIX
+(таблица «функция → смысл → прежний вызов» в `docs/OS-PORT.md` §2). Правила слоя закреплены
+в его шапке: ошибка — `-1`/`NULL` и `errno`, смещения `uint64_t`, длины `long`, тип файла — по
+`struct os_stat` предикатами `os_is_reg`/`os_is_dir`/`os_is_link`.
+
+Выбор бэкенда: `MINIGIT_OS_POSIX` (умолчание 1 — Linux, Android, Apple) и `MINIGIT_OS_WIN32` —
+явная точка расширения: `#error "minigit: бэкенд Win32 в этом срезе не реализован — docs/OS-PORT.md"`.
+Сборка с `-DMINIGIT_OS_POSIX=1` и без макроса даёт одно и то же, предупреждений 0.
+
+Проверка «POSIX не расползся» (`build/s35_grep_outside.py`, лог `build/s35_grep_driver.log`):
+вне слоя — ни одного вызова из списка выше, ни одного POSIX-типа/макроса (включая флаги
+`O_*` и `PATH_MAX`); строк-комментариев пропущено 4009, находок 0. Внутри слоя — 38 прямых
+POSIX-вызовов: это и есть реализация. Исключений «init/однократные места» не понадобилось:
+обёрнуты и они (`getpid` в имени временного файла пробы `filemode`, `mkdir`/`open` в
+`init_mkdir_p`/`create_empty`, `utimensat` в возврате времени каталога).
+
+Linux-специфика: поиск по `/proc`, `inotify`, `epoll`, `statx`, `prctl`, `tm_gmtoff`,
+`__linux__`, `renameat2`, `linkat`, `openat`, `faccessat`, `fallocate`, `sendfile`, `mremap`,
+`syscall(`, `io_uring`, `O_TMPFILE`, `fork`/`exec`, `popen`/`system`, `flock`/`fcntl` — одно
+совпадение, и то слово `popen` в шапке файла («ни exec*, ни system, ни popen здесь нет»).
+Блокировок, сокетов, `/dev/*` и `ioctl` в драйвере нет.
+
+### 91.3. Находки, которые потребовали переделки интерфейса
+
+1. **`st_mtime` и `st_atime` — МАКРОСЫ glibc.** Первая версия `struct os_stat` держала поля с
+   именами `st_size`/`st_mode`/`st_mtime`/`st_atime` — «чтобы места драйвера читались как
+   раньше». Компилятор отказал: `#define st_mtime st_mtim.tv_sec` (в `bits/stat.h` при
+   `_POSIX_C_SOURCE 200809L`) разворачивает имя поля в выражение —
+   `error: 'struct os_stat' has no member named 'st_mtim'`. Поля переименованы:
+   `size`, `blocks`, `mode`, `mtime`, `atime`, `mtime_nsec`, `atime_nsec` (15 + 2 + 5 + 1
+   места драйвера, `build/s35_apply2.py`). Побочно выяснилось, что `st_blocks` (дисковое
+   место в `count-objects --disk-usage`) тоже надо нести в слое: добавлено поле `blocks`.
+2. **`MAP_ANONYMOUS` у Apple зовётся `MAP_ANON`.** Арена тел объектов (срез 36/34) отображает
+   анонимную память; прежний запасной `#define MAP_ANONYMOUS 0x20` — значение Linux, на Apple
+   он был бы неверным. В слое теперь `#ifdef MAP_ANON` → берём системный макрос, иначе
+   прежнее значение. Поведение на Linux не изменилось (макрос определён в `sys/mman.h`).
+3. **Время каталога после пробы `filemode`.** Драйвер возвращал `atime`/`mtime` через
+   `utimensat` со `struct timespec` (наносекунды) и ставил `mtime` распакованного объекта
+   через `utimes` (микросекунды). Обе формы сведены в `os_set_times(path, atime, atime_nsec,
+   mtime, mtime_nsec)`: у `utimes` было `tv_usec = 0`, то есть наносекунды = 0 — подмена
+   эквивалентна (на Linux `utimes` — тот же `utimensat` с `timeval` → `timespec`).
+4. **Не только файлы.** Windows не даёт и «служебных» POSIX-функций, поэтому в слой ушли
+   `getpwuid`/`getuid` (`os_user_login`, `os_user_gecos`), `gethostname` (`os_hostname`), `sysconf(_SC_PAGESIZE)`
+   (`os_page_size`), `getpid` (`os_pid`), `localtime_r`/`gmtime_r` (`os_localtime`, `os_gmtime`), `getline`
+   (`os_getline`), `writev` (`os_writev` по `struct os_iovec`). Без них «Windows-бэкенд» был бы
+   невозможен, а Apple-ветка ничем не отличалась бы от Linux.
+
+### 91.4. Что проверено (Linux/Android — байт в байт прежнее)
+
+- `make minigit` — 0 предупреждений (`-Wall -Wextra`, лог `build/s35_make_minigit.log`);
+  сборка с `-DMINIGIT_OS_POSIX` и без макроса — одно и то же;
+- `make test` — векторы ядра, вывод тот же, что в срезе 34 (`build/s35_make_test.log`);
+- `make check-c-call` — 21 проверка, 0 провалов (`build/s35_ccall.log`);
+- `make verify-minigit` — PASS, сверок 7829, провалов 0 (`build/s35_verify.log`); до правки
+  тот же стенд дал ровно те же 7829 (`build/s35_baseline_verify.log`);
+- «старый драйвер против нового»: 35 команд (init, check-ref-format, hash-object, cat-file во
+  всех формах, rev-parse, rev-list, log, for-each-ref, update-ref, pack-refs, count-objects,
+  gc, reflog expire, bundle, merge-base, mktree, commit-tree) на одном репозитории — код
+  выхода, stdout и stderr совпали БАЙТ В БАЙТ, расхождений 0 (`build/s35_probe_baseline.log`,
+  старый бинарь собирается из `build/s35_minigit_orig.c`: 462 672 Б против 462 784 Б);
+- `make bench-minigit` — 27/0 (`build/s35_bench_minigit.log`), показатель скорости не
+  сдвинулся;
+- `tools/minigit_negctl.sh` — OK (`build/s35_negctl.log`);
+- `git fsck --strict` — 0 ошибок.
+
+### 91.5. Документация переноса
+
+`docs/OS-PORT.md` — 7 разделов: что внутри и правила слоя; таблица функций слоя с прежними
+вызовами; таблица POSIX → Win32 на 26 строк (`CreateFileW`, `ReadFile`/`WriteFile` со
+`OVERLAPPED` и `SetFilePointerEx`, `CreateFileMapping`, `MoveFileEx(MOVEFILE_REPLACE_EXISTING)`,
+`FindFirstFileW`/`FindNextFileW`, `GetFileAttributesExW`, `CreateSymbolicLinkW` и
+`DeviceIoControl` для репарс-поинтов, `_wgetcwd`/`GetCurrentDirectoryW`, `GetFullPathNameW` и
+`GetFinalPathNameByHandleW`, `SetFileTime`, `GetSystemInfo`, `GetComputerNameExW`, `localtime_s`);
+11 мест с ручным кодом (атомарная подмена файла через `MoveFileEx` и повторы на «файл занят»,
+симлинки и привилегия `SeCreateSymbolicLinkPrivilege` либо `core.symlinks=false` как файл-указатель,
+права `0444` → `FILE_ATTRIBUTE_READONLY`, отсутствие umask, бит исполнения и `core.filemode=false`,
+gecos и автоопределение адреса, `st_blocks = 0`, UTF-16 в путях и `\\?\`-префикс,
+`GetLastError` → `errno`, удаление паков при открытых отображениях); чек-лист Windows (12 пунктов)
+и чек-лист Apple (9: `MAP_ANON`, отсутствие THP, `PATH_MAX` 1024, `getpwuid` в песочнице iOS
+возвращает `NULL`, регистронезависимая APFS, `blocks`, `chmod`/umask, «не терминал» в iOS,
+объектники NASM под macho64/aarch64 — не начаты).
+
+### 91.6. Что НЕ сделано (названо)
+
+- Win32-реализации нет: нет тулчейна, поэтому в коде только `#error`-точка расширения, а всё
+  отображение и ручной код — в `docs/OS-PORT.md`. Сборка под Windows потребует ещё и
+  объектников ядра (NASM `win64`) — это отдельная работа.
+- Объектники ядра под Apple (macho64) не собраны; AArch64-ядро есть для Android (срезы 66–70).
+- Тексты `strerror` на Windows будут иными (CRT), их сверка с git for Windows — при появлении
+  бэкенда.

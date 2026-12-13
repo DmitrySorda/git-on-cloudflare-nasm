@@ -111,37 +111,503 @@
 #define _DEFAULT_SOURCE 1
 #define _FILE_OFFSET_BITS 64
 
-#include <dirent.h>
+/* Стандартные заголовки C: их требует всякий бэкенд слоя ОС ниже. */
 #include <errno.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <pwd.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+/* ================================================ слой ОС драйвера (срез 35) ===
+ *
+ * Зачем. ОС-цели мини-гита — Apple (iOS/macOS) и Windows/ARM64. До этого
+ * среза драйвер звал pread/pwrite/mmap/munmap/rename/unlink/mkdir/rmdir/
+ * opendir/readdir/stat/lstat/readlink/getcwd/realpath прямо по месту: на
+ * Windows половины этих имён нет вовсе (и нет ни mmap, ни readdir), а у
+ * Apple хоть и тот же POSIX, но важно, чтобы Linux-специфика не расползалась
+ * по коду мимо одного места. Поэтому теперь ЛЮБАЯ работа с файловой системой,
+ * каталогом, отображением и служебными сведениями ОС идёт через os_* ниже, и
+ * только здесь разрешён POSIX.
+ *
+ * Бэкенды:
+ *   * MINIGIT_OS_POSIX (по умолчанию 1) — Linux, Android и Apple: тонкие
+ *     обёртки над POSIX. Поведение прежнее байт в байт (стенд 7829, срез 35);
+ *   * MINIGIT_OS_WIN32 — ОТДЕЛЬНЫМ срезом: тулчейна нет, поэтому ветки нет
+ *     (явный #error ниже — точка расширения). Таблица POSIX → Win32, места
+ *     ручного кода и список «что проверить на Windows» — docs/OS-PORT.md.
+ *
+ * Правила слоя (обязательные для любой будущей ветки):
+ *   1. ошибка — -1 (или NULL) и errno, как у POSIX: драйвер и сейчас читает
+ *      errno (EEXIST, ENOENT, EINTR, EIO) и печатает strerror(errno);
+ *   2. смещения и размеры — uint64_t (никаких off_t), длины — long;
+ *   3. struct os_stat — СВОЙ тип, не struct stat: в поле mode — POSIX-биты
+ *      прав (их подставляет бэкенд), времена — секунды плюс наносекунды
+ *      полями (utimensat возвращает время каталога точно);
+ *   4. struct os_dir/struct os_dirent — свой обход каталога: d_name живёт до
+ *      следующего os_readdir, как у POSIX;
+ *   5. тип файла — os_is_reg/os_is_dir/os_is_link по struct os_stat, а не
+ *      S_ISREG по голому st_mode: на Win32 битов S_IFMT нет;
+ *   6. флаги открытия — OS_OPEN_*: на Win32 они ложатся в dwDesiredAccess и
+ *      dwCreationDisposition, а O_RDONLY|O_CREAT|O_EXCL там не собираются;
+ *   7. номера стандартных потоков — OS_STD*_FD и длина пути — OS_PATH_MAX:
+ *      unistd.h/limits.h у Windows нет, а 0/1/2 и 4096 есть везде.
+ */
+
+#if !defined(MINIGIT_OS_POSIX) && !defined(MINIGIT_OS_WIN32)
+#define MINIGIT_OS_POSIX 1
+#endif
+
+#if defined(MINIGIT_OS_WIN32)
+#error "minigit: бэкенд Win32 в этом срезе не реализован — docs/OS-PORT.md"
+#endif
+
+#if defined(MINIGIT_OS_POSIX) && MINIGIT_OS_POSIX
+
+/* Заголовки POSIX — только здесь: остальной драйвер знает лишь os_*. */
+#include <dirent.h>
+#include <fcntl.h>
+#include <pwd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
-#include <time.h>
 #include <unistd.h>
 
 /* Срез 36: арена тел объектов — анонимное отображение и большие страницы.
  * При _POSIX_C_SOURCE 200809L glibc не объявляет ни MAP_ANONYMOUS, ни
- * MADV_HUGEPAGE (оба под _DEFAULT_SOURCE). Значения — те же, что в Linux;
- * на другой системе madvise просто вернёт ошибку и арена будет работать
- * страницами по 4 КиБ, а если и mmap не выйдет — тела возьмёт malloc. */
+ * MADV_HUGEPAGE (оба под _DEFAULT_SOURCE). У Apple анонимное отображение
+ * зовётся MAP_ANON — берём его, если он есть; иначе значение Linux. На
+ * системе без THP madvise просто вернёт ошибку, и арена работает страницами
+ * по 4 КиБ (результат madvise слой игнорирует, как и раньше). */
 #ifndef MAP_ANONYMOUS
+#ifdef MAP_ANON
+#define MAP_ANONYMOUS MAP_ANON
+#else
 #define MAP_ANONYMOUS 0x20
+#endif
 #endif
 #ifndef MADV_HUGEPAGE
 #define MADV_HUGEPAGE 14
 #endif
+
+/* ---------------------------------------------------------- типы слоя --- */
+
+/* Сведения о файле. Это НЕ struct stat: состав полей фиксирует слой, а не
+ * libc. Имена без префикса st_ — не косметика: у glibc st_mtime и st_atime
+ * объявлены МАКРОСАМИ (st_mtim.tv_sec / st_atim.tv_sec при
+ * _POSIX_C_SOURCE 200809L), и структура с такими полями не компилируется
+ * вовсе. В mode — POSIX-биты прав (их подставляет бэкенд: 0100644 файл,
+ * 040755 каталог), время — секунды и наносекунды отдельными полями
+ * (utimensat возвращает время каталога точно), blocks — занятое место
+ * блоками по 512 байт (count-objects --disk-usage; на Win32 будет 0, как у
+ * git for Windows). */
+struct os_stat {
+    int64_t size;           /* размер, байт; у симлинка — длина цели */
+    int64_t blocks;         /* занято на диске, блоками по 512 байт */
+    unsigned mode;          /* права и тип, POSIX-биты: 0100644, 040755 */
+    int64_t mtime;          /* время изменения, секунды от эпохи */
+    int64_t atime;          /* время доступа, секунды от эпохи */
+    int64_t mtime_nsec;     /* наносекунды mtime */
+    int64_t atime_nsec;     /* наносекунды atime */
+};
+
+/* Запись каталога: d_name указывает внутрь обхода и живёт до следующего
+ * os_readdir этого же os_dir (у POSIX — так же). */
+struct os_dirent {
+    const char *d_name;
+};
+
+/* Обход каталога — непрозрачный для драйвера. */
+struct os_dir {
+    DIR *posix;
+    struct os_dirent cur;
+};
+
+/* Вектор для записи одним вызовом (writev; на Win32 — WriteFile по кускам). */
+struct os_iovec {
+    void *base;
+    size_t len;
+};
+
+/* Права: бит исполнения владельца и «хоть чей-нибудь» (для проб filemode). */
+#define OS_MODE_IXUSR 0100u
+#define OS_MODE_EXEC_ANY 0111u
+
+/* Флаги os_open. OS_OPEN_READ/OS_OPEN_WRITE/OS_OPEN_RDWR взаимоисключающие. */
+enum os_open_flag {
+    OS_OPEN_READ = 1u << 0,
+    OS_OPEN_WRITE = 1u << 1,
+    OS_OPEN_RDWR = 1u << 2,
+    OS_OPEN_CREATE = 1u << 3,
+    OS_OPEN_EXCL = 1u << 4,
+    OS_OPEN_TRUNC = 1u << 5,
+    OS_OPEN_APPEND = 1u << 6
+};
+
+#define OS_STDIN_FD 0
+#define OS_STDOUT_FD 1
+#define OS_PATH_MAX PATH_MAX
+
+/* ------------------------------------------------- файлы: открыть/закрыть --- */
+
+static int os_open(const char *path, unsigned flags, unsigned mode)
+{
+    int posix_flags;
+
+    if ((flags & OS_OPEN_RDWR) != 0)
+        posix_flags = O_RDWR;
+    else if ((flags & OS_OPEN_WRITE) != 0)
+        posix_flags = O_WRONLY;
+    else
+        posix_flags = O_RDONLY;
+    if ((flags & OS_OPEN_CREATE) != 0)
+        posix_flags |= O_CREAT;
+    if ((flags & OS_OPEN_EXCL) != 0)
+        posix_flags |= O_EXCL;
+    if ((flags & OS_OPEN_TRUNC) != 0)
+        posix_flags |= O_TRUNC;
+    if ((flags & OS_OPEN_APPEND) != 0)
+        posix_flags |= O_APPEND;
+    return open(path, posix_flags, (mode_t)mode);
+}
+
+static int os_close(int fd)
+{
+    return close(fd);
+}
+
+/* Чтение/запись по смещению (позиция файла не меняется) и подряд. Возврат —
+ * число байт или -1 (errno); EINTR не перехватывается: циклы драйвера уже
+ * проверяют его сами. */
+static long os_pread(int fd, void *buf, size_t len, uint64_t offset)
+{
+    return (long)pread(fd, buf, len, (off_t)offset);
+}
+
+static long os_pwrite(int fd, const void *buf, size_t len, uint64_t offset)
+{
+    return (long)pwrite(fd, buf, len, (off_t)offset);
+}
+
+static long os_read(int fd, void *buf, size_t len)
+{
+    return (long)read(fd, buf, len);
+}
+
+static long os_write(int fd, const void *buf, size_t len)
+{
+    return (long)write(fd, buf, len);
+}
+
+/* Одна запись из нескольких кусков: заголовок, тело, хвост (cat-file
+ * --batch). Кусков в драйвере не больше трёх, буфер слоя — на восемь. */
+static long os_writev(int fd, const struct os_iovec *iov, int count)
+{
+    struct iovec posix_iov[8];
+    int i;
+
+    if (count <= 0 || count > (int)(sizeof(posix_iov) / sizeof(posix_iov[0]))) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        posix_iov[i].iov_base = iov[i].base;
+        posix_iov[i].iov_len = iov[i].len;
+    }
+    return (long)writev(fd, posix_iov, count);
+}
+
+/* Строка потока целиком (getline; у Windows такой функции нет). -1 — конец
+ * файла или ошибка, как у POSIX. */
+static long os_getline(char **line, size_t *cap, FILE *stream)
+{
+    return (long)getline(line, cap, stream);
+}
+
+/* --------------------------------------------- отображение в память --- */
+
+/* Файл только на чтение; длина — уже известный размер. NULL — отображение
+ * не удалось (errno, как у mmap); дескриптор слой не закрывает. */
+static void *os_map_read(int fd, uint64_t len)
+{
+    void *p = mmap(NULL, (size_t)len, PROT_READ, MAP_PRIVATE, fd, 0);
+
+    return p == MAP_FAILED ? NULL : p;
+}
+
+/* Анонимная область на чтение-запись (арена тел объектов). */
+static void *os_map_anon(size_t len)
+{
+    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    return p == MAP_FAILED ? NULL : p;
+}
+
+static int os_unmap(void *p, size_t len)
+{
+    return munmap(p, len);
+}
+
+/* Подсказка ядру отдавать большие страницы (THP, режим madvise). Ошибку
+ * слой намеренно глотает: без THP арена работает страницами по 4 КиБ. */
+static void os_huge_advise(void *p, size_t len)
+{
+    (void)madvise(p, len, MADV_HUGEPAGE);
+}
+
+/* ------------------------------------------------ каталог: обход --- */
+
+static struct os_dir *os_opendir(const char *path)
+{
+    DIR *posix = opendir(path);
+    struct os_dir *dir;
+
+    if (posix == NULL)
+        return NULL;
+    dir = (struct os_dir *)malloc(sizeof(*dir));
+    if (dir == NULL) {
+        (void)closedir(posix);
+        errno = ENOMEM;
+        return NULL;
+    }
+    dir->posix = posix;
+    dir->cur.d_name = NULL;
+    return dir;
+}
+
+/* Следующая запись каталога — или NULL в конце (и «.»/«..» тоже отдаются:
+ * отбор делает драйвер, как раньше отбирал по readdir). */
+static struct os_dirent *os_readdir(struct os_dir *dir)
+{
+    struct dirent *posix_entry = readdir(dir->posix);
+
+    if (posix_entry == NULL)
+        return NULL;
+    dir->cur.d_name = posix_entry->d_name;
+    return &dir->cur;
+}
+
+static int os_closedir(struct os_dir *dir)
+{
+    int rc;
+
+    if (dir == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    rc = closedir(dir->posix);
+    free(dir);
+    return rc;
+}
+
+/* ------------------------------------------------------ stat семейство --- */
+
+/* Заполнение своего os_stat из POSIX-структуры: единственное место, где
+ * драйвер касается struct stat. */
+static void os_stat_fill(struct os_stat *out, const struct stat *st)
+{
+    memset(out, 0, sizeof(*out));
+    out->size = (int64_t)st->st_size;
+    out->blocks = (int64_t)st->st_blocks;
+    out->mode = (unsigned)st->st_mode;
+    out->mtime = (int64_t)st->st_mtim.tv_sec;
+    out->atime = (int64_t)st->st_atim.tv_sec;
+    out->mtime_nsec = (int64_t)st->st_mtim.tv_nsec;
+    out->atime_nsec = (int64_t)st->st_atim.tv_nsec;
+}
+
+static int os_stat(const char *path, struct os_stat *out)
+{
+    struct stat st;
+
+    if (stat(path, &st) != 0)
+        return -1;
+    os_stat_fill(out, &st);
+    return 0;
+}
+
+/* Не идти по последней ссылке пути (симлинки шаблонов init, проверка
+ * «каталог занят файлом или висячим симлинком»). */
+static int os_lstat(const char *path, struct os_stat *out)
+{
+    struct stat st;
+
+    if (lstat(path, &st) != 0)
+        return -1;
+    os_stat_fill(out, &st);
+    return 0;
+}
+
+static int os_fstat(int fd, struct os_stat *out)
+{
+    struct stat st;
+
+    if (fstat(fd, &st) != 0)
+        return -1;
+    os_stat_fill(out, &st);
+    return 0;
+}
+
+/* Тип файла по сведениям слоя: на Win32 это «репарс-поинт?», «каталог?»,
+ * «обычный файл?» — там битов S_IFMT нет и быть не может. */
+static int os_is_reg(const struct os_stat *st)
+{
+    return S_ISREG((mode_t)st->mode);
+}
+
+static int os_is_dir(const struct os_stat *st)
+{
+    return S_ISDIR((mode_t)st->mode);
+}
+
+static int os_is_link(const struct os_stat *st)
+{
+    return S_ISLNK((mode_t)st->mode);
+}
+
+/* ------------------------------------- каталоги и имена: изменения --- */
+
+static int os_mkdir(const char *path, unsigned mode)
+{
+    return mkdir(path, (mode_t)mode);
+}
+
+static int os_rmdir(const char *path)
+{
+    return rmdir(path);
+}
+
+/* Атомарная подмена файла (запись во временный + rename): на Win32 это
+ * MoveFileEx(MOVEFILE_REPLACE_EXISTING), поведение по errno — см.
+ * docs/OS-PORT.md. */
+static int os_rename(const char *from, const char *to)
+{
+    return rename(from, to);
+}
+
+static int os_unlink(const char *path)
+{
+    return unlink(path);
+}
+
+static int os_symlink(const char *target, const char *path)
+{
+    return symlink(target, path);
+}
+
+/* Куда ведёт симлинк: число байт в buf (без нуля) или -1 (errno). */
+static long os_readlink(const char *path, char *buf, size_t cap)
+{
+    return (long)readlink(path, buf, cap);
+}
+
+/* ------------------------------ текущий каталог, абсолютный путь --- */
+
+static char *os_getcwd(char *buf, size_t cap)
+{
+    return getcwd(buf, cap);
+}
+
+static int os_chdir(const char *path)
+{
+    return chdir(path);
+}
+
+/* Абсолютный путь с развёрнутыми симлинками; память — malloc слоя,
+ * освобождает вызывающий. NULL — не удалось (errno), как у realpath. */
+static char *os_realpath(const char *path)
+{
+    return realpath(path, NULL);
+}
+
+/* Время файла (atime и mtime) в секундах и наносекундах: возврат времени
+ * каталога после пробы filemode в init и mtime распакованного gc-объекта. */
+static int os_set_times(const char *path, int64_t atime, int64_t atime_nsec,
+                        int64_t mtime, int64_t mtime_nsec)
+{
+    struct timespec times[2];
+
+    times[0].tv_sec = (time_t)atime;
+    times[0].tv_nsec = (long)atime_nsec;
+    times[1].tv_sec = (time_t)mtime;
+    times[1].tv_nsec = (long)mtime_nsec;
+    return utimensat(AT_FDCWD, path, times, 0);
+}
+
+/* --------------------------------- сведения об ОС: процесс, пользователь --- */
+
+/* Размер страницы (pack_report печатает его как getpagesize). */
+static long os_page_size(void)
+{
+    return (long)sysconf(_SC_PAGESIZE);
+}
+
+/* Номер процесса — для имён временных файлов. */
+static long os_pid(void)
+{
+    return (long)getpid();
+}
+
+/* Имя входа текущего пользователя или NULL (у git — для адреса « кто@хост »). */
+static const char *os_user_login(void)
+{
+    struct passwd *pw = getpwuid(getuid());
+
+    if (pw == NULL || pw->pw_name == NULL)
+        return NULL;
+    return pw->pw_name;
+}
+
+/* Поле gecos («Фамилия Имя,комната,…») КОПИЕЙ: драйвер режет его по запятой
+ * и отдаёт как имя автора. NULL — нет пользователя или поля (errno не
+ * трогаем: это не ошибка пути). */
+static char *os_user_gecos(void)
+{
+    struct passwd *pw = getpwuid(getuid());
+    const char *gecos;
+    char *copy;
+
+    if (pw == NULL || pw->pw_gecos == NULL)
+        return NULL;
+    gecos = pw->pw_gecos;
+    copy = (char *)malloc(strlen(gecos) + 1);
+    if (copy == NULL) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    memcpy(copy, gecos, strlen(gecos) + 1);
+    return copy;
+}
+
+static int os_hostname(char *buf, size_t cap)
+{
+    return gethostname(buf, cap);
+}
+
+/* Местное и всеобщее время момента when (секунды от эпохи). 0 — успех,
+ * -1 — момент вне диапазона time_t. Время пояса берёт тот же драйвер из
+ * разницы полей, как раньше. */
+static int os_localtime(int64_t when, struct tm *out)
+{
+    time_t t = (time_t)when;
+
+    return localtime_r(&t, out) == NULL ? -1 : 0;
+}
+
+static int os_gmtime(int64_t when, struct tm *out)
+{
+    time_t t = (time_t)when;
+
+    return gmtime_r(&t, out) == NULL ? -1 : 0;
+}
+
+#endif /* MINIGIT_OS_POSIX */
 
 #include "kernel.h"
 /* Срез 30 (долг C-6): шаблоны init — из шаблонов настоящего git, вшиты
@@ -545,13 +1011,13 @@ static unsigned char *read_fd_all(int fd, uint64_t *out_len)
     unsigned char *buf = xmalloc(cap);
 
     for (;;) {
-        ssize_t n;
+        long n;
 
         if (len == cap) {
             cap *= 2;
             buf = xrealloc(buf, cap);
         }
-        n = read(fd, buf + len, cap - len);
+        n = os_read(fd, buf + len, cap - len);
         if (n < 0) {
             int saved = errno;
 
@@ -576,19 +1042,19 @@ static unsigned char *read_path(const char *path, uint64_t *out_len)
     int fd;
 
     if (strcmp(path, "-") == 0)
-        return read_fd_all(STDIN_FILENO, out_len);
-    fd = open(path, O_RDONLY);
+        return read_fd_all(OS_STDIN_FD, out_len);
+    fd = os_open(path, OS_OPEN_READ, 0);
     if (fd < 0)
         return NULL;
     buf = read_fd_all(fd, out_len);
     if (buf == NULL) {
         int saved = errno;
 
-        close(fd);
+        os_close(fd);
         errno = saved;
         return NULL;
     }
-    close(fd);
+    os_close(fd);
     return buf;
 }
 
@@ -601,24 +1067,24 @@ static unsigned char *read_path(const char *path, uint64_t *out_len)
  * пропускался пустой файл. */
 static unsigned char *map_path(const char *path, uint64_t *len, int *mapped)
 {
-    struct stat st;
+    struct os_stat st;
     void *p;
     int fd;
 
     *len = 0;
     *mapped = 0;
-    fd = open(path, O_RDONLY);
+    fd = os_open(path, OS_OPEN_READ, 0);
     if (fd < 0)
         return NULL;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        close(fd);
+    if (os_fstat(fd, &st) != 0 || !os_is_reg(&st) || st.size <= 0) {
+        os_close(fd);
         return NULL;
     }
-    p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (p == MAP_FAILED)
+    p = os_map_read(fd, (uint64_t)st.size);
+    os_close(fd);
+    if (p == NULL)
         return NULL;
-    *len = (uint64_t)st.st_size;
+    *len = (uint64_t)st.size;
     *mapped = 1;
     return (unsigned char *)p;
 }
@@ -639,13 +1105,13 @@ static char *join_path(const char *dir, const char *name)
 
 static uint64_t file_size(int fd, const char *path)
 {
-    struct stat st;
+    struct os_stat st;
 
-    if (fstat(fd, &st) != 0)
+    if (os_fstat(fd, &st) != 0)
         fatal("cannot stat '%s': %s", path, strerror(errno));
-    if (st.st_size < 0)
+    if (st.size < 0)
         fatal("'%s': negative size", path);
-    return (uint64_t)st.st_size;
+    return (uint64_t)st.size;
 }
 
 /* Чтение ровно len байт с offset; 0 — успех, -1 — ошибка (errno). */
@@ -654,8 +1120,8 @@ static int pread_all(int fd, void *buf, uint64_t len, uint64_t offset)
     uint64_t done = 0;
 
     while (done < len) {
-        ssize_t n = pread(fd, (char *)buf + done, (size_t)(len - done),
-                          (off_t)(offset + done));
+        long n = os_pread(fd, (char *)buf + done, (size_t)(len - done),
+                          (offset + done));
 
         if (n < 0) {
             if (errno == EINTR)
@@ -694,8 +1160,8 @@ static long write_callback(void *ctx, const void *data, uint64_t len)
     if (offset > (uint64_t)LONG_MAX || len > (uint64_t)LONG_MAX - offset)
         return -1;
     while (done < len) {
-        ssize_t n = pwrite(store->bin_fd, (const char *)data + done,
-                           (size_t)(len - done), (off_t)(offset + done));
+        long n = os_pwrite(store->bin_fd, (const char *)data + done,
+                           (size_t)(len - done), (offset + done));
 
         if (n < 0) {
             if (errno == EINTR)
@@ -720,8 +1186,8 @@ static long idx_callback(void *ctx, const char *line, uint64_t len)
     if (len > (uint64_t)LONG_MAX || offset > UINT64_MAX - len)
         return -1;
     while (done < len) {
-        ssize_t n = pwrite(store->idx_fd, line + done, (size_t)(len - done),
-                           (off_t)(offset + done));
+        long n = os_pwrite(store->idx_fd, line + done, (size_t)(len - done),
+                           (offset + done));
 
         if (n < 0) {
             if (errno == EINTR)
@@ -870,10 +1336,10 @@ static const char *git_msg_path(const char *path)
 {
     static char buf[4096];
     const char *rel = path;
-    char cwd[PATH_MAX];
+    char cwd[OS_PATH_MAX];
     size_t n;
 
-    if (getcwd(cwd, sizeof(cwd)) != NULL && cwd[0] != '\0') {
+    if (os_getcwd(cwd, sizeof(cwd)) != NULL && cwd[0] != '\0') {
         n = strlen(cwd);
         if (n < sizeof(buf) && strncmp(path, cwd, n) == 0) {
             rel = path + n;
@@ -1056,7 +1522,7 @@ static size_t body_bump_left;           /* сколько в ней остало
 static size_t body_arena_bytes;         /* всего занято ареной */
 static void *body_free_heads[BODY_FREE_BUCKETS];
 static size_t body_arena_limit = BODY_ARENA_MAX_DEFAULT; /* предел (срез 34) */
-static int body_thp = 1;                /* MADV_HUGEPAGE (срез 34) */
+static int body_thp = 1;                /* подсказка THP (срез 34) */
 static int body_env_done;               /* окружение уже прочитано */
 
 /* Срез 34: предел арены и THP — из окружения. Мусор не меняет умолчаний. */
@@ -1092,22 +1558,21 @@ static unsigned char *body_map(size_t len)
     uintptr_t base;
     size_t head;
     size_t tail;
-    void *raw = mmap(NULL, want, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *raw = os_map_anon(want);
 
-    if (raw == MAP_FAILED)
+    if (raw == NULL)
         return NULL;
     base = ((uintptr_t)raw + (BODY_CHUNK - 1u)) & ~(uintptr_t)(BODY_CHUNK - 1u);
     head = (size_t)(base - (uintptr_t)raw);
     tail = want - head - len;
     if (head > 0)
-        munmap(raw, head);
+        os_unmap(raw, head);
     if (tail > 0)
-        munmap((void *)(base + len), tail);
+        os_unmap((void *)(base + len), tail);
     /* Без THP арена работает так же, просто страницами по 4 КиБ.
      * Срез 34: MINIGIT_THP=0 снимает подсказку (поведение то же). */
     if (body_thp)
-        (void)madvise((void *)base, len, MADV_HUGEPAGE);
+        os_huge_advise((void *)base, len);
     return (unsigned char *)base;
 }
 
@@ -1316,20 +1781,20 @@ static int git_object_load(const char *hex, int want_body,
 static void git_packs_scan(void)
 {
     char *base;
-    DIR *dir;
-    struct dirent *entry;
+    struct os_dir *dir;
+    struct os_dirent *entry;
 
     if (git_packs_ready)
         return;
     base = join_path(git_objects_root(), "pack");
-    dir = opendir(base);
+    dir = os_opendir(base);
     if (dir != NULL) {
-        while ((entry = readdir(dir)) != NULL) {
+        while ((entry = os_readdir(dir)) != NULL) {
             size_t len = strlen(entry->d_name);
             char *pair;
             char *idx_path;
             char *pack_path;
-            struct stat st;
+            struct os_stat st;
             unsigned char *idx;
             unsigned char *pack;
             uint64_t idx_len = 0;
@@ -1349,8 +1814,8 @@ static void git_packs_scan(void)
             idx_path = join_path(base, entry->d_name);
             pack_path = join_path(base, pair);
             free(pair);
-            if (stat(idx_path, &st) != 0 || !S_ISREG(st.st_mode)
-                || stat(pack_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+            if (os_stat(idx_path, &st) != 0 || !os_is_reg(&st)
+                || os_stat(pack_path, &st) != 0 || !os_is_reg(&st)) {
                 free(idx_path);
                 free(pack_path);
                 continue;
@@ -1391,7 +1856,7 @@ static void git_packs_scan(void)
                 git_packed_objects += header.objects;
             git_packs_count++;
         }
-        closedir(dir);
+        os_closedir(dir);
     }
     free(base);
     git_packs_ready = 1;
@@ -2379,14 +2844,14 @@ static int loose_meta(const char *hex, const char *path, uint64_t file_len,
                 git_msg_path(path));
         return 0;
     }
-    fd = open(path, O_RDONLY);
+    fd = os_open(path, OS_OPEN_READ, 0);
     if (fd < 0)
         return 0;               /* файл исчез — объекта нет, как у git */
     want = file_len < (uint64_t)sizeof(head) ? (size_t)file_len : sizeof(head);
     if (want > sizeof(head))
         want = sizeof(head);    /* кламп: компилятор видит границу буфера */
     while (got < want) {
-        ssize_t n = pread(fd, head + got, want - got, (off_t)got);
+        long n = os_pread(fd, head + got, want - got, got);
 
         if (n < 0) {
             if (errno == EINTR)
@@ -2399,7 +2864,7 @@ static int loose_meta(const char *hex, const char *path, uint64_t file_len,
         if (got > want)
             got = want;    /* pread не отдаёт больше запрошенного; кламп — для компилятора */
     }
-    close(fd);
+    os_close(fd);
     if (got == 0) {
         fprintf(stderr, "error: object file %s is empty\n",
                 git_msg_path(path));
@@ -2505,7 +2970,7 @@ static int git_object_load(const char *hex, int want_body,
 {
     char name[41];
     char *path;
-    struct stat st;
+    struct os_stat st;
     unsigned char *file;
     unsigned char *out;
     uint64_t file_len = 0;
@@ -2528,7 +2993,7 @@ static int git_object_load(const char *hex, int want_body,
     if (!git_loose_possible())
         return git_packed_load(hex, want_body, entry, buf, cap);
     path = git_object_path(name);
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (os_stat(path, &st) != 0 || !os_is_reg(&st)) {
         free(path);
         /* Срез 23b: свободного файла нет — объект может лежать в паке. */
         return git_packed_load(hex, want_body, entry, buf, cap);
@@ -2540,7 +3005,7 @@ static int git_object_load(const char *hex, int want_body,
         int ok;
 
         memset(entry, 0, sizeof(*entry));
-        ok = loose_meta(name, path, (uint64_t)st.st_size, entry);
+        ok = loose_meta(name, path, (uint64_t)st.size, entry);
         free(path);
         return ok;
     }
@@ -2661,14 +3126,14 @@ static int git_object_exists(const char *hex)
     size_t pack_index = 0;
     uint64_t offset = 0;
     char *path;
-    struct stat st;
+    struct os_stat st;
     int exists;
 
     if (!git_hex_ok(hex, name))
         return 0;
     if (git_loose_possible()) {
         path = git_object_path(name);
-        exists = stat(path, &st) == 0 && S_ISREG(st.st_mode);
+        exists = os_stat(path, &st) == 0 && os_is_reg(&st);
         free(path);
         if (exists)
             return 1;
@@ -2715,23 +3180,23 @@ static int git_loose_seen = -1;   /* -1 не смотрели, 0 — катал�
  * objects/<xx>/<38 hex> обречён, и его можно не делать (срез 23c). */
 static int git_loose_possible(void)
 {
-    DIR *dir;
-    struct dirent *entry;
+    struct os_dir *dir;
+    struct os_dirent *entry;
     char prefix[3];
     int possible = 1;      /* не смогли посмотреть — считаем, что возможны */
 
     if (git_loose_seen >= 0)
         return git_loose_seen;
-    dir = opendir(git_objects_root());
+    dir = os_opendir(git_objects_root());
     if (dir != NULL) {
         possible = 0;
-        while ((entry = readdir(dir)) != NULL) {
+        while ((entry = os_readdir(dir)) != NULL) {
             if (strlen(entry->d_name) == 2 && git_hex2(entry->d_name, prefix)) {
                 possible = 1;
                 break;
             }
         }
-        closedir(dir);
+        os_closedir(dir);
     }
     git_loose_seen = possible;
     return possible;
@@ -2744,33 +3209,33 @@ static int git_loose_possible(void)
 static void git_objects_scan(void)
 {
     const char *root;
-    DIR *top;
-    struct dirent *sub;
+    struct os_dir *top;
+    struct os_dirent *sub;
     size_t capacity = 0;
 
     if (git_keys_ready)
         return;
     root = git_objects_root();
-    top = opendir(root);
+    top = os_opendir(root);
     if (top == NULL) {
         git_keys_ready = 1;
         return;
     }
-    while ((sub = readdir(top)) != NULL) {
+    while ((sub = os_readdir(top)) != NULL) {
         char *subpath;
-        DIR *dir;
-        struct dirent *file;
+        struct os_dir *dir;
+        struct os_dirent *file;
         char prefix[3];
 
         if (strlen(sub->d_name) != 2 || !git_hex2(sub->d_name, prefix))
             continue;       /* не каталог objects/<xx> */
         subpath = join_path(root, sub->d_name);
-        dir = opendir(subpath);
+        dir = os_opendir(subpath);
         if (dir == NULL) {
             free(subpath);
             continue;
         }
-        while ((file = readdir(dir)) != NULL) {
+        while ((file = os_readdir(dir)) != NULL) {
             char hex[41];
             unsigned char bin[20];
 
@@ -2790,10 +3255,10 @@ static void git_objects_scan(void)
             memcpy(git_keys + 20 * git_keys_count, bin, 20);
             git_keys_count++;
         }
-        closedir(dir);
+        os_closedir(dir);
         free(subpath);
     }
-    closedir(top);
+    os_closedir(top);
     if (git_keys_count > 1)
         if (git_keys_count > 1)          /* qsort(NULL, 0) — UB по стандарту */
             qsort(git_keys, git_keys_count, 20, git_key_cmp);
@@ -3215,14 +3680,14 @@ static void load_index(struct store *store)
 /* Открыть хранилище: индекс в память, оба файла; writable — на запись. */
 static void store_open(struct store *store, const char *dir, int writable)
 {
-    int flags = writable ? O_RDWR : O_RDONLY;
+    unsigned flags = writable ? OS_OPEN_RDWR : OS_OPEN_READ;
 
     memset(store, 0, sizeof(*store));
     store->idx_fd = -1;
     store->bin_fd = -1;
     store->idx_path = join_path(dir, "objects.idx");
     store->bin_path = join_path(dir, "objects.bin");
-    store->idx_fd = open(store->idx_path, flags);
+    store->idx_fd = os_open(store->idx_path, flags, 0);
     if (store->idx_fd < 0)
         fatal("not a " PROGRAM " repository: '%s': %s", store->idx_path,
               strerror(errno));
@@ -3230,7 +3695,7 @@ static void store_open(struct store *store, const char *dir, int writable)
     store->idx[0] = '\0';
     store->table = xmalloc(1);
     load_index(store);
-    store->bin_fd = open(store->bin_path, flags);
+    store->bin_fd = os_open(store->bin_path, flags, 0);
     if (store->bin_fd < 0)
         fatal("not a " PROGRAM " repository: '%s': %s", store->bin_path,
               strerror(errno));
@@ -3363,7 +3828,7 @@ static void mkdir_p(const char *path)
             continue;
         saved = *p;
         *p = '\0';
-        if (mkdir(copy, 0777) != 0 && errno != EEXIST)
+        if (os_mkdir(copy, 0777) != 0 && errno != EEXIST)
             fatal("cannot create directory '%s': %s", copy, strerror(errno));
         *p = saved;
         if (saved == '\0')
@@ -3375,10 +3840,10 @@ static void mkdir_p(const char *path)
 /* Пустой файл, если его ещё нет (существующий не трогаем). */
 static void create_empty(const char *path)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    int fd = os_open(path, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_EXCL, 0666);
 
     if (fd >= 0) {
-        close(fd);
+        os_close(fd);
         return;
     }
     if (errno != EEXIST)
@@ -3388,7 +3853,7 @@ static void create_empty(const char *path)
 /* Файл с содержимым, если его ещё нет. */
 static void create_with(const char *path, const char *data, size_t len)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    int fd = os_open(path, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_EXCL, 0666);
     size_t done = 0;
 
     if (fd < 0) {
@@ -3397,19 +3862,19 @@ static void create_with(const char *path, const char *data, size_t len)
         fatal("cannot create '%s': %s", path, strerror(errno));
     }
     while (done < len) {
-        ssize_t n = write(fd, data + done, len - done);
+        long n = os_write(fd, data + done, len - done);
 
         if (n < 0) {
             int saved = errno;
 
             if (saved == EINTR)
                 continue;
-            close(fd);
+            os_close(fd);
             fatal("cannot write '%s': %s", path, strerror(saved));
         }
         done += (size_t)n;
     }
-    close(fd);
+    os_close(fd);
 }
 
 /* ---------------------------------------------- карта подмен -c (срез 35)--- */
@@ -4053,13 +4518,13 @@ static char *cfg_normalize(const char *path)
 /* Абсолютный вид пути относительно текущего каталога (для сообщений init). */
 static char *cfg_absolute(const char *path)
 {
-    char cwd[PATH_MAX];
+    char cwd[OS_PATH_MAX];
     char *joined;
     char *out;
 
     if (path[0] == '/')
         return cfg_normalize(path);
-    if (getcwd(cwd, sizeof(cwd)) == NULL)
+    if (os_getcwd(cwd, sizeof(cwd)) == NULL)
         return cfg_normalize(path);
     joined = join_relative(cwd, path);
     out = cfg_normalize(joined);
@@ -4735,7 +5200,7 @@ static const char init_hint[] =
  * каталога ещё нет). */
 static char *init_lexical_path(const char *path)
 {
-    char cwd[PATH_MAX];
+    char cwd[OS_PATH_MAX];
     char *full;
     char **parts = NULL;
     size_t count = 0;
@@ -4752,7 +5217,7 @@ static char *init_lexical_path(const char *path)
         size_t cwd_len;
         size_t path_len = strlen(path);
 
-        if (getcwd(cwd, sizeof(cwd)) == NULL)
+        if (os_getcwd(cwd, sizeof(cwd)) == NULL)
             return xstrdup(path);
         cwd_len = strlen(cwd);
         full = xmalloc(cwd_len + path_len + 2);
@@ -4815,7 +5280,7 @@ static char *init_lexical_path(const char *path)
  * лексическая нормализация. */
 static char *init_abs_path(const char *path)
 {
-    char *resolved = realpath(path, NULL);
+    char *resolved = os_realpath(path);
 
     if (resolved != NULL)
         return resolved;
@@ -4840,7 +5305,7 @@ static void init_mkdir_p(const char *path)
             continue;
         saved = *p;
         *p = '\0';
-        if (mkdir(copy, 0777) != 0 && errno != EEXIST)
+        if (os_mkdir(copy, 0777) != 0 && errno != EEXIST)
             fatal("cannot mkdir %s: %s", copy, strerror(errno));
         *p = saved;
         if (saved == '\0')
@@ -4874,7 +5339,7 @@ static int init_branch_valid(const char *name)
 static void create_with_mode(const char *path, const char *data, size_t len,
                              mode_t mode)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, mode);
+    int fd = os_open(path, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_EXCL, mode);
     size_t done = 0;
 
     if (fd < 0) {
@@ -4883,19 +5348,19 @@ static void create_with_mode(const char *path, const char *data, size_t len,
         fatal("cannot create '%s': %s", path, strerror(errno));
     }
     while (done < len) {
-        ssize_t n = write(fd, data + done, len - done);
+        long n = os_write(fd, data + done, len - done);
 
         if (n < 0) {
             int saved = errno;
 
             if (saved == EINTR)
                 continue;
-            close(fd);
+            os_close(fd);
             fatal("cannot write '%s': %s", path, strerror(saved));
         }
         done += (size_t)n;
     }
-    close(fd);
+    os_close(fd);
 }
 
 /* Строка «ref: refs/heads/<ветка>\n» в свежий буфер. */
@@ -4939,7 +5404,7 @@ static void init_tpl_info(const char *gitdir, const char *data,
     char *dir = join_path(gitdir, "info");
     char *path;
 
-    if (mkdir(dir, 0777) != 0 && errno != EEXIST)
+    if (os_mkdir(dir, 0777) != 0 && errno != EEXIST)
         fatal("cannot mkdir %s: %s", dir, strerror(errno));
     path = join_path(dir, "exclude");
     init_tpl_file(path, data, len, 0);
@@ -4957,7 +5422,7 @@ static void init_tpl_hooks(const char *gitdir, const struct mg_tpl_file *hooks)
     if (hooks[0].name == NULL)
         return;
     dir = join_path(gitdir, "hooks");
-    if (mkdir(dir, 0777) != 0 && errno != EEXIST)
+    if (os_mkdir(dir, 0777) != 0 && errno != EEXIST)
         fatal("cannot mkdir %s: %s", dir, strerror(errno));
     for (i = 0; hooks[i].name != NULL; i++) {
         path = join_path(dir, hooks[i].name);
@@ -4987,25 +5452,25 @@ static void init_tpl_builtin(const char *gitdir)
 /* Файл целиком; NULL — файла нет (errno сохранён). */
 static char *init_read_file(const char *path, size_t *out_len)
 {
-    struct stat st;
+    struct os_stat st;
     char *data;
     size_t done = 0;
-    int fd = open(path, O_RDONLY);
+    int fd = os_open(path, OS_OPEN_READ, 0);
 
     if (fd < 0)
         return NULL;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        close(fd);
+    if (os_fstat(fd, &st) != 0 || !os_is_reg(&st)) {
+        os_close(fd);
         return NULL;
     }
-    data = xmalloc((size_t)st.st_size + 1);
-    while (done < (size_t)st.st_size) {
-        ssize_t n = read(fd, data + done, (size_t)st.st_size - done);
+    data = xmalloc((size_t)st.size + 1);
+    while (done < (size_t)st.size) {
+        long n = os_read(fd, data + done, (size_t)st.size - done);
 
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            close(fd);
+            os_close(fd);
             free(data);
             return NULL;
         }
@@ -5013,7 +5478,7 @@ static char *init_read_file(const char *path, size_t *out_len)
             break;
         done += (size_t)n;
     }
-    close(fd);
+    os_close(fd);
     data[done] = '\0';
     *out_len = done;
     return data;
@@ -5022,47 +5487,48 @@ static char *init_read_file(const char *path, size_t *out_len)
 /* Один файл каталога шаблона → в gitdir. */
 static void init_tpl_copy_file(const char *src, const char *dst)
 {
-    struct stat st;
+    struct os_stat st;
     char *data;
     size_t len = 0;
 
-    if (lstat(src, &st) != 0)
+    if (os_lstat(src, &st) != 0)
         return;
-    if (S_ISLNK(st.st_mode)) {
-        char *target = xmalloc((size_t)st.st_size + 2);
-        ssize_t n = readlink(src, target, (size_t)st.st_size + 1);
+    if (os_is_link(&st)) {
+        char *target = xmalloc((size_t)st.size + 2);
+        long n = os_readlink(src, target, (size_t)st.size + 1);
 
         if (n >= 0) {
             target[n] = '\0';
-            if (symlink(target, dst) != 0 && errno != EEXIST)
+            if (os_symlink(target, dst) != 0 && errno != EEXIST)
                 fatal("cannot create symlink '%s': %s", dst, strerror(errno));
         }
         free(target);
         return;
     }
-    if (!S_ISREG(st.st_mode))
+    if (!os_is_reg(&st))
         return;
     data = init_read_file(src, &len);
     if (data == NULL)
         return;
-    init_tpl_file(dst, data, (unsigned long)len, (st.st_mode & 0111) != 0);
+    init_tpl_file(dst, data, (unsigned long)len,
+                  (st.mode & OS_MODE_EXEC_ANY) != 0);
     free(data);
 }
 
 /* Каталог шаблона целиком: обход каталога, подкаталоги — рекурсивно. */
 static void init_tpl_copy_dir(const char *src, const char *dst)
 {
-    DIR *dirp = opendir(src);
-    struct dirent *de;
+    struct os_dir *dirp = os_opendir(src);
+    struct os_dirent *de;
 
     if (dirp == NULL)
         return;
-    if (mkdir(dst, 0777) != 0 && errno != EEXIST) {
-        closedir(dirp);
+    if (os_mkdir(dst, 0777) != 0 && errno != EEXIST) {
+        os_closedir(dirp);
         fatal("cannot mkdir %s: %s", dst, strerror(errno));
     }
-    while ((de = readdir(dirp)) != NULL) {
-        struct stat st;
+    while ((de = os_readdir(dirp)) != NULL) {
+        struct os_stat st;
         char *sp;
         char *dp;
         int is_dir;
@@ -5071,7 +5537,7 @@ static void init_tpl_copy_dir(const char *src, const char *dst)
             continue;
         sp = join_path(src, de->d_name);
         dp = join_path(dst, de->d_name);
-        is_dir = lstat(sp, &st) == 0 && S_ISDIR(st.st_mode);
+        is_dir = os_lstat(sp, &st) == 0 && os_is_dir(&st);
         if (is_dir)
             init_tpl_copy_dir(sp, dp);
         else
@@ -5079,7 +5545,7 @@ static void init_tpl_copy_dir(const char *src, const char *dst)
         free(sp);
         free(dp);
     }
-    closedir(dirp);
+    os_closedir(dirp);
 }
 
 /* Шаблон целиком. tpl == NULL — встроенный (сборка), "" — шаблона нет
@@ -5088,7 +5554,7 @@ static void init_tpl_copy_dir(const char *src, const char *dst)
  * копирует (P1f). */
 static void init_write_templates(const char *gitdir, const char *tpl)
 {
-    struct stat st;
+    struct os_stat st;
 
     if (tpl == NULL) {
         init_tpl_builtin(gitdir);
@@ -5096,7 +5562,7 @@ static void init_write_templates(const char *gitdir, const char *tpl)
     }
     if (tpl[0] == '\0')
         return;
-    if (stat(tpl, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    if (os_stat(tpl, &st) != 0 || !os_is_dir(&st)) {
         fprintf(stderr, "warning: templates not found in %s\n", tpl);
         return;
     }
@@ -5303,28 +5769,28 @@ static int init_cfg_set(struct init_cfg *c, const char *key, const char *value)
     return 0;
 }
 
-/* Запись файла целиком (существующие права сохраняются: O_TRUNC). */
+/* Запись файла целиком (существующие права сохраняются: OS_OPEN_TRUNC). */
 static void init_write_file(const char *path, const char *data, size_t len)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    int fd = os_open(path, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_TRUNC, 0666);
     size_t done = 0;
 
     if (fd < 0)
         fatal("cannot create '%s': %s", path, strerror(errno));
     while (done < len) {
-        ssize_t n = write(fd, data + done, len - done);
+        long n = os_write(fd, data + done, len - done);
 
         if (n < 0) {
             int saved = errno;
 
             if (saved == EINTR)
                 continue;
-            close(fd);
+            os_close(fd);
             fatal("cannot write '%s': %s", path, strerror(saved));
         }
         done += (size_t)n;
     }
-    close(fd);
+    os_close(fd);
 }
 
 /* config целиком: 0 — успех, 128 — повтор ключа. */
@@ -5343,7 +5809,7 @@ static int init_config_merge(const char *path, int bare, int filemode)
         char *text = init_config_text(bare, filemode, &tlen);
 
         if (data == NULL)
-            create_with(path, text, tlen);  /* файла нет — O_EXCL */
+            create_with(path, text, tlen);  /* файла нет — OS_OPEN_EXCL */
         else
             init_write_file(path, text, tlen);
         free(text);
@@ -5392,13 +5858,10 @@ static int init_config_merge(const char *path, int bare, int filemode)
 /* Время каталога обратно: проба — временный файл, а повторный init на
  * готовом репозитории не должен менять .git (стенд 24 сверяет слепок путей,
  * размеров и mtime ДО и ПОСЛЕ). Содержимое каталога после пробы то же. */
-static void init_restore_time(const char *path, const struct stat *before)
+static void init_restore_time(const char *path, const struct os_stat *before)
 {
-    struct timespec times[2];
-
-    times[0] = before->st_atim;
-    times[1] = before->st_mtim;
-    utimensat(AT_FDCWD, path, times, 0);
+    (void)os_set_times(path, before->atime, before->atime_nsec,
+                       before->mtime, before->mtime_nsec);
 }
 
 /* Проба файловой системы на бит исполнения (долг C-6, пункт C): файл с
@@ -5407,20 +5870,20 @@ static void init_restore_time(const char *path, const struct stat *before)
  * бит держится (умолчание git на POSIX). */
 static int init_filemode_probe(const char *gitdir)
 {
-    struct stat before;
-    int have_before = stat(gitdir, &before) == 0;
+    struct os_stat before;
+    int have_before = os_stat(gitdir, &before) == 0;
     char name[64];
     int i;
     int result = 1;
 
     for (i = 0; i < 16; i++) {
-        struct stat st;
+        struct os_stat st;
         char *path;
         int fd;
 
-        snprintf(name, sizeof(name), "fm%ld.%d", (long)getpid(), i);
+        snprintf(name, sizeof(name), "fm%ld.%d", (long)os_pid(), i);
         path = join_path(gitdir, name);
-        fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0777);
+        fd = os_open(path, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_EXCL, 0777);
         if (fd < 0) {
             int saved = errno;
 
@@ -5429,10 +5892,10 @@ static int init_filemode_probe(const char *gitdir)
                 break;
             continue;
         }
-        if (fstat(fd, &st) == 0)
-            result = (st.st_mode & S_IXUSR) != 0;
-        close(fd);
-        unlink(path);
+        if (os_fstat(fd, &st) == 0)
+            result = (st.mode & OS_MODE_IXUSR) != 0;
+        os_close(fd);
+        os_unlink(path);
         free(path);
         break;
     }
@@ -5446,7 +5909,7 @@ static int init_git_layout(const char *dir, const char *branch_arg,
                            const char *cfg_branch, int bare, int quiet,
                            const char *tpl)
 {
-    struct stat st;
+    struct os_stat st;
     char *gitdir = bare ? xstrdup(dir) : join_path(dir, ".git");
     char *head_path;
     char *config_path;
@@ -5461,23 +5924,23 @@ static int init_git_layout(const char *dir, const char *branch_arg,
 
     /* Каталог занят файлом или висячим симлинком: у git «fatal: cannot mkdir
      * <путь>: File exists» и код 128 (пробы P11, P13f, P13g). */
-    if (lstat(dir, &st) == 0 && (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode))) {
+    if (os_lstat(dir, &st) == 0 && (os_stat(dir, &st) != 0 || !os_is_dir(&st))) {
         fprintf(stderr, "fatal: cannot mkdir %s: File exists\n", dir);
         free(gitdir);
         return 128;
     }
     init_mkdir_p(dir);
-    if (!bare && mkdir(gitdir, 0777) != 0 && errno != EEXIST)
+    if (!bare && os_mkdir(gitdir, 0777) != 0 && errno != EEXIST)
         fatal("cannot mkdir %s: %s", gitdir, strerror(errno));
     head_path = join_path(gitdir, "HEAD");
-    if (stat(head_path, &st) == 0)
+    if (os_stat(head_path, &st) == 0)
         reinit = 1;
     /* Шаблон — как у git, ДО проверки имени ветки: байты git (или каталог
      * --template/$GIT_TEMPLATE_DIR). refs/ git создаёт сам. */
     init_write_templates(gitdir, tpl);
     for (i = 0; init_dirs_refs[i] != NULL; i++) {
         path = join_path(gitdir, init_dirs_refs[i]);
-        if (mkdir(path, 0777) != 0 && errno != EEXIST)
+        if (os_mkdir(path, 0777) != 0 && errno != EEXIST)
             fatal("cannot mkdir %s: %s", path, strerror(errno));
         free(path);
     }
@@ -5526,7 +5989,7 @@ static int init_git_layout(const char *dir, const char *branch_arg,
     }
     for (i = 0; init_dirs_objects[i] != NULL; i++) {
         path = join_path(gitdir, init_dirs_objects[i]);
-        if (mkdir(path, 0777) != 0 && errno != EEXIST)
+        if (os_mkdir(path, 0777) != 0 && errno != EEXIST)
             fatal("cannot mkdir '%s': %s", path, strerror(errno));
         free(path);
     }
@@ -5553,7 +6016,7 @@ static int init_git_layout(const char *dir, const char *branch_arg,
  * по ЯВНОМУ флагу --server: срез 35 сделал главной раскладку git. */
 static int init_store_layout(const char *dir, const char *branch, int quiet)
 {
-    struct stat st;
+    struct os_stat st;
     char *idx_path = join_path(dir, "objects.idx");
     char *bin_path = join_path(dir, "objects.bin");
     char *head_path = join_path(dir, "HEAD");
@@ -5564,8 +6027,8 @@ static int init_store_layout(const char *dir, const char *branch, int quiet)
     int rc = 0;
 
     /* Чужое непустое хранилище не трогаем: отказ до любых mkdir/write. */
-    if (stat(idx_path, &st) == 0) {
-        if (st.st_size > 0) {
+    if (os_stat(idx_path, &st) == 0) {
+        if (st.size > 0) {
             fprintf(stderr, "fatal: '%s' already exists and is not empty\n",
                     idx_path);
             rc = 1;
@@ -5578,7 +6041,7 @@ static int init_store_layout(const char *dir, const char *branch, int quiet)
     }
     if (rc == 0) {
         mkdir_p(dir);
-        if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        if (os_stat(dir, &st) != 0 || !os_is_dir(&st)) {
             fprintf(stderr, "fatal: '%s' is not a directory\n", dir);
             rc = 1;
         }
@@ -5588,7 +6051,7 @@ static int init_store_layout(const char *dir, const char *branch, int quiet)
         create_empty(idx_path);
         create_empty(bin_path);
         create_with(head_path, head_text, head_len);
-        if (mkdir(refs_path, 0777) != 0 && errno != EEXIST)
+        if (os_mkdir(refs_path, 0777) != 0 && errno != EEXIST)
             fatal("cannot create directory '%s': %s", refs_path,
                   strerror(errno));
         create_empty(list_path);
@@ -6727,7 +7190,7 @@ static int cmd_hash_object(int argc, char **argv)
         unsigned char *body;
         uint64_t len = 0;
 
-        body = read_fd_all(STDIN_FILENO, &len);
+        body = read_fd_all(OS_STDIN_FD, &len);
         if (body == NULL)
             fatal("cannot read standard input: %s", strerror(errno));
         hash_one_body(&store, type, write, literally, body, len);
@@ -6744,7 +7207,7 @@ static int cmd_hash_object(int argc, char **argv)
         uint64_t paths_len = 0;
         uint64_t pos = 0;
 
-        paths = read_fd_all(STDIN_FILENO, &paths_len);
+        paths = read_fd_all(OS_STDIN_FD, &paths_len);
         if (paths == NULL)
             fatal("cannot read standard input: %s", strerror(errno));
         while (pos < paths_len) {
@@ -7003,8 +7466,8 @@ static int cmd_cat_file(int argc, char **argv)
     if (fflush(stdout) != 0)
         fatal("write error: %s", strerror(errno));
     free(buf);
-    close(store.idx_fd);
-    close(store.bin_fd);
+    os_close(store.idx_fd);
+    os_close(store.bin_fd);
     result = (action == 'e' && !exists) ? 1 : 0;
     return result;
 }
@@ -7084,12 +7547,12 @@ static void unsupported(const char *what, const char *why)
 static unsigned char *read_file_if_exists(const char *path, uint64_t *out_len)
 {
     unsigned char *buf;
-    int fd = open(path, O_RDONLY);
+    int fd = os_open(path, OS_OPEN_READ, 0);
 
     if (fd < 0)
         return NULL;
     buf = read_fd_all(fd, out_len);
-    close(fd);
+    os_close(fd);
     if (buf == NULL)
         return NULL;
     buf = xrealloc(buf, (size_t)*out_len + 1);
@@ -7422,7 +7885,7 @@ static int is_git_dir_depth(const char *path, int depth)
     char *common;
     char *objects;
     char *refs;
-    struct stat st;
+    struct os_stat st;
     int ok;
 
     if (!head_ref_ok(path))
@@ -7438,8 +7901,8 @@ static int is_git_dir_depth(const char *path, int depth)
     }
     objects = join_path(path, "objects");
     refs = join_path(path, "refs");
-    ok = stat(objects, &st) == 0 && S_ISDIR(st.st_mode)
-         && stat(refs, &st) == 0 && S_ISDIR(st.st_mode);
+    ok = os_stat(objects, &st) == 0 && os_is_dir(&st)
+         && os_stat(refs, &st) == 0 && os_is_dir(&st);
     free(objects);
     free(refs);
     return ok;
@@ -7455,14 +7918,14 @@ static int is_git_dir(const char *path)
 static char *git_dir_at(const char *level)
 {
     char *dotgit = join_path(level, ".git");
-    struct stat st;
+    struct os_stat st;
     char *found = NULL;
 
-    if (lstat(dotgit, &st) == 0) {
-        if (S_ISDIR(st.st_mode)) {
+    if (os_lstat(dotgit, &st) == 0) {
+        if (os_is_dir(&st)) {
             if (is_git_dir(dotgit))
                 found = xstrdup(dotgit);
-        } else if (S_ISREG(st.st_mode)) {
+        } else if (os_is_reg(&st)) {
             char *target = read_gitfile(dotgit);
 
             if (target != NULL && is_git_dir(target))
@@ -7505,10 +7968,10 @@ static char *common_dir_for(const char *dir)
 static void repo_detect(const char *base)
 {
     char *idx = join_path(base, "objects.idx");
-    struct stat st;
+    struct os_stat st;
     char *level;
 
-    if (stat(idx, &st) == 0) {
+    if (os_stat(idx, &st) == 0) {
         free(idx);              /* своё хранилище: бэкенд прежний */
         return;
     }
@@ -7517,9 +7980,9 @@ static void repo_detect(const char *base)
     if (base[0] == '/')
         level = xstrdup(base);
     else {
-        char cwd[PATH_MAX];
+        char cwd[OS_PATH_MAX];
 
-        if (getcwd(cwd, sizeof(cwd)) != NULL)
+        if (os_getcwd(cwd, sizeof(cwd)) != NULL)
             level = join_relative(cwd, base);
         else
             level = xstrdup(base);
@@ -7586,31 +8049,31 @@ static void refs_load_file(struct refset *set, const char *path,
 static void refs_load_dir(struct refset *set, const char *path,
                           const char *prefix)
 {
-    DIR *handle = opendir(path);
-    struct dirent *item;
+    struct os_dir *handle = os_opendir(path);
+    struct os_dirent *item;
 
     if (handle == NULL)
         return;
-    while ((item = readdir(handle)) != NULL) {
+    while ((item = os_readdir(handle)) != NULL) {
         char *child;
         char *name;
-        struct stat st;
+        struct os_stat st;
 
         if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0)
             continue;
         child = join_path(path, item->d_name);
         name = prefix[0] != '\0' ? join_path(prefix, item->d_name)
                                  : xstrdup(item->d_name);
-        if (lstat(child, &st) == 0) {
-            if (S_ISDIR(st.st_mode))
+        if (os_lstat(child, &st) == 0) {
+            if (os_is_dir(&st))
                 refs_load_dir(set, child, name);
-            else if (S_ISREG(st.st_mode))
+            else if (os_is_reg(&st))
                 refs_load_file(set, child, name);
         }
         free(child);
         free(name);
     }
-    closedir(handle);
+    os_closedir(handle);
 }
 
 /* packed-refs: записи перечисляет ядро (refs_next_packed_s): в результате
@@ -9204,35 +9667,34 @@ static void cat_batch_body(const char *head, size_t head_len,
                            const void *body, size_t body_len)
 {
     static const char nl = '\n';
-    struct iovec iov[3];
+    struct os_iovec iov[3];
     size_t count = 3;
 
     if (fflush(stdout) != 0)
         fatal("write error: %s", strerror(errno));
-    iov[0].iov_base = (void *)(uintptr_t)head;
-    iov[0].iov_len = head_len;
-    iov[1].iov_base = (void *)(uintptr_t)body;
-    iov[1].iov_len = body_len;
-    iov[2].iov_base = (void *)(uintptr_t)&nl;
-    iov[2].iov_len = 1;
+    iov[0].base = (void *)(uintptr_t)head;
+    iov[0].len = head_len;
+    iov[1].base = (void *)(uintptr_t)body;
+    iov[1].len = body_len;
+    iov[2].base = (void *)(uintptr_t)&nl;
+    iov[2].len = 1;
     while (count > 0) {
-        ssize_t put = writev(STDOUT_FILENO, iov, (int)count);
+        long put = os_writev(OS_STDOUT_FD, iov, (int)count);
 
         if (put < 0) {
             if (errno == EINTR)
                 continue;
             fatal("write error: %s", strerror(errno));
         }
-        while (count > 0 && (size_t)put >= iov[0].iov_len) {
-            put -= (ssize_t)iov[0].iov_len;
+        while (count > 0 && (size_t)put >= iov[0].len) {
+            put -= (long)iov[0].len;
             iov[0] = iov[1];
             iov[1] = iov[2];
             count--;
         }
         if (count > 0) {
-            iov[0].iov_base = (void *)((uintptr_t)iov[0].iov_base
-                                       + (size_t)put);
-            iov[0].iov_len -= (size_t)put;
+            iov[0].base = (void *)((uintptr_t)iov[0].base + (size_t)put);
+            iov[0].len -= (size_t)put;
         }
     }
 }
@@ -9247,10 +9709,10 @@ static void cat_batch(struct store *store, const char *dir,
     struct lazy_refs lazy;
     char *line = NULL;
     size_t line_cap = 0;
-    ssize_t got;
+    long got;
 
     lazy_reset(&lazy, dir);
-    while ((got = getline(&line, &line_cap, stdin)) != -1) {
+    while ((got = os_getline(&line, &line_cap, stdin)) != -1) {
         size_t len = (size_t)got;
         char hex[41];
         char head[80];
@@ -9303,12 +9765,12 @@ static void cat_batch_check(struct store *store, const char *dir)
     struct lazy_refs lazy;
     char *line = NULL;
     size_t line_cap = 0;
-    ssize_t got;
+    long got;
 
     lazy_reset(&lazy, dir);
     /* Ненайденный путь здесь — «<вход> missing» и код 0, как у git: строка
      * про путь не печатается, путь просто не разрешается. */
-    while ((got = getline(&line, &line_cap, stdin)) != -1) {
+    while ((got = os_getline(&line, &line_cap, stdin)) != -1) {
         size_t len = (size_t)got;
         char hex[41];
         struct kernel_idx_entry entry;
@@ -9559,9 +10021,9 @@ static int cmd_rev_parse(int argc, char **argv)
     free(path_flags);
     lazy_release(&lazy);
     if (store.idx_fd >= 0)
-        close(store.idx_fd);
+        os_close(store.idx_fd);
     if (store.bin_fd >= 0)
-        close(store.bin_fd);
+        os_close(store.bin_fd);
     return 0;
 }
 
@@ -10740,9 +11202,9 @@ static int cmd_for_each_ref(int argc, char **argv)
     all_ref_names = NULL;
     all_ref_names_count = 0;
     if (store.idx_fd >= 0)
-        close(store.idx_fd);
+        os_close(store.idx_fd);
     if (store.bin_fd >= 0)
-        close(store.bin_fd);
+        os_close(store.bin_fd);
     return 0;
 }
 
@@ -11338,8 +11800,8 @@ static int cmd_rev_list(int argc, char **argv)
     free(excludes);
     free(revs);
     lazy_release(&lazy);
-    close(store.idx_fd);
-    close(store.bin_fd);
+    os_close(store.idx_fd);
+    os_close(store.bin_fd);
     return 0;
 }
 
@@ -12108,8 +12570,8 @@ static int cmd_log(int argc, char **argv)
     free(revs);
     log_format_free(&format);
     lazy_release(&lazy);
-    close(store.idx_fd);
-    close(store.bin_fd);
+    os_close(store.idx_fd);
+    os_close(store.bin_fd);
     return 0;
 }
 
@@ -12696,8 +13158,8 @@ static int cmd_merge_base(int argc, char **argv)
     if (is_ancestor) {
         i = ancestry_reach(&store, bin_one, bin_two);
         lazy_release(&lazy);
-        close(store.idx_fd);
-        close(store.bin_fd);
+        os_close(store.idx_fd);
+        os_close(store.bin_fd);
         return i ? 0 : 1;
     }
     found = merge_bases(&store, bin_one, bin_two, &bases);
@@ -12715,8 +13177,8 @@ static int cmd_merge_base(int argc, char **argv)
     if (fflush(stdout) != 0)
         fatal("write error: %s", strerror(errno));
     lazy_release(&lazy);
-    close(store.idx_fd);
-    close(store.bin_fd);
+    os_close(store.idx_fd);
+    os_close(store.bin_fd);
     return found > 0 ? 0 : 1;   /* общих предков нет — у git код 1 */
 }
 
@@ -13096,8 +13558,8 @@ bad:
     free(revs);
     log_format_free(&format);
     lazy_release(&lazy);
-    close(store.idx_fd);
-    close(store.bin_fd);
+    os_close(store.idx_fd);
+    os_close(store.bin_fd);
     return 0;
 }
 
@@ -13302,8 +13764,8 @@ static int cmd_ls_tree(int argc, char **argv)
     if (fflush(stdout) != 0)
         fatal("write error: %s", strerror(errno));
     lazy_release(&lazy);
-    close(store.idx_fd);
-    close(store.bin_fd);
+    os_close(store.idx_fd);
+    os_close(store.bin_fd);
     return 0;
 }
 
@@ -13474,27 +13936,27 @@ static void write_atomic(const char *dir, const char *path, const void *data,
     size_t done = 0;
     int fd;
 
-    sprintf(tmp, "%s/.mgtmp.%ld.%lu", dir, (long)getpid(), ++write_seq);
+    sprintf(tmp, "%s/.mgtmp.%ld.%lu", dir, (long)os_pid(), ++write_seq);
     mkdir_parents(path);
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    fd = os_open(tmp, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_TRUNC, 0666);
     if (fd < 0)
         fatal("cannot create '%s': %s", tmp, strerror(errno));
     while (done < len) {
-        ssize_t n = write(fd, (const char *)data + done, len - done);
+        long n = os_write(fd, (const char *)data + done, len - done);
 
         if (n < 0) {
             int saved = errno;
 
             if (saved == EINTR)
                 continue;
-            close(fd);
+            os_close(fd);
             fatal("cannot write '%s': %s", tmp, strerror(saved));
         }
         done += (size_t)n;
     }
-    if (close(fd) != 0)
+    if (os_close(fd) != 0)
         fatal("cannot write '%s': %s", tmp, strerror(errno));
-    if (rename(tmp, path) != 0) {
+    if (os_rename(tmp, path) != 0) {
         int saved = errno;
 
         free(tmp);
@@ -13508,7 +13970,7 @@ static void write_atomic(const char *dir, const char *path, const void *data,
  * Правила git 2.53.0 сняты пробами build/minigit-19_probe_{a..f}.{sh,log}.
  * Запись ссылки в .git — свободный файл refs/<имя> с телом «<40 hex>\n»
  * (41 байт, проба A), каталоги 0777&~umask, файл 0666&~umask (проба M6).
- * Атомарность — как у git: лок-файл «<имя>.lock» через O_CREAT|O_EXCL и
+ * Атомарность — как у git: лок-файл «<имя>.lock» через OS_OPEN_CREATE|OS_OPEN_EXCL и
  * rename поверх; чужой лок отменяет команду (пробы J, L6, M1).
  *
  * Тексты отказов git дословно:
@@ -13564,9 +14026,9 @@ static char *path_absolute(const char *path)
     if (path[0] == '/') {
         joined = xstrdup(path);
     } else {
-        char cwd[PATH_MAX];
+        char cwd[OS_PATH_MAX];
 
-        if (getcwd(cwd, sizeof(cwd)) == NULL)
+        if (os_getcwd(cwd, sizeof(cwd)) == NULL)
             return xstrdup(path);
         joined = xmalloc(strlen(cwd) + strlen(path) + 2);
         sprintf(joined, "%s/%s", cwd, path);
@@ -13641,19 +14103,19 @@ static void git_lock_failed(int ctx, const char *name, const char *path,
  * на путь ссылки, занятый каталогом (проба M3). NULL — каталог пуст. */
 static char *dir_first_entry(const char *path)
 {
-    DIR *handle = opendir(path);
-    struct dirent *item;
+    struct os_dir *handle = os_opendir(path);
+    struct os_dirent *item;
     char *found = NULL;
 
     if (handle == NULL)
         return NULL;
-    while ((item = readdir(handle)) != NULL) {
+    while ((item = os_readdir(handle)) != NULL) {
         if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0)
             continue;
         found = xstrdup(item->d_name);
         break;
     }
-    closedir(handle);
+    os_closedir(handle);
     return found;
 }
 
@@ -13663,10 +14125,10 @@ static char *dir_first_entry(const char *path)
  * остаётся абсолютный путь. */
 static char *path_relative_to_cwd(const char *path)
 {
-    char cwd[PATH_MAX];
+    char cwd[OS_PATH_MAX];
     size_t len;
 
-    if (getcwd(cwd, sizeof(cwd)) == NULL)
+    if (os_getcwd(cwd, sizeof(cwd)) == NULL)
         return xstrdup(path);
     len = strlen(cwd);
     if (strncmp(path, cwd, len) != 0 || path[len] != '/')
@@ -13703,7 +14165,7 @@ static int git_path_prepare(const char *dir, const char *name, int ctx,
     size_t name_len = strlen(name);
     size_t i;
     size_t need;
-    struct stat st;
+    struct os_stat st;
     char *path;
 
     for (i = 1; i < name_len; i++) {
@@ -13715,7 +14177,7 @@ static int git_path_prepare(const char *dir, const char *name, int ctx,
         memcpy(prefix, name, i);
         prefix[i] = '\0';
         path = join_path(dir, prefix);
-        if (lstat(path, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        if (os_lstat(path, &st) == 0 && !os_is_dir(&st)) {
             if (loose_ref_valid_at(path)) {
                 ref_fail(ctx, shown, "cannot lock ref '%s': '%s' exists; "
                          "cannot create '%s'", shown, prefix, name);
@@ -13741,7 +14203,7 @@ static int git_path_prepare(const char *dir, const char *name, int ctx,
         free(prefix);
     }
     path = join_path(dir, name);
-    if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+    if (os_lstat(path, &st) == 0 && os_is_dir(&st)) {
         char *first = dir_first_entry(path);
 
         if (first != NULL) {
@@ -13751,7 +14213,7 @@ static int git_path_prepare(const char *dir, const char *name, int ctx,
             free(path);
             return -1;
         }
-        rmdir(path);    /* пустой каталог git снимает (проба N1) */
+        os_rmdir(path);    /* пустой каталог git снимает (проба N1) */
     }
     free(path);
     return 0;
@@ -13771,7 +14233,7 @@ static void ref_lock_init(struct ref_lock *lock)
     lock->fd = -1;
 }
 
-/* Взять лок ссылки: каталоги, проверки D/F, O_CREAT|O_EXCL. 0 — взят,
+/* Взять лок ссылки: каталоги, проверки D/F, OS_OPEN_CREATE|OS_OPEN_EXCL. 0 — взят,
  * -1 — отказ напечатан (чужая команда держит лок, путь занят и т.п.). */
 static int ref_lock_take(const char *dir, const char *name, int ctx,
                          const char *shown, struct ref_lock *lock)
@@ -13791,7 +14253,7 @@ static int ref_lock_take(const char *dir, const char *name, int ctx,
     lock->lock_path = xmalloc(need);
     sprintf(lock->ref_path, "%s/%s", git_refs_abs(), name);
     sprintf(lock->lock_path, "%s/%s.lock", git_refs_abs(), name);
-    fd = open(lock->lock_path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    fd = os_open(lock->lock_path, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_EXCL, 0666);
     if (fd < 0) {
         git_lock_failed(ctx, shown, lock->lock_path, 1);
         free(lock->ref_path);
@@ -13811,21 +14273,21 @@ static void ref_lock_drop(const char *dir, const char *name,
                           struct ref_lock *lock)
 {
     char *path;
-    struct stat st;
+    struct os_stat st;
 
     if (lock->fd >= 0) {
-        close(lock->fd);
+        os_close(lock->fd);
         lock->fd = -1;
     }
     if (lock->lock_path != NULL) {
-        unlink(lock->lock_path);
+        os_unlink(lock->lock_path);
         free(lock->lock_path);
         lock->lock_path = NULL;
     }
     free(lock->ref_path);
     lock->ref_path = NULL;
     path = join_path(dir, name);
-    if (lstat(path, &st) != 0)
+    if (os_lstat(path, &st) != 0)
         rmdir_empty_parents(dir, name);
     free(path);
 }
@@ -13840,32 +14302,32 @@ static void ref_lock_write(struct ref_lock *lock, const char hex[41])
     memcpy(body, hex, 40);
     body[40] = '\n';
     while (done < sizeof(body)) {
-        ssize_t n = write(lock->fd, body + done, sizeof(body) - done);
+        long n = os_write(lock->fd, body + done, sizeof(body) - done);
 
         if (n < 0) {
             int saved = errno;
 
             if (saved == EINTR)
                 continue;
-            close(lock->fd);
+            os_close(lock->fd);
             lock->fd = -1;
-            unlink(lock->lock_path);
+            os_unlink(lock->lock_path);
             fatal("cannot write '%s': %s", lock->lock_path, strerror(saved));
         }
         done += (size_t)n;
     }
-    if (close(lock->fd) != 0) {
+    if (os_close(lock->fd) != 0) {
         int saved = errno;
 
         lock->fd = -1;
-        unlink(lock->lock_path);
+        os_unlink(lock->lock_path);
         fatal("cannot write '%s': %s", lock->lock_path, strerror(saved));
     }
     lock->fd = -1;
-    if (rename(lock->lock_path, lock->ref_path) != 0) {
+    if (os_rename(lock->lock_path, lock->ref_path) != 0) {
         int saved = errno;
 
-        unlink(lock->lock_path);
+        os_unlink(lock->lock_path);
         fatal("cannot rename '%s': %s", lock->ref_path, strerror(saved));
     }
     free(lock->lock_path);
@@ -13886,7 +14348,7 @@ static int packed_lock_take(int ctx)
 
     packed_lock_held.path = xmalloc(strlen(git_refs_abs()) + 24);
     sprintf(packed_lock_held.path, "%s/packed-refs.lock", git_refs_abs());
-    fd = open(packed_lock_held.path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    fd = os_open(packed_lock_held.path, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_EXCL, 0666);
     if (fd < 0) {
         git_lock_failed(ctx, NULL, packed_lock_held.path, 0);
         free(packed_lock_held.path);
@@ -13901,11 +14363,11 @@ static int packed_lock_take(int ctx)
 static void packed_lock_drop(void)
 {
     if (packed_lock_held.fd >= 0) {
-        close(packed_lock_held.fd);
+        os_close(packed_lock_held.fd);
         packed_lock_held.fd = -1;
     }
     if (packed_lock_held.path != NULL) {
-        unlink(packed_lock_held.path);
+        os_unlink(packed_lock_held.path);
         free(packed_lock_held.path);
         packed_lock_held.path = NULL;
     }
@@ -13933,7 +14395,7 @@ static void packed_write(const char *dir, const void *data, size_t len,
     target = xmalloc(strlen(git_refs_abs()) + 24);
     sprintf(target, "%s/packed-refs", git_refs_abs());
     while (done < len) {
-        ssize_t n = write(packed_lock_held.fd, (const char *)data + done,
+        long n = os_write(packed_lock_held.fd, (const char *)data + done,
                           len - done);
 
         if (n < 0) {
@@ -13946,7 +14408,7 @@ static void packed_write(const char *dir, const void *data, size_t len,
         }
         done += (size_t)n;
     }
-    if (close(packed_lock_held.fd) != 0) {
+    if (os_close(packed_lock_held.fd) != 0) {
         int saved = errno;
 
         packed_lock_held.fd = -1;
@@ -13954,7 +14416,7 @@ static void packed_write(const char *dir, const void *data, size_t len,
         fatal("cannot write '%s': %s", target, strerror(saved));
     }
     packed_lock_held.fd = -1;
-    if (rename(packed_lock_held.path, target) != 0) {
+    if (os_rename(packed_lock_held.path, target) != 0) {
         int saved = errno;
 
         packed_lock_drop();
@@ -14105,7 +14567,7 @@ static unsigned char *object_payload(int type, const unsigned char *body,
 /* Каталог objects/<xx>: mkdir 0777, как у git (umask урезает права сам). */
 static void git_objects_subdir(const char *path)
 {
-    if (mkdir(path, 0777) != 0 && errno != EEXIST)
+    if (os_mkdir(path, 0777) != 0 && errno != EEXIST)
         fatal("cannot create directory '%s': %s", path, strerror(errno));
 }
 
@@ -14137,15 +14599,15 @@ static void git_loose_write(int type, const unsigned char *body, uint64_t len,
     git_objects_subdir(dir_path);
     object_path = join_path(dir_path, hex + 2);
     tmp_path = xmalloc(strlen(dir_path) + 48);
-    sprintf(tmp_path, "%s/tmp_obj_%ld_%lu", dir_path, (long)getpid(),
+    sprintf(tmp_path, "%s/tmp_obj_%ld_%lu", dir_path, (long)os_pid(),
             ++obj_tmp_seq);
-    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0444);
+    fd = os_open(tmp_path, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_TRUNC, 0444);
     if (fd < 0) {
         free(tmp_path);
         fatal("cannot create '%s': %s", object_path, strerror(errno));
     }
     while (done < (size_t)packed_len) {
-        ssize_t n = write(fd, (const char *)packed + done,
+        long n = os_write(fd, (const char *)packed + done,
                           (size_t)packed_len - done);
 
         if (n < 0) {
@@ -14153,22 +14615,22 @@ static void git_loose_write(int type, const unsigned char *body, uint64_t len,
 
             if (saved == EINTR)
                 continue;
-            close(fd);
-            unlink(tmp_path);
+            os_close(fd);
+            os_unlink(tmp_path);
             fatal("cannot write '%s': %s", tmp_path, strerror(saved));
         }
         done += (size_t)n;
     }
-    if (close(fd) != 0) {
+    if (os_close(fd) != 0) {
         int saved = errno;
 
-        unlink(tmp_path);
+        os_unlink(tmp_path);
         fatal("cannot write '%s': %s", tmp_path, strerror(saved));
     }
-    if (rename(tmp_path, object_path) != 0) {
+    if (os_rename(tmp_path, object_path) != 0) {
         int saved = errno;
 
-        unlink(tmp_path);
+        os_unlink(tmp_path);
         fatal("cannot rename '%s': %s", object_path, strerror(saved));
     }
     free(tmp_path);
@@ -14259,9 +14721,9 @@ static void store_open_writable(struct store *store, const char *dir)
 static void store_close(struct store *store)
 {
     if (store->idx_fd >= 0)
-        close(store->idx_fd);
+        os_close(store->idx_fd);
     if (store->bin_fd >= 0)
-        close(store->bin_fd);
+        os_close(store->bin_fd);
     store->idx_fd = -1;
     store->bin_fd = -1;
 }
@@ -14532,7 +14994,7 @@ static int cmd_mktree(int argc, char **argv)
         /* Лишние аргументы git молча игнорирует (проба B12). */
     }
 
-    input = read_fd_all(STDIN_FILENO, &input_len);
+    input = read_fd_all(OS_STDIN_FD, &input_len);
     if (input == NULL)
         fatal("cannot read standard input: %s", strerror(errno));
     store_open_writable(&store, dir);
@@ -14647,10 +15109,17 @@ static int64_t days_from_civil(int64_t y, int m, int d)
  * не больше 14 часов, порог 20 часов не путает переход суток). */
 static long local_tz_offset(int64_t when)
 {
-    time_t t = (time_t)when;
-    struct tm local = *localtime(&t);
-    struct tm utc = *gmtime(&t);
-    long diff = (long)((local.tm_hour - utc.tm_hour) * 3600
+    struct tm local;
+    struct tm utc;
+    long diff;
+
+    memset(&local, 0, sizeof(local));
+    memset(&utc, 0, sizeof(utc));
+    /* localtime/gmtime в диапазоне time_t не отказывают; нули оставлены на
+     * случай отказа — смещение тогда 0, как у UTC. */
+    (void)os_localtime(when, &local);
+    (void)os_gmtime(when, &utc);
+    diff = (long)((local.tm_hour - utc.tm_hour) * 3600
                        + (local.tm_min - utc.tm_min) * 60
                        + (local.tm_sec - utc.tm_sec));
 
@@ -14813,21 +15282,24 @@ static void ident_tz_string(long tz, char out[8])
 /* Имя из поля gecos пользователя — как git при пустой конфигурации. */
 static char *ident_auto_name(void)
 {
-    struct passwd *pw = getpwuid(getuid());
+    char *gecos = os_user_gecos();
     char *comma;
 
-    if (pw == NULL || pw->pw_gecos == NULL || pw->pw_gecos[0] == '\0')
+    if (gecos == NULL || gecos[0] == '\0') {
+        free(gecos);
         return NULL;
-    comma = strchr(pw->pw_gecos, ',');
+    }
+    comma = strchr(gecos, ',');
     if (comma != NULL) {
-        size_t len = (size_t)(comma - pw->pw_gecos);
+        size_t len = (size_t)(comma - gecos);
         char *name = xmalloc(len + 1);
 
-        memcpy(name, pw->pw_gecos, len);
+        memcpy(name, gecos, len);
         name[len] = '\0';
+        free(gecos);
         return name;
     }
-    return xstrdup(pw->pw_gecos);
+    return gecos;              /* уже копия слоя — отдаём как есть */
 }
 
 /* «Мусорные» символы имени у git (ident.c): . , : ; < > " \ ' */
@@ -14908,15 +15380,15 @@ static void MG_NORETURN ident_fatal(const char *who)
 {
     char host[256];
     char user[256];
-    struct passwd *pw;
+    const char *login;
 
     host[0] = '\0';
-    if (gethostname(host, sizeof(host) - 1) != 0)
+    if (os_hostname(host, sizeof(host) - 1) != 0)
         host[0] = '\0';
     host[sizeof(host) - 1] = '\0';
-    pw = getpwuid(getuid());
-    if (pw != NULL && pw->pw_name != NULL)
-        snprintf(user, sizeof(user), "%s", pw->pw_name);
+    login = os_user_login();
+    if (login != NULL)
+        snprintf(user, sizeof(user), "%s", login);
     else
         snprintf(user, sizeof(user), "unknown");
     ident_advise_block(who);
@@ -15187,7 +15659,7 @@ static int cmd_commit_tree(int argc, char **argv)
             /* Срез 31: «-F -» — сообщение со стандартного ввода, как у git
              * (проба D17: тот же коммит, что и с файлом). */
             if (strcmp(argv[i + 1], "-") == 0) {
-                text = read_fd_all(STDIN_FILENO, &text_len);
+                text = read_fd_all(OS_STDIN_FD, &text_len);
                 if (text == NULL)
                     fatal("cannot read standard input: %s",
                           strerror(errno));
@@ -15264,7 +15736,7 @@ static int cmd_commit_tree(int argc, char **argv)
         parent_hexes[parent_count++] = xstrdup(resolved);
     }
     if (!have_message) {
-        raw_message = read_fd_all(STDIN_FILENO, &raw_len);
+        raw_message = read_fd_all(OS_STDIN_FD, &raw_len);
         if (raw_message == NULL)
             fatal("cannot read standard input: %s", strerror(errno));
         bytebuf_add(&message, raw_message, (size_t)raw_len);
@@ -15554,16 +16026,14 @@ static void reflog_who(struct commit_ident *out)
             } else {
                 /* автоматический адрес: <пользователь>@<хост>.(none) */
                 char host[256];
-                struct passwd *pw = getpwuid(getuid());
+                const char *login = os_user_login();
 
                 host[0] = '\0';
-                if (gethostname(host, sizeof(host) - 1) != 0)
+                if (os_hostname(host, sizeof(host) - 1) != 0)
                     host[0] = '\0';
                 host[sizeof(host) - 1] = '\0';
                 snprintf(fallback, sizeof(fallback), "%s@%s.(none)",
-                         pw != NULL && pw->pw_name != NULL ? pw->pw_name
-                                                           : "unknown",
-                         host);
+                         login != NULL ? login : "unknown", host);
                 cached.email = xstrdup(fallback);
             }
         }
@@ -15646,14 +16116,14 @@ static void reflog_append_at(const char *root, const char *refname,
     char *clean;
     char tz[8];
     char line[1024];
-    struct stat st;
+    struct os_stat st;
     struct commit_ident who_value;
     const struct commit_ident *who = &who_value;
     size_t len;
     size_t done = 0;
     int fd;
 
-    if (lstat(path, &st) != 0) {
+    if (os_lstat(path, &st) != 0) {
         if (!autocreate) {
             free(path);
             return;
@@ -15683,17 +16153,17 @@ static void reflog_append_at(const char *root, const char *refname,
     }
     line[len++] = '\n';
     free(clean);
-    fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    fd = os_open(path, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_APPEND, 0666);
     if (fd < 0)
         fatal("cannot append to reflog '%s': %s", path, strerror(errno));
     while (done < len) {
-        ssize_t n = write(fd, line + done, len - done);
+        long n = os_write(fd, line + done, len - done);
 
         if (n <= 0)
             fatal("cannot write reflog '%s': %s", path, strerror(errno));
         done += (size_t)n;
     }
-    if (close(fd) != 0)
+    if (os_close(fd) != 0)
         fatal("cannot close reflog '%s': %s", path, strerror(errno));
     free(path);
 }
@@ -15703,7 +16173,7 @@ static void reflog_remove_at(const char *root, const char *refname)
 {
     char *path = reflog_path_of(root, refname);
 
-    if (unlink(path) != 0 && errno != ENOENT)
+    if (os_unlink(path) != 0 && errno != ENOENT)
         fatal("cannot delete reflog '%s': %s", path, strerror(errno));
     free(path);
 }
@@ -15921,7 +16391,7 @@ static void ref_store_delete(const char *dir, const char *name, int ctx)
 {
     char *path = join_path(dir, name);
 
-    if (unlink(path) != 0 && errno != ENOENT)
+    if (os_unlink(path) != 0 && errno != ENOENT)
         fatal("cannot delete '%s': %s", path, strerror(errno));
     free(path);
     if (ref_name_listed(name, strlen(name)))
@@ -16021,7 +16491,7 @@ static void ref_git_apply(const char *dir, const struct ref_change *change,
 {
     if (change->verb == REF_VERB_DELETE
         || (change->has_new && hex_is_null(change->new_hex))) {
-        if (unlink(lock->ref_path) != 0 && errno != ENOENT)
+        if (os_unlink(lock->ref_path) != 0 && errno != ENOENT)
             fatal("cannot delete '%s': %s", lock->ref_path, strerror(errno));
         packed_remove(dir, change->target, ctx);
         ref_lock_drop(dir, change->target, lock);
@@ -16156,8 +16626,8 @@ static int word_matches(const unsigned char *input, size_t len,
 static int loose_ref_file_exists(const char *dir, const char *name)
 {
     char *path = join_path(dir, name);
-    struct stat st;
-    int yes = lstat(path, &st) == 0 && S_ISREG(st.st_mode);
+    struct os_stat st;
+    int yes = os_lstat(path, &st) == 0 && os_is_reg(&st);
 
     free(path);
     return yes;
@@ -16285,7 +16755,7 @@ static int update_ref_stdin_z(struct store *store, struct lazy_refs *lazy,
     size_t count = 0;
     size_t cap = 0;
     uint64_t len = 0;
-    unsigned char *input = read_fd_all(STDIN_FILENO, &len);
+    unsigned char *input = read_fd_all(OS_STDIN_FD, &len);
     uint64_t pos = 0;
     size_t i;
     int code = 128;
@@ -16480,7 +16950,7 @@ static int update_ref_stdin(struct store *store, struct lazy_refs *lazy,
     size_t count = 0;
     size_t cap = 0;
     uint64_t len = 0;
-    unsigned char *input = read_fd_all(STDIN_FILENO, &len);
+    unsigned char *input = read_fd_all(OS_STDIN_FD, &len);
     uint64_t pos = 0;
     size_t i;
     int code = 128;
@@ -16964,8 +17434,8 @@ static int cmd_update_ref(int argc, char **argv)
         else
             rc = update_ref_stdin(&store, &lazy, dir, reason, no_deref);
         lazy_release(&lazy);
-        close(store.idx_fd);
-        close(store.bin_fd);
+        os_close(store.idx_fd);
+        os_close(store.bin_fd);
         return rc;
     }
     /* -z без --stdin — usage и 129, как у git (E8, F22); -0 без --stdin —
@@ -16989,8 +17459,8 @@ static int cmd_update_ref(int argc, char **argv)
         rc = update_ref_one(&store, &lazy, dir, 1, args[0], NULL,
                             nargs == 2 ? args[1] : NULL, reason, no_deref);
         lazy_release(&lazy);
-        close(store.idx_fd);
-        close(store.bin_fd);
+        os_close(store.idx_fd);
+        os_close(store.bin_fd);
         return rc;
     }
     if (nargs != 2 && nargs != 3) {
@@ -17002,8 +17472,8 @@ static int cmd_update_ref(int argc, char **argv)
     rc = update_ref_one(&store, &lazy, dir, 0, args[0], args[1],
                         nargs == 3 ? args[2] : NULL, reason, no_deref);
     lazy_release(&lazy);
-    close(store.idx_fd);
-    close(store.bin_fd);
+    os_close(store.idx_fd);
+    os_close(store.bin_fd);
     return rc;
 }
 
@@ -17177,25 +17647,25 @@ static void pack_load_old(struct pack_list *list, const char *dir)
 static void pack_collect_loose(struct pack_list *list, const char *path,
                                const char *prefix, int all_mode)
 {
-    DIR *handle = opendir(path);
-    struct dirent *item;
+    struct os_dir *handle = os_opendir(path);
+    struct os_dirent *item;
 
     if (handle == NULL)
         return;
-    while ((item = readdir(handle)) != NULL) {
+    while ((item = os_readdir(handle)) != NULL) {
         char *child;
         char *name;
-        struct stat st;
+        struct os_stat st;
 
         if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0)
             continue;
         child = join_path(path, item->d_name);
         name = prefix[0] != '\0' ? join_path(prefix, item->d_name)
                                  : xstrdup(item->d_name);
-        if (lstat(child, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) {
+        if (os_lstat(child, &st) == 0) {
+            if (os_is_dir(&st)) {
                 pack_collect_loose(list, child, name, all_mode);
-            } else if (S_ISREG(st.st_mode)) {
+            } else if (os_is_reg(&st)) {
                 uint64_t len = 0;
                 unsigned char *content = read_file_if_exists(child, &len);
 
@@ -17223,7 +17693,7 @@ static void pack_collect_loose(struct pack_list *list, const char *path,
         free(child);
         free(name);
     }
-    closedir(handle);
+    os_closedir(handle);
 }
 
 
@@ -17361,7 +17831,7 @@ static void rmdir_empty_parents(const char *dir, const char *name)
         if (slashes < 2)
             break;              /* refs/heads, refs/tags — остаются */
         path = join_path(dir, rel);
-        if (rmdir(path) != 0) {
+        if (os_rmdir(path) != 0) {
             free(path);
             break;              /* каталог не пуст — выше снимать нечего */
         }
@@ -17529,7 +17999,7 @@ static int cmd_pack_refs(int argc, char **argv)
             if (final[i].source != PACK_SRC_LOOSE)
                 continue;
             path = join_path(dir, final[i].name);
-            if (unlink(path) != 0 && errno != ENOENT)
+            if (os_unlink(path) != 0 && errno != ENOENT)
                 fatal("cannot delete '%s': %s", path, strerror(errno));
             free(path);
             rmdir_empty_parents(dir, final[i].name);
@@ -17542,8 +18012,8 @@ static int cmd_pack_refs(int argc, char **argv)
         free(final[i].name);
     free(final);
     free(peel_buf);
-    close(store.idx_fd);
-    close(store.bin_fd);
+    os_close(store.idx_fd);
+    os_close(store.bin_fd);
     free(store.idx);
     free(store.table);
     free(store.idx_path);
@@ -18472,7 +18942,7 @@ static void fi_print_stats(uint64_t blobs, uint64_t trees, uint64_t commits,
     fprintf(stderr, "%-17s%10" PRIuMAX " KiB\n", "     objects:", (uintmax_t)0);
     fprintf(stderr, "---------------------------------------------------------------------\n");
     fprintf(stderr, "pack_report: getpagesize()            = %10ld\n",
-           (long)sysconf(_SC_PAGESIZE));
+           os_page_size());
     fprintf(stderr, "pack_report: core.packedGitWindowSize = %10ld\n", (long)0);
     fprintf(stderr, "pack_report: core.packedGitLimit      = %10" PRIuMAX "\n",
            (uintmax_t)0);
@@ -18612,7 +19082,7 @@ static int cmd_fast_import(int argc, char **argv)
         usage_fast_import();
         return 129;
     }
-    input = read_fd_all(STDIN_FILENO, &input_len);
+    input = read_fd_all(OS_STDIN_FD, &input_len);
     if (input == NULL)
         fatal("cannot read standard input: %s", strerror(errno));
     store_open_writable(&store, dir);
@@ -18810,17 +19280,17 @@ static void count_packs(const char *root, uint64_t *in_pack, uint64_t *packs,
                         uint64_t *size_pack)
 {
     char *pack_dir = join_path(root, "pack");
-    DIR *dir = opendir(pack_dir);
+    struct os_dir *dir = os_opendir(pack_dir);
 
     if (dir != NULL) {
-        struct dirent *file;
+        struct os_dirent *file;
 
-        while ((file = readdir(dir)) != NULL) {
+        while ((file = os_readdir(dir)) != NULL) {
             size_t name_len = strlen(file->d_name);
             char *idx_path;
             char *pack_path;
-            struct stat idx_st;
-            struct stat pack_st;
+            struct os_stat idx_st;
+            struct os_stat pack_st;
             unsigned char *idx_content;
             uint64_t idx_len = 0;
 
@@ -18828,7 +19298,7 @@ static void count_packs(const char *root, uint64_t *in_pack, uint64_t *packs,
                 || strcmp(file->d_name + name_len - 4, ".idx") != 0)
                 continue;
             idx_path = join_path(pack_dir, file->d_name);
-            if (lstat(idx_path, &idx_st) != 0 || !S_ISREG(idx_st.st_mode)) {
+            if (os_lstat(idx_path, &idx_st) != 0 || !os_is_reg(&idx_st)) {
                 free(idx_path);
                 continue;
             }
@@ -18840,14 +19310,14 @@ static void count_packs(const char *root, uint64_t *in_pack, uint64_t *packs,
                 *in_pack += count_idx_objects(idx_content, idx_len);
                 free(idx_content);
             }
-            *size_pack += (uint64_t)idx_st.st_size;
-            if (lstat(pack_path, &pack_st) == 0 && S_ISREG(pack_st.st_mode))
-                *size_pack += (uint64_t)pack_st.st_size;
+            *size_pack += (uint64_t)idx_st.size;
+            if (os_lstat(pack_path, &pack_st) == 0 && os_is_reg(&pack_st))
+                *size_pack += (uint64_t)pack_st.size;
             (*packs)++;
             free(pack_path);
             free(idx_path);
         }
-        closedir(dir);
+        os_closedir(dir);
     }
     free(pack_dir);
 }
@@ -18857,8 +19327,8 @@ static void count_packs(const char *root, uint64_t *in_pack, uint64_t *packs,
 static void count_objects_git(int verbose, int human)
 {
     const char *root = git_objects_root();
-    DIR *top;
-    struct dirent *sub;
+    struct os_dir *top;
+    struct os_dirent *sub;
     uint64_t count = 0;
     uint64_t size = 0;
     uint64_t garbage = 0;
@@ -18870,27 +19340,27 @@ static void count_objects_git(int verbose, int human)
 
     git_packs_scan();
     count_packs(root, &in_pack, &packs, &size_pack);
-    top = opendir(root);
+    top = os_opendir(root);
     if (top != NULL) {
-        while ((sub = readdir(top)) != NULL) {
+        while ((sub = os_readdir(top)) != NULL) {
             char prefix[3];
             char *subpath;
-            DIR *dir;
-            struct dirent *file;
+            struct os_dir *dir;
+            struct os_dirent *file;
 
             if (strlen(sub->d_name) != 2 || !git_hex2(sub->d_name, prefix))
                 continue;       /* info/, pack/ и прочие каталоги */
             subpath = join_path(root, sub->d_name);
-            dir = opendir(subpath);
+            dir = os_opendir(subpath);
             if (dir == NULL) {
                 free(subpath);
                 continue;
             }
-            while ((file = readdir(dir)) != NULL) {
+            while ((file = os_readdir(dir)) != NULL) {
                 char hex[41];
                 char full[41];
                 char *path;
-                struct stat st;
+                struct os_stat st;
                 int is_object;
 
                 if (strlen(file->d_name) == 38) {
@@ -18902,13 +19372,13 @@ static void count_objects_git(int verbose, int human)
                     is_object = 0;
                 }
                 path = join_path(subpath, file->d_name);
-                if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+                if (os_lstat(path, &st) != 0 || !os_is_reg(&st)) {
                     free(path);
                     continue;
                 }
                 if (is_object) {
                     count++;
-                    size += (uint64_t)st.st_blocks * 512;
+                    size += (uint64_t)st.blocks * 512;
                     if (packs > 0) {
                         unsigned char key[20];
                         size_t pack_index = 0;
@@ -18921,17 +19391,17 @@ static void count_objects_git(int verbose, int human)
                     }
                 } else {
                     garbage++;
-                    size_garbage += (uint64_t)st.st_size;
+                    size_garbage += (uint64_t)st.size;
                     if (verbose)
                         fprintf(stderr, "warning: garbage found: %s\n",
                                 git_msg_path(path));
                 }
                 free(path);
             }
-            closedir(dir);
+            os_closedir(dir);
             free(subpath);
         }
-        closedir(top);
+        os_closedir(top);
     }
     count_print(verbose, human, count, size, in_pack, packs, size_pack,
                 prune_packable, garbage, size_garbage);
@@ -18948,8 +19418,8 @@ static void count_objects_store(int verbose, int human)
     store_open(&store, store_dir(), 0);
     count = (uint64_t)store.idx_lines;
     bytes = store.bin_len;
-    close(store.idx_fd);
-    close(store.bin_fd);
+    os_close(store.idx_fd);
+    os_close(store.bin_fd);
     free(store.idx);
     free(store.table);
     free(store.idx_path);
@@ -19327,11 +19797,11 @@ static int fsck_load(struct store *store, const char *hex,
     if (backend == BACKEND_GIT) {
         char name[41];
         char *path;
-        struct stat st;
+        struct os_stat st;
 
         if (git_hex_ok(hex, name)) {
             path = git_object_path(name);
-            if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (os_lstat(path, &st) == 0 && os_is_reg(&st)) {
                 int ok = fsck_loose_read(name, path, entry, body, corrupt);
 
                 free(path);
@@ -19950,8 +20420,8 @@ static int cmd_fsck(int argc, char **argv)
     fsck_set_free(&ctx.bad);
     fsck_set_free(&ctx.missing);
     free(ctx.queue);
-    close(store.idx_fd);
-    close(store.bin_fd);
+    os_close(store.idx_fd);
+    os_close(store.bin_fd);
     free(store.idx);
     free(store.table);
     free(store.idx_path);
@@ -20343,7 +20813,7 @@ static int mg_value_quoted(const char *value)
  * «.git/config», проба E). */
 static char *mg_path_display(const char *path)
 {
-    char cwd[PATH_MAX];
+    char cwd[OS_PATH_MAX];
     const char *tail = path;
     char *copy;
     char *out;
@@ -20353,7 +20823,7 @@ static char *mg_path_display(const char *path)
 
     if (path[0] == '/') {
         absolute = 1;
-        if (getcwd(cwd, sizeof(cwd)) != NULL) {
+        if (os_getcwd(cwd, sizeof(cwd)) != NULL) {
             size_t cwd_len = strlen(cwd);
 
             if (strncmp(path, cwd, cwd_len) == 0 && path[cwd_len] == '/') {
@@ -20423,7 +20893,7 @@ static void mg_config_append(const char *name, const char *url)
     free(fetch);
     lock = xmalloc(strlen(path) + 6);
     sprintf(lock, "%s.lock", path);
-    fd = open(lock, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    fd = os_open(lock, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_EXCL, 0666);
     if (fd < 0) {
         char *shown = mg_path_display(path);
 
@@ -20435,29 +20905,29 @@ static void mg_config_append(const char *name, const char *url)
         exit(128);
     }
     while (done < out.len) {
-        ssize_t wrote = write(fd, out.data + done, out.len - done);
+        long wrote = os_write(fd, out.data + done, out.len - done);
 
         if (wrote < 0) {
             int saved = errno;
 
             if (saved == EINTR)
                 continue;
-            close(fd);
-            unlink(lock);
+            os_close(fd);
+            os_unlink(lock);
             fatal("cannot write '%s': %s", lock, strerror(saved));
         }
         done += (size_t)wrote;
     }
-    if (close(fd) != 0) {
+    if (os_close(fd) != 0) {
         int saved = errno;
 
-        unlink(lock);
+        os_unlink(lock);
         fatal("cannot write '%s': %s", lock, strerror(saved));
     }
-    if (rename(lock, path) != 0) {
+    if (os_rename(lock, path) != 0) {
         int saved = errno;
 
-        unlink(lock);
+        os_unlink(lock);
         fatal("cannot rename '%s': %s", path, strerror(saved));
     }
     free(lock);
@@ -20807,12 +21277,12 @@ extern long pack_trailer(const void *pack, uint64_t len, void *out);
  * «/tmp/x/r/../nodir/x.bundle.lock»). */
 static char *mg_join_cwd(const char *path)
 {
-    char cwd[PATH_MAX];
+    char cwd[OS_PATH_MAX];
     char *out;
 
     if (path[0] == '/')
         return xstrdup(path);
-    if (getcwd(cwd, sizeof(cwd)) == NULL)
+    if (os_getcwd(cwd, sizeof(cwd)) == NULL)
         return xstrdup(path);
     out = xmalloc(strlen(cwd) + strlen(path) + 2);
     sprintf(out, "%s/%s", cwd, path);
@@ -20824,13 +21294,13 @@ static char *mg_join_cwd(const char *path)
 static int mg_have_repository(void)
 {
     char *path;
-    struct stat st;
+    struct os_stat st;
     int ok;
 
     if (backend == BACKEND_GIT)
         return 1;
     path = join_path(store_dir(), "objects.idx");
-    ok = stat(path, &st) == 0;
+    ok = os_stat(path, &st) == 0;
     free(path);
     return ok;
 }
@@ -21471,7 +21941,7 @@ static unsigned char *bundle_pack(struct store *store, struct bundle_objs *objs,
     return buf;
 }
 
-/* Запись бандла: <файл>.lock через O_CREAT|O_EXCL и rename, как git.
+/* Запись бандла: <файл>.lock через OS_OPEN_CREATE|OS_OPEN_EXCL и rename, как git.
  * Занятый путь к каталогу — дословно «fatal: Unable to create '<путь>.lock'». */
 static void bundle_write(const char *file, const unsigned char *data,
                          size_t len)
@@ -21482,36 +21952,36 @@ static void bundle_write(const char *file, const unsigned char *data,
     int fd;
 
     sprintf(lock, "%s.lock", absolute);
-    fd = open(lock, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    fd = os_open(lock, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_EXCL, 0666);
     if (fd < 0) {
         fprintf(stderr, "fatal: Unable to create '%s': %s\n", lock,
                 strerror(errno));
         exit(128);
     }
     while (done < len) {
-        ssize_t wrote = write(fd, data + done, len - done);
+        long wrote = os_write(fd, data + done, len - done);
 
         if (wrote < 0) {
             int saved = errno;
 
             if (saved == EINTR)
                 continue;
-            close(fd);
-            unlink(lock);
+            os_close(fd);
+            os_unlink(lock);
             fatal("cannot write '%s': %s", lock, strerror(saved));
         }
         done += (size_t)wrote;
     }
-    if (close(fd) != 0) {
+    if (os_close(fd) != 0) {
         int saved = errno;
 
-        unlink(lock);
+        os_unlink(lock);
         fatal("cannot write '%s': %s", lock, strerror(saved));
     }
-    if (rename(lock, absolute) != 0) {
+    if (os_rename(lock, absolute) != 0) {
         int saved = errno;
 
-        unlink(lock);
+        os_unlink(lock);
         fatal("cannot rename '%s': %s", absolute, strerror(saved));
     }
     free(lock);
@@ -21861,13 +22331,13 @@ static int cmd_bundle_verify(struct store *store, int argc, char **argv)
         return 129;
     }
     {
-        struct stat st;
+        struct os_stat st;
 
-        if (lstat(file, &st) != 0) {
+        if (os_lstat(file, &st) != 0) {
             fprintf(stderr, "error: could not open '%s'\n", file);
             return 1;
         }
-        if (!S_ISREG(st.st_mode)) {
+        if (!os_is_reg(&st)) {
             fprintf(stderr, "error: '%s' does not look like a v2 or v3 "
                     "bundle file\n", file);
             return 1;
@@ -22025,13 +22495,13 @@ static int bundle_header_lines(const char *file, struct bundle_line **refs,
     size_t ref_cap = 0;
     size_t pre_cap = 0;
     size_t pos;
-    struct stat st;
+    struct os_stat st;
 
-    if (lstat(file, &st) != 0) {
+    if (os_lstat(file, &st) != 0) {
         fprintf(stderr, "error: could not open '%s'\n", file);
         return 1;
     }
-    if (!S_ISREG(st.st_mode)) {
+    if (!os_is_reg(&st)) {
         fprintf(stderr, "error: '%s' does not look like a v2 or v3 "
                 "bundle file\n", file);
         return 1;
@@ -22611,7 +23081,7 @@ static int peer_config_get(struct peer *peer, const char *section,
 
 static void peer_begin(struct peer *peer, const char *spec, int is_dst)
 {
-    struct stat st;
+    struct os_stat st;
     char *idx;
     char *open_path;
 
@@ -22629,16 +23099,16 @@ static void peer_begin(struct peer *peer, const char *spec, int is_dst)
     }
     if (open_path == NULL)
         open_path = xstrdup(spec);
-    if (stat(open_path, &st) != 0) {
+    if (os_stat(open_path, &st) != 0) {
         free(open_path);
         transport_no_repo(spec);
     }
-    if (S_ISDIR(st.st_mode)) {
-        struct stat ist;
+    if (os_is_dir(&st)) {
+        struct os_stat ist;
 
         peer->path = path_absolute(open_path);
         idx = join_path(open_path, "objects.idx");
-        if (stat(idx, &ist) == 0) {
+        if (os_stat(idx, &ist) == 0) {
             free(idx);
             peer->kind = PEER_STORE;
             store_open(&peer->store, open_path, is_dst);
@@ -22679,7 +23149,7 @@ static void peer_begin(struct peer *peer, const char *spec, int is_dst)
         free(open_path);
         transport_no_repo(spec);
     }
-    if (S_ISREG(st.st_mode)) {
+    if (os_is_reg(&st)) {
         if (is_dst) {
             char what[512];
 
@@ -22875,7 +23345,7 @@ static void transport_ref_delete(int is_git, const char *dir,
 
         if (ref_lock_take(dir, name, REF_CTX_PLAIN, name, &lock) != 0)
             fatal("cannot lock ref '%s'", name);
-        if (unlink(lock.ref_path) != 0 && errno != ENOENT)
+        if (os_unlink(lock.ref_path) != 0 && errno != ENOENT)
             fatal("cannot delete '%s': %s", lock.ref_path, strerror(errno));
         packed_remove(dir, name, REF_CTX_PLAIN);
         ref_lock_drop(dir, name, &lock);
@@ -25482,7 +25952,7 @@ static int gc_abs_date(const char *text, int64_t *out)
         time_t now = time(NULL);
         struct tm now_tm;
 
-        if (localtime_r(&now, &now_tm) == NULL)
+        if (os_localtime((int64_t)now, &now_tm) != 0)
             return 0;
         hour = now_tm.tm_hour;
         minute = now_tm.tm_min;
@@ -26082,34 +26552,34 @@ static void gc_write_pack(const char *objects_root, struct gc_pack *pack)
  * сбора: иначе объект такой ссылки мог бы уйти в prune. */
 static int gc_refs_check(const char *path, const char *prefix)
 {
-    DIR *dir = opendir(path);
-    struct dirent *item;
+    struct os_dir *dir = os_opendir(path);
+    struct os_dirent *item;
 
     if (dir == NULL)
         return 0;
-    while ((item = readdir(dir)) != NULL) {
+    while ((item = os_readdir(dir)) != NULL) {
         char *child;
         char *name;
-        struct stat st;
+        struct os_stat st;
 
         if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0)
             continue;
         child = join_path(path, item->d_name);
         name = prefix[0] != '\0' ? join_path(prefix, item->d_name)
                                  : xstrdup(item->d_name);
-        if (lstat(child, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) {
+        if (os_lstat(child, &st) == 0) {
+            if (os_is_dir(&st)) {
                 int bad = gc_refs_check(child, name);
 
                 free(child);
                 free(name);
                 if (bad) {
-                    closedir(dir);
+                    os_closedir(dir);
                     return 1;
                 }
                 continue;
             }
-            if (S_ISREG(st.st_mode)) {
+            if (os_is_reg(&st)) {
                 uint64_t len = 0;
                 unsigned char *content = read_file_if_exists(child, &len);
                 unsigned char bin[20];
@@ -26124,7 +26594,7 @@ static int gc_refs_check(const char *path, const char *prefix)
                     free(content);
                     free(child);
                     free(name);
-                    closedir(dir);
+                    os_closedir(dir);
                     return 1;
                 }
                 free(content);
@@ -26133,7 +26603,7 @@ static int gc_refs_check(const char *path, const char *prefix)
         free(child);
         free(name);
     }
-    closedir(dir);
+    os_closedir(dir);
     return 0;
 }
 
@@ -26253,16 +26723,16 @@ static int gc_list_has(const struct mg_list *list, const char *text)
 static void gc_doomed_packs(const char *pack_dir, const char *keep_hex,
                             struct mg_list *doomed)
 {
-    DIR *dir = opendir(pack_dir);
-    struct dirent *item;
+    struct os_dir *dir = os_opendir(pack_dir);
+    struct os_dirent *item;
 
     if (dir == NULL)
         return;
-    while ((item = readdir(dir)) != NULL) {
+    while ((item = os_readdir(dir)) != NULL) {
         char base[48];
         char *keep;
         char *pack;
-        struct stat st;
+        struct os_stat st;
         int orphan;
 
         if ((strlen(item->d_name) != 50
@@ -26280,7 +26750,7 @@ static void gc_doomed_packs(const char *pack_dir, const char *keep_hex,
             continue;
         keep = xmalloc(strlen(pack_dir) + 64);
         sprintf(keep, "%s/%s.keep", pack_dir, base);
-        if (stat(keep, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (os_stat(keep, &st) == 0 && os_is_reg(&st)) {
             free(keep);
             continue;
         }
@@ -26289,13 +26759,13 @@ static void gc_doomed_packs(const char *pack_dir, const char *keep_hex,
          * такой базы в списке по .pack не было. */
         pack = xmalloc(strlen(pack_dir) + 64);
         sprintf(pack, "%s/%s.pack", pack_dir, base);
-        orphan = stat(pack, &st) != 0 || !S_ISREG(st.st_mode);
+        orphan = os_stat(pack, &st) != 0 || !os_is_reg(&st);
         free(pack);
         if (orphan && item->d_name[45] != '.')
             continue;
         mg_list_add(doomed, base);
     }
-    closedir(dir);
+    os_closedir(dir);
 }
 
 /* Снос пака целиком: сначала .idx, потом .pack, затем .rev и .mtimes —
@@ -26321,7 +26791,7 @@ static void gc_delete_packs(const char *pack_dir, const struct mg_list *doomed,
             char *path = xmalloc(need);
 
             sprintf(path, "%s/%s%s", pack_dir, doomed->items[i], suffixes[k]);
-            if (unlink(path) != 0 && errno != ENOENT)
+            if (os_unlink(path) != 0 && errno != ENOENT)
                 fatal("cannot delete '%s': %s", path, strerror(errno));
             free(path);
         }
@@ -26333,12 +26803,9 @@ static void gc_delete_packs(const char *pack_dir, const struct mg_list *doomed,
 static void gc_set_mtime(const char *hex, time_t when)
 {
     char *path = git_object_path(hex);
-    struct timeval times[2];
 
-    times[0].tv_sec = when;
-    times[0].tv_usec = 0;
-    times[1] = times[0];
-    (void)utimes(path, times);   /* права или ФС: mtime не критичен */
+    /* Права или ФС: mtime не критичен — отказ слоя не проверяем. */
+    (void)os_set_times(path, (int64_t)when, 0, (int64_t)when, 0);
     free(path);
 }
 
@@ -26346,8 +26813,8 @@ static void gc_set_mtime(const char *hex, time_t when)
 static int gc_loose_present(const char *hex)
 {
     char *path = git_object_path(hex);
-    struct stat st;
-    int present = lstat(path, &st) == 0 && S_ISREG(st.st_mode);
+    struct os_stat st;
+    int present = os_lstat(path, &st) == 0 && os_is_reg(&st);
 
     free(path);
     return present;
@@ -26367,7 +26834,7 @@ static void gc_loosen_packed(struct store *store, struct bundle_objs *objs,
     for (p = 0; p < git_packs_count; p++) {
         const char *slash = strrchr(git_packs[p].idx_path, '/');
         char base[48];
-        struct stat st;
+        struct os_stat st;
         uint64_t count;
         uint64_t k;
         time_t when;
@@ -26381,9 +26848,9 @@ static void gc_loosen_packed(struct store *store, struct bundle_objs *objs,
         base[45] = '\0';
         if (!gc_list_has(doomed, base))
             continue;
-        if (stat(git_packs[p].pack_path, &st) != 0)
+        if (os_stat(git_packs[p].pack_path, &st) != 0)
             continue;
-        when = st.st_mtime;
+        when = st.mtime;
         if (prune_at != GC_PRUNE_NEVER && (int64_t)when <= prune_at)
             continue;           /* старый пак: недостижимое просто исчезнет */
         count = git_idx_names(&git_packs[p]);
@@ -26430,7 +26897,7 @@ static void gc_skip_kept(struct bundle_objs *objs, const char *pack_dir,
     for (p = 0; p < git_packs_count; p++) {
         const char *slash = strrchr(git_packs[p].idx_path, '/');
         char *keep;
-        struct stat st;
+        struct os_stat st;
         uint64_t count;
         uint64_t k;
 
@@ -26438,7 +26905,7 @@ static void gc_skip_kept(struct bundle_objs *objs, const char *pack_dir,
             continue;
         keep = xmalloc(strlen(pack_dir) + 64);
         sprintf(keep, "%s/%.45s.keep", pack_dir, slash + 1);
-        if (stat(keep, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (os_stat(keep, &st) != 0 || !os_is_reg(&st)) {
             free(keep);
             continue;
         }
@@ -26559,13 +27026,13 @@ static void gc_loose_cruft(struct bundle_objs *objs,
     for (i = 0; i < git_keys_count; i++) {
         char hex[41];
         char *path;
-        struct stat st;
+        struct os_stat st;
 
         if (sha_bin_to_hex(git_keys + 20 * i, hex) != 1)
             continue;
         hex[40] = '\0';
         path = git_object_path(hex);
-        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (os_lstat(path, &st) != 0 || !os_is_reg(&st)) {
             free(path);
             continue;
         }
@@ -26575,13 +27042,13 @@ static void gc_loose_cruft(struct bundle_objs *objs,
             mg_list_add(drop, hex);
             (*packed_gone)++;
         } else if (prune_at != GC_PRUNE_NEVER
-                   && (int64_t)st.st_mtime <= prune_at) {
+                   && (int64_t)st.mtime <= prune_at) {
             mg_list_add(drop, hex);
             (*pruned)++;
         } else {
             /* Свободная копия снимается и у выжившего: объект теперь лежит в
              * cruft-паке (у git после gc свободных нет вовсе, проба C1). */
-            gc_cruft_add(cruft, hex, (int64_t)st.st_mtime);
+            gc_cruft_add(cruft, hex, (int64_t)st.mtime);
             mg_list_add(drop, hex);
         }
     }
@@ -26603,7 +27070,7 @@ static void gc_cruft_packed(struct bundle_objs *objs,
         const char *idx_path = git_packs[p].idx_path;
         const char *slash = strrchr(idx_path, '/');
         char base[48];
-        struct stat st;
+        struct os_stat st;
         uint64_t count;
         uint64_t k;
         int64_t pack_when;
@@ -26619,9 +27086,9 @@ static void gc_cruft_packed(struct bundle_objs *objs,
         base[45] = '\0';
         if (!gc_list_has(doomed, base))
             continue;           /* пак с .keep не сносится — его не трогаем */
-        if (stat(git_packs[p].pack_path, &st) != 0)
+        if (os_stat(git_packs[p].pack_path, &st) != 0)
             continue;
-        pack_when = (int64_t)st.st_mtime;
+        pack_when = (int64_t)st.mtime;
         count = git_idx_names(&git_packs[p]);
         mtimes_path = xmalloc(strlen(idx_path) + 8);
         sprintf(mtimes_path, "%.*s.mtimes", (int)(strlen(idx_path) - 4),
@@ -26664,7 +27131,7 @@ static void gc_loose_drop(const struct mg_list *drop)
     for (i = 0; i < drop->count; i++) {
         char *path = git_object_path(drop->items[i]);
 
-        if (unlink(path) != 0 && errno != ENOENT)
+        if (os_unlink(path) != 0 && errno != ENOENT)
             fatal("cannot delete '%s': %s", path, strerror(errno));
         free(path);
     }
@@ -26684,24 +27151,24 @@ static void gc_loose_prune(struct bundle_objs *objs,
     for (i = 0; i < git_keys_count; i++) {
         char hex[41];
         char *path;
-        struct stat st;
+        struct os_stat st;
 
         if (sha_bin_to_hex(git_keys + 20 * i, hex) != 1)
             continue;
         hex[40] = '\0';
         path = git_object_path(hex);
-        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (os_lstat(path, &st) != 0 || !os_is_reg(&st)) {
             free(path);
             continue;
         }
         if (fsck_set_has(&objs->set, hex)
             || (kept != NULL && fsck_set_has(kept, hex))) {
-            if (unlink(path) != 0 && errno != ENOENT)
+            if (os_unlink(path) != 0 && errno != ENOENT)
                 fatal("cannot delete '%s': %s", path, strerror(errno));
             (*packed_gone)++;
         } else if (prune_at != GC_PRUNE_NEVER
-                   && (int64_t)st.st_mtime <= prune_at) {
-            if (unlink(path) != 0 && errno != ENOENT)
+                   && (int64_t)st.mtime <= prune_at) {
+            if (os_unlink(path) != 0 && errno != ENOENT)
                 fatal("cannot delete '%s': %s", path, strerror(errno));
             (*pruned)++;
         }
@@ -26728,7 +27195,7 @@ static void gc_info_packs(const char *objects_root, const char *first,
 {
     char *pack_dir = join_path(objects_root, "pack");
     char *info_dir = join_path(objects_root, "info");
-    DIR *dir = opendir(pack_dir);
+    struct os_dir *dir = os_opendir(pack_dir);
     struct bytebuf body;
     struct mg_list names;
     size_t i;
@@ -26736,9 +27203,9 @@ static void gc_info_packs(const char *objects_root, const char *first,
     memset(&body, 0, sizeof(body));
     memset(&names, 0, sizeof(names));
     if (dir != NULL) {
-        struct dirent *item;
+        struct os_dirent *item;
 
-        while ((item = readdir(dir)) != NULL) {
+        while ((item = os_readdir(dir)) != NULL) {
             char base[48];
 
             if (strlen(item->d_name) != 50
@@ -26749,7 +27216,7 @@ static void gc_info_packs(const char *objects_root, const char *first,
             base[45] = '\0';
             mg_list_add(&names, base);
         }
-        closedir(dir);
+        os_closedir(dir);
     }
     if (names.count > 1)
         qsort(names.items, names.count, sizeof(*names.items), gc_names_cmp);
@@ -26805,13 +27272,13 @@ static void gc_cache_drop(void)
     for (i = 0; i < git_packs_count; i++) {
         if (git_packs[i].idx != NULL) {
             if (git_packs[i].idx_mapped)
-                munmap(git_packs[i].idx, (size_t)git_packs[i].idx_len);
+                os_unmap(git_packs[i].idx, (size_t)git_packs[i].idx_len);
             else
                 free(git_packs[i].idx);
         }
         if (git_packs[i].pack != NULL) {
             if (git_packs[i].pack_mapped)
-                munmap(git_packs[i].pack, (size_t)git_packs[i].pack_len);
+                os_unmap(git_packs[i].pack, (size_t)git_packs[i].pack_len);
             else
                 free(git_packs[i].pack);
         }
@@ -27121,8 +27588,8 @@ static int reflog_name_cmp(const void *left, const void *right)
 static void reflog_expire_walk(struct reflog_expire *cfg, const char *root,
                                const char *path)
 {
-    DIR *dir = opendir(path);
-    struct dirent *item;
+    struct os_dir *dir = os_opendir(path);
+    struct os_dirent *item;
     char **names = NULL;
     size_t count = 0;
     size_t cap = 0;
@@ -27130,7 +27597,7 @@ static void reflog_expire_walk(struct reflog_expire *cfg, const char *root,
 
     if (dir == NULL)
         return;
-    while ((item = readdir(dir)) != NULL) {
+    while ((item = os_readdir(dir)) != NULL) {
         if (strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0)
             continue;
         if (count == cap) {
@@ -27139,16 +27606,16 @@ static void reflog_expire_walk(struct reflog_expire *cfg, const char *root,
         }
         names[count++] = xstrdup(item->d_name);
     }
-    closedir(dir);
+    os_closedir(dir);
     qsort(names, count, sizeof(*names), reflog_name_cmp);
     for (i = 0; i < count; i++) {
         char *child = join_path(path, names[i]);
-        struct stat st;
+        struct os_stat st;
 
-        if (lstat(child, &st) == 0) {
-            if (S_ISDIR(st.st_mode))
+        if (os_lstat(child, &st) == 0) {
+            if (os_is_dir(&st))
                 reflog_expire_walk(cfg, root, child);
-            else if (S_ISREG(st.st_mode))
+            else if (os_is_reg(&st))
                 reflog_expire_file(cfg, root, child);
         }
         free(child);
@@ -27212,14 +27679,14 @@ static void reflog_expire_run(struct reflog_expire *cfg)
     const char *root = reflog_logs_root(0);
     const char *head_root_dir = reflog_logs_root(1);
     char *path = join_path(head_root_dir, "logs/HEAD");
-    struct stat st;
+    struct os_stat st;
 
-    if (lstat(path, &st) == 0 && S_ISREG(st.st_mode))
+    if (os_lstat(path, &st) == 0 && os_is_reg(&st))
         reflog_expire_file(cfg, head_root_dir, path);
     free(path);
     if (strcmp(root, head_root_dir) != 0) {
         path = join_path(root, "logs/HEAD");
-        if (lstat(path, &st) == 0 && S_ISREG(st.st_mode))
+        if (os_lstat(path, &st) == 0 && os_is_reg(&st))
             reflog_expire_file(cfg, root, path);
         free(path);
     }
@@ -27396,9 +27863,9 @@ static int cmd_reflog(int argc, char **argv)
 named_refs:
     for (i = 0; i < ref_count; i++) {
         char *path = reflog_path_of(reflog_logs_root(0), refs[i]);
-        struct stat st;
+        struct os_stat st;
 
-        if (lstat(path, &st) != 0) {
+        if (os_lstat(path, &st) != 0) {
             char *alt = xmalloc(strlen(refs[i]) + 16);
 
             sprintf(alt, "refs/heads/%s", refs[i]);
@@ -27406,7 +27873,7 @@ named_refs:
             path = reflog_path_of(reflog_logs_root(0), alt);
             free(alt);
         }
-        if (lstat(path, &st) != 0) {
+        if (os_lstat(path, &st) != 0) {
             /* текст git (проба C6: «error: reflog could not be found» и 255) */
             fprintf(stderr, "error: reflog could not be found: '%s'\n",
                     refs[i]);
@@ -27841,7 +28308,7 @@ int main(int argc, char **argv)
             }
             option_dir_given = 1;
             /* Пустая строка у git — no-op: каталог не меняется (проба C3). */
-            if (argv[i + 1][0] != '\0' && chdir(argv[i + 1]) != 0)
+            if (argv[i + 1][0] != '\0' && os_chdir(argv[i + 1]) != 0)
                 fatal("cannot change to '%s': %s", argv[i + 1],
                       strerror(errno));
             i += 2;

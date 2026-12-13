@@ -309,6 +309,10 @@ build/scan_git_forms.py с учётом продолжений строк по �
    перенесены и проверены (python-эталоны + дифференциал с x86-64 ядром: таблицы и
    поток результатов совпадают байт в байт); спецификация среза —
    `tasks/minigit-26.md`, план модулей — `aarch64-kernel/docs/PORTING.md`.
+   ДРАЙВЕР стал портируемым срезом 35 (пункт 15): все POSIX-вызовы собраны в
+   слой `os_*`, Apple — тот же POSIX-бэкенд, Win32 описан и не написан
+   (`docs/OS-PORT.md`). Объектники ЯДРА под Apple (macho64) и Win32 (win64) —
+   по-прежнему не начаты.
 10. init догоняет git (долг C-6) — ВЫПОЛНЕНО срезом 30 (раздел 86): шаблоны
     git вшиты на сборке байт в байт, повторный init правит config как git,
     core.filemode — по пробе ФС, usage как у git, путь в сообщении через
@@ -353,6 +357,28 @@ build/scan_git_forms.py с учётом продолжений строк по �
    (+135 сверок, 7694 → 7829). Числа (фикстура 57 МБ тел): кэш 64 → 4 МиБ даёт
    RSS 61 → 21 МиБ ценой 22 → 104 мс; арена 0 — 51 мс, THP 0 — 51 мс против 22 мс
    у умолчаний (git 42 мс); бинарь 458 256 → 462 664 Б.
+15. Слой ОС в драйвере — подготовка к Apple (iOS/macOS) и Windows — ВЫПОЛНЕНО
+   срезом 35 (раздел 91, `tasks/minigit-35.md`). Все обращения к файловой
+   системе, каталогам, отображениям в память и служебным сведениям ОС идут через
+   внутренний слой `os_*`: переписано 275 вызовов POSIX (`open/close/pread/pwrite/
+   read/write/writev/getline/mmap/munmap/madvise/opendir/readdir/closedir/stat/
+   lstat/fstat/rename/unlink/mkdir/rmdir/readlink/symlink/getcwd/chdir/realpath/
+   utimensat/utimes/sysconf/getpid/getpwuid/getuid/gethostname/localtime`) и 213
+   упоминаний POSIX-типов и макросов (`struct stat`, `struct dirent`, `DIR *`,
+   `struct passwd`, `struct iovec`, `S_IS*`, `ssize_t`, `off_t`, `PATH_MAX`,
+   `STD*_FILENO`, флаги `O_*`); POSIX-заголовки подключаются только внутри слоя.
+   Apple — включённый по умолчанию бэкенд `-DMINIGIT_OS_POSIX` (тот же POSIX);
+   Win32 — `#error`-точка расширения (тулчейна нет): вместо реализации
+   `docs/OS-PORT.md` — таблица POSIX → Win32 (26 строк), 11 мест, где нужен
+   ручной код (атомарная подмена файла, симлинки, права 0444, umask, бит исполнения,
+   gecos, `st_blocks`, UTF-16 в путях, `\?\`-пути, `errno`, удаление паков при
+   открытых отображениях), и чек-листы «что проверить» на Windows (12) и Apple (9).
+   Поведение Linux/Android — байт в байт прежнее: стенд 7829 PASS, векторы ядра,
+   bench 27/0, негативные контроли OK, `build/s35_grep_outside.py` — вне слоя ни
+   одного прямого POSIX-вызова и ни одного POSIX-типа. Linux-специфики (/proc,
+   inotify, epoll, statx, prctl, `tm_gmtoff`, renameat2/linkat/openat, fallocate,
+   sendfile, mremap) в драйвере нет — поиск дал одно совпадение, и то слово
+   `popen` в шапке файла («ни exec*, ни system, ни popen здесь нет»).
 
 ## 5. Как проверяется
 

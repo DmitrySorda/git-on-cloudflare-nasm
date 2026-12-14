@@ -9,7 +9,7 @@ BIN     := $(BUILD)/harness
 MINIGIT := $(BUILD)/minigit
 PREFIX  ?= /usr/local
 
-.PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate check-c-call minigit minigit-shared minigit-static verify-minigit bench-minigit install uninstall clean
+.PHONY: all build vectors model test dump packdump deltadump huffdump validate-pack validate-pack-delta validate-deltas validate-huff fuzz coverage gate check-c-call minigit minigit-shared minigit-static verify-minigit bench-minigit install uninstall clean analyze analyze-install accept
 
 all: build
 
@@ -242,6 +242,21 @@ uninstall:
 
 coverage: build
 	$(PYTHON) tools/coverage.py $(BIN)
+
+# Срез 42: разбор кода (все доступные анализаторы; см. tools/analyzers.sh --list).
+# Ставит недостающие инструменты без root в build/analyzers (pip-venv + dpkg-deb -x).
+analyze-install:
+	bash tools/analyzers-install.sh
+
+# ОБЯЗАТЕЛЬНАЯ проверка каждого среза: gcc-warn, gcc -fanalyzer, cppcheck, clang --analyze,
+# flawfinder, nasm -w+all, shellcheck/checkbashisms, py_compile/ruff, git diff --check/fsck,
+# ASan+UBSan и valgrind на smoke-прогоне всех команд. Отчёт — build/analyze/report.md.
+# Каждый инструмент идёт через tools/memguard.sh (ulimit -v, timeout, пиковый RSS).
+analyze:
+	bash tools/analyzers.sh
+
+# Полная приёмка среза: стенд «мы против git», тесты ядра, ABI, бюджеты, разбор кода.
+accept: test check-c-call verify-minigit bench-minigit analyze
 
 gate: build
 	$(PYTHON) tools/coverage.py $(BIN) --gate

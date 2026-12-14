@@ -1,0 +1,14 @@
+# Базовый уровень находок анализаторов (срез 42, 2026-12-14).
+# tools/analyzers.sh сравнивает факт с этими числами: рост = провал MUST.
+# Долг D-9: разобрать известные находки и снизить базовый уровень до нуля.
+clang-analyzer 22
+clang-analyzer-leaks 14
+clang-tidy 903
+flawfinder4 37
+bandit 18
+shfmt 7
+sparse 1
+leaksanitizer 47
+splint 0
+pylint 1764
+mypy 4

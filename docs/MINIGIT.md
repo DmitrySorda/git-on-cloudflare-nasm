@@ -197,6 +197,10 @@ build/scan_git_forms.py с учётом продолжений строк по �
   make check-c-call — 21/0; make fuzz —
   121 случай, 0 провалов; make gate по reports/coverage.md — 6596 из 6596
   инструкций, 123 функции, PASS.
+- Разбор кода: make analyze — один прогон всех анализаторов (список: tools/analyzers.sh --list),
+  отчёт build/analyze/report.md, рост находок над tools/analyzer-baseline.txt — провал; инструменты
+  ставятся без root через tools/analyzers-install.sh; тяжёлые прогоны — только через tools/memguard.sh
+  (порог MemAvailable, ulimit -v, timeout, пиковый RSS, счётчик обвалов build/incidents.log).
 - Скорость — ВЕДЁТСЯ инструментом tools/bench_read.py (`make bench-minigit`).
   Срез 25a ускорил ядро разжатия (stored 59 → 444 МБ/с, текст 225 → 386), срез 26
   снял потолок Adler-32 (493 → 2260 МБ/с, 0,8 от zlib): разжатие текста 226 → 356

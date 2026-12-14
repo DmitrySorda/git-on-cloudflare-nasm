@@ -1605,8 +1605,6 @@ static unsigned git_cache_type;
 static uint64_t git_cache_size;
 static unsigned char *git_cache_body;
 
-static char *join_path(const char *dir, const char *name);
-static unsigned char *read_path(const char *path, uint64_t *out_len);
 static void store_open(struct store *store, const char *dir, int writable);
 
 /* Предел разыменования цепочки тегов — тот же, что у PEEL_STEPS ниже
@@ -3718,9 +3716,8 @@ static void git_objects_scan(void)
         free(subpath);
     }
     os_closedir(top);
-    if (git_keys_count > 1)
-        if (git_keys_count > 1)          /* qsort(NULL, 0) — UB по стандарту */
-            qsort(git_keys, git_keys_count, 20, git_key_cmp);
+    if (git_keys_count > 1)              /* qsort(NULL, 0) — UB по стандарту */
+        qsort(git_keys, git_keys_count, 20, git_key_cmp);
     git_keys_ready = 1;
 }
 
@@ -8292,7 +8289,6 @@ struct refset {
 
 /* «Не поддержано»: не ошибка данных, а отсутствие возможности в мини-гите.
  * Код 129 — как у незнакомого флага (договорённость среза minigit-1). */
-static void unsupported(const char *what, const char *why) MG_NORETURN;
 
 static void unsupported(const char *what, const char *why)
 {
@@ -23879,10 +23875,6 @@ static int cmd_bundle(int argc, char **argv)
  * расхождение названо в отчёте и проверяется по НАБОРУ объектов.
  */
 
-/* Каталог хранилища «чужой» стороны обмена: пока он задан, store_dir()
- * отдаёт его (клиент работает в cwd, пир лежит в другом каталоге). */
-static char *repo_override_dir;
-
 /* Снимок состояния репозитория. Всё, что зависит от того, ГДЕ лежит
  * репозиторий, живёт в глобальных переменных (.git-слой среза 22–23c и
  * уровень ссылок среза 30); снимок переносит их на пира и обратно. */
@@ -27451,12 +27443,12 @@ static int cmd_push(int argc, char **argv)
              * на push явного annotated-тега при push.followTags=true,
              * build/minigit-39/smoke_tag.sh). Найдено стендом 47 среза 39. */
             {
-                size_t k;
+                size_t op_i;
                 int already = 0;
 
-                for (k = 0; k < ops.count; k++) {
-                    if (ops.items[k].target != NULL
-                        && strcmp(ops.items[k].target, entry->name) == 0)
+                for (op_i = 0; op_i < ops.count; op_i++) {
+                    if (ops.items[op_i].target != NULL
+                        && strcmp(ops.items[op_i].target, entry->name) == 0)
                         already = 1;
                 }
                 if (already) {

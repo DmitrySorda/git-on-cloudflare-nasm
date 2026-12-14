@@ -25570,11 +25570,23 @@ struct bundle_obj {
     unsigned type;
 };
 
+#define GC_KEEP_MAX_BYTES (64u * 1024u * 1024u)
+
 struct bundle_objs {
     struct fsck_set set;
     struct bundle_obj *items;
     size_t count;
     size_t cap;
+    /* Срез 49 (долг D-3): тела, прочитанные при СБОРЕ, — их забирает сборка
+     * пака, и объект читается (и разжимается) ОДИН раз, а не три. Кэш не
+     * обязателен: objs->bodies == NULL — прежний путь с повторным чтением.
+     * Держится только при keep_bodies и в пределах GC_KEEP_MAX_BYTES: не
+     * влезло — кэш сбрасывается целиком, gc читает тела как раньше. */
+    unsigned char **bodies;
+    uint64_t *body_len;
+    size_t bodies_cap;
+    uint64_t body_bytes;
+    int keep_bodies;
 };
 
 static void bundle_objs_begin(struct bundle_objs *objs)
@@ -25583,11 +25595,63 @@ static void bundle_objs_begin(struct bundle_objs *objs)
     fsck_set_init(&objs->set);
 }
 
+/* Сброс накопленных тел (сами тела освобождаются, массив остаётся). */
+static void bundle_bodies_drop(struct bundle_objs *objs)
+{
+    size_t i;
+
+    if (objs->bodies == NULL)
+        return;
+    for (i = 0; i < objs->bodies_cap; i++) {
+        free(objs->bodies[i]);
+        objs->bodies[i] = NULL;
+    }
+    objs->body_bytes = 0;
+}
+
 static void bundle_objs_free(struct bundle_objs *objs)
 {
+    bundle_bodies_drop(objs);
+    free(objs->bodies);
+    free(objs->body_len);
     free(objs->items);
     fsck_set_free(&objs->set);
     memset(objs, 0, sizeof(*objs));
+}
+
+/* Срез 49: положить тело только что добавленного объекта в кэш сбора.
+ * 1 — тело забрано в кэш (вызывающий его больше не освобождает), 0 — нет. */
+static int bundle_body_keep(struct bundle_objs *objs, unsigned char *body,
+                            uint64_t len)
+{
+    size_t idx = objs->count > 0 ? objs->count - 1 : 0;
+
+    if (!objs->keep_bodies || body == NULL || objs->count == 0)
+        return 0;
+    if (len > (uint64_t)GC_KEEP_MAX_BYTES
+        || objs->body_bytes > (uint64_t)GC_KEEP_MAX_BYTES - len) {
+        bundle_bodies_drop(objs);
+        objs->keep_bodies = 0;      /* сверх бюджета — не держим вовсе */
+        return 0;
+    }
+    if (idx >= objs->bodies_cap) {
+        size_t cap = objs->bodies_cap > 0 ? objs->bodies_cap : 64;
+
+        while (cap <= idx)
+            cap *= 2;
+        objs->bodies = xrealloc(objs->bodies, cap * sizeof(*objs->bodies));
+        objs->body_len = xrealloc(objs->body_len,
+                                  cap * sizeof(*objs->body_len));
+        memset(objs->bodies + objs->bodies_cap, 0,
+               (cap - objs->bodies_cap) * sizeof(*objs->bodies));
+        memset(objs->body_len + objs->bodies_cap, 0,
+               (cap - objs->bodies_cap) * sizeof(*objs->body_len));
+        objs->bodies_cap = cap;
+    }
+    objs->bodies[idx] = body;
+    objs->body_len[idx] = len;
+    objs->body_bytes += len;
+    return 1;
 }
 
 /* 1 — объект новый и добавлен, 0 — уже был. */
@@ -25641,9 +25705,18 @@ static void bundle_collect(struct store *store, struct bundle_objs *objs,
         unsigned type = 0;
         unsigned char *body = NULL;
         uint64_t len = 0;
+        int kept = 0;           /* тело забрано в кэш сбора (не освобождать) */
 
         work.count--;
         memcpy(hex, work.items[work.count], 41);
+        /* Срез 49 (долг D-3): объект, уже разобранный ранее, в очередь
+         * попадает снова и снова — его зовут все деревья и все коммиты,
+         * где он есть. Тело такого объекта не читаем: ни тип, ни содержимое
+         * вторично не нужны (порядок первого появления и набор обходов от
+         * этого не меняются). На фикстуре 240 объектов это 2552 чтения
+         * вместо 240. */
+        if (fsck_set_has(&objs->set, hex))
+            continue;
         if (!bundle_load(store, hex, &type, &body, &len)) {
             free(work.items);
             fatal("bad object %s", hex);
@@ -25652,6 +25725,9 @@ static void bundle_collect(struct store *store, struct bundle_objs *objs,
             free(body);
             continue;
         }
+        /* Тело уходит в кэш сбора (gc забирает его при сборке пака); разбор
+         * коммита/дерева ниже читает его же, поэтому указатель не теряем. */
+        kept = bundle_body_keep(objs, body, len);
         if (type == OBJ_COMMIT) {
             unsigned char tree[20];
             uint64_t cursor = 0;
@@ -25718,7 +25794,8 @@ static void bundle_collect(struct store *store, struct bundle_objs *objs,
                 bundle_work_push(&work, target_hex);
             }
         }
-        free(body);
+        if (!kept)
+            free(body);
     }
     free(work.items);
 }
@@ -31214,6 +31291,7 @@ struct gc_item {
     uint64_t size;              /* размер тела до сжатия */
     int64_t mtime;              /* cruft-пак: время изменения объекта */
     int depth;                  /* 0 — тело, >0 — длина цепочки дельт */
+    unsigned char *body;        /* срез 49: тело, прочитанное в первом проходе */
 };
 
 /* Готовый пак в памяти: байты, записи и имя пака (SHA-1 содержимого, как у
@@ -31331,9 +31409,12 @@ static size_t gc_delta_try(const struct gc_base *bases, unsigned type,
  * набор объектов и размер — стенд 40.
  *
  * mtimes — времена изменения в порядке objs->items (cruft-пак), NULL — нет.
- * Тела читаются двумя проходами: первый узнаёт типы и размеры (без них не
+ * Два прохода нужны по существу: первый узнаёт типы и размеры (без них не
  * выстроить порядок, а база дельты обязана идти раньше цели), второй пишет
- * записи. */
+ * записи. Срез 49 снял ПОВТОРНОЕ ЧТЕНИЕ тел: тело, прочитанное на первом
+ * проходе (а для gc — ещё и при сборе), остаётся в памяти до записи своей
+ * записи. Кэш ограничен GC_KEEP_MAX_BYTES: не влезло — второй проход читает
+ * тела заново, как было (на корректность формат пака не влияет). */
 static void gc_pack_build(struct store *store, struct bundle_objs *objs,
                           const int64_t *mtimes, struct gc_pack *out)
 {
@@ -31343,6 +31424,8 @@ static void gc_pack_build(struct store *store, struct bundle_objs *objs,
     size_t delta_cap = 0;
     size_t window_used = 0;
     size_t window_next = 0;
+    uint64_t kept_bytes = 0;    /* сколько тел держим до второго прохода */
+    int keep = 1;               /* 0 — бюджет исчерпан, читаем заново */
     size_t cap;
     size_t written;
     size_t i;
@@ -31362,13 +31445,42 @@ static void gc_pack_build(struct store *store, struct bundle_objs *objs,
         unsigned char *body = NULL;
         uint64_t len = 0;
 
-        if (!bundle_load(store, objs->items[i].hex, &type, &body, &len))
+        /* Срез 49: тело, уже прочитанное СБОРОМ (bundle_collect), берём из
+         * кэша — файл не открываем и zlib не гоняем второй раз. Тип у такого
+         * объекта известен оттуда же. */
+        if (objs->bodies != NULL && i < objs->bodies_cap
+            && objs->bodies[i] != NULL) {
+            body = objs->bodies[i];
+            len = objs->body_len[i];
+            type = objs->items[i].type;
+            objs->bodies[i] = NULL;
+            objs->body_len[i] = 0;
+            objs->body_bytes -= len;
+        } else if (!bundle_load(store, objs->items[i].hex, &type, &body, &len)) {
             fatal("bad object %s", objs->items[i].hex);
-        free(body);
+        }
         memcpy(out->items[i].hex, objs->items[i].hex, 41);
         out->items[i].type = type;
         out->items[i].size = len;
         out->items[i].mtime = mtimes != NULL ? mtimes[i] : 0;
+        /* Тело держим до своей записи во втором проходе; при исчерпании
+         * бюджета сбрасываем накопленное и дальше читаем заново. */
+        if (keep && len <= (uint64_t)GC_KEEP_MAX_BYTES - kept_bytes) {
+            out->items[i].body = body;
+            kept_bytes += len;
+        } else {
+            if (keep) {
+                size_t k;
+
+                for (k = 0; k < i; k++) {
+                    free(out->items[k].body);
+                    out->items[k].body = NULL;
+                }
+                keep = 0;
+                kept_bytes = 0;
+            }
+            free(body);
+        }
     }
     if (out->count > 1)
         qsort(out->items, out->count, sizeof(*out->items), gc_item_cmp);
@@ -31376,7 +31488,7 @@ static void gc_pack_build(struct store *store, struct bundle_objs *objs,
         fatal("pack_header failed");
     written = 12;
     for (i = 0; i < out->count; i++) {
-        unsigned char *body = NULL;
+        unsigned char *body = out->items[i].body;
         unsigned type = 0;
         uint64_t len = 0;
         uint64_t need;
@@ -31385,8 +31497,14 @@ static void gc_pack_build(struct store *store, struct bundle_objs *objs,
         size_t delta_len = 0;
         long got;
 
-        if (!bundle_load(store, out->items[i].hex, &type, &body, &len))
+        /* Срез 49: тело из первого прохода — читаем только если его нет. */
+        out->items[i].body = NULL;
+        if (body != NULL) {
+            type = out->items[i].type;
+            len = out->items[i].size;
+        } else if (!bundle_load(store, out->items[i].hex, &type, &body, &len)) {
             fatal("bad object %s", out->items[i].hex);
+        }
         if (len > 0xFFFFFFFFu) {
             free(body);
             fatal("object %s is too large for a pack", out->items[i].hex);
@@ -31394,8 +31512,19 @@ static void gc_pack_build(struct store *store, struct bundle_objs *objs,
         out->items[i].type = type;
         out->items[i].size = len;
         out->items[i].depth = 0;
-        if (delta_cap < (size_t)len + (size_t)len / 127 + 64) {
-            delta_cap = (size_t)len + (size_t)len / 127 + 64;
+        /* Буфер дельты — под ХУДШИЙ случай потока git от цели длины len:
+         * литералы 1 байт на 127, copy-инструкция до 7 байт на каждые
+         * DELTA_MIN_MATCH (4) байта цели (delta_copy_instr: опкод + до 4
+         * байт смещения + до 2 байт размера) — это 1,75 байта на байт цели,
+         * с запасом берём 2. Меньший буфер delta_create не ограничивает
+         * (предела вывода у него нет), и поток выходил за границу: на корпусе
+         * из 31 версии файла 67 КиБ gc падал «munmap_chunk(): invalid
+         * pointer» на free тела. Буферы нужны только цели-кандидату дельты:
+         * для прочих тел (мельче GC_DELTA_MIN_SIZE или крупнее
+         * GC_DELTA_MAX_TARGET) не выделяем вовсе. */
+        if (len >= GC_DELTA_MIN_SIZE && len <= GC_DELTA_MAX_TARGET
+            && delta_cap < (size_t)len * 2 + (size_t)len / 127 + 64) {
+            delta_cap = (size_t)len * 2 + (size_t)len / 127 + 64;
             delta = xrealloc(delta, delta_cap);
             best = xrealloc(best, delta_cap);
         }
@@ -32851,6 +32980,42 @@ static void reflog_expire_run(struct reflog_expire *cfg)
     free(path);
 }
 
+/* Срез 49: expire по ИМЕНАМ ссылок (не --all). Раньше это была метка
+ * «goto» ИЗ блока, где живёт набор достижимости: указатель cfg->reachable
+ * переживал свою область (неопределённое поведение, которое и сломалось от
+ * правки раскладки стека). Теперь вызов идёт, ПОКА набор достижимости жив. */
+static int reflog_expire_named(struct reflog_expire *cfg, const char **refs,
+                               size_t ref_count)
+{
+    size_t i;
+    int rc = 0;
+
+    for (i = 0; i < ref_count; i++) {
+        char *path = reflog_path_of(reflog_logs_root(0), refs[i]);
+        struct os_stat st;
+
+        if (os_lstat(path, &st) != 0) {
+            char *alt = xmalloc(strlen(refs[i]) + 16);
+
+            snprintf(alt, strlen(refs[i]) + 16, "refs/heads/%s", refs[i]);
+            free(path);
+            path = reflog_path_of(reflog_logs_root(0), alt);
+            free(alt);
+        }
+        if (os_lstat(path, &st) != 0) {
+            /* текст git (проба C6: «error: reflog could not be found» и 255) */
+            fprintf(stderr, "error: reflog could not be found: '%s'\n",
+                    refs[i]);
+            rc = 255;
+            free(path);
+            continue;
+        }
+        reflog_expire_file(cfg, reflog_logs_root(0), path);
+        free(path);
+    }
+    return rc;
+}
+
 /* minigit reflog expire [--expire=<время>] [--expire-unreachable=<время>]
  *                        [--all [--single-worktree] | <ссылка>...]
  *                        [-n|--dry-run] [--verbose]
@@ -32997,11 +33162,10 @@ static int cmd_reflog(int argc, char **argv)
         if (roots.count > 0)
             bundle_collect(&store, &reach, roots.items, roots.count);
         cfg.reachable = &reach.set;
-        if (all) {
+        if (all)
             reflog_expire_run(&cfg);
-        } else {
-            goto named_refs;
-        }
+        else
+            rc = reflog_expire_named(&cfg, refs, ref_count);
         bundle_objs_free(&reach);
         mg_list_free(&roots);
         for (k = 0; k < set.count; k++)
@@ -33009,33 +33173,8 @@ static int cmd_reflog(int argc, char **argv)
         free(set.items);
         store_free(&store);
         free(refs);
-        return 0;
+        return rc;
     }
-named_refs:
-    for (i = 0; i < ref_count; i++) {
-        char *path = reflog_path_of(reflog_logs_root(0), refs[i]);
-        struct os_stat st;
-
-        if (os_lstat(path, &st) != 0) {
-            char *alt = xmalloc(strlen(refs[i]) + 16);
-
-            snprintf(alt, strlen(refs[i]) + 16, "refs/heads/%s", refs[i]);
-            free(path);
-            path = reflog_path_of(reflog_logs_root(0), alt);
-            free(alt);
-        }
-        if (os_lstat(path, &st) != 0) {
-            /* текст git (проба C6: «error: reflog could not be found» и 255) */
-            fprintf(stderr, "error: reflog could not be found: '%s'\n",
-                    refs[i]);
-            rc = 255;
-            free(path);
-            continue;
-        }
-        reflog_expire_file(&cfg, reflog_logs_root(0), path);
-        free(path);
-    }
-    return rc;
 }
 
 static int cmd_gc(int argc, char **argv)
@@ -33213,6 +33352,10 @@ static int cmd_gc(int argc, char **argv)
     }
     objects_open(&store, store_dir());
     bundle_objs_begin(&objs);
+    /* Срез 49 (долг D-3): тела, прочитанные при сборе, остаются в кэше и
+     * уходят в сборку пака — объект читается один раз, а не три. Бюджет
+     * кэша — GC_KEEP_MAX_BYTES; не влезло — прежний путь с повторным чтением. */
+    objs.keep_bodies = 1;
     if (roots.count > 0)
         bundle_collect(&store, &objs, roots.items, roots.count);
     /* Срез 28: reflog expire ДО сбора корней из журналов (у git он стоит

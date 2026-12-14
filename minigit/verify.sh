@@ -87,6 +87,18 @@
 #     сверяются с числом объектов в существующих шардах, вывод — побайтово
 #     как git; все свободные и полностью упакованный — пути прежние.
 #
+# Срез 49 (долг D-3, стенд 52):
+#   * буфер дельты в gc — под худший поток git: на корпусе из 31 версии файла
+#     ~67 КБ (93 объекта) gc падал munmap_chunk (код 134), потому что
+#     delta_create ядра предела вывода не знает, а буфер считался как
+#     len + len/127 + 64 (литералы) вместо 2*len + len/127 + 64 (copy-
+#     инструкция занимает до 7 байт на DELTA_MIN_MATCH = 4 байта цели);
+#   * gc на такой фикстуре завершается кодом 0 у обоих, наш пак читается
+#     настоящим git объект в объект (--batch-check и содержимое каждого
+#     объекта побайтово как до gc), git fsck --strict и git verify-pack
+#     чисты, наблюдаемое состояние (count-objects, набор файлов пака,
+#     info/packs) как у git, повторный прогон даёт тот же пак байт в байт.
+#
 # Срез 46 (долг C-4, стенд 50):
 #   * fsck на настоящем .git идёт по фазам git 2.53.0: снимок ссылок и HEAD ->
 #     свободные объекты -> паки (индекс, заголовок, sha1, CRC записей, распаковка
@@ -13795,6 +13807,127 @@ same_file 'стенд 51: все свободные: вывод побайтов
 s51_l_stats=$(sed -n 's/^INFO: loose stats: //p' "$S51/l.err" | tail -1)
 same_str 'стенд 51: все свободные — stat на каждый объект (путь прежний)' \
     "stat=$s51_l_total skipped=0" "$s51_l_stats"
+
+# ---------------------------------------------------------------- 52
+section 'стенд 52: буфер дельты в gc — под худший поток (срез 49)'
+
+# Срез 49: на корпусе из 31 версии файла ~67 КБ (93 объекта) наш gc падал
+# «munmap_chunk(): invalid pointer» (код 134; воспроизводилось на HEAD до
+# среза, настоящий git на той же фикстуре отрабатывал). Причина: delta_create
+# ядра предела ВЫВОДА не знает (docs/CONTRACT.md), а драйвер давал буфер
+# len + len/127 + 64 в расчёте на литералы, тогда как copy-инструкция потока
+# git занимает до 7 байт (опкод + до 4 байт смещения + до 2 байт размера) на
+# каждые DELTA_MIN_MATCH = 4 байта цели, то есть до 1,75 байта на байт цели:
+# поток выходил за буфер и портил соседний блок кучи. Срез 49 считает буфер
+# как 2*len + len/127 + 64 и выделяет его только цели-кандидату дельты.
+# Фикстура подобрана так, что совпадения в ней короткие (4 байта) и дельт не
+# выигрывает НИКТО (у обоих ноль дельт), зато gc обязан завершиться кодом 0 и
+# оставить пак, который настоящий git читает объект в объект.
+S52=$ROOT/s52
+mkdir -p "$S52"
+s52_mk() { # каталог: 31 версия файла ~67 КБ, даты и имена фиксированы
+    local dir=$1 v
+    git init -q -b main "$dir" || exit 1
+    (
+        cd "$dir" || exit 1
+        export GIT_AUTHOR_NAME='minigit stand' \
+               GIT_AUTHOR_EMAIL='stand@example.invalid' \
+               GIT_COMMITTER_NAME='minigit stand' \
+               GIT_COMMITTER_EMAIL='stand@example.invalid' \
+               GIT_AUTHOR_DATE='2020-01-01T00:00:00 +0000' \
+               GIT_COMMITTER_DATE='2020-01-01T00:00:00 +0000'
+        v=0
+        while [ "$v" -le 30 ]; do
+            seq 1 7600 | sed "s/^/v$v /" > f.txt
+            git add -A >/dev/null 2>&1 || exit 1
+            git commit -qm "v$v" >/dev/null 2>&1 || exit 1
+            v=$((v + 1))
+        done
+    ) || exit 1
+}
+s52_mk "$S52/base" || exit 1
+cp -a "$S52/base" "$S52/g" || exit 1
+cp -a "$S52/base" "$S52/m" || exit 1
+cp -a "$S52/base" "$S52/m2" || exit 1
+s52_vers=$(git -C "$S52/base" rev-list --count HEAD)
+s52_size=$(wc -c < "$S52/base/f.txt")
+s52_objs=$(git -C "$S52/base" count-objects | cut -d' ' -f1)
+printf 'INFO: стенд 52: версий %s, файл %s байт, свободных объектов %s\n' \
+    "$s52_vers" "$s52_size" "$s52_objs"
+check_condition 'стенд 52: фикстура — 31 версия файла не меньше 60 КиБ' \
+    "$([ "$s52_vers" = 31 ] && [ "$s52_size" -ge 60000 ] && echo 0 || echo 1)"
+
+# Эталон ДО gc: список объектов по возрастанию SHA (тогда порядок вывода
+# cat-file --batch у обоих один) и содержимое каждого объекта.
+git -C "$S52/base" cat-file --batch-all-objects --batch-check \
+    | awk '{print $1}' | sort > "$S52/list.txt"
+git -C "$S52/base" cat-file --batch-all-objects --batch-check \
+    | sort > "$S52/check.before"
+git -C "$S52/base" cat-file --batch < "$S52/list.txt" > "$S52/batch.before"
+
+git -C "$S52/g" gc -q > "$S52/g.out" 2> "$S52/g.err"
+s52_grc=$?
+"$BIN" -C "$S52/m" gc -q > "$S52/m.out" 2> "$S52/m.err"
+s52_mrc=$?
+check_rc 'стенд 52: git gc — код' "$s52_grc" 0
+check_rc 'стенд 52: наш gc — код (до среза 49 здесь 134)' "$s52_mrc" 0
+check_condition 'стенд 52: наш gc — stderr пуст' \
+    "$([ ! -s "$S52/m.err" ] && echo 0 || echo 1)"
+same_str 'стенд 52: наш gc — stdout пуст (как git с -q)' "" "$(cat "$S52/m.out")"
+check_condition 'стенд 52: в stderr нет munmap/invalid pointer' \
+    "$(grep -qi 'munmap\|invalid pointer' "$S52/m.err" && echo 1 || echo 0)"
+
+# Наблюдаемое состояние: count-objects, набор файлов пака, info/packs — как у git.
+same_str 'стенд 52: count-objects -v (count, in-pack, packs) как у git' \
+    "$(git -C "$S52/g" count-objects -v | grep -E '^(count|in-pack|packs):')" \
+    "$(git -C "$S52/m" count-objects -v | grep -E '^(count|in-pack|packs):')"
+same_str 'стенд 52: набор файлов пака тот же, что у git' \
+    "$(ls "$S52/g/.git/objects/pack" | sed 's/pack-[0-9a-f]*/pack-X/' | sort | tr '\n' ' ')" \
+    "$(ls "$S52/m/.git/objects/pack" | sed 's/pack-[0-9a-f]*/pack-X/' | sort | tr '\n' ' ')"
+same_str 'стенд 52: objects/info/packs как у git' \
+    "$(sed 's/pack-[0-9a-f]*/pack-X/' "$S52/g/.git/objects/info/packs")" \
+    "$(sed 's/pack-[0-9a-f]*/pack-X/' "$S52/m/.git/objects/info/packs")"
+
+# Настоящий git читает наш пак: тип, размер и содержимое каждого объекта —
+# побайтово как до gc.
+git -C "$S52/m" cat-file --batch-all-objects --batch-check \
+    | sort > "$S52/check.after"
+git -C "$S52/m" cat-file --batch < "$S52/list.txt" > "$S52/batch.after"
+same_file 'стенд 52: git читает наш пак: --batch-check по всем объектам' \
+    "$S52/check.before" "$S52/check.after"
+same_file 'стенд 52: git читает наш пак: содержимое каждого объекта' \
+    "$S52/batch.before" "$S52/batch.after"
+same_str 'стенд 52: rev-list --objects --all до и после' \
+    "$(git -C "$S52/base" rev-list --objects --all | sort)" \
+    "$(git -C "$S52/m" rev-list --objects --all | sort)"
+
+# git verify-pack по нашему паку: «ok» и ни одной строки об ошибке.
+s52_idx=$(ls "$S52/m/.git/objects/pack"/*.idx 2> /dev/null | head -1)
+s52_pack=$(printf '%s' "$s52_idx" | sed 's/\.idx$/.pack/')
+git verify-pack -v "$s52_idx" > "$S52/vp.txt" 2>&1
+check_condition 'стенд 52: git verify-pack наш пак — ok' \
+    "$(grep -qF "$s52_pack: ok" "$S52/vp.txt" && echo 0 || echo 1)"
+check_condition 'стенд 52: git verify-pack -v без ошибок' \
+    "$(grep -qE '^(ERROR|error|fatal|bad)' "$S52/vp.txt" && echo 1 || echo 0)"
+check_condition 'стенд 52: в нашем паке все объекты фикстуры' \
+    "$([ "$(git -C "$S52/m" count-objects -v | sed -n 's/^in-pack: //p')" = "$s52_objs" ] && echo 0 || echo 1)"
+s36_fsck 'стенд 52: git fsck --strict у мини-гита' "$S52/m"
+s36_fsck 'стенд 52: git fsck --strict у git' "$S52/g"
+
+# Детерминизм: тот же gc на той же фикстуре даёт ТОТ ЖЕ пак байт в байт
+# (порядок записей и выбор базы дельты от прогона не зависят).
+"$BIN" -C "$S52/m2" gc -q > /dev/null 2>&1
+s52_m2rc=$?
+check_rc 'стенд 52: повторный наш gc — код' "$s52_m2rc" 0
+same_str 'стенд 52: имена файлов пака повторного прогона те же' \
+    "$(ls "$S52/m/.git/objects/pack" | sort | tr '\n' ' ')" \
+    "$(ls "$S52/m2/.git/objects/pack" | sort | tr '\n' ' ')"
+s52_same=0
+for s52_f in "$S52"/m/.git/objects/pack/*; do
+    cmp -s "$s52_f" "$S52/m2/.git/objects/pack/$(basename "$s52_f")" || s52_same=1
+done
+check_condition 'стенд 52: пак, .idx и .rev повторного прогона — байт в байт' \
+    "$s52_same"
 
 # ---------------------------------------------------------------- итог
 printf '\n'

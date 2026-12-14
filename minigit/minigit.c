@@ -102,7 +102,14 @@
  * среза 10: обёртки со структурным выходом для них — отдельная задача ядра).
  *
  * Программа не вызывает системный git ни при каких обстоятельствах:
- * ни exec*, ни system, ни popen здесь нет.
+ * Программа не вызывает системный git ни при каких обстоятельствах: ни
+ * exec*, ни system, ни popen в путях чтения, записи и обмена здесь нет.
+ * Единственный exec в драйвере появился в срезе 39 — ХУКИ ПРИЁМНИКА при
+ * push (pre-receive, update, post-receive, post-update). Это пользовательские
+ * скрипты, которые запускает и git; идут они только через слой ОС
+ * (os_spawn, fork+exec), только при явном наличии файла в каталоге хуков и
+ * только в push. Независимость мини-гита от системного git этим не
+ * затрагивается: запускаются чужие скрипты пользователя, а не git.
  */
 #define _POSIX_C_SOURCE 200809L
 /* Срез 36: madvise (MADV_HUGEPAGE) и MAP_ANONYMOUS glibc объявляет только
@@ -171,12 +178,16 @@
 /* Заголовки POSIX — только здесь: остальной драйвер знает лишь os_*. */
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pwd.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 /* Срез 36: арена тел объектов — анонимное отображение и большие страницы.
@@ -194,6 +205,18 @@
 #endif
 #ifndef MADV_HUGEPAGE
 #define MADV_HUGEPAGE 14
+#endif
+
+/* Флаги sync_file_range (в POSIX-заголовках их нет, значения — как в Linux;
+ * так же зовёт git через fsync_component). */
+#ifndef SYNC_FILE_RANGE_WAIT_BEFORE
+#define OS_SYNC_RANGE_WAIT_BEFORE 1u
+#define OS_SYNC_RANGE_WRITE 2u
+#define OS_SYNC_RANGE_WAIT_AFTER 4u
+#else
+#define OS_SYNC_RANGE_WAIT_BEFORE SYNC_FILE_RANGE_WAIT_BEFORE
+#define OS_SYNC_RANGE_WRITE SYNC_FILE_RANGE_WRITE
+#define OS_SYNC_RANGE_WAIT_AFTER SYNC_FILE_RANGE_WAIT_AFTER
 #endif
 
 /* ---------------------------------------------------------- типы слоя --- */
@@ -497,6 +520,42 @@ static int os_unlink(const char *path)
     return unlink(path);
 }
 
+/* ------------------------------------------------- сброс на диск ---
+ *
+ * Срез 39 (долг C-10): core.fsync, core.fsyncMethod, core.fsyncObjectFiles.
+ * Слой даёт два примитива, правило «что и когда» живёт в драйвере
+ * (fsync_file ниже) — оно снято пробами git 2.53.0
+ * (build/minigit-39/probe_fsync*.log): по умолчанию git сбрасывает ТОЛЬКО
+ * паки, метаданные паков и commit-graph; свободные объекты, index и ссылки —
+ * нет. */
+
+/* fsync файла: 0 — сброшено, -1 — errno (EINVAL/ENOTSUP — файловая система
+ * сброс не умеет, вызывающий это отличает и не падает). */
+static int os_fsync(int fd)
+{
+    return fsync(fd);
+}
+
+/* core.fsyncMethod=writeout-only: просьба вытолкнуть страницы без ожидания
+ * (git зовёт sync_file_range ровно с такими флагами — проба M5). На
+ * платформах без sync_file_range — -1/ENOSYS, драйвер откатывается на fsync
+ * (сброс сильнее, наблюдаемого вывода это не меняет). */
+static int os_writeout_only(int fd)
+{
+#if defined(__linux__) && defined(SYS_sync_file_range)
+    /* В glibc sync_file_range объявлена только при _GNU_SOURCE (а весь
+     * драйвер держится POSIX-набора), поэтому зовём номером системного
+     * вызова — те же флаги, что у git. */
+    return syscall(SYS_sync_file_range, fd, 0L, 0L,
+                   OS_SYNC_RANGE_WAIT_BEFORE | OS_SYNC_RANGE_WRITE
+                   | OS_SYNC_RANGE_WAIT_AFTER) == 0 ? 0 : -1;
+#else
+    (void)fd;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
 static int os_symlink(const char *target, const char *path)
 {
     return symlink(target, path);
@@ -506,6 +565,47 @@ static int os_symlink(const char *target, const char *path)
 static long os_readlink(const char *path, char *buf, size_t cap)
 {
     return (long)readlink(path, buf, cap);
+}
+
+/* Временный каталог по шаблону, кончающемуся на шесть X (карантин
+ * приёмника: objects/tmp_objdir-incoming-XXXXXX, как у git): 0 — успех, имя
+ * записано в шаблон; -1 — errno. */
+static int os_mkdtemp(char *template_path)
+{
+    return mkdtemp(template_path) == NULL ? -1 : 0;
+}
+
+/* Снести дерево: файлы, симлинки, подкаталоги, затем сам каталог.
+ * 0 — снесено (отсутствие тоже успех), -1 — errno. Нужен карантину push:
+ * отказ pre-receive выбрасывает принятые объекты целиком. */
+static int os_rmtree(const char *path)
+{
+    struct stat info;
+    char child[OS_PATH_MAX * 2 + 2];
+
+    if (lstat(path, &info) != 0)
+        return errno == ENOENT ? 0 : -1;
+    if (!S_ISDIR(info.st_mode))
+        return unlink(path) == 0 || errno == ENOENT ? 0 : -1;
+    {
+        DIR *dir = opendir(path);
+        struct dirent *item;
+
+        if (dir == NULL)
+            return -1;
+        while ((item = readdir(dir)) != NULL) {
+            if (strcmp(item->d_name, ".") == 0
+                || strcmp(item->d_name, "..") == 0)
+                continue;
+            snprintf(child, sizeof(child), "%s/%s", path, item->d_name);
+            if (os_rmtree(child) != 0) {
+                closedir(dir);
+                return -1;
+            }
+        }
+        closedir(dir);
+    }
+    return rmdir(path) == 0 || errno == ENOENT ? 0 : -1;
 }
 
 /* ------------------------------ текущий каталог, абсолютный путь --- */
@@ -622,6 +722,238 @@ static int os_gmtime(int64_t when, struct tm *out)
     return gmtime_r(&t, out) == NULL ? -1 : 0;
 }
 
+/* ---------------------------------------------- запуск программы ---
+ *
+ * Срез 39 (долг C-10): единственное место драйвера, которое запускает
+ * ЧУЖОЙ процесс, — хуки приёмника при push. git запускает их fork+exec:
+ * stdin из памяти, cwd в git-каталоге, stdout и stderr в ОДНУ трубу (вывод
+ * уходит клиенту одним потоком — проба build/minigit-39/probe_hooks8.log,
+ * U1: out1/err1/out2/err2 идут в порядке печати). Здесь тот же набор:
+ * os_spawn_start (fork, две трубы и труба ошибки exec), poll-петля
+ * вызывающего и os_spawn_wait.
+ *
+ * Ошибка exec доезжает до вызывающего через трубу с CLOEXEC: при удачном
+ * exec она закрывается сама, при отказе ребёнок пишет туда errno. Так
+ * вызывающий печатает то же, что git («cannot exec ...: Permission
+ * denied»), а не догадывается по коду 127. */
+
+struct os_spawn_req {
+    const char *path;           /* что запускать (полный путь) */
+    char *const *argv;          /* NULL-терминированный массив */
+    char *const *envp;          /* полное окружение, NULL-терминированное */
+    const char *dir;            /* рабочий каталог ребёнка или NULL */
+};
+
+struct os_spawn {
+    long pid;                   /* -1: никто не запущен */
+    int in_fd;                  /* куда писать stdin ребёнка; -1 — закрыт */
+    int out_fd;                 /* откуда читать stdout+stderr; -1 — конец */
+    int err_fd;                 /* труба ошибки exec (закрывается в слое) */
+    const void *in;             /* что отдать в stdin (задаёт вызывающий) */
+    size_t in_len;
+    size_t in_done;             /* сколько уже отдано */
+};
+
+/* Подготовить: тело stdin кладётся в sp->in/sp->in_len ПОСЛЕ этого вызова
+ * (функция их обнуляет). */
+static void os_spawn_init(struct os_spawn *sp)
+{
+    sp->pid = -1;
+    sp->in_fd = -1;
+    sp->out_fd = -1;
+    sp->err_fd = -1;
+    sp->in = NULL;
+    sp->in_len = 0;
+    sp->in_done = 0;
+}
+
+/* Запустить: 0 — процесс пошёл, -1 — errno (никого не запускали, дескрипторы
+ * закрыты). SIGPIPE на запись в трубу уже вышедшего хука игнорируется, как у
+ * git: смерть драйвера из-за поведения хука недопустима. */
+static int os_spawn_start(struct os_spawn *sp, const struct os_spawn_req *req)
+{
+    static int sigpipe_ready;
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    pid_t child;
+
+    if (!sigpipe_ready) {
+        signal(SIGPIPE, SIG_IGN);
+        sigpipe_ready = 1;
+    }
+    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(err_pipe) != 0)
+        goto fail;
+    if (fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC) < 0)
+        goto fail;
+    child = fork();
+    if (child < 0)
+        goto fail;
+    if (child == 0) {
+        int saved;
+
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        if (dup2(in_pipe[0], 0) < 0 || dup2(out_pipe[1], 1) < 0
+            || dup2(out_pipe[1], 2) < 0) {
+            saved = errno;
+            /* ошибку exec ребёнок отдаёт через трубу; отказ write здесь
+             * ничего не меняет — код выхода всё равно 127 */
+            if (write(err_pipe[1], &saved, sizeof(saved)) < 0) {
+                /* сообщать некуда */
+            }
+            _exit(127);
+        }
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+        if (req->dir != NULL && chdir(req->dir) != 0) {
+            saved = errno;
+            if (write(err_pipe[1], &saved, sizeof(saved)) < 0) {
+                /* сообщать некуда */
+            }
+            _exit(127);
+        }
+        execve(req->path, (char *const *)req->argv,
+               (char *const *)req->envp);
+        saved = errno;
+        if (write(err_pipe[1], &saved, sizeof(saved)) < 0) {
+            /* сообщать некуда */
+        }
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    sp->pid = (long)child;
+    sp->in_fd = in_pipe[1];
+    sp->out_fd = out_pipe[0];
+    sp->err_fd = err_pipe[0];      /* читаем отказ exec из ребёнка */
+    return 0;
+
+fail:
+    {
+        int saved = errno;
+        int i;
+
+        for (i = 0; i < 2; i++) {
+            if (in_pipe[i] >= 0)
+                close(in_pipe[i]);
+            if (out_pipe[i] >= 0)
+                close(out_pipe[i]);
+            if (err_pipe[i] >= 0)
+                close(err_pipe[i]);
+        }
+        errno = saved;
+    }
+    sp->pid = -1;
+    return -1;
+}
+
+/* Отказ exec у ребёнка: 0 — exec удался (труба закрыта самим exec), иначе
+ * errno отказа. Читается сразу после запуска: при удачном exec чтение
+ * возвращает конец файла без ожидания. */
+static int os_spawn_exec_errno(struct os_spawn *sp)
+{
+    int saved = 0;
+    long got;
+
+    if (sp->err_fd < 0)
+        return 0;
+    do {
+        got = (long)read(sp->err_fd, &saved, sizeof(saved));
+    } while (got < 0 && errno == EINTR);
+    close(sp->err_fd);
+    sp->err_fd = -1;
+    return got == (long)sizeof(saved) ? saved : 0;
+}
+
+/* Дождаться ребёнка: 0 — дождались (*code — код выхода; сигнал даёт
+ * 128+номер, как у оболочки), -1 — errno. */
+static int os_spawn_wait(struct os_spawn *sp, int *code)
+{
+    int status;
+    pid_t got;
+
+    if (sp->pid < 0)
+        return 0;
+    do {
+        got = waitpid((pid_t)sp->pid, &status, 0);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0)
+        return -1;
+    sp->pid = -1;
+    if (code != NULL) {
+        if (WIFEXITED(status))
+            *code = WEXITSTATUS(status);
+        else if (WIFSIGNALED(status))
+            *code = 128 + WTERMSIG(status);
+        else
+            *code = 1;
+    }
+    return 0;
+}
+
+/* Закрыть дескрипторы запуска (stdin — «больше нечего»). */
+static void os_spawn_close(struct os_spawn *sp)
+{
+    if (sp->in_fd >= 0) {
+        close(sp->in_fd);
+        sp->in_fd = -1;
+    }
+    if (sp->out_fd >= 0) {
+        close(sp->out_fd);
+        sp->out_fd = -1;
+    }
+    if (sp->err_fd >= 0) {
+        close(sp->err_fd);
+        sp->err_fd = -1;
+    }
+}
+
+/* Ждать готовности до двух дескрипторов: чтения r_fd и записи w_fd (-1 —
+ * не нужен). 1 — было событие, 0 — время вышло, -1 — errno (EINTR
+ * возвращается как есть, петля вызывающего его переживает). */
+static int os_poll2(int r_fd, int w_fd, int *r_ready, int *w_ready,
+                    int timeout_ms)
+{
+    struct pollfd items[2];
+    int count = 0;
+    int got;
+
+    *r_ready = 0;
+    *w_ready = 0;
+    if (r_fd >= 0) {
+        items[count].fd = r_fd;
+        items[count].events = POLLIN;
+        items[count].revents = 0;
+        count++;
+    }
+    if (w_fd >= 0) {
+        items[count].fd = w_fd;
+        items[count].events = POLLOUT;
+        items[count].revents = 0;
+        count++;
+    }
+    if (count == 0)
+        return 0;
+    got = poll(items, (nfds_t)count, timeout_ms);
+    if (got < 0)
+        return -1;
+    if (got == 0)
+        return 0;
+    count = 0;
+    if (r_fd >= 0) {
+        *r_ready = (items[count].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+        count++;
+    }
+    if (w_fd >= 0)
+        *w_ready = (items[count].revents & (POLLOUT | POLLERR)) != 0;
+    return 1;
+}
+/* ---- конец os_spawn: единственные fork/exec драйвера (срез 39) ---- */
+
+
 #endif /* MINIGIT_OS_POSIX */
 
 #include "kernel.h"
@@ -719,6 +1051,7 @@ static size_t cfg_override_cap;
 static void cfg_override_add(const char *arg);
 /* Последнее значение ключа (регистр не важен) или NULL. */
 static const char *cfg_get(const char *name);
+static void fsync_prepare_local(void);
 /* Срез 34: разбор целого с суффиксами k/m/g, как у git (config.c). 1 —
  * разобрано, 0 — отказ; *range = 1, если отказ по переполнению. */
 static int cfg_parse_size(const char *value, uint64_t *out, int *range);
@@ -1324,6 +1657,18 @@ static const char *git_objects_root(void)
         git_objects_path = join_path(git_common != NULL ? git_common : ".",
                                      "objects");
     return git_objects_path;
+}
+
+/* Срез 39: карантин приёмника. Пока он задан, НОВЫЕ свободные объекты
+ * пишутся туда (objects/tmp_objdir-incoming-XXXXXX), а читаются по-прежнему
+ * из настоящего хранилища — так работает push у git: недопущенные
+ * pre-receive объекты не должны быть видны остальным. */
+static char *git_loose_write_dir;
+
+static const char *git_loose_write_root(void)
+{
+    return git_loose_write_dir != NULL ? git_loose_write_dir
+                                       : git_objects_root();
 }
 
 /* Путь свободного объекта: <objects>/<xx>/<38 hex>. */
@@ -4861,6 +5206,9 @@ static void cfg_load_layers(void)
     if (!cfg_skip_local)
         cfg_load_local_layer();
     free(abs);
+    /* срез 39: набор core.fsync и предупреждения о неизвестных именах —
+     * в момент разбора конфигурации, как у git. */
+    fsync_prepare_local();
 }
 
 /* Последнее значение ключа: «-c» поверх файлов, внутри файлов — последний
@@ -5054,6 +5402,302 @@ static int cfg_peer_value(const char *root, const char *gitdir,
     }
     free(peer.items);
     return ok;
+}
+
+/* ============ срез 39: сброс на диск (долг C-10, core.fsync) ============
+ *
+ * Пробы git 2.53.0 (strace по операциям, build/minigit-39/probe_fsync*.log,
+ * матрица probe_fsync_matrix.log) дали правило «операция → fsync»:
+ *
+ *   операция                        умолчание git      компонент
+ *   hash-object -w, commit-tree,    ничего             loose-object
+ *   mktree, fast-import             (по умолчанию нет)  (objects, committed,
+ *                                                       all, core.fsyncObjectFiles)
+ *   update-ref, pack-refs           ничего             reference (all)
+ *   reflog                          НИКОГДА            — (компонента у git нет,
+ *                                                       core.fsync=all его тоже
+ *                                                       не сбрасывает — проба M2)
+ *   gc: .pack                       ВСЕГДА             pack
+ *   gc: .idx, .rev, .mtimes         ВСЕГДА             pack-metadata
+ *   commit-graph                    ВСЕГДА             commit-graph
+ *   index                           ничего             index (added, all)
+ *   config, objects/info/packs,     ничего             — (нет и при all)
+ *   FETCH_HEAD, бандл
+ *
+ * Порядок — fsync ВРЕМЕННОГО файла до rename: свободный объект
+ * (objects/<xx>/tmp_obj_*), лок ссылки (refs/…lock), packed-refs.new,
+ * tmp_pack/tmp_idx/tmp_rev/tmp_mtimes в objects/pack. Каталоги git не
+ * сбрасывает ни в одной пробе (M8 — все fsync подряд при core.fsync=all).
+ *
+ * Набор по умолчанию — pack|pack-metadata|commit-graph (проба M4): поэтому
+ * запись объектов и push без настроек ведут себя ровно как до среза — ни
+ * одного лишнего fsync и те же байты на диске.
+ *
+ * Разбор значения: каждая строка core.fsync применяется к накопленному
+ * набору в порядке конфигурации (файлы, затем «-c»: «-c» поверх файлов —
+ * проба C1, слои global→local — C2), «none» обнуляет, «-имя» снимает,
+ * пустое значение возвращает умолчание платформы (C4), агрегаты
+ * раскрываются. Имена — как у git: loose-object, pack, pack-metadata,
+ * commit-graph, index, reference, objects, derived-metadata, committed,
+ * added, all; неизвестное имя — предупреждение и пропуск (C7).
+ *
+ * Что НЕ поддержано и названо: запись commit-graph (наш gc его не пишет,
+ * долг C-3) и index (мини-гит index не пишет вовсе) — компоненты читаются,
+ * но применить их негде; core.fsyncMethod=batch принимается, но выполняется
+ * как fsync (сильнее по гарантии; у git batch = sync_file_range плюс один
+ * fsync пустышки в конце — проба M6, наблюдаемого состояния это не меняет).
+ */
+
+#define FSYNC_CMP_PACK          (1u << 0)
+#define FSYNC_CMP_PACK_METADATA (1u << 1)
+#define FSYNC_CMP_COMMIT_GRAPH  (1u << 2)
+#define FSYNC_CMP_LOOSE_OBJECT  (1u << 3)
+#define FSYNC_CMP_INDEX         (1u << 4)
+#define FSYNC_CMP_REFERENCE     (1u << 5)
+#define FSYNC_CMP_ALL           (FSYNC_CMP_PACK | FSYNC_CMP_PACK_METADATA \
+                                 | FSYNC_CMP_COMMIT_GRAPH \
+                                 | FSYNC_CMP_LOOSE_OBJECT | FSYNC_CMP_INDEX \
+                                 | FSYNC_CMP_REFERENCE)
+/* Умолчание платформы git (проба M4: под умолчанием сбрасываются паки,
+ * .idx/.rev/.mtimes и commit-graph, а свободные объекты, index и ссылки —
+ * нет). */
+#define FSYNC_CMP_DEFAULT (FSYNC_CMP_PACK | FSYNC_CMP_PACK_METADATA \
+                           | FSYNC_CMP_COMMIT_GRAPH)
+
+#define FSYNC_METHOD_FSYNC 0
+#define FSYNC_METHOD_WRITEOUT_ONLY 1
+#define FSYNC_METHOD_BATCH 2
+
+/* Значение core.fsync поверх накопленного набора (одна строка конфигурации). */
+static void fsync_apply_value(unsigned *set, const char *value, int warn)
+{
+    char item[64];
+    const char *p = value;
+
+    if (*p == '\0') {           /* пусто — умолчание платформы (проба C4) */
+        *set = FSYNC_CMP_DEFAULT;
+        return;
+    }
+    while (*p != '\0') {
+        size_t len = 0;
+        unsigned bits = 0;
+        int remove = 0;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        while (p[len] != '\0' && p[len] != ',')
+            len++;
+        if (len > 0 && len < sizeof(item)) {
+            memcpy(item, p, len);
+            item[len] = '\0';
+            if (item[0] == '-') {
+                remove = 1;
+                memmove(item, item + 1, len);
+            }
+            if (strcmp(item, "pack") == 0)
+                bits = FSYNC_CMP_PACK;
+            else if (strcmp(item, "loose-object") == 0)
+                bits = FSYNC_CMP_LOOSE_OBJECT;
+            else if (strcmp(item, "pack-metadata") == 0)
+                bits = FSYNC_CMP_PACK_METADATA;
+            else if (strcmp(item, "commit-graph") == 0)
+                bits = FSYNC_CMP_COMMIT_GRAPH;
+            else if (strcmp(item, "index") == 0)
+                bits = FSYNC_CMP_INDEX;
+            else if (strcmp(item, "reference") == 0)
+                bits = FSYNC_CMP_REFERENCE;
+            else if (strcmp(item, "objects") == 0)
+                bits = FSYNC_CMP_LOOSE_OBJECT | FSYNC_CMP_PACK;
+            else if (strcmp(item, "derived-metadata") == 0)
+                bits = FSYNC_CMP_PACK_METADATA | FSYNC_CMP_COMMIT_GRAPH;
+            else if (strcmp(item, "committed") == 0)
+                bits = FSYNC_CMP_LOOSE_OBJECT | FSYNC_CMP_PACK;
+            else if (strcmp(item, "added") == 0)
+                bits = FSYNC_CMP_LOOSE_OBJECT | FSYNC_CMP_PACK
+                       | FSYNC_CMP_INDEX;
+            else if (strcmp(item, "all") == 0)
+                bits = FSYNC_CMP_ALL;
+            else if (strcmp(item, "none") == 0) {
+                if (!remove)
+                    *set = 0;
+            } else if (warn)
+                fprintf(stderr,
+                        "warning: ignoring unknown core.fsync component '%s'\n",
+                        item);
+            if (strcmp(item, "none") != 0) {
+                if (remove)
+                    *set &= ~bits;
+                else
+                    *set |= bits;
+            }
+        }
+        p += len;
+        if (*p == ',')
+            p++;
+    }
+}
+
+/* Набор компонентов и метод сброса: кэш на процесс и на контекст
+ * репозитория (приёмник push считается отдельно — fsync_scope_peer_*). */
+static unsigned fsync_set_cached;
+static int fsync_set_valid;
+static int fsync_method_cached = -1;
+static int fsync_peer_scope;            /* 1 — сейчас пишем в приёмник */
+static const char *fsync_peer_root;
+static const char *fsync_peer_gitdir;
+
+/* Строки таблицы конфигурации в порядке файла: core.fsync применяется,
+ * core.fsyncObjectFiles (устаревший, проба M7) даёт loose-object. */
+static void fsync_scan_table(const struct cfg_table *table, size_t from,
+                             size_t to, unsigned *set, int warn)
+{
+    size_t i;
+
+    for (i = from; i < to && i < table->count; i++) {
+        const char *name = table->items[i].name;
+
+        if (cfg_same(name, "core.fsync")) {
+            fsync_apply_value(set, table->items[i].value, warn);
+        } else if (cfg_same(name, "core.fsyncobjectfiles")) {
+            int flag = 0;
+
+            if (cfg_bool_value(table->items[i].value, &flag) && flag)
+                *set |= FSYNC_CMP_LOOSE_OBJECT;
+        }
+    }
+}
+
+/* Свой репозиторий: слои файлов, затем «-c» (порядок — пробы C1, C2). */
+static void fsync_scan_local(unsigned *set, int warn)
+{
+    size_t i;
+
+    *set = FSYNC_CMP_DEFAULT;
+    cfg_load_layers();
+    fsync_scan_table(&cfg_files, 0, cfg_files.count, set, warn);
+    for (i = 0; i < cfg_override_count; i++) {
+        if (cfg_same(cfg_overrides[i].name, "core.fsync"))
+            fsync_apply_value(set, cfg_overrides[i].value, warn);
+        else if (cfg_same(cfg_overrides[i].name, "core.fsyncobjectfiles")) {
+            int flag = 0;
+
+            if (cfg_bool_value(cfg_overrides[i].value, &flag) && flag)
+                *set |= FSYNC_CMP_LOOSE_OBJECT;
+        }
+    }
+}
+
+/* Приёмник: его config поверх глобального слоя (как cfg_peer_value; «-c»
+ * приёмнику не передаётся). Предупреждений не печатаем: у git они ушли бы
+ * от приёмника через «remote:», а такого вывода пробы не дали. */
+static void fsync_scan_peer(unsigned *set)
+{
+    struct cfg_table peer;
+    char *path;
+    size_t i;
+
+    *set = FSYNC_CMP_DEFAULT;
+    cfg_load_layers();
+    fsync_scan_table(&cfg_files, 0, cfg_global_count, set, 0);
+    memset(&peer, 0, sizeof(peer));
+    if (fsync_peer_root != NULL) {
+        path = join_path(fsync_peer_root, "config");
+        cfg_scan_file_soft(path, fsync_peer_gitdir, &peer);
+        free(path);
+    }
+    fsync_scan_table(&peer, 0, peer.count, set, 0);
+    for (i = 0; i < peer.count; i++) {
+        free(peer.items[i].name);
+        free(peer.items[i].value);
+    }
+    free(peer.items);
+}
+
+/* Первое чтение config: набор и предупреждения о неизвестных именах — в
+ * момент разбора конфигурации, как у git (проба C7). */
+static void fsync_prepare_local(void)
+{
+    if (fsync_set_valid || fsync_peer_scope)
+        return;
+    fsync_scan_local(&fsync_set_cached, 1);
+    fsync_set_valid = 1;
+}
+
+static unsigned fsync_components(void)
+{
+    if (!fsync_set_valid) {
+        unsigned set;
+
+        if (fsync_peer_scope)
+            fsync_scan_peer(&set);
+        else
+            fsync_scan_local(&set, 0);
+        fsync_set_cached = set;
+        fsync_set_valid = 1;
+    }
+    return fsync_set_cached;
+}
+
+/* Метод сброса: core.fsyncMethod. У git умолчание — fsync; неизвестное
+ * значение — предупреждение и fsync (проба C7). */
+static int fsync_method(void)
+{
+    const char *value;
+    int method = FSYNC_METHOD_FSYNC;
+
+    if (fsync_method_cached >= 0)
+        return fsync_method_cached;
+    value = cfg_get("core.fsyncMethod");
+    if (value != NULL && value[0] != '\0') {
+        if (strcmp(value, "writeout-only") == 0)
+            method = FSYNC_METHOD_WRITEOUT_ONLY;
+        else if (strcmp(value, "batch") == 0)
+            method = FSYNC_METHOD_BATCH;
+        else if (strcmp(value, "fsync") != 0)
+            fprintf(stderr,
+                    "warning: ignoring unknown core.fsyncMethod value '%s'\n",
+                    value);
+    }
+    fsync_method_cached = method;
+    return method;
+}
+
+/* Сбросить файл перед rename: решение по компоненту и методу. Отказ
+ * файловой системы, не умеющей сброс (EINVAL/ENOTSUP/EROFS), git переживает
+ * молча — переживаем и мы; прочие ошибки — fatal, как у git. */
+static void fsync_file(int fd, unsigned component, const char *shown)
+{
+    if (fd < 0 || (fsync_components() & component) == 0)
+        return;
+    if (fsync_method() != FSYNC_METHOD_FSYNC && os_writeout_only(fd) == 0)
+        return;
+    while (os_fsync(fd) != 0) {
+        int saved = errno;
+
+        if (saved == EINTR)
+            continue;
+        if (saved == EINVAL || saved == ENOTSUP || saved == EROFS)
+            return;
+        fatal("fsync error on '%s': %s", shown, strerror(saved));
+    }
+}
+
+/* Переключение на приёмник (push): пишем в ЕГО объекты и ссылки, значит и
+ * правила его config. Вызывается из peer_ctx_begin/peer_ctx_end. */
+static void fsync_scope_peer_begin(const char *root, const char *gitdir)
+{
+    fsync_peer_scope = 1;
+    fsync_peer_root = root;
+    fsync_peer_gitdir = gitdir;
+    fsync_set_valid = 0;
+}
+
+static void fsync_scope_peer_end(void)
+{
+    fsync_peer_scope = 0;
+    fsync_peer_root = NULL;
+    fsync_peer_gitdir = NULL;
+    fsync_set_valid = 0;
 }
 /* ----------------------------------------------------------- init ---
  *
@@ -14274,7 +14918,15 @@ static void mkdir_parents(const char *path)
 static unsigned long write_seq;
 
 static void write_atomic(const char *dir, const char *path, const void *data,
-                         size_t len)
+                         size_t len);
+
+/* Запись с указанием КОМПОНЕНТА сброса (срез 39): 0 — не сбрасывать (так
+ * пишутся FETCH_HEAD, сводный refs.list своего хранилища, журналы и
+ * objects/info/packs — у git ни один из них не сбрасывается даже при
+ * core.fsync=all), FSYNC_CMP_* — паки gc и метаданные паков. */
+static void write_atomic_component(const char *dir, const char *path,
+                                   const void *data, size_t len,
+                                   unsigned component)
 {
     char *tmp = xmalloc(strlen(dir) + 48);
     size_t done = 0;
@@ -14298,6 +14950,7 @@ static void write_atomic(const char *dir, const char *path, const void *data,
         }
         done += (size_t)n;
     }
+    fsync_file(fd, component, path);    /* ДО rename, как у git */
     if (os_close(fd) != 0)
         fatal("cannot write '%s': %s", tmp, strerror(errno));
     if (os_rename(tmp, path) != 0) {
@@ -14307,6 +14960,12 @@ static void write_atomic(const char *dir, const char *path, const void *data,
         fatal("cannot rename '%s': %s", path, strerror(saved));
     }
     free(tmp);
+}
+
+static void write_atomic(const char *dir, const char *path, const void *data,
+                         size_t len)
+{
+    write_atomic_component(dir, path, data, len, 0);
 }
 
 /* ==================== срез 30: ссылки в настоящем .git ====================
@@ -14660,6 +15319,7 @@ static void ref_lock_write(struct ref_lock *lock, const char hex[41])
         }
         done += (size_t)n;
     }
+    fsync_file(lock->fd, FSYNC_CMP_REFERENCE, lock->ref_path);
     if (os_close(lock->fd) != 0) {
         int saved = errno;
 
@@ -14752,6 +15412,7 @@ static void packed_write(const char *dir, const void *data, size_t len,
         }
         done += (size_t)n;
     }
+    fsync_file(packed_lock_held.fd, FSYNC_CMP_REFERENCE, target);
     if (os_close(packed_lock_held.fd) != 0) {
         int saved = errno;
 
@@ -14939,7 +15600,7 @@ static void git_loose_write(int type, const unsigned char *body, uint64_t len,
     sub[0] = hex[0];
     sub[1] = hex[1];
     sub[2] = '\0';
-    dir_path = join_path(git_objects_root(), sub);
+    dir_path = join_path(git_loose_write_root(), sub);
     git_objects_subdir(dir_path);
     object_path = join_path(dir_path, hex + 2);
     tmp_path = xmalloc(strlen(dir_path) + 48);
@@ -14965,6 +15626,7 @@ static void git_loose_write(int type, const unsigned char *body, uint64_t len,
         }
         done += (size_t)n;
     }
+    fsync_file(fd, FSYNC_CMP_LOOSE_OBJECT, object_path);
     if (os_close(fd) != 0) {
         int saved = errno;
 
@@ -23922,6 +24584,8 @@ struct transport_op {
     int verb;                   /* 0 storing head, 1 fast-forward, 2 forced-update */
     int status;                 /* 1 — строка в FETCH_HEAD */
     int not_for_merge;          /* 1 — строка автоследования тега */
+    int hold;                   /* срез 39: отказ печатается после pre-receive */
+    int warn_branch;            /* срез 39: «warning: updating the current branch» */
     char fh_sha[41];
     char *fh_desc;
 };
@@ -24058,6 +24722,12 @@ static void peer_ctx_begin(struct peer *peer, struct repo_ctx *saved)
         backend = BACKEND_STORE;
         repo_override_dir = peer->path;
     }
+    /* срез 39: пишем в приёмник — значит по ЕГО core.fsync (у git
+     * приёмник читает свою конфигурацию). */
+    if (peer->kind == PEER_GIT)
+        fsync_scope_peer_begin(peer->common != NULL ? peer->common
+                                                    : peer->path,
+                               peer->git_dir);
 }
 
 /* Вернуться в свой репозиторий. */
@@ -24065,6 +24735,7 @@ static void peer_ctx_end(struct repo_ctx *saved)
 {
     repo_ctx_discard();
     repo_ctx_install(saved);
+    fsync_scope_peer_end();
 }
 
 /* ---- бандл: шапка и ПАК ---- */
@@ -25491,40 +26162,47 @@ static void push_failed(const char *spec, int fetch_first, int rejected,
 /* Пуш в проверенную ветку не-голого приёмника: git отказывает блоком
  * «remote: error: …» (проба E16). Блок повторён дословно; хвостовые пробелы
  * sideband-передачи у нас не воспроизводятся — расхождение названо в отчёте. */
+/* Принтер строк приёмника описан ниже, в блоке хуков (срез 39). */
+static void remote_put_line(const char *text);
+static void remote_ensure_newline(void);
+
 static void push_denied_checked_out(const char *refname, int advice)
 {
-    /* Блок приёма git 2.53.0 дословно, вместе с хвостовыми пробелами
-     * sideband-передачи (8 у непустой строки, одна у пустой; проба R5).
-     * Длинный СОВЕТ git печатает, только когда receive.denyCurrentBranch НЕ
-     * задан (действует умолчание); если значение задано явно — хоть в файле,
-     * хоть в «-c», — только первая строка (проба 50, случай «local refuse
-     * поверх global ignore»). */
-    fprintf(stderr, "remote: error: refusing to update checked out branch: "
-            "%s        \n", refname);
+    /* Блок приёма git 2.53.0 дословно (проба R5): строки уходят клиенту через
+     * принтер приёмника, поэтому пробелы и переводы строк добавляет он, а не
+     * литерал. Длинный СОВЕТ git печатает, только когда
+     * receive.denyCurrentBranch НЕ задан (действует умолчание); если значение
+     * задано явно — хоть в файле, хоть в «-c», — только первая строка
+     * (проба 50, случай «local refuse поверх global ignore»). */
+    char message[512];
+
+    snprintf(message, sizeof(message),
+             "error: refusing to update checked out branch: %s", refname);
+    remote_put_line(message);
     if (!advice)
         return;
-    fputs("remote: error: By default, updating the current branch in a "
-          "non-bare repository        \n"
-          "remote: is denied, because it will make the index and work tree "
-          "inconsistent        \n"
-          "remote: with what you pushed, and will require 'git reset --hard' "
-          "to match        \n"
-          "remote: the work tree to HEAD.        \n"
-          "remote: \n"
-          "remote: You can set the 'receive.denyCurrentBranch' configuration "
-          "variable        \n"
-          "remote: to 'ignore' or 'warn' in the remote repository to allow "
-          "pushing into        \n"
-          "remote: its current branch; however, this is not recommended "
-          "unless you        \n"
-          "remote: arranged to update its work tree to match what you pushed "
-          "in some        \n"
-          "remote: other way.        \n"
-          "remote: \n"
-          "remote: To squelch this message and still keep the default "
-          "behaviour, set        \n"
-          "remote: 'receive.denyCurrentBranch' configuration variable to "
-          "'refuse'.        \n", stderr);
+    remote_put_line("error: By default, updating the current branch in a "
+                    "non-bare repository");
+    remote_put_line("is denied, because it will make the index and work tree "
+                    "inconsistent");
+    remote_put_line("with what you pushed, and will require 'git reset --hard' "
+                    "to match");
+    remote_put_line("the work tree to HEAD.");
+    remote_put_line("");
+    remote_put_line("You can set the 'receive.denyCurrentBranch' configuration "
+                    "variable");
+    remote_put_line("to 'ignore' or 'warn' in the remote repository to allow "
+                    "pushing into");
+    remote_put_line("its current branch; however, this is not recommended "
+                    "unless you");
+    remote_put_line("arranged to update its work tree to match what you pushed "
+                    "in some");
+    remote_put_line("other way.");
+    remote_put_line("");
+    remote_put_line("To squelch this message and still keep the default "
+                    "behaviour, set");
+    remote_put_line("'receive.denyCurrentBranch' configuration variable to "
+                    "'refuse'.");
 }
 
 static void usage_push(void)
@@ -25578,6 +26256,665 @@ static void push_reflog(struct peer *peer, const char *refname,
                          new_hex, "push", logs_root, peer->git_dir);
 }
 
+
+/* ================= срез 39: хуки приёмника (долг C-10) ==================
+ *
+ * Пробы git 2.53.0 (build/minigit-39/probe_hooks*.log) дали порядок и форму:
+ *
+ *   порядок:   pre-receive (все отправленные ссылки) → перенос объектов из
+ *              карантина в objects/ → update (по ссылке, в порядке команд) →
+ *              запись ссылок и журналов → post-receive → post-update.
+ *              Отклонённая приёмником ссылка update-хука НЕ получает, а
+ *              post-* получают только принятые (пробы Q1, W1, T3).
+ *   stdin:     pre-receive и post-receive — строки «<old> <new> <ref>»
+ *              (old = 40 нулей при создании, new = 40 нулей при удалении);
+ *              update и post-update — пустой ввод, значения в argv.
+ *   argv:      pre-receive/post-receive — без аргументов; update —
+ *              «<ref> <old> <new>»; post-update — имена принятых ссылок.
+ *   окружение: cwd = git-каталог приёмника, GIT_DIR=. (абсолютного пути нет).
+ *              У pre-receive ещё GIT_OBJECT_DIRECTORY и GIT_QUARANTINE_PATH =
+ *              «<gitdir>/./objects/tmp_objdir-incoming-XXXXXX» и
+ *              GIT_ALTERNATE_OBJECT_DIRECTORIES = «<gitdir>/./objects»;
+ *              GIT_PUSH_OPTION_COUNT=0 — у pre-receive и post-receive.
+ *   коды:      pre-receive != 0 — отказ всему пушу, карантин выбрасывается,
+ *              клиент видит «(pre-receive hook declined)»; update != 0 —
+ *              отказ одной ссылке («(hook declined)»), объекты уже перенесены
+ *              (пробы X1, X2, X3); коды post-receive и post-update не влияют.
+ *   пропуск:   неисполняемый файл — хук не запускается, клиенту две строки
+ *              «hint: The '<каталог>/<имя>' hook was ignored…» БЕЗ префикса
+ *              «remote:» (band 1; advice.ignoredHook=false их глушит);
+ *              каталог вместо файла — «fatal: cannot exec '…': Permission
+ *              denied» и отказ, как при коде != 0; «*.sample» хуком не
+ *              считается (это просто файл, бита x у него обычно нет).
+ *   вывод:     строки хука уходят клиенту как «remote: <строка>» ПЛЮС 8
+ *              пробелов; пустая строка — без пробелов; незавершённый хвост —
+ *              без пробелов, но с переводом строки в конце. Число 8 от длины
+ *              строки не зависит (проба T1: 1..70 знаков — всегда 8).
+ *              stdout и stderr хука идут в ОДИН поток в порядке печати (U1).
+ *
+ * Что запускается: ТОЛЬКО скрипт пользователя из каталога хуков приёмника
+ * (hooks/ или core.hooksPath). Системный git драйвер не зовёт — это первое
+ * и единственное место с exec в нём (см. шапку файла).
+ *
+ * Что не поддержано и названо: GIT_EXEC_PATH и GIT_PAGER наследуются от
+ * нашего процесса, а у git это его собственные значения — сравнивать их в
+ * стенде нельзя; push-опции (GIT_PUSH_OPTION_*) не передаются (у нас их нет,
+ * значение GIT_PUSH_OPTION_COUNT=0 как у git без -o); сигнал хуку не
+ * посылается при отказе другого хука.
+ */
+
+struct push_hooks {
+    char *gitdir;               /* АБСОЛЮТНЫЙ git-каталог приёмника */
+    char *dir;                  /* каталог хуков: «hooks» или core.hooksPath */
+    int from_config;            /* 1 — core.hooksPath: подсказок про бит x нет */
+    int advice_off;             /* advice.ignoredHook=false */
+};
+
+/* Каталог хуков приёмника: core.hooksPath (абсолютный или от git-каталога,
+ * проба W3) либо «hooks». */
+static void push_hooks_init(struct push_hooks *hooks, struct peer *peer)
+{
+    char value[OS_PATH_MAX];
+    char *real = peer->git_dir != NULL ? os_realpath(peer->git_dir) : NULL;
+
+    memset(hooks, 0, sizeof(*hooks));
+    hooks->gitdir = real != NULL ? real : xstrdup(peer->git_dir != NULL
+                                                  ? peer->git_dir : ".");
+    hooks->dir = xstrdup("hooks");
+    if (peer_config_get(peer, "core", "hookspath", value, sizeof(value))
+        && value[0] != '\0') {
+        free(hooks->dir);
+        hooks->dir = xstrdup(value);
+        hooks->from_config = 1;
+    }
+    /* advice.ignoredHook читает ПРИЁМНИК (у git подсказку печатает
+     * receive-pack, а он живёт своей конфигурацией — проба стенда 47.7:
+     * ключ в config источника ничего не меняет). */
+    if (peer_config_get(peer, "advice", "ignoredhook", value,
+                        sizeof(value))) {
+        int flag = 0;
+
+        if (cfg_bool_value(value, &flag) && !flag)
+            hooks->advice_off = 1;
+    }
+}
+
+static void push_hooks_free(struct push_hooks *hooks)
+{
+    free(hooks->gitdir);
+    free(hooks->dir);
+    hooks->gitdir = NULL;
+    hooks->dir = NULL;
+}
+
+/* Состояние хука: 0 — файла нет (молчание), 1 — есть, но не исполняемый
+ * (пропуск с подсказкой), 2 — запускать, 3 — каталог вместо файла (запуск
+ * даст отказ exec, как у git). rel — как у git: «hooks/<имя>» (это же и
+ * argv[0], и путь exec относительно cwd), abs — от корня ФС. */
+static int hook_status(struct push_hooks *hooks, const char *name,
+                       char *rel, size_t rel_cap, char *abs, size_t abs_cap)
+{
+    struct os_stat info;
+
+    {
+        size_t dlen = strlen(hooks->dir);
+        size_t nlen = strlen(name);
+
+        if (dlen + nlen + 2 > rel_cap || dlen + nlen + 2 > abs_cap)
+            return 0;
+        memcpy(rel, hooks->dir, dlen);
+        rel[dlen] = '/';
+        memcpy(rel + dlen + 1, name, nlen + 1);
+        if (hooks->dir[0] == '/') {
+            memcpy(abs, rel, dlen + nlen + 2);
+        } else {
+            size_t glen = strlen(hooks->gitdir);
+
+            if (glen + dlen + nlen + 3 > abs_cap)
+                return 0;
+            memcpy(abs, hooks->gitdir, glen);
+            abs[glen] = '/';
+            memcpy(abs + glen + 1, rel, dlen + nlen + 2);
+        }
+    }
+
+    if (os_stat(abs, &info) != 0)
+        return 0;
+    if (os_is_dir(&info))
+        return 3;
+    if ((info.mode & OS_MODE_EXEC_ANY) == 0) {
+        if (!hooks->from_config && !hooks->advice_off)
+            fprintf(stderr,
+                    "hint: The '%s' hook was ignored because it's not set as "
+                    "executable.\n"
+                    "hint: You can disable this warning with `git config "
+                    "set advice.ignoredHook false`.\n",
+                    rel);
+        return 1;
+    }
+    return 2;
+}
+
+/* ------- печать строк приёмника клиенту (общее место, срез 39) ---------
+ *
+ * Всё, что приходит от приёмника — вывод хуков И его собственные сообщения
+ * («error: hook declined …», «warning: updating the current branch», отказ в
+ * проверенную ветку) — у git печатает ОДИН принтер клиента (band 2). Его
+ * правила сняты пробами build/minigit-39/probe_tail.sh и probe_tail2.sh:
+ *   * «remote: » печатается ОДИН раз на строку;
+ *   * непустая ЗАВЕРШЁННАЯ строка получает 8 пробелов перед переводом строки,
+ *     пустая — ни одного (T1: 1..70 знаков — всегда ровно 8);
+ *   * незавершённый хвост остаётся ОТКРЫТЫМ: ни пробелов, ни перевода строки,
+ *     а следующая строка его ПРОДОЛЖАЕТ (проба «б»: «remote: AAAupdate echo»
+ *     с восемью пробелами уже в конце склеенной строки; «д»: то же с
+ *     «error: hook declined …»);
+ *   * собственный вывод клиента («To …», строки статуса) начинается с новой
+ *     строки, поэтому открытый хвост перед ним закрывается (проба «а»).
+ */
+static int remote_line_open;    /* «remote: » напечатан, строка не закрыта */
+static int remote_line_has_text; /* в открытой строке есть байты */
+
+/* Байты от приёмника как есть (могут содержать переводы строк). */
+static void remote_put_bytes(const char *text, size_t len)
+{
+    size_t start = 0;
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        if (text[i] != '\n')
+            continue;
+        if (!remote_line_open) {
+            fputs("remote: ", stderr);
+            remote_line_open = 1;
+            remote_line_has_text = 0;
+        }
+        if (i > start) {
+            fwrite(text + start, 1, i - start, stderr);
+            remote_line_has_text = 1;
+        }
+        if (remote_line_has_text)
+            fputs("        ", stderr);
+        fputc('\n', stderr);
+        remote_line_open = 0;
+        remote_line_has_text = 0;
+        start = i + 1;
+    }
+    if (start < len) {
+        if (!remote_line_open) {
+            fputs("remote: ", stderr);
+            remote_line_open = 1;
+            remote_line_has_text = 0;
+        }
+        fwrite(text + start, 1, len - start, stderr);
+        remote_line_has_text = 1;
+    }
+}
+
+/* Одна строка-сообщение приёмника (перевод строки добавляет принтер). */
+static void remote_put_line(const char *text)
+{
+    remote_put_bytes(text, strlen(text));
+    remote_put_bytes("\n", 1);
+}
+
+/* Закрыть открытую строку перед собственным выводом клиента. */
+static void remote_ensure_newline(void)
+{
+    if (remote_line_open) {
+        fputc('\n', stderr);
+        remote_line_open = 0;
+        remote_line_has_text = 0;
+    }
+}
+
+
+/* Окружение хука: наследуемое, переменные git перекрыты. */
+struct hook_env {
+    char **items;
+    size_t count;
+    char *own[8];
+    size_t own_count;
+};
+
+static void hook_env_push(struct hook_env *env, char *value)
+{
+    env->own[env->own_count++] = value;
+    env->items[env->count++] = value;
+    env->items[env->count] = NULL;
+}
+
+static void hook_env_build(struct hook_env *env, const char *gitdir,
+                           const char *quarantine, int with_quarantine,
+                           int push_option)
+{
+    static const char *const prefix[] = {
+        "GIT_DIR=",
+        "GIT_OBJECT_DIRECTORY=",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES=",
+        "GIT_QUARANTINE_PATH=",
+        "GIT_PUSH_OPTION_COUNT="
+    };
+    size_t total = 0;
+    size_t i;
+    size_t n = 0;
+    extern char **environ;
+
+    memset(env, 0, sizeof(*env));
+    while (environ != NULL && environ[total] != NULL)
+        total++;
+    env->items = xmalloc(sizeof(*env->items) * (total + 8));
+    env->items[0] = NULL;
+    for (i = 0; i < total; i++) {
+        size_t k;
+        int skip = 0;
+
+        for (k = 0; k < sizeof(prefix) / sizeof(prefix[0]); k++) {
+            if (strncmp(environ[i], prefix[k], strlen(prefix[k])) == 0) {
+                skip = 1;
+                break;
+            }
+        }
+        if (skip)
+            continue;
+        env->items[n++] = environ[i];
+        env->items[n] = NULL;
+    }
+    hook_env_push(env, xstrdup("GIT_DIR=."));
+    if (with_quarantine && quarantine != NULL) {
+        char *value;
+
+        value = xmalloc(strlen(quarantine) + 32);
+        sprintf(value, "GIT_OBJECT_DIRECTORY=%s", quarantine);
+        hook_env_push(env, value);
+        value = xmalloc(strlen(quarantine) + 32);
+        sprintf(value, "GIT_QUARANTINE_PATH=%s", quarantine);
+        hook_env_push(env, value);
+        value = xmalloc(strlen(gitdir) + 48);
+        sprintf(value, "GIT_ALTERNATE_OBJECT_DIRECTORIES=%s/./objects", gitdir);
+        hook_env_push(env, value);
+    }
+    if (push_option)
+        hook_env_push(env, xstrdup("GIT_PUSH_OPTION_COUNT=0"));
+}
+
+static void hook_env_free(struct hook_env *env)
+{
+    size_t i;
+
+    for (i = 0; i < env->own_count; i++)
+        free(env->own[i]);
+    free(env->items);
+    env->items = NULL;
+    env->count = 0;
+    env->own_count = 0;
+}
+
+/* Запустить хук приёмника: 1 — запускали (*code — код выхода, при отказе
+ * exec — 1, как у git), 0 — хука нет или он не исполняемый (пропуск). */
+static int hook_run(struct push_hooks *hooks, const char *name,
+                    char *const *extra, size_t nextra,
+                    const char *input, size_t input_len,
+                    const char *quarantine, int with_quarantine,
+                    int push_option, int *code)
+{
+    char rel[OS_PATH_MAX * 2];
+    char abs[OS_PATH_MAX * 2];
+    struct os_spawn_req req;
+    struct os_spawn sp;
+    struct hook_env env;
+    char **argv;
+    char chunk[4096];
+    size_t in_done = 0;
+    size_t i;
+    int state;
+    int got = 0;
+
+    *code = 0;
+    state = hook_status(hooks, name, rel, sizeof(rel), abs, sizeof(abs));
+    if (state == 0 || state == 1)
+        return 0;
+    argv = xmalloc(sizeof(*argv) * (nextra + 2));
+    argv[0] = rel;
+    for (i = 0; i < nextra; i++)
+        argv[i + 1] = extra[i];
+    argv[nextra + 1] = NULL;
+    hook_env_build(&env, hooks->gitdir, quarantine, with_quarantine,
+                   push_option);
+    memset(&req, 0, sizeof(req));
+    req.path = rel;
+    req.argv = argv;
+    req.envp = env.items;
+    req.dir = hooks->gitdir;
+    os_spawn_init(&sp);
+    sp.in = input;
+    sp.in_len = input_len;
+    if (os_spawn_start(&sp, &req) != 0) {
+        int saved = errno;
+
+        free(argv);
+        hook_env_free(&env);
+        fatal("cannot run hook '%s': %s", rel, strerror(saved));
+    }
+    {
+        int exec_errno = os_spawn_exec_errno(&sp);
+
+        if (exec_errno != 0) {
+            fprintf(stderr, "fatal: cannot exec '%s': %s\n", rel,
+                    strerror(exec_errno));
+            os_spawn_close(&sp);
+            os_spawn_wait(&sp, &got);
+            *code = got != 0 ? got : 1;
+            free(argv);
+            hook_env_free(&env);
+            return 1;
+        }
+    }
+    if (input_len == 0) {
+        os_close(sp.in_fd);
+        sp.in_fd = -1;
+    }
+    for (;;) {
+        int r_ready = 0;
+        int w_ready = 0;
+        int writing;
+        int ready;
+
+        writing = sp.in_fd >= 0 && in_done < input_len;
+        if (sp.out_fd < 0 && !writing)
+            break;
+        ready = os_poll2(sp.out_fd, writing ? sp.in_fd : -1, &r_ready,
+                         &w_ready, 1000);
+        if (ready < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (w_ready) {
+            long wrote = os_write(sp.in_fd, (const char *)input + in_done,
+                                  input_len - in_done);
+
+            if (wrote > 0) {
+                in_done += (size_t)wrote;
+            } else if (wrote < 0 && (errno == EINTR || errno == EAGAIN)) {
+                /* повторим на следующем витке */
+            } else {
+                in_done = input_len;    /* труба закрыта — писать некуда */
+            }
+            if (in_done >= input_len) {
+                os_close(sp.in_fd);
+                sp.in_fd = -1;
+            }
+        }
+        if (r_ready) {
+            long got_bytes = os_read(sp.out_fd, chunk, sizeof(chunk));
+
+            if (got_bytes > 0) {
+                remote_put_bytes(chunk, (size_t)got_bytes);
+            } else if (got_bytes == 0) {
+                os_close(sp.out_fd);
+                sp.out_fd = -1;
+            } else if (errno != EINTR && errno != EAGAIN) {
+                os_close(sp.out_fd);
+                sp.out_fd = -1;
+            }
+        }
+    }
+    os_spawn_close(&sp);
+    os_spawn_wait(&sp, &got);
+    *code = got;
+    free(argv);
+    hook_env_free(&env);
+    return 1;
+}
+
+/* Текст портянки «<old> <new> <ref>\n» для pre-receive и post-receive. */
+struct hook_text {
+    char *data;
+    size_t len;
+    size_t cap;
+};
+
+static void hook_text_add(struct hook_text *buf, const char *text)
+{
+    size_t len = strlen(text);
+
+    if (buf->len + len + 1 > buf->cap) {
+        size_t want = buf->cap > 0 ? buf->cap * 2 : 256;
+
+        while (want < buf->len + len + 1)
+            want *= 2;
+        buf->data = xrealloc(buf->data, want);
+        buf->cap = want;
+    }
+    memcpy(buf->data + buf->len, text, len);
+    buf->len += len;
+    buf->data[buf->len] = '\0';
+}
+
+static void hook_text_free(struct hook_text *buf)
+{
+    free(buf->data);
+    buf->data = NULL;
+    buf->len = 0;
+    buf->cap = 0;
+}
+
+/* Карантин приёмника: objects/tmp_objdir-incoming-XXXXXX (имя — как у git;
+ * шесть последних знаков случайны, стенд их нормализует). */
+static char *quarantine_create(struct push_hooks *hooks)
+{
+    char *path = xmalloc(strlen(hooks->gitdir) + 64);
+
+    sprintf(path, "%s/./objects/tmp_objdir-incoming-XXXXXX", hooks->gitdir);
+    if (os_mkdtemp(path) != 0) {
+        int saved = errno;
+
+        free(path);
+        fatal("cannot create temporary object directory: %s",
+              strerror(saved));
+    }
+    return path;
+}
+
+/* Перенести содержимое карантина в objects/ (как tmp_objdir_migrate у git):
+ * каталоги создаются, файлы переименовываются, уже существующие
+ * пропускаются (объект тот же — имя его и есть SHA). */
+static void quarantine_migrate(const char *quarantine, const char *gitdir)
+{
+    char *target_root = join_path(gitdir, "objects");
+    char **dirs = xmalloc(sizeof(*dirs));
+    size_t count = 0;
+    size_t i;
+
+    dirs[count++] = xstrdup("");
+    for (i = 0; i < count; i++) {
+        char *dir = join_path(quarantine, dirs[i]);
+        struct os_dir *handle = os_opendir(dir);
+
+        if (handle == NULL) {
+            free(dir);
+            continue;
+        }
+        for (;;) {
+            struct os_dirent *item = os_readdir(handle);
+            char *from;
+            char *to;
+            char *rel;
+            struct os_stat info;
+
+            if (item == NULL)
+                break;
+            if (strcmp(item->d_name, ".") == 0
+                || strcmp(item->d_name, "..") == 0)
+                continue;
+            rel = dirs[i][0] != '\0' ? join_path(dirs[i], item->d_name)
+                                     : xstrdup(item->d_name);
+            from = join_path(quarantine, rel);
+            to = join_path(target_root, rel);
+            if (os_stat(from, &info) == 0 && os_is_dir(&info)) {
+                if (os_mkdir(to, 0777) != 0 && errno != EEXIST)
+                    fatal("cannot create directory '%s': %s", to,
+                          strerror(errno));
+                dirs = xrealloc(dirs, (count + 1) * sizeof(*dirs));
+                dirs[count++] = xstrdup(rel);
+            } else if (os_rename(from, to) != 0) {
+                int saved = errno;
+
+                if (saved != ENOENT && saved != EEXIST
+                    && saved != ENOTEMPTY)
+                    fatal("cannot move '%s' to '%s': %s", from, to,
+                          strerror(saved));
+                os_unlink(from);
+            }
+            free(from);
+            free(to);
+            free(rel);
+        }
+        os_closedir(handle);
+        free(dir);
+    }
+    for (i = 0; i < count; i++)
+        free(dirs[i]);
+    free(dirs);
+    free(target_root);
+}
+
+/* ---- хуки в потоке push ---------------------------------------------- */
+
+/* Строка портянки для pre/post-receive: «<old> <new> <ref>». */
+static void push_hook_line(struct peer *peer, const struct transport_op *op,
+                           char *line, size_t cap)
+{
+    char old_hex[41];
+
+    if (!set_lookup(&peer->set, op->target, old_hex))
+        memcpy(old_hex, reflog_null_hex, 41);
+    snprintf(line, cap, "%s %s %s\n", old_hex,
+             op->action == 2 ? reflog_null_hex : op->hex, op->target);
+}
+
+/* Ссылка отклоняется приёмником: строка статуса как у git. */
+static void push_reject(struct transport_op *op, const char *note)
+{
+    op->action = 0;
+    op->hold = 0;
+    op->code = '!';
+    snprintf(op->summary, sizeof(op->summary), "[remote rejected]");
+    op->note = xstrdup(note);
+}
+
+/* pre-receive, перенос карантина и update-хуки. 1 — хоть одна ссылка
+ * отклонена приёмником (push тогда завершается кодом 1). */
+static int push_hooks_before(struct push_hooks *hooks, struct peer *peer,
+                             struct transport_ops *ops,
+                             const char *quarantine, int deny_advice)
+{
+    struct hook_text sent;
+    size_t j;
+    int refused = 0;
+    int code = 0;
+
+    memset(&sent, 0, sizeof(sent));
+    for (j = 0; j < ops->count; j++) {
+        struct transport_op *op = &ops->items[j];
+        char line[192];
+
+        if (op->action == 0 && !op->hold)
+            continue;
+        push_hook_line(peer, op, line, sizeof(line));
+        hook_text_add(&sent, line);
+    }
+    if (sent.len > 0
+        && hook_run(hooks, "pre-receive", NULL, 0, sent.data, sent.len,
+                    quarantine, 1, 1, &code) && code != 0) {
+        for (j = 0; j < ops->count; j++) {
+            if (ops->items[j].action == 0 && !ops->items[j].hold)
+                continue;
+            push_reject(&ops->items[j], "pre-receive hook declined");
+        }
+        refused = 1;
+    }
+    hook_text_free(&sent);
+    if (refused)
+        return 1;
+    /* Объекты переезжают в objects/ ДО update-хуков: у git карантин
+     * переносится сразу после pre-receive, поэтому отклонённая update-хуком
+     * (или проверенной веткой) ссылка объекты УЖЕ оставляет (пробы X1, X2). */
+    if (quarantine != NULL)
+        quarantine_migrate(quarantine, hooks->gitdir);
+    for (j = 0; j < ops->count; j++) {
+        struct transport_op *op = &ops->items[j];
+        char old_hex[41];
+        char *args[3];
+
+        if (op->action == 0 && !op->hold)
+            continue;
+        if (op->hold) {
+            /* проверенная ветка не-голого приёмника: отказ печатается здесь,
+             * после pre-receive, и update-хука эта ссылка не получает */
+            push_denied_checked_out(op->target, deny_advice);
+            op->action = 0;
+            continue;
+        }
+        if (op->warn_branch)
+            remote_put_line("warning: updating the current branch");
+        if (!set_lookup(&peer->set, op->target, old_hex))
+            memcpy(old_hex, reflog_null_hex, 41);
+        args[0] = op->target;
+        args[1] = old_hex;
+        args[2] = op->action == 2 ? (char *)reflog_null_hex : op->hex;
+        code = 0;
+        if (hook_run(hooks, "update", args, 3, NULL, 0, NULL, 0, 0, &code)
+            && code != 0) {
+            {
+                char message[256];
+
+                snprintf(message, sizeof(message),
+                         "error: hook declined to update %s", op->target);
+                remote_put_line(message);
+            }
+            push_reject(op, "hook declined");
+            refused = 1;
+        }
+    }
+    return refused;
+}
+
+/* post-receive и post-update — только для принятых ссылок; их коды на исход
+ * push не влияют (проба H6). */
+static void push_hooks_after(struct push_hooks *hooks, struct peer *peer,
+                             struct transport_ops *ops)
+{
+    struct hook_text accepted;
+    char **names;
+    size_t count = 0;
+    size_t j;
+    int code = 0;
+
+    memset(&accepted, 0, sizeof(accepted));
+    names = xmalloc(sizeof(*names) * (ops->count + 1));
+    for (j = 0; j < ops->count; j++) {
+        struct transport_op *op = &ops->items[j];
+        char line[192];
+
+        if (op->action == 0)
+            continue;
+        push_hook_line(peer, op, line, sizeof(line));
+        hook_text_add(&accepted, line);
+        names[count++] = op->target;
+    }
+    names[count] = NULL;
+    if (count > 0) {
+        hook_run(hooks, "post-receive", NULL, 0, accepted.data, accepted.len,
+                 NULL, 0, 1, &code);
+        code = 0;
+        hook_run(hooks, "post-update", names, count, NULL, 0, NULL, 0, 0,
+                 &code);
+    }
+    hook_text_free(&accepted);
+    free(names);
+}
+
 static int cmd_push(int argc, char **argv)
 {
     int quiet = 0;
@@ -25606,7 +26943,9 @@ static int cmd_push(int argc, char **argv)
     int rejected = 0;
     int fetch_first = 0;
     int any_wildcard = 0;
-    int warn_checked_out = 0;
+    int warn_branch_pending = 0;   /* срез 39: печатать на приёмнике */
+    int deny_advice = 0;           /* срез 39: длинный совет git об отказе */
+    char checked_out_ref[512] = ""; /* срез 39: ссылка проверенной ветки */
     int rejected_current = 0;
     char sender_head[512];
     int have_sender_head = 0;
@@ -25848,7 +27187,8 @@ static int cmd_push(int argc, char **argv)
                 op = ops_push(&ops);
                 op->code = '-';
                 snprintf(op->summary, sizeof(op->summary), "[deleted]");
-                op->remote = xstrdup(match->dst);
+                /* git печатает имя без refs/heads//refs/tags/ (проба Y4) */
+                op->remote = xstrdup(transport_pretty(match->dst));
                 op->local = NULL;
                 op->action = 2;
                 op->target = xstrdup(match->dst);
@@ -25861,7 +27201,10 @@ static int cmd_push(int argc, char **argv)
             if (have_head && strcmp(head_ref, match->dst) == 0
                 && (!have_old || strcmp(old, match->sha) != 0)) {
                 if (!deny_allow) {
-                    push_denied_checked_out(match->dst, deny[0] == '\0');
+                    /* Срез 39: сам отказ печатается НА ПРИЁМНИКЕ — после
+                     * pre-receive и до update (проба W1: pre-receive видит
+                     * и эту ссылку, а вывод отказа идёт после неё). */
+                    deny_advice = deny[0] == '\0';
                     op = ops_push(&ops);
                     op->code = '!';
                     snprintf(op->summary, sizeof(op->summary),
@@ -25869,11 +27212,17 @@ static int cmd_push(int argc, char **argv)
                     op->remote = xstrdup(transport_pretty(match->src));
                     op->local = xstrdup(transport_pretty(match->dst));
                     op->note = xstrdup("branch is currently checked out");
+                    op->target = xstrdup(match->dst);
+                    op->hold = 1;
+                    memcpy(op->hex, match->sha, 41);
                     failed = 1;
-                    continue;   /* советов git тут не печатает (проба R5) */
+                    continue;
                 }
-                if (deny_warn)
-                    warn_checked_out = 1;
+                if (deny_warn) {
+                    warn_branch_pending = 1;
+                    snprintf(checked_out_ref, sizeof(checked_out_ref), "%s",
+                             match->dst);
+                }
             }
             if (!have_old) {
                 op = ops_push(&ops);
@@ -25949,6 +27298,15 @@ static int cmd_push(int argc, char **argv)
             memcpy(op->hex, match->sha, 41);
         }
     }
+    /* срез 39: предупреждение «updating the current branch» печатается на
+     * приёмнике — перед update-хуком этой ссылки (проба R2). */
+    if (warn_branch_pending) {
+        for (j = 0; j < ops.count; j++) {
+            if (ops.items[j].target != NULL
+                && strcmp(ops.items[j].target, checked_out_ref) == 0)
+                ops.items[j].warn_branch = 1;
+        }
+    }
     /* ---- автоследование annotated тегов, достижимых от отправляемого ---- */
     if (follow_tags) {
         size_t k;
@@ -25989,6 +27347,24 @@ static int cmd_push(int argc, char **argv)
                     continue;   /* git в этом случае молчит (проба L) */
                 }
             }
+            /* Явный refspec на этот же тег уже дал строку — второй раз не
+             * пушим: у git тег уходит ОДНОЙ строкой статуса (сверка с git
+             * на push явного annotated-тега при push.followTags=true,
+             * build/minigit-39/smoke_tag.sh). Найдено стендом 47 среза 39. */
+            {
+                size_t k;
+                int already = 0;
+
+                for (k = 0; k < ops.count; k++) {
+                    if (ops.items[k].target != NULL
+                        && strcmp(ops.items[k].target, entry->name) == 0)
+                        already = 1;
+                }
+                if (already) {
+                    tag_chain_free(&chain);
+                    continue;
+                }
+            }
             for (j = 0; j < chain.count; j++) {
                 struct transfer_obj *item = &chain.items[j];
                 unsigned char *copy = xmalloc((size_t)item->len + 1);
@@ -26008,55 +27384,95 @@ static int cmd_push(int argc, char **argv)
             tag_chain_free(&chain);
         }
     }
-    /* ---- запись у приёмника ---- */
+    /* ---- приёмник: карантин, объекты и хуки (срез 39) ----
+     *
+     * Порядок снят пробами git 2.53.0: объекты уезжают в карантин, затем
+     * pre-receive по всем отправленным ссылкам, затем ПЕРЕНОС карантина в
+     * objects/, затем update-хуки по ссылкам, затем запись ссылок и журналов,
+     * затем post-receive и post-update (build/minigit-39/probe_hooks*.log).
+     */
     peer_ctx_begin(&peer, &saved);
-    for (j = 0; j < xfer.count; j++) {
-        struct transfer_obj *item = &xfer.items[j];
-
-        if (transport_have_object(&peer.store, item->hex))
-            continue;
-        object_write(&peer.store, (int)item->type, item->body, item->len,
-                     item->hex);
-    }
     {
+        struct push_hooks hooks;
+        char *quarantine = NULL;
         int peer_is_git = peer.kind == PEER_GIT;
-
-        /* Одна и та же ссылка может прийти двумя строками (явный refspec и
-         * автоследование annotated тега): у git запись журнала одна, поэтому
-         * повтор по тому же имени пропускается. */
-        const char **logged = xmalloc(sizeof(*logged) * ops.count);
-        size_t logged_count = 0;
+        int sending = 0;
+        int need_objects = 0;
 
         for (j = 0; j < ops.count; j++) {
-            struct transport_op *op = &ops.items[j];
-
-            if (op->action == 1) {
-                char old_hex[41];
-                size_t k;
-                int seen = 0;
-
-                for (k = 0; k < logged_count; k++) {
-                    if (strcmp(logged[k], op->target) == 0)
-                        seen = 1;
-                }
-                if (!set_lookup(&peer.set, op->target, old_hex))
-                    memcpy(old_hex, reflog_null_hex, 41);
-                transport_ref_put(peer_is_git, peer.refs_dir, op->target,
-                                  op->hex);
-                if (!seen) {
-                    push_reflog(&peer, op->target, old_hex, op->hex);
-                    logged[logged_count++] = op->target;
-                }
-            } else if (op->action == 2) {
-                char old_hex[41];
-
-                if (!set_lookup(&peer.set, op->target, old_hex))
-                    memcpy(old_hex, reflog_null_hex, 41);
-                transport_ref_delete(peer_is_git, peer.refs_dir, op->target);
-                push_reflog(&peer, op->target, old_hex, reflog_null_hex);
-            }
+            if (ops.items[j].action != 0 || ops.items[j].hold)
+                sending = 1;
+            if (ops.items[j].action == 1 || ops.items[j].hold)
+                need_objects = 1;
         }
-        free(logged);
+        push_hooks_init(&hooks, &peer);
+        /* Карантин git заводит, только когда есть НЕ-удаляющая команда
+         * (проба Y1: push из одних удалений идёт вообще без карантина, а
+         * GIT_QUARANTINE_PATH у хука пуста; Y2/Y3 — есть). */
+        if (peer_is_git && need_objects) {
+            quarantine = quarantine_create(&hooks);
+            git_loose_write_dir = quarantine;
+        }
+        for (j = 0; j < xfer.count; j++) {
+            struct transfer_obj *item = &xfer.items[j];
+
+            if (transport_have_object(&peer.store, item->hex))
+                continue;
+            object_write(&peer.store, (int)item->type, item->body, item->len,
+                         item->hex);
+        }
+        git_loose_write_dir = NULL;
+        if (peer_is_git && sending
+            && push_hooks_before(&hooks, &peer, &ops, quarantine, deny_advice))
+            failed = 1;
+        {
+            /* Одна и та же ссылка может прийти двумя строками (явный refspec
+             * и автоследование annotated тега): у git запись журнала одна,
+             * поэтому повтор по тому же имени пропускается. */
+            const char **logged = xmalloc(sizeof(*logged) * (ops.count + 1));
+            size_t logged_count = 0;
+
+            for (j = 0; j < ops.count; j++) {
+                struct transport_op *op = &ops.items[j];
+
+                if (op->action == 1) {
+                    char old_hex[41];
+                    size_t k;
+                    int seen = 0;
+
+                    for (k = 0; k < logged_count; k++) {
+                        if (strcmp(logged[k], op->target) == 0)
+                            seen = 1;
+                    }
+                    if (!set_lookup(&peer.set, op->target, old_hex))
+                        memcpy(old_hex, reflog_null_hex, 41);
+                    transport_ref_put(peer_is_git, peer.refs_dir, op->target,
+                                      op->hex);
+                    if (!seen) {
+                        push_reflog(&peer, op->target, old_hex, op->hex);
+                        logged[logged_count++] = op->target;
+                    }
+                } else if (op->action == 2) {
+                    char old_hex[41];
+
+                    if (!set_lookup(&peer.set, op->target, old_hex))
+                        memcpy(old_hex, reflog_null_hex, 41);
+                    transport_ref_delete(peer_is_git, peer.refs_dir,
+                                         op->target);
+                    push_reflog(&peer, op->target, old_hex, reflog_null_hex);
+                }
+            }
+            free(logged);
+        }
+        if (peer_is_git && sending)
+            push_hooks_after(&hooks, &peer, &ops);
+        if (quarantine != NULL) {
+            /* остаток карантина (отказ или пустой перенос) снимается: у git
+             * после переноса там остаются только пустые каталоги */
+            os_rmtree(quarantine);
+            free(quarantine);
+        }
+        push_hooks_free(&hooks);
     }
     peer_ctx_end(&saved);
     /* ---- вывод ----
@@ -26067,6 +27483,9 @@ static int cmd_push(int argc, char **argv)
     {
         int any = 0;
 
+        /* Открытый хвост вывода хука закрывается перед собственным выводом
+         * клиента (проба «а» build/minigit-39/probe_tail.sh). */
+        remote_ensure_newline();
         for (j = 0; j < ops.count; j++) {
             if (ops.items[j].code != '\0')
                 any = 1;
@@ -26079,9 +27498,6 @@ static int cmd_push(int argc, char **argv)
         } else if (any) {
             int pass;
 
-            if (warn_checked_out)
-                fputs("remote: warning: updating the current branch        "
-                      "\n", stderr);
             fprintf(stderr, "To %s\n", spec);
             for (pass = 0; pass < 2; pass++) {
                 for (j = 0; j < ops.count; j++) {
@@ -27018,11 +28434,12 @@ static unsigned char *gc_mtimes_build(const struct gc_pack *pack,
 
 /* Файл драйвера: временный .mgtmp в каталоге и rename (как прочие записи). */
 static void gc_file_write(const char *dir, const char *name,
-                          const unsigned char *data, size_t len)
+                          const unsigned char *data, size_t len,
+                          unsigned component)
 {
     char *path = join_path(dir, name);
 
-    write_atomic(dir, path, data, len);
+    write_atomic_component(dir, path, data, len, component);
     free(path);
 }
 
@@ -27038,19 +28455,23 @@ static void gc_write_pack(const char *objects_root, struct gc_pack *pack)
     size_t extra_len = 0;
 
     snprintf(name, sizeof(name), "pack-%s.pack", pack->hex);
-    gc_file_write(pack_dir, name, pack->buf, pack->len);
+    gc_file_write(pack_dir, name, pack->buf, pack->len,
+                 FSYNC_CMP_PACK);
     extra = gc_idx_build(pack, &extra_len);
     snprintf(name, sizeof(name), "pack-%s.idx", pack->hex);
-    gc_file_write(pack_dir, name, extra, extra_len);
+    gc_file_write(pack_dir, name, extra, extra_len,
+                 FSYNC_CMP_PACK_METADATA);
     free(extra);
     extra = gc_rev_build(pack, &extra_len);
     snprintf(name, sizeof(name), "pack-%s.rev", pack->hex);
-    gc_file_write(pack_dir, name, extra, extra_len);
+    gc_file_write(pack_dir, name, extra, extra_len,
+                  FSYNC_CMP_PACK_METADATA);
     free(extra);
     if (pack->cruft) {
         extra = gc_mtimes_build(pack, &extra_len);
         snprintf(name, sizeof(name), "pack-%s.mtimes", pack->hex);
-        gc_file_write(pack_dir, name, extra, extra_len);
+        gc_file_write(pack_dir, name, extra, extra_len,
+                      FSYNC_CMP_PACK_METADATA);
         free(extra);
     }
     free(pack_dir);
@@ -27764,7 +29185,7 @@ static void gc_info_packs(const char *objects_root, const char *first,
         bytebuf_add(&body, ".pack\n", 6);
     }
     bytebuf_add(&body, "\n", 1);
-    gc_file_write(info_dir, "packs", body.data, body.len);
+    gc_file_write(info_dir, "packs", body.data, body.len, 0);
     free(body.data);
     mg_list_free(&names);
     free(info_dir);

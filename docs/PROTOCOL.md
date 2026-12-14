@@ -5034,3 +5034,212 @@ stdout, stderr без строк тегов дословно, строки те�
 поколений версии 2 (corrected commit date: `GDA2`/`GDAT` не разбираются — при них номер из
 `CDAT` равен INFINITY и отсечения просто нет), обход по позициям графа (94.5),
 `--octopus`/`--independent`/`--fork-point` (как и было — отказ 129 с причиной).
+
+## 95. Этап 85: сброс на диск и хуки приёмника (срез 39, долг C-10)
+
+Задача `tasks/minigit-39.md`. Долг C-10 («хуки приёмника, fsync и атомарность
+«по-гитовски» не поддерживаются») закрыт в драйвере: ядро (`src/*`) не тронуто. Сначала
+пробы git 2.53.0 (strace по операциям и восемь пробегов по хукам), потом реализация через слой
+ОС, затем стенд 47. Поведение без хуков и с умолчаниями `core.fsync` совпадает с git байт в
+байт — это главное требование: набор по умолчанию у git не сбрасывает ни свободные объекты, ни
+ссылки, поэтому обычный push и запись объектов идут ровно как до среза (ни одного лишнего
+fsync, те же байты на диске).
+
+### 95.1. Проба 1: что git сбрасывает на самом деле (strace)
+
+Пробы — `build/minigit-39/probe_fsync.sh`, `probe_fsync_matrix.sh`,
+`probe_fsync_cfg.sh`, `probe_fsync_order.sh` (полные логи там же;
+`strace -f -y -e trace=fsync,fdatasync,sync_file_range`). Таблица «операция → fsync» при
+пустой конфигурации:
+
+| операция | файлы, которые git сбрасывает по умолчанию | компонент |
+| --- | --- | --- |
+| `hash-object -w`, `commit-tree`, `mktree`, fast-import | нет | loose-object |
+| `update-ref` (ссылка), `pack-refs --all` (packed-refs) | нет | reference |
+| reflog (`logs/…`) | **нет и при `core.fsync=all`** | — (у git компонента нет) |
+| `gc`: `.pack` | **да** | pack |
+| `gc`: `.idx`, `.rev`, `.mtimes` | **да** | pack-metadata |
+| `commit-graph write` | **да** | commit-graph |
+| index (`git add`, `git commit`) | нет | index |
+| `config`, `objects/info/packs`, `FETCH_HEAD`, бандл | нет и при `all` | — |
+
+То есть умолчание платформы — `pack|pack-metadata|commit-graph` (проба M4:
+`core.fsync=pack`, `=pack-metadata`, `=commit-graph`,
+`=derived-metadata` и пустое значение дают один и тот же набор, а `=none` — ни
+одного вызова). Порядок — сброс ВРЕМЕННОГО файла ДО `rename` (`objects/<xx>/tmp_obj_*`,
+`refs/…lock`, `packed-refs.new`, `tmp_pack/tmp_idx/tmp_rev`).
+**Каталоги git не сбрасывает ни в одной пробе** (M8 — весь список fsync при
+`core.fsync=all` на `gc`): отдельного сброса каталога после rename у него нет.
+
+Разбор значения (пробы C1–C4, `probe_fsync_order.log`): каждая строка `core.fsync`
+применяется к НАКОПЛЕННОМУ набору в порядке конфигурации — файлы (global → local), затем
+`-c` поверх них; `none` обнуляет, `-имя` снимает, пустое значение
+возвращает умолчание, агрегаты (`objects`, `derived-metadata`,
+`committed`, `added`, `all`) раскрываются; неизвестное имя —
+`warning: ignoring unknown core.fsync component '<имя>'` и пропуск; устаревший
+`core.fsyncObjectFiles=true` даёт `loose-object`, а при любом значении печатает
+`warning: core.fsyncObjectFiles is deprecated; use core.fsync instead` — ровно ОДИН
+раз на процесс, даже если ключ задан трижды (T6).
+
+`core.fsyncMethod` (M5, M6): `fsync` — обычный `fsync`;
+`writeout-only` — `sync_file_range(fd, 0, 0, WAIT_BEFORE|WRITE|WAIT_AFTER)`;
+`batch` — по `sync_file_range` на объект плюс ОДИН полный `fsync`
+пустого файла в `objects/tmp_objdir-bulk-fsync-XXXX/` в конце операции; неизвестное
+значение — `warning: ignoring unknown core.fsyncMethod value '<v>'`.
+
+### 95.2. Проба 2: хуки приёмника — порядок, вход, окружение, коды
+
+Пробы — `build/minigit-39/probe_hooks.sh`, `probe_hooks2.sh` …
+`probe_hooks12.py` (логи рядом).
+
+Порядок (Q1, W1, T3, U2):
+
+1. **pre-receive** — один раз на push, stdin: строки `<old> <new> <ref>` ВСЕХ
+   отправленных ссылок (в том числе той, которую потом отклонит
+   `denyCurrentBranch` — W1);
+2. **перенос карантина** в `objects/` — до update-хуков, поэтому объекты остаются даже
+   у отклонённой позже ссылки (X1, X2: 3 → 6 объектов при отказе
+   `denyCurrentBranch`, 0 → 9 при отказе update-хука), а при отказе pre-receive
+   карантин выбрасывается целиком (X3, T2);
+3. **update** — по ссылке, в порядке команд: argv `<ref> <old> <new>`, stdin пуст;
+   отклонённая (проверенной веткой или кодом) ссылка update-хука НЕ получает и в post-*
+   не попадает;
+4. **запись ссылок и журналов**;
+5. **post-receive** — stdin: только ПРИНЯТЫЕ ссылки; **post-update** — argv: имена принятых.
+
+Окружение: cwd = git-каталог приёмника (для неголого это `<repo>/.git` — проба V1),
+`GIT_DIR=.`; у pre-receive дополнительно `GIT_OBJECT_DIRECTORY` =
+`GIT_QUARANTINE_PATH` = `<gitdir>/./objects/tmp_objdir-incoming-XXXXXX` и
+`GIT_ALTERNATE_OBJECT_DIRECTORIES` = `<gitdir>/./objects`;
+`GIT_PUSH_OPTION_COUNT=0` — у pre-receive и post-receive. У update и post-update
+переменных карантина НЕТ. Карантин заводится только когда есть НЕ-удаляющая команда: push из
+одних удалений идёт вообще без каталога и с пустой `GIT_QUARANTINE_PATH` (Y1 против
+Y2/Y3).
+
+Коды: `pre-receive != 0` — отказ всему пушу, клиент видит
+`! [remote rejected] <ref> <ref> (pre-receive hook declined)` и код 1;
+`update != 0` — отказ одной ссылке (`remote: error: hook declined to update
+<ref>` и `(hook declined)` в строке статуса); коды post-receive и post-update на
+исход не влияют (H6). Неисполняемый файл — хук молча пропускается, клиенту две строки
+`hint: The 'hooks/pre-receive' hook was ignored because it's not set as executable.`
+и `hint: You can disable this warning with ... advice.ignoredHook false` БЕЗ префикса
+`remote:` (band 1), ключ `advice.ignoredHook=false` их глушит (и читается у
+ПРИЁМНИКА); каталог вместо файла — `fatal: cannot exec 'hooks/pre-receive': Permission
+denied` и отказ как при коде != 0; `*.sample` хуком не считается;
+`core.hooksPath` (абсолютный или относительный — от git-каталога, W3) подсказку про
+бит x не печатает.
+
+Вывод хука уходит клиенту СТРОКАМИ: `remote: <строка>` плюс **8 пробелов** (T1/R1:
+от 1 до 70 знаков — всегда ровно 8), пустая строка — без них, незавершённый хвост — без них и
+без перевода строки, но остаётся ОТКРЫТОЙ — следующая строка приёмника её ПРОДОЛЖАЕТ
+(probe_tail.sh: «remote: AAAupdate echo» с восемью пробелами уже в конце склеенной строки,
+то же с «error: hook declined …»); собственный вывод клиента («To …», строки статуса)
+начинается с новой строки, поэтому открытый хвост перед ним закрывается. stdout и stderr
+хука идут в ОДИН поток в порядке печати (U1). Строка
+удаления показывает имя без префикса: ` - [deleted]         gone` (Y4).
+
+### 95.3. Что сделано в драйвере
+
+**Слой ОС** (срез 35 — все POSIX-вызовы только в нём) получил: `os_fsync`,
+`os_writeout_only` (`sync_file_range`; в glibc объявлена только при
+`_GNU_SOURCE`, поэтому номер системного вызова зовётся напрямую),
+`os_mkdtemp`, `os_rmtree`, `os_spawn_start`/
+`os_spawn_exec_errno`/`os_spawn_wait`/`os_spawn_close` и
+`os_poll2`. Это **первый exec в драйвере**: `os_spawn` — fork+exec со stdin
+из памяти, cwd в git-каталоге и stdout+stderr в одну трубу; отказ exec доезжает до
+вызывающего через трубу с `CLOEXEC` (поэтому печатается то же `cannot exec …`,
+что у git, а не догадка по коду 127), `SIGPIPE` на запись в трубу уже вышедшего хука
+игнорируется. Независимости от системного git это не затрагивает: запускаются ТОЛЬКО скрипты
+пользователя из каталога хуков, и только в push. Стенд «независимость» переписан строже по
+смыслу: `system`/`popen` запрещены совсем, `fork`/
+`exec*` разрешены ровно внутри блока `os_spawn`, а
+`os_spawn_start` вызывается ровно из одного места (`hook_run`) — четыре
+отдельные проверки вместо прежней одной.
+
+**Правило fsync** — `fsync_file(fd, компонент, путь)`: набор компонентов считается по
+конфигурации (своей или ПРИЁМНИКА — при push пишем в него, значит читаем его
+`core.fsync`; «-c» приёмнику git не передаёт), метод — `core.fsyncMethod`;
+ошибку файловой системы, не умеющей сброс (`EINVAL`/`ENOTSUP`/
+`EROFS`), переживаем молча, прочие — `fatal`. Вызовы стоят ровно там, где их
+делает git: свободный объект (до `rename`), лок ссылки, `packed-refs`,
+`.pack` (компонент pack) и `.idx`/`.rev`/`.mtimes`
+(pack-metadata) в `gc`. `write_atomic` получил вариант с компонентом; у всех
+прочих записей (FETCH_HEAD, сводный `refs.list` своего хранилища, журналы,
+`objects/info/packs`, config, бандл) компонент 0 — их git тоже не сбрасывает.
+
+**Печать клиенту** — одно место для ВСЕГО, что приходит от приёмника: вывод хуков и его
+собственные сообщения (отказ в проверенную ветку, «warning: updating the current branch»,
+«error: hook declined …»). Принтер (`remote_put_bytes`/`remote_put_line`/`remote_ensure_newline`)
+печатает «remote: » один раз на строку, добавляет 8 пробелов перед переводом строки
+непустой строки и оставляет незавершённый хвост открытым — ровно как клиент git.
+
+**Хуки приёмника** — `push_hooks_init` (каталог хуков и `core.hooksPath`,
+`advice.ignoredHook`), `hook_status` (нет файла / не исполняемый / запускать /
+каталог), `hook_run` (argv, окружение, poll-петля «пишем stdin — читаем вывод», строки
+клиенту по правилу 8 пробелов, код), `quarantine_create`/
+`quarantine_migrate`/`os_rmtree` (карантин
+`objects/tmp_objdir-incoming-XXXXXX`, перенос после pre-receive, снос остатка). В
+`cmd_push` фаза записи стала такой: посчитать, что клиент шлёт → завести карантин
+(если есть не-удаляющая команда) → записать объекты В карантин → pre-receive → перенос →
+update-хуки (по ссылке; отказ `denyCurrentBranch` печатается тут же, после
+pre-receive) → запись ссылок и журналов → post-receive → post-update → снести остаток
+карантина. Отложенное решение по проверенной ветке (`op->hold`) понадобилось ровно
+потому, что git печатает этот отказ ПОСЛЕ pre-receive, а pre-receive видит и эту ссылку.
+
+Попутно, найдено стендом 47 и исправлено (обе правки — приведение к git): (1) строка удаления
+печатала `refs/heads/<имя>` вместо `<имя>` (Y4); (2) явный push
+annotated-тега при `push.followTags=true` давал ДВЕ строки статуса и два вызова
+update-хука — у git одна (тег приходит и явным refspec, и автоследованием, повтор
+отбрасывается).
+
+### 95.4. Что не поддержано (названо)
+
+- **commit-graph и index** — компоненты читаются и понимаются, но применять их негде: свой
+  `gc` граф не пишет (долг C-3), а index мини-гит не пишет вовсе;
+- **`core.fsyncMethod=batch`** принимается, но выполняется как `fsync`
+  (сильнее по гарантии; наблюдаемого состояния это не меняет);
+- **GIT_EXEC_PATH и GIT_PAGER** хук наследует от нашего процесса, а у git это его собственные
+  значения — в стенде они не сравниваются (сравниваются GIT_DIR, GIT_OBJECT_DIRECTORY,
+  GIT_QUARANTINE_PATH, GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_PUSH_OPTION_COUNT, cwd и
+  состояние `refs/`);
+- **push-опции** (`GIT_PUSH_OPTION_*`) не передаются вовсе: у нас их нет, а значение
+  `GIT_PUSH_OPTION_COUNT=0` совпадает с git без `-o`;
+- **вывод хука собирается в память строкой целиком** (у git — потоком): гигантский вывод
+  хука съест память драйвера;
+- **сигнал хуку** при отказе другого хука не посылается; приёмник своего хранилища
+  (`BACKEND_STORE`) хуков не запускает — хуки есть только у `.git`.
+
+### 95.5. Стенд 47
+
+Новый стенд (в `minigit/verify.sh`, до итога): для каждой пары готовятся ДВА
+одинаковых приёмника — git и мини-гит, — с четырьмя хуками, которые пишут в журнал argv,
+stdin, окружение, cwd и состояние `refs/` на момент вызова. Пары: новая ветка, две
+ссылки разом, удаление, `--force`, «всё на месте» (хуков нет вовсе), отказ pre-receive,
+отказ update для одной из двух, неисполняемый хук (и `advice.ignoredHook=false`),
+каталог вместо хука, `core.hooksPath`, явный annotated-тег,
+`denyCurrentBranch` в трёх значениях на неголом приёмнике. Сверяется: код, stdout,
+stderr дословно (нормализуются путь приёмника и случайный хвост имени карантина), журнал
+хуков целиком, состояние приёмника (`for-each-ref`, `HEAD`, число свободных
+объектов, отсутствие карантина и `tmp_obj_*`) и `git fsck --strict`.
+
+fsync напрямую не виден, поэтому стенд проверяет его косвенно и двумя способами: (а) при шести
+значениях `core.fsync` записанный объект обязан совпасть у git и мини-гита (имя, файл,
+тело, отсутствие временных файлов) и проходить fsck; (б) если в системе есть
+`strace`, сравнивается ЧИСЛО вызовов сброса на одной и той же операции
+(`hash-object -w` при умолчании, `none`, `all` и
+`writeout-only` плюс `update-ref` при `all`). Нет strace — сравнение
+счёта просто не выполняется (в лог печатается строка об этом), без него стенд остаётся полным
+по состоянию.
+
+Сверок стало 8241 против 8036 (срез 38), провалов 0: 14 сцен, 20 пар, из них одна
+(47.14) проверяет края правила «8 пробелов» байтами.
+
+### 95.6. Приёмка
+
+`make minigit` — 0 предупреждений (полная пересборка драйвера), `make test` —
+3224 проверки, 0 провалов, `make check-c-call` — 21/0, `make verify-minigit` —
+PASS (8241 сверка), `make bench-minigit` — 27 сверок бюджета, 0 провалов,
+`tools/minigit_negctl.sh` — итог OK, `git status --short` — только
+`minigit/*` и `docs/*`. Пробы и стенды — `build/minigit-39/`
+(probe_fsync*, probe_hooks*, smoke_push*, smoke_fsync*), логи приёмки —
+`build/minigit-39-*.log`.

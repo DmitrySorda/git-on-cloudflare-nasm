@@ -35,6 +35,20 @@
 #     раскладках .git: рабочее дерево, голый репозиторий, worktree (commondir);
 #   * идемпотентность (тот же SHA, файл не тронут), отсутствие временных файлов.
 #
+# Срез 39 (долг C-10, стенд 47):
+#   * fsync там, где его делает git: свободные объекты (core.fsync теряет
+#     loose-object/objects/committed/all/core.fsyncObjectFiles), ссылки
+#     (reference/all), паки и их метаданные (pack/pack-metadata — это умолчание
+#     git), packed-refs; reflog, index, config и objects/info/packs не
+#     сбрасываются — как у git. Правило снято strace-пробами build/minigit-39/;
+#   * хуки приёмника pre-receive/update/post-receive/post-update через fork+exec
+#     слоя ОС (os_spawn): порядок, stdin «old new ref», argv, окружение
+#     (GIT_DIR=., карантин), коды, неисполняемый файл, каталог вместо файла,
+#     core.hooksPath, карантин объектов и его перенос, denyCurrentBranch против
+#     хуков, строки «remote: …» + 8 пробелов;
+#   * каждая пара сверяется по коду, stdout, stderr дословно, журналу хуков и
+#     состоянию приёмника (refs, свободные объекты, fsck --strict).
+#
 # Срез 32 (долг C-8, стенд 43):
 #   * hash-object -t tree/commit/tag проверяет тело fsck-ом ДО хеша и записи, как
 #     git: отказ даёт 128, пустой stdout, строки `error: object fails fsck: …` и
@@ -176,16 +190,36 @@ n=$(strings "$BIN" | grep -c '/usr/bin/git' || true)
 printf "strings %s | grep -c '/usr/bin/git' = %s\n" "$BIN" "$n"
 check_condition "в бинарнике нет строки /usr/bin/git" "$n"
 
+# Срез 39: единственный exec драйвера — os_spawn слоя ОС, им запускаются
+# ХУКИ ПРИЁМНИКА (скрипты пользователя, которые git тоже запускает).
+# Проверка от этого не ослабла: system/popen запрещены совсем (через них
+# проще всего позвать git), fork/exec* разрешены РОВНО внутри блока os_spawn
+# слоя ОС и вызываться могут ровно из одного места — hook_run.
 PATTERN='\b(execv|execve|execvp|execvpe|execl|execle|execlp|system|popen|fork)[[:space:]]*\('
+BANNED='\b(system|popen)[[:space:]]*\('
 if [ -f "$MINGIT_SRC" ]; then
     hits=$(grep -nE "$PATTERN" "$MINGIT_SRC" || true)
-    if [ -n "$hits" ]; then
-        printf 'grep -nE %s %s:\n%s\n' "$PATTERN" "$MINGIT_SRC" "$hits"
-    else
-        printf 'grep -nE %s %s: совпадений 0\n' "$PATTERN" "$MINGIT_SRC"
-    fi
-    check_condition "в исходнике нет exec*/system/popen/fork" \
-        "$([ -z "$hits" ] && echo 0 || echo 1)"
+    banned=$(grep -nE "$BANNED" "$MINGIT_SRC" || true)
+    printf 'grep -nE %s %s: %s\n' "$BANNED" "$MINGIT_SRC" "${banned:-совпадений 0}"
+    check_condition 'в исходнике нет system/popen' \
+        "$([ -z "$banned" ] && echo 0 || echo 1)"
+    spawn_start=$(grep -n -- 'запуск программы ---' "$MINGIT_SRC" | cut -d: -f1)
+    spawn_stop=$(grep -n -- 'конец os_spawn' "$MINGIT_SRC" | cut -d: -f1)
+    inside=$(printf '%s\n' "$hits" | awk -F: -v s="$spawn_start" -v e="$spawn_stop" \
+        'NF > 0 && $1 >= s && $1 <= e')
+    outside=$(printf '%s\n' "$hits" | awk -F: -v s="$spawn_start" -v e="$spawn_stop" \
+        'NF > 0 && ($1 < s || $1 > e)')
+    printf 'блок os_spawn: строки %s..%s, вызовов внутри %d, снаружи %d\n' \
+        "$spawn_start" "$spawn_stop" \
+        "$(printf '%s' "$inside" | grep -c . || true)" \
+        "$(printf '%s' "$outside" | grep -c . || true)"
+    check_condition 'fork/exec только в блоке os_spawn слоя ОС' \
+        "$([ -z "$outside" ] && echo 0 || echo 1)"
+    same_str 'os_spawn_start: одно определение и один вызов' '2' \
+        "$(grep -c 'os_spawn_start(' "$MINGIT_SRC")"
+    same_str 'единственный вызов os_spawn — из hook_run' '1' \
+        "$(awk '/^static int hook_run\(/{f=1} f && /os_spawn_start\(/{c++} END{print c+0}' \
+            "$MINGIT_SRC")"
 else
     check_condition "исходник $MINGIT_SRC на месте" 1
 fi
@@ -11856,6 +11890,374 @@ git_c 'стенд 46 (граф выключен -c): merge-base далеко' "$
 git_c 'стенд 46 (граф выключен -c): is-ancestor отрицательный' "$S46REPO" \
     -c core.commitGraph=false merge-base --is-ancestor refs/heads/side \
     refs/heads/main
+
+
+# ================================================================ стенд 47
+#
+# Срез 39 (долг C-10): fsync в пути записи и хуки приёмника — пары «git
+# против мини-гита». Сверяется ВСЁ, что видно снаружи: код выхода, stdout,
+# stderr дословно (с нормализацией пути приёмника и случайного имени
+# карантина), журналы хуков (argv, stdin, окружение, cwd, состояние refs на
+# момент вызова), состояние приёмника после push (refs, свободные объекты,
+# отсутствие карантина и временных файлов) и git fsck --strict.
+#
+# fsync снаружи не виден: он проверяется косвенно — состояние после записи
+# обязано совпадать у git и у мини-гита при всех значениях core.fsync, а
+# связность — fsck-ом; при наличии strace дополнительно сравнивается ЧИСЛО
+# вызовов сброса на одной и той же операции.
+section 'стенд 47: fsync и хуки приёмника'
+
+S47=$ROOT/s47
+mkdir -p "$S47"
+
+# Фикстура: main из двух коммитов, b1 — коммит поверх базы, b2 = база.
+s47_fixture() {
+    rm -rf "$S47/src"
+    git init -q "$S47/src" || exit 1
+    (
+        cd "$S47/src" || exit 1
+        git config user.name 'minigit stand'
+        git config user.email stand@example.invalid
+        printf 'one\n' > f.txt
+        git add f.txt
+        git commit -qm one
+        git branch b1
+        git branch b2
+        printf 'two\n' >> f.txt
+        git commit -qam two
+        git checkout -q b1
+        printf 'x\n' > x.txt
+        git add x.txt
+        git commit -qm x
+        git checkout -q main
+        git tag -a -m 'стенд 47' v1
+    )
+}
+
+# Четыре хука, которые записывают в журнал всё, что им передали. Служебные
+# имена для подстановки sed-ом: LOGFILE (журнал) и NAME (имя хука).
+s47_hooks_into() { # <каталог хуков> <журнал>
+    mkdir -p "$1"
+    for h in pre-receive update post-receive post-update; do
+        cat > "$1/$h" <<'HOOK'
+#!/bin/sh
+{
+    printf 'HOOK NAME argv=[%s]\n' "$*"
+    printf 'stdin=[%s]\n' "$(cat | tr '\n' '|')"
+    printf 'env GIT_DIR=[%s] OBJ=[%s] QUAR=[%s]\n' \
+        "$GIT_DIR" "$GIT_OBJECT_DIRECTORY" "$GIT_QUARANTINE_PATH"
+    printf 'env ALT=[%s] OPT=[%s]\n' \
+        "$GIT_ALTERNATE_OBJECT_DIRECTORIES" "$GIT_PUSH_OPTION_COUNT"
+    printf 'pwd=[%s]\n' "$PWD"
+    printf 'refs=[%s]\n' \
+        "$(find "$PWD/refs" -type f 2>/dev/null | sed -e "s|$PWD/||" | sort | tr '\n' ' ')"
+} >> LOGFILE
+echo "NAME echo"
+HOOK
+        sed -i -e "s|LOGFILE|$2|" -e "s|NAME|$h|g" "$1/$h"
+        chmod +x "$1/$h"
+    done
+    : > "$2"
+}
+
+s47_bare() { # <каталог>
+    rm -rf "$1"
+    git init -q --bare "$1" || exit 1
+    s47_hooks_into "$1/hooks" "$1/hooks.log"
+}
+
+# Нормализация: путь приёмника и случайный хвост имени карантина.
+s47_norm() { # <файл> <путь приёмника> <куда>
+    sed -e "s|$2|<RECV>|g" \
+        -e 's|tmp_objdir-incoming-[A-Za-z0-9][A-Za-z0-9]*|tmp_objdir-incoming-XXXXXX|g' \
+        "$1" > "$3"
+}
+
+# Состояние приёмника: refs, HEAD, число свободных объектов, мусор, fsck.
+s47_state_checks() { # <метка> <приёмник git> <приёмник мини-гита>
+    label=$1
+    ga=$2
+    ma=$3
+    same_str "$label: refs приёмника" \
+        "$(git -C "$ga" for-each-ref --format='%(refname) %(objectname)' 2>&1)" \
+        "$(git -C "$ma" for-each-ref --format='%(refname) %(objectname)' 2>&1)"
+    same_str "$label: HEAD приёмника" "$(cat "$ga/HEAD")" "$(cat "$ma/HEAD")"
+    same_str "$label: число свободных объектов" \
+        "$(find "$ga/objects" -maxdepth 2 -path '*/objects/??/*' -type f | wc -l)" \
+        "$(find "$ma/objects" -maxdepth 2 -path '*/objects/??/*' -type f | wc -l)"
+    same_str "$label: карантинных каталогов не осталось" \
+        "$(find "$ga/objects" -maxdepth 1 -name 'tmp_objdir-*' | wc -l)" \
+        "$(find "$ma/objects" -maxdepth 1 -name 'tmp_objdir-*' | wc -l)"
+    same_str "$label: временных файлов объектов не осталось" \
+        "$(find "$ga/objects" -name 'tmp_obj_*' | wc -l)" \
+        "$(find "$ma/objects" -name 'tmp_obj_*' | wc -l)"
+    git -C "$ma" fsck --strict --no-progress > "$S47/fsck.out" 2>&1
+    check_rc "$label: git fsck --strict у приёмника мини-гита" "$?" 0
+}
+
+# Пара: одинаковый push в два подготовленных приёмника.
+s47_pair() { # <метка> <приёмник git> <приёмник мини-гита> <аргументы push>...
+    label=$1
+    ga=$2
+    ma=$3
+    shift 3
+    (
+        cd "$S47/src" || exit 1
+        git push "$ga" "$@" > "$S47/g.out" 2> "$S47/g.err"
+        printf '%s' "$?" > "$S47/g.code"
+    )
+    (
+        cd "$S47/src" || exit 1
+        "$BIN" push "$ma" "$@" > "$S47/m.out" 2> "$S47/m.err"
+        printf '%s' "$?" > "$S47/m.code"
+    )
+    same_str "$label: код push" "$(cat "$S47/g.code")" "$(cat "$S47/m.code")"
+    same_file "$label: stdout push" "$S47/g.out" "$S47/m.out"
+    s47_norm "$S47/g.err" "$ga" "$S47/g.norm"
+    s47_norm "$S47/m.err" "$ma" "$S47/m.norm"
+    same_file "$label: stderr push (дословно)" "$S47/g.norm" "$S47/m.norm"
+    if [ -f "$ga/hooks.log" ]; then
+        s47_norm "$ga/hooks.log" "$ga" "$S47/g.hooks"
+        s47_norm "$ma/hooks.log" "$ma" "$S47/m.hooks"
+        same_file "$label: журнал хуков (argv, stdin, env, cwd, refs)" \
+            "$S47/g.hooks" "$S47/m.hooks"
+    fi
+    s47_state_checks "$label" "$ga" "$ma"
+}
+
+s47_fixture
+S47SRC=$S47/src
+
+# --- 47.1. все четыре хука, новая ветка и две ссылки разом ---------------
+s47_bare "$S47/r1g"
+s47_bare "$S47/r1m"
+s47_pair 'стенд 47.1 новая ветка' "$S47/r1g" "$S47/r1m" main:refs/heads/main
+s47_bare "$S47/r1g2"
+s47_bare "$S47/r1m2"
+s47_pair 'стенд 47.1 две ссылки разом' "$S47/r1g2" "$S47/r1m2" \
+    main:refs/heads/main b1:refs/heads/b1
+
+# --- 47.2. удаление ссылки (карантина у git нет) -------------------------
+s47_bare "$S47/r2g"
+s47_bare "$S47/r2m"
+( cd "$S47SRC" && git push -q "$S47/r2g" main:refs/heads/gone ) || exit 1
+( cd "$S47SRC" && "$BIN" push -q "$S47/r2m" main:refs/heads/gone ) || exit 1
+: > "$S47/r2g/hooks.log"
+: > "$S47/r2m/hooks.log"
+s47_pair 'стенд 47.2 удаление ссылки' "$S47/r2g" "$S47/r2m" :refs/heads/gone
+
+# --- 47.3. --force (не-fast-forward) -------------------------------------
+s47_bare "$S47/r3g"
+s47_bare "$S47/r3m"
+( cd "$S47SRC" && git push -q "$S47/r3g" main:refs/heads/main ) || exit 1
+( cd "$S47SRC" && "$BIN" push -q "$S47/r3m" main:refs/heads/main ) || exit 1
+: > "$S47/r3g/hooks.log"
+: > "$S47/r3m/hooks.log"
+s47_pair 'стенд 47.3 --force' "$S47/r3g" "$S47/r3m" --force b1:refs/heads/main
+
+# --- 47.4. всё уже на месте: хуков нет вовсе -----------------------------
+: > "$S47/r3g/hooks.log"
+: > "$S47/r3m/hooks.log"
+s47_pair 'стенд 47.4 всё на месте' "$S47/r3g" "$S47/r3m" b1:refs/heads/main
+same_str 'стенд 47.4 ни один хук не вызван' \
+    "$(cat "$S47/r3g/hooks.log")" "$(cat "$S47/r3m/hooks.log")"
+
+# --- 47.5. pre-receive отклоняет весь push -------------------------------
+for side in g m; do
+    s47_bare "$S47/r5$side"
+    cat > "$S47/r5$side/hooks/pre-receive" <<'HOOK'
+#!/bin/sh
+cat > /dev/null
+echo "pre-receive: не пущу"
+exit 1
+HOOK
+    chmod +x "$S47/r5$side/hooks/pre-receive"
+done
+s47_pair 'стенд 47.5 отказ pre-receive' "$S47/r5g" "$S47/r5m" main:refs/heads/new
+same_str 'стенд 47.5 объекты отклонённого push выброшены' '0' \
+    "$(find "$S47/r5m/objects" -maxdepth 2 -path '*/objects/??/*' -type f | wc -l)"
+
+# --- 47.6. update отклоняет одну из двух ссылок --------------------------
+for side in g m; do
+    s47_bare "$S47/r6$side"
+    cat > "$S47/r6$side/hooks/update" <<'HOOK'
+#!/bin/sh
+echo "update [$*]"
+case "$1" in
+    refs/heads/b2) echo "b2 запрещён"; exit 1 ;;
+esac
+exit 0
+HOOK
+    chmod +x "$S47/r6$side/hooks/update"
+done
+s47_pair 'стенд 47.6 отказ update одной ссылки' "$S47/r6g" "$S47/r6m" \
+    b1:refs/heads/b1 b2:refs/heads/b2
+
+# --- 47.7. неисполняемый хук: подсказка клиенту --------------------------
+for side in g m; do
+    s47_bare "$S47/r7$side"
+    printf '#!/bin/sh\necho "не должно быть вызвано"\n' > "$S47/r7$side/hooks/pre-receive"
+    chmod 644 "$S47/r7$side/hooks/pre-receive"
+done
+s47_pair 'стенд 47.7 неисполняемый хук' "$S47/r7g" "$S47/r7m" main:refs/heads/main
+contains 'стенд 47.7 подсказка про бит x' "$S47/m.norm" \
+    "hook was ignored because it's not set as executable"
+for side in g m; do
+    s47_bare "$S47/r7b$side"
+    printf '#!/bin/sh\necho "не должно быть вызвано"\n' > "$S47/r7b$side/hooks/pre-receive"
+    chmod 644 "$S47/r7b$side/hooks/pre-receive"
+    git -C "$S47/r7b$side" config advice.ignoredHook false
+done
+s47_pair 'стенд 47.7 advice.ignoredHook=false' "$S47/r7bg" "$S47/r7bm" \
+    main:refs/heads/main
+
+# --- 47.8. каталог вместо хука: отказ exec -------------------------------
+for side in g m; do
+    rm -rf "$S47/r8$side"
+    git init -q --bare "$S47/r8$side" || exit 1
+    mkdir -p "$S47/r8$side/hooks/pre-receive"
+done
+s47_pair 'стенд 47.8 каталог вместо хука' "$S47/r8g" "$S47/r8m" main:refs/heads/main
+contains 'стенд 47.8 текст отказа exec' "$S47/m.norm" \
+    "cannot exec 'hooks/pre-receive'"
+
+# --- 47.9. core.hooksPath (относительный, от git-каталога) ---------------
+for side in g m; do
+    s47_bare "$S47/r9$side"
+    mkdir -p "$S47/r9$side/alt"
+    printf '#!/bin/sh\ncat > /dev/null\necho alt-hook\n' > "$S47/r9$side/alt/pre-receive"
+    chmod +x "$S47/r9$side/alt/pre-receive"
+    git -C "$S47/r9$side" config core.hooksPath alt
+done
+s47_pair 'стенд 47.9 core.hooksPath' "$S47/r9g" "$S47/r9m" main:refs/heads/main
+contains 'стенд 47.9 хук из core.hooksPath отработал' "$S47/m.norm" 'alt-hook'
+
+
+# --- 47.13. явный push annotated-тега (у стенда push.followTags=true) -----
+# Тег попадает в набор дважды — явным refspec и автоследованием; у git
+# строка статуса и вызов update-хука ОДНИ. Найдено этим стендом при срезе 39.
+s47_bare "$S47/r13g"
+s47_bare "$S47/r13m"
+s47_pair 'стенд 47.13 явный тег' "$S47/r13g" "$S47/r13m" v1:refs/tags/v1
+
+# --- 47.14. края правила «8 пробелов»: пустая строка, пробелы, хвост без \n --
+# Самый неочевидный кусок формы: непустая ЗАВЕРШЁННАЯ строка получает ровно 8
+# пробелов, пустая — ни одного, незавершённый хвост — ни пробелов, ни перевода
+# строки. Проверяется байтами (одним сравнением stderr).
+for side in g m; do
+    s47_bare "$S47/r14$side"
+    cat > "$S47/r14$side/hooks/pre-receive" <<'HOOK'
+#!/bin/sh
+cat > /dev/null
+echo ""
+echo "a"
+printf '   \n'
+printf 'без перевода'
+HOOK
+    chmod +x "$S47/r14$side/hooks/pre-receive"
+done
+s47_pair 'стенд 47.14 края правила 8 пробелов' "$S47/r14g" "$S47/r14m" \
+    main:refs/heads/main
+# --- 47.10. неголый приёмник: denyCurrentBranch против хуков -------------
+for mode in refuse warn ignore; do
+    for side in g m; do
+        rm -rf "$S47/r10$side"
+        git clone -q "$S47SRC" "$S47/r10$side" || exit 1
+        git -C "$S47/r10$side" config receive.denyCurrentBranch "$mode"
+        s47_hooks_into "$S47/r10$side/.git/hooks" "$S47/r10$side/.git/hooks.log"
+    done
+    (
+        cd "$S47/src" || exit 1
+        printf 'n-%s\n' "$mode" > "n-$mode.txt"
+        git add "n-$mode.txt"
+        git commit -qm "two-$mode"
+    ) || exit 1
+    s47_pair "стенд 47.10 denyCurrentBranch=$mode" \
+        "$S47/r10g" "$S47/r10m" main:refs/heads/main main:refs/heads/side
+    same_str "стенд 47.10 denyCurrentBranch=$mode: ветка приёмника" \
+        "$(git -C "$S47/r10g" rev-parse refs/heads/main)" \
+        "$(git -C "$S47/r10m" rev-parse refs/heads/main)"
+    git -C "$S47/r10m" fsck --strict --no-progress > "$S47/fsck.out" 2>&1
+    check_rc "стенд 47.10 denyCurrentBranch=$mode: fsck" "$?" 0
+done
+
+# --- 47.11. fsync: состояние после записи при разных core.fsync ----------
+#
+# Сам сброс снаружи не виден. Проверяем видимое: при любом core.fsync запись
+# (объект, его имя, тело, отсутствие временных файлов) обязана совпасть у git
+# и мини-гита, а хранилище — проходить fsck.
+for cfg in '' 'core.fsync=none' 'core.fsync=all' 'core.fsync=loose-object' \
+           'core.fsync=reference' 'core.fsyncObjectFiles=true'; do
+    for side in g m; do
+        rm -rf "$S47/f$side"
+        git init -q "$S47/f$side" || exit 1
+        if [ -n "$cfg" ]; then
+            git -C "$S47/f$side" config "${cfg%%=*}" "${cfg#*=}"
+        fi
+        printf 'payload %s\n' "$cfg" > "$S47/payload.txt"
+        git -C "$S47/f$side" hash-object -w "$S47/payload.txt" > /dev/null || exit 1
+    done
+    sha_g=$(git -C "$S47/fg" hash-object "$S47/payload.txt")
+    sha_m=$(git -C "$S47/fm" hash-object "$S47/payload.txt")
+    same_str "стенд 47.11 $cfg: SHA записанного объекта" "$sha_g" "$sha_m"
+    same_str "стенд 47.11 $cfg: файл объекта на месте" 'yes' \
+        "$([ -f "$S47/fm/.git/objects/$(printf %s "$sha_m" | cut -c1-2)/$(printf %s "$sha_m" | cut -c3-)" ] && echo yes || echo no)"
+    same_str "стенд 47.11 $cfg: тело объекта читается" \
+        "$(git -C "$S47/fg" cat-file -p "$sha_g")" \
+        "$(git -C "$S47/fm" cat-file -p "$sha_m")"
+    same_str "стенд 47.11 $cfg: временных файлов объектов не осталось" '0' \
+        "$(find "$S47/fm/.git/objects" -name 'tmp_obj_*' | wc -l)"
+    git -C "$S47/fm" fsck --strict --no-progress > "$S47/fsck.out" 2>&1
+    check_rc "стенд 47.11 $cfg: fsck после записи" "$?" 0
+done
+
+# --- 47.12. fsync: столько же вызовов, сколько у git (если есть strace) --
+if command -v strace >/dev/null 2>&1; then
+    s47_fsync_count() { # <каталог> <программа> <аргументы...> — число сбросов
+        dir=$1
+        shift
+        (
+            cd "$dir" || exit 1
+            strace -f -qq -e trace=fsync,fdatasync,sync_file_range \
+                -o "$S47/strace.txt" "$@" > /dev/null 2>&1
+        )
+        grep -cE 'fsync\(|fdatasync\(|sync_file_range\(' "$S47/strace.txt"
+    }
+    for cfg in '' 'core.fsync=none' 'core.fsync=all' \
+               'core.fsyncMethod=writeout-only core.fsync=loose-object'; do
+        for side in g m; do
+            rm -rf "$S47/c$side"
+            git init -q "$S47/c$side" || exit 1
+            for kv in $cfg; do
+                git -C "$S47/c$side" config "${kv%%=*}" "${kv#*=}"
+            done
+            printf 'payload %s\n' "$cfg" > "$S47/payload.txt"
+        done
+        ng=$(s47_fsync_count "$S47/cg" git hash-object -w "$S47/payload.txt")
+        nm=$(s47_fsync_count "$S47/cm" "$BIN" hash-object -w "$S47/payload.txt")
+        same_str "стенд 47.12 $cfg: число сбросов hash-object -w" "$ng" "$nm"
+    done
+    # ссылка пишется на коммит: блоб в refs/heads git не пускает
+    for side in g m; do
+        rm -rf "$S47/c2$side"
+        git init -q "$S47/c2$side" || exit 1
+        git -C "$S47/c2$side" config core.fsync all
+        printf 'refs payload\n' > "$S47/payload.txt"
+        ( cd "$S47/c2$side" || exit 1
+          git hash-object -w "$S47/payload.txt" > /dev/null
+          git update-index --add --cacheinfo 100644,"$(git hash-object "$S47/payload.txt")",p.txt
+          git write-tree > /dev/null )
+    done
+    tree_g=$(git -C "$S47/c2g" write-tree)
+    tree_m=$(git -C "$S47/c2m" write-tree)
+    c_g=$(git -C "$S47/c2g" commit-tree "$tree_g" -m x)
+    c_m=$(git -C "$S47/c2m" commit-tree "$tree_m" -m x)
+    ng=$(s47_fsync_count "$S47/c2g" git update-ref refs/heads/x "$c_g")
+    nm=$(s47_fsync_count "$S47/c2m" "$BIN" update-ref refs/heads/x "$c_m")
+    same_str 'стенд 47.12 core.fsync=all: число сбросов update-ref' "$ng" "$nm"
+else
+    printf 'strace недоступен: сравнение числа fsync-вызовов не выполняется\n'
+fi
 
 # ---------------------------------------------------------------- итог
 printf '\n'

@@ -58,7 +58,16 @@
 #     автора/теггера, --literally, --stdin-paths, позиционный файл, без -w;
 #   * состояние сверяется после каждой пары: набор объектов и `git fsck --strict`.
 #
-# Срез 10 (команды чтения ссылок и истории):
+# Срез 41 (долг C-5, стенд 48):
+#   * дельты, чей первый блок тела — stored длиннее 32 байт: ядро
+#     inflate_head_s их не пишет (предел вывода проверяется ДО записи
+#     stored-блока), а драйвер среза 41 разбирает два varint прямо из данных
+#     stored-блока и тело дельты целиком не читает; счётчики путей
+#     (MINIGIT_DELTA_STATS: prefix / stored / full) на фикстуре из дельт
+#     деревьев дают full = 0;
+#   * --batch-check по всем объектам фикстуры побайтово как git, плюс
+#     cat-file -s/-t/-p одной дельты со stored-блоком — против git.
+## Срез 10 (команды чтения ссылок и истории):
 #   * check-ref-format, rev-parse, for-each-ref, rev-list против git на
 #     хранилищах из фикстур mkfixture.py (история как в срезе history-1,
 #     ветки, annotated и lightweight теги, refs/remotes, refs/signals/*,
@@ -12258,6 +12267,95 @@ if command -v strace >/dev/null 2>&1; then
 else
     printf 'strace недоступен: сравнение числа fsync-вызовов не выполняется\n'
 fi
+
+# ---------------------------------------------------------------- 48
+section 'стенд 48: тело дельты не читается целиком — stored-блоки > 32 байт (срез 41, долг C-5)'
+
+S48=$ROOT/s48
+mkdir -p "$S48"
+S48FX=$S48/fx
+
+# Фикстура: 400 файлов в одном каталоге и 9 коммитов с правками. Дельты
+# ДЕРЕВЬЕВ — двоичные SHA-1, они несжимаемы: zlib кладёт тело дельты блоком
+# stored (BTYPE=0), и у части дельт блок длиннее 32 байт. Ядро (inflate_lim,
+# inf_stored) проверяет предел вывода ДО записи stored-блока, поэтому такому
+# телу не пишется ни байта (code = -2, written = 0, inf_err = 9): до среза 41
+# драйвер уходил в полный разбор тела. Фикстура детерминирована: seed правок
+# фиксирован, даты коммитов фиксированы, repack с pack.threads=1 — один и тот
+# же пак на каждом прогоне (проверено тремя сборками подряд).
+git init -q "$S48FX" || exit 1
+git -C "$S48FX" config user.name 'minigit stand'
+git -C "$S48FX" config user.email stand@example.invalid
+python3 - "$S48FX" <<'PY48' || exit 1
+import sys
+root = sys.argv[1]
+for n in range(400):
+    lines = ['строка %d файла %d: %s' % (i, n, 'x' * 24) for i in range(24)]
+    open('%s/f%04d.c' % (root, n), 'w').write('\n'.join(lines) + '\n')
+PY48
+git -C "$S48FX" add -A || exit 1
+GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000' \
+    git -C "$S48FX" commit -qm 'версия 0' || exit 1
+for i in $(seq 1 8); do
+    python3 - "$S48FX" "$i" <<'PY48B' || exit 1
+import sys, random
+root, i = sys.argv[1], int(sys.argv[2])
+random.seed(i)
+for n in random.sample(range(400), 30):
+    path = '%s/f%04d.c' % (root, n)
+    lines = open(path).read().split('\n')
+    k = random.randrange(0, 23)
+    lines[k] = 'правка %03d файла %d: %s' % (i, n, 'y' * 24)
+    open(path, 'w').write('\n'.join(lines))
+PY48B
+    git -C "$S48FX" add -A || exit 1
+    GIT_AUTHOR_DATE="$((1700000000 + i * 60)) +0000" \
+        GIT_COMMITTER_DATE="$((1700000000 + i * 60)) +0000" \
+        git -C "$S48FX" commit -qm "версия $i" || exit 1
+done
+git -C "$S48FX" -c pack.threads=1 repack -a -d -q || exit 1
+
+S48IDX=$(find "$S48FX/.git/objects/pack" -name '*.idx' | head -1)
+S48PACK=${S48IDX%.idx}.pack
+S48OBJ=$(git -C "$S48FX" verify-pack -v "$S48IDX" | grep -cE '^[0-9a-f]{40}' || true)
+S48DELTAS=$(git -C "$S48FX" verify-pack -v "$S48IDX" \
+    | grep -cE '^[0-9a-f]{40} +[a-z]+ +[0-9]+ [0-9]+ [0-9]+ [0-9]+ [0-9a-f]{40}$' || true)
+S48PROBE=$(python3 "$REPO_ROOT/tools/minigit_delta_probe.py" --pack "$S48PACK")
+S48STORED=$(printf '%s\n' "$S48PROBE" \
+    | sed -n 's/^objects=.* stored_over_cap=\([0-9][0-9]*\)$/\1/p')
+check_condition 'стенд 48: фикстура собрана и в ней есть дельты' \
+    "$([ -n "$S48IDX" ] && [ "$S48DELTAS" -ge 100 ] && echo 0 || echo 1)"
+check_condition 'стенд 48: в фикстуре есть дельты с первым stored-блоком > 32 байт' \
+    "$([ -n "$S48STORED" ] && [ "$S48STORED" -ge 1 ] && echo 0 || echo 1)"
+printf 'INFO: стенд 48: объектов %s, дельт %s, из них первый stored-блок > 32 байт: %s\n' \
+    "$S48OBJ" "$S48DELTAS" "${S48STORED:-?}"
+
+# Одна дельта со stored-блоком: смещение → SHA по выводу verify-pack.
+s48_off=$(python3 "$REPO_ROOT/tools/minigit_delta_probe.py" --pack "$S48PACK" --list \
+    | sed -n 's/^offset=\([0-9][0-9]*\) .*/\1/p' | head -1)
+s48_sha=$(git -C "$S48FX" verify-pack -v "$S48IDX" \
+    | awk -v o="$s48_off" '$5 == o { print $1; exit }')
+check_condition 'стенд 48: объект-дельта со stored-блоком найден' \
+    "$([ -n "$s48_sha" ] && echo 0 || echo 1)"
+git_c 'стенд 48: cat-file -s дельты со stored-блоком' "$S48FX" cat-file -s "$s48_sha"
+git_c 'стенд 48: cat-file -t дельты со stored-блоком' "$S48FX" cat-file -t "$s48_sha"
+git_c 'стенд 48: cat-file -p дельты со stored-блоком' "$S48FX" cat-file -p "$s48_sha"
+
+# Главная сверка: --batch-check по ВСЕМ объектам фикстуры. Он идёт путём
+# метаданных (git_pack_meta → git_pack_delta_sizes), то есть разбирает
+# заголовки всех дельт; счётчики путей печатаются при MINIGIT_DELTA_STATS.
+git -C "$S48FX" cat-file --batch-all-objects --batch-check='%(objectname)' \
+    > "$S48/shas.txt" || exit 1
+MINIGIT_DELTA_STATS=1 "$BIN" -C "$S48FX" cat-file --batch-check \
+    < "$S48/shas.txt" > "$S48/ours.txt" 2> "$S48/ours.err"
+s48_rc=$?
+check_rc 'стенд 48: --batch-check по всем объектам: код выхода' "$s48_rc" 0
+git -C "$S48FX" cat-file --batch-check < "$S48/shas.txt" > "$S48/git.txt"
+same_file 'стенд 48: --batch-check по всем объектам побайтово как git' \
+    "$S48/git.txt" "$S48/ours.txt"
+s48_stats=$(sed -n 's/^INFO: delta header paths: //p' "$S48/ours.err")
+same_str 'стенд 48: заголовок каждой дельты разобран без полного тела (full=0)' \
+    "prefix=$((S48DELTAS - S48STORED)) stored=$S48STORED full=0" "$s48_stats"
 
 # ---------------------------------------------------------------- итог
 printf '\n'

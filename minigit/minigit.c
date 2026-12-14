@@ -2830,10 +2830,98 @@ static unsigned git_pack_chain_type(const char *hex, size_t pack_index,
  *
  * Если поток короче нужного (тело дельты больше 32 байт и её заголовок
  * кончается за пределами префикса — редкий случай), тело дельты разжимается
- * целиком, как в срезе 23b, и разбор повторяется. Отказы и их тексты —
- * прежние: граница записи, ошибка формата zlib (код 128) и «дельта не
- * ложится на базу». */
+ * целиком, как в срезе 23b, и разбор повторяется. Срез 41 (долг C-5):
+ * первый блок тела — stored длиннее 32 байт ядро не пишет вовсе (предел
+ * проверяется до записи), и такой случай теперь разбирается прямым чтением
+ * stored-блока (git_pack_delta_stored_direct) — полного разбора тела нет.
+ * Отказы и их тексты — прежние: граница записи, ошибка формата zlib (код
+ * 128) и «дельта не ложится на базу». */
 #define PACK_DELTA_HDR_CAP 32u
+
+/* Срез 41 (долг C-5): счётчики путей заголовка дельты — сколько раз два
+ * varint (размер базы и размер результата) взяты из 32-байтного префикса
+ * (inflate_head_s), прямым разбором stored-блока и полным разбором тела.
+ * Печатаются на stderr при выходе, только если задана MINIGIT_DELTA_STATS:
+ * на stdout, stderr и коды команд без неё не влияют. Стенд 48 проверяет,
+ * что на фикстуре со stored-блоками full = 0. */
+static unsigned long git_delta_stat_prefix;
+static unsigned long git_delta_stat_stored;
+static unsigned long git_delta_stat_full;
+
+static void git_delta_stats_report(void)
+{
+    fprintf(stderr, "INFO: delta header paths: prefix=%lu stored=%lu full=%lu\n",
+            git_delta_stat_prefix, git_delta_stat_stored, git_delta_stat_full);
+}
+
+/* Срез 41 (долг C-5): прямой разбор двух varint из первого блока тела,
+ * когда этот блок — stored длиннее 32 байт.
+ *
+ * inflate_lim (src/inflate.asm, inf_stored) проверяет предел вывода ДО
+ * записи stored-блока: блок, не влезающий в 32 байта, не пишет ни байта
+ * (code = -2, written = 0, inf_err = 9). Но заголовок zlib, байт блока и
+ * NLEN ядро к этому моменту уже проверило (иначе был бы code = -1), а
+ * содержимое stored-блока лежит во входе как есть: 2 байта заголовка
+ * zlib, байт с BFINAL/BTYPE, LEN и NLEN по 2 байта, дальше LEN байт
+ * данных. Два varint (не больше 20 байт) лежат в начале этих данных —
+ * читаем их прямо оттуда, не разжимая тело дельты целиком.
+ *
+ * 1 — оба varint разобраны (*base_size, *result_size заполнены), 0 — не
+ * вышло (не stored, короче varint'ов, данные блока не влезают в запись):
+ * тогда работает прежний путь полным телом. Проверки заголовка zlib,
+ * типа блока и NLEN здесь повторены, чтобы функция была безопасна сама
+ * по себе, а не только при вызове после отказа ядра. */
+static int git_pack_delta_stored_direct(uint64_t data_end, uint64_t cursor,
+                                        uint64_t *base_size,
+                                        uint64_t *result_size)
+{
+    /* cursor и data_end — АДРЕСА в отображённом паке (как в
+     * git_pack_entry_header), а не смещения. */
+    const unsigned char *raw = (const unsigned char *)(uintptr_t)cursor;
+    uint64_t at;
+    uint64_t len;
+    uint64_t nlen;
+    delta_varint_s_request step;
+    struct kernel_delta_varint number;
+
+    if (cursor > data_end || data_end - cursor < 7)
+        return 0;
+    /* Заголовок zlib — те же условия, что у inflate (src/inflate.asm). */
+    if ((raw[0] & 0x0Fu) != 8u || (raw[0] >> 4) > 7u
+        || (raw[1] & 0x20u) != 0
+        || ((((unsigned)raw[0] << 8) | raw[1]) % 31u) != 0)
+        return 0;
+    if (((raw[2] >> 1) & 3u) != 0)   /* BTYPE: 0 — stored */
+        return 0;
+    len = (uint64_t)raw[3] | ((uint64_t)raw[4] << 8);
+    nlen = (uint64_t)raw[5] | ((uint64_t)raw[6] << 8);
+    if ((len ^ 0xFFFFu) != nlen)
+        return 0;
+    at = cursor + 7;
+    /* Блок не влезает в запись — пусть решает прежний путь (он и текст
+     * отказа даст тот же, что раньше). */
+    if (len > data_end - at)
+        return 0;
+    memset(&step, 0, sizeof(step));
+    step.data = at;
+    step.len = len;
+    step.cursor = 0;
+    step.out = (uint64_t)(uintptr_t)&number;
+    memset(&number, 0, sizeof(number));
+    if (delta_varint_s(&step) != 0)
+        fatal("delta_varint_s: bad request");
+    if (number.ok != 1)
+        return 0;
+    *base_size = number.value;
+    step.cursor = number.cursor;
+    memset(&number, 0, sizeof(number));
+    if (delta_varint_s(&step) != 0)
+        fatal("delta_varint_s: bad request");
+    if (number.ok != 1)
+        return 0;
+    *result_size = number.value;
+    return 1;
+}
 
 static void git_pack_delta_sizes(const struct git_pack *pack,
                                  uint64_t data_end, uint64_t cursor,
@@ -2884,9 +2972,20 @@ static void git_pack_delta_sizes(const struct git_pack *pack,
             fatal("delta_varint_s: bad request");
         if (number.ok == 1) {
             *result_size = number.value;
+            git_delta_stat_prefix++;
             return;
         }
     }
+    /* Срез 41 (долг C-5): первый блок тела — stored длиннее 32 байт. Ядро
+     * отказало до записи (code = -2, written = 0, inf_err = 9), но два
+     * varint лежат в начале данных stored-блока — читаем их прямо из входа. */
+    if (result.code == -2 && result.written == 0 && result.inf_err == 9
+        && git_pack_delta_stored_direct(data_end, cursor,
+                                        base_size, result_size)) {
+        git_delta_stat_stored++;
+        return;
+    }
+    git_delta_stat_full++;
     {
         unsigned char *raw = body_alloc((size_t)delta_len + 1);
         int have_base;
@@ -30265,6 +30364,10 @@ int main(int argc, char **argv)
     command = argv[i];
     argc = argc - i - 1;
     argv = argv + i + 1;
+    /* Срез 41 (долг C-5): счётчики путей заголовка дельты — по запросу
+     * (MINIGIT_DELTA_STATS), на обычные прогоны не влияет. */
+    if (getenv("MINIGIT_DELTA_STATS") != NULL)
+        atexit(git_delta_stats_report);
     /* Бэкенд определяется один раз до команды: от него зависит, откуда
      * читаются ссылки и что команде доступно (срез 20). */
     repo_detect(store_dir());

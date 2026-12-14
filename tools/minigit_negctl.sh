@@ -104,6 +104,11 @@ cp "$ROOT/minigit/verify.sh" "$STAND/minigit/verify.sh"
 rm -f "$STAND/minigit/mkfixture.py" "$STAND/minigit/minigit.c" "$WORK/git-on-cloudflare-native"
 ln -s "$ROOT/minigit/mkfixture.py" "$STAND/minigit/mkfixture.py"
 ln -s "$ROOT/minigit/minigit.c" "$STAND/minigit/minigit.c"
+# Срез 41: стенд 48 зовёт tools/minigit_delta_probe.py от корня копии стенда —
+# без этой ссылки контроль 1 валил бы ещё и стенд 48 (ложные 2 провала), а
+# проверяется он на ОДНОМ испорченном ожидании стенда 20.
+mkdir -p "$STAND/tools"
+ln -s "$ROOT/tools/minigit_delta_probe.py" "$STAND/tools/minigit_delta_probe.py"
 ln -s "$(cd "$ROOT/../git-on-cloudflare-native" && pwd)" "$WORK/git-on-cloudflare-native"
 if ! mutate "$STAND/minigit/verify.sh" "'Initialized empty minigit'" "'Initialized empty minigitXX'" stand20_init; then
     echo "FAIL  контроль 1: якорь мутации не найден — обновите tools/minigit_negctl.sh"

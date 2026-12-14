@@ -95,63 +95,78 @@ guard() { # guard <метка> <сек> <vmem|-> -- команда...
 }
 
 # ============================== C ==============================
+CFILES=$(find "$TARGET" -maxdepth 3 -name '*.c' -not -path '*/build/*' -not -path '*/.git/*' -not -path '*/aarch64-kernel/*' 2>/dev/null | sort | tr '\n' ' ')
+INC=$TARGET/minigit; [ -d "$INC" ] || INC=$TARGET
 C=$TARGET/minigit/minigit.c
-if [ -f "$C" ]; then
-    INC=$TARGET/minigit
+if [ -n "$CFILES" ]; then
 
-    L=$OUT/gcc-warn.log
-    guard gcc-warn 120 - -- gcc -fsyntax-only -std=gnu11 -I "$INC" -Wall -Wextra -Wshadow \
-        -Wformat=2 -Wstrict-prototypes -Wmissing-declarations -Wpointer-arith \
-        -Wcast-align -Wundef -Wredundant-decls "$C" > "$L" 2>&1
+    L=$OUT/gcc-warn.log; : > "$L"
+    for CF in $CFILES; do
+        guard gcc-warn 120 - -- gcc -fsyntax-only -std=gnu11 -I "$INC" -Wall -Wextra -Wshadow -Wformat=2 \
+            -Wstrict-prototypes -Wmissing-declarations -Wpointer-arith -Wcast-align -Wundef \
+            -Wredundant-decls "$CF" >> "$L" 2>&1
+    done
     n=$(grep -cE 'warning:' "$L" 2>/dev/null || true); n=${n:-0}
-    addc gcc-warn MUST "$n" "$L" '-Wall -Wextra -Wshadow -Wformat=2 -Wstrict-prototypes -Wmissing-declarations -Wpointer-arith -Wcast-align -Wundef -Wredundant-decls'
+    addc gcc-warn MUST "$n" "$L" "расширенные -W; файлов: $(printf '%s' "$CFILES" | wc -w)"
 
-    L=$OUT/gcc-analyzer.log
-    guard gcc-analyzer 400 - -- gcc -fanalyzer -c -o /dev/null -std=gnu11 -I "$INC" -Wall -Wextra "$C" > "$L" 2>&1
+    L=$OUT/gcc-analyzer.log; : > "$L"
+    for CF in $CFILES; do
+        guard gcc-analyzer 400 - -- gcc -fanalyzer -c -o /dev/null -std=gnu11 -I "$INC" -Wall -Wextra "$CF" >> "$L" 2>&1
+    done
     n=$(grep -cE '\[-Wanalyzer' "$L" 2>/dev/null || true); n=${n:-0}
     addc gcc-analyzer MUST "$n" "$L" '-fanalyzer'
 
-    L=$OUT/cppcheck.log
-    guard cppcheck 400 - -- cppcheck -q --enable=warning,performance,portability --inconclusive \
-        --std=c11 --language=c --suppress=missingIncludeSystem --suppress=missingInclude \
-        --suppress=uninitvar --suppress=doubleFree --suppress=deallocret \
-        -I "$INC" --template='{file}:{line}: {severity}: {message} ({id})' "$C" > "$L" 2>&1
+    L=$OUT/cppcheck.log; : > "$L"
+    for CF in $CFILES; do
+        guard cppcheck 400 - -- cppcheck -q --enable=warning,performance,portability --inconclusive \
+            --std=c11 --language=c --suppress=missingIncludeSystem --suppress=missingInclude \
+            --suppress=uninitvar --suppress=doubleFree --suppress=deallocret \
+            -I "$INC" --template='{file}:{line}: {severity}: {message} ({id})' "$CF" >> "$L" 2>&1
+    done
     n=$(grep -cE ': (error|warning|performance|portability):' "$L" 2>/dev/null || true); n=${n:-0}
     addc cppcheck MUST "$n" "$L" '--enable=warning,performance,portability; подавлены uninitvar/doubleFree/deallocret (структуры заполняет ядро, cppcheck не понимает MG_NORETURN)'
 
-    L=$OUT/clang-analyze.log
-    guard clang-analyze 400 - -- clang --analyze -std=gnu11 -I "$INC" -Xanalyzer -analyzer-output=text -o /dev/null "$C" > "$L" 2>&1
+    L=$OUT/clang-analyze.log; : > "$L"
+    for CF in $CFILES; do
+        guard clang-analyze 400 - -- clang --analyze -std=gnu11 -I "$INC" -Xanalyzer -analyzer-output=text "$CF" >> "$L" 2>&1
+    done
     n=$(grep -cE 'warning:.*\[(core|deadcode)\.' "$L" 2>/dev/null || true); n=${n:-0}
     addc clang-analyzer MUST "$n" "$L" 'core.*/deadcode.*'
     n=$(grep -cE 'warning:.*\[unix\.Malloc' "$L" 2>/dev/null || true); n=${n:-0}
     addc clang-analyzer-leaks INFO "$n" "$L" 'unix.Malloc (утечки до выхода процесса — долг D-9)'
 
-    L=$OUT/clang-tidy.log
-    guard clang-tidy 600 - -- clang-tidy -quiet --checks='-*,clang-analyzer-*,bugprone-branch-clone,bugprone-sizeof-expression,bugprone-suspicious-memset-usage,bugprone-too-small-loop-variable,bugprone-undefined-memory-manipulation,bugprone-string-literal-with-embedded-nul,bugprone-infinite-loop,bugprone-misplaced-widening-cast,bugprone-standalone-empty,bugprone-unused-return-value' "$C" -- -std=gnu11 -I "$INC" > "$L" 2>&1
+    L=$OUT/clang-tidy.log; : > "$L"
+    for CF in $CFILES; do
+        guard clang-tidy 600 - -- clang-tidy -quiet --checks='-*,clang-analyzer-*,bugprone-branch-clone,bugprone-sizeof-expression,bugprone-suspicious-memset-usage,bugprone-too-small-loop-variable,bugprone-undefined-memory-manipulation,bugprone-string-literal-with-embedded-nul,bugprone-infinite-loop,bugprone-misplaced-widening-cast,bugprone-standalone-empty,bugprone-unused-return-value' "$CF" -- -std=gnu11 -I "$INC" >> "$L" 2>&1
+    done
     n=$(grep -cE ': warning:' "$L" 2>/dev/null || true); n=${n:-0}
     addc clang-tidy INFO "$n" "$L" 'целевой набор (вкл. clang-analyzer-security.insecureAPI — 822; долг D-9)'
 
-    L=$OUT/flawfinder6.log
-    guard flawfinder6 300 - -- flawfinder --minlevel=6 --error-level=9 -S "$C" > "$L" 2>&1
+    L=$OUT/flawfinder6.log; : > "$L"
+    guard flawfinder6 300 - -- flawfinder --minlevel=6 --error-level=9 -S $CFILES > "$L" 2>&1
     n=$(grep -cE '^[^ ]+:[0-9]+: +\*?\[[0-9]+\]' "$L" 2>/dev/null || true); n=${n:-0}
     addc flawfinder6 MUST "$n" "$L" 'уровень >= 6'
-    L=$OUT/flawfinder4.log
-    guard flawfinder4 300 - -- flawfinder --minlevel=4 -S "$C" > "$L" 2>&1
+    L=$OUT/flawfinder4.log; : > "$L"
+    guard flawfinder4 300 - -- flawfinder --minlevel=4 -S $CFILES > "$L" 2>&1
     n=$(grep -cE '^[^ ]+:[0-9]+: +\*?\[[0-9]+\]' "$L" 2>/dev/null || true); n=${n:-0}
     addc flawfinder4 INFO "$n" "$L" 'уровень >= 4'
 
+    L=$OUT/splint.log; : > "$L"
     if have splint; then
-        L=$OUT/splint.log
-        guard splint 200 - -- splint -weak -I "$INC" "$C" > "$L" 2>&1
+        for CF in $CFILES; do
+            guard splint 200 - -- splint -weak -I "$INC" "$CF" >> "$L" 2>&1
+        done
         n=$(grep -cE '^ +[A-Za-z]+\.c:[0-9]+:[0-9]+' "$L" 2>/dev/null || true); n=${n:-0}
         addc splint INFO "$n" "$L" 'устаревшие соглашения; много ложных'
-    else add splint INFO SKIP 0 "$OUT/splint.log" 'нет splint'; fi
+    else add splint INFO SKIP 0 "$L" 'нет splint'; fi
+    L=$OUT/sparse.log; : > "$L"
     if have sparse; then
-        L=$OUT/sparse.log
-        guard sparse 200 - -- sparse -I "$INC" "$C" > "$L" 2>&1
+        for CF in $CFILES; do
+            guard sparse 200 - -- sparse -I "$INC" "$CF" >> "$L" 2>&1
+        done
         n=$(grep -cE ': (error|warning):' "$L" 2>/dev/null || true); n=${n:-0}
         addc sparse INFO "$n" "$L" 'ориентирован на ядро Linux'
-    else add sparse INFO SKIP 0 "$OUT/sparse.log" 'нет sparse'; fi
+    else add sparse INFO SKIP 0 "$L" 'нет sparse'; fi
 fi
 
 # ============================== asm ==============================

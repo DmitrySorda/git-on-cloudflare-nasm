@@ -21648,22 +21648,2709 @@ static void fsck_dangling(struct fsck_ctx *ctx, int no_dangling)
 }
 
 
+
+/* ==================== срез 46: fsck как у git (долг C-4) =================
+ *
+ * Прежний fsck был ПОДМНОЖЕСТВОМ git: не читал reflog (ждал, что журналов
+ * не будет) и не проверял целостность паков (.idx/.pack) — битый .idx
+ * валил команду отказом 128, битый .pack молчал. Срез 46 повторяет порядок
+ * и тексты git 2.53.0 (исходники сверены: builtin/fsck.c, packfile.c,
+ * pack-check.c, pack-revindex.c, odb.c, object.c, refs/files-backend.c,
+ * worktree.c; пробы — build/minigit-46/).
+ *
+ * Последовательность git fsck (аргументов и каталога нет):
+ *   1. снимок ссылок: refs/ (по возрастанию имени) и HEAD каждого
+ *      рабочего дерева; parse_object каждой цели — его отказы печатаются
+ *      здесь (в том числе ошибки открытия .idx/.pack при поиске объекта:
+ *      do_oid_object_info_extended делает ДВА обхода источников, поэтому
+ *      каждый parse_object — четыре попытки открыть пак), затем
+ *      «error: <имя>: invalid sha1 pointer <sha>» (бит 2) или
+ *      «error: <имя>: not a commit» для refs/heads/… (бит 8);
+ *   2. свободные объекты (fsck_loose);
+ *   3. паки: verify_pack_index (open_pack_index + sha1 индекса) и
+ *      verify_packfile (is_pack_valid → open_packed_git; sha1 пака и его
+ *      совпадение с индексом; CRC записей; распаковка каждой записи
+ *      unpack_entry; сверка SHA объекта; fsck_obj_buffer);
+ *   4. process_refs: отметка достижимости ссылок и РЕФЛОГОВ — reflog
+ *      читается всегда (кроме --no-reflogs): «error: <журнал>: invalid
+ *      reflog entry <sha>» (бит 2), записи из будущего (timestamp > now)
+ *      пропускаются, кривые строки молча пропускаются, имена журналов с
+ *      негодным последним компонентом (check_refname_format) не читаются;
+ *      объекты из журналов становятся достижимыми (висячими не считаются);
+ *      «notice: No default references», если ни одной годной ссылки;
+ *   5. обратный индекс: open_pack_index не открылся → «error: unable to
+ *      load rev-index for pack '<путь>'» (бит 0100); .rev-файлы не
+ *      проверяются (стенд их не подаёт);
+ *   6. связность: обход достижимого (mark_object печатает «broken link from
+ *      … to …»), затем ВСЕ объекты в хеше: «missing <тип> <sha>» (бит 2),
+ *      «dangling <тип> <sha>» / «unreachable <тип> <sha>».
+ *
+ * Коды выхода — биты git: 1 порча объекта, 2 достижимость, 4 пак,
+ * 8 ссылки, 0100 обратный индекс (у git ещё 020 commit-graph, 040 midx,
+ * 0200 bitmap — этих проверок у нас нет, и стенд их не подаёт).
+ *
+ * Названо (не повторено): commit-graph/midx/bitmap-проверки; проверка
+ * .git/index (cache-tree/resolve-undo — у целого индекса молчит, стенд
+ * подаёт .git без индекса или с целым); «git refs verify» (отдельный
+ * ребёнок git, на наших фикстурах молчит); .rev-файлы; --lost-found,
+ * --cache, --name-objects; verbose-строки; порядок строк dangling при
+ * нескольких висячих (у git — обход его хеша); цикл дельт в REF_DELTA:
+ * git зацикливается (проба: timeout 124), мини-гит ограничивает глубину
+ * (PACK_DEPTH_MAX) — мера защиты, названа; текст ошибок zlib у ядра
+ * приближён к zlib по inf_err (см. fsk_zlib_msg).
+ */
+
+#define FSK_ERR_OBJECT    01
+#define FSK_ERR_REACHABLE 02
+#define FSK_ERR_PACK      04
+#define FSK_ERR_REFS      010
+#define FSK_ERR_REV_INDEX 0100
+
+#define FSK_F_HAS   1u
+#define FSK_F_REACH 2u
+#define FSK_F_USED  4u
+#define FSK_F_SEEN  8u
+
+#define FSK_TYPE_NONE 0
+#define FSK_TYPE_BAD  (-1)
+
+extern long sha1(const void *data, uint64_t len, void *out);
+extern long crc32_update(unsigned int crc, const void *data, uint64_t start,
+                         uint64_t end);
+extern long crc32_finish(unsigned int crc);
+
+/* Ребро дерева (режим и имя цели в hex). */
+struct fsk_child {
+    char hex[41];
+    unsigned mode;
+};
+
+struct fsk_obj {
+    unsigned char oid[20];
+    char hex[41];
+    int type;               /* 0 нет, 1..4, FSK_TYPE_BAD */
+    int flags;
+    int parsed;             /* 1 — тело разобрано (parse_object прошёл) */
+    int kind;               /* 0 нет, 1 commit, 2 tree, 3 tag, 4 blob */
+    char tree_hex[41];
+    char **parents;
+    size_t parent_count;
+    struct fsk_child *children;
+    size_t child_count;
+    char tag_oid[41];
+    int has_tag_oid;
+    char tag_type[16];
+    char *tag_name;
+};
+
+/* Обратный индекс в памяти пака: список (смещение, номер в .idx),
+ * упорядоченный по смещению (pack_pos_to_offset/pack_pos_to_index). */
+struct fsk_rev {
+    uint64_t offset;
+    uint32_t index;
+};
+
+struct fsk_revindex {
+    int built;
+    struct fsk_rev *items;
+    uint32_t count;
+    uint64_t end_offset;
+};
+
+struct fsk_pack {
+    char *pack_text;        /* путь пака в текстах git (как p->pack_name) */
+    char *idx_text;
+    char *pack_abs;
+    char *idx_abs;
+    unsigned char *idx;
+    uint64_t idx_len;
+    int idx_mapped;
+    int idx_ok;
+    int idx_version;
+    uint32_t idx_nr;
+    int pack_open;
+    uint64_t pack_size;
+    unsigned char *pack;
+    uint64_t pack_len;
+    int pack_mapped;
+    int64_t mtime;
+    uint64_t order;         /* исходный номер при обходе каталога */
+    struct fsk_revindex rev;
+    struct fsck_set bad;    /* bad_objects */
+};
+
+struct fsk_ref {
+    char *name;
+    char hex[41];
+};
+
+struct fsk_ctx {
+    struct fsk_obj *objs;
+    size_t obj_count;
+    size_t obj_cap;
+    size_t *tab;            /* слоты: номер объекта + 1 */
+    size_t tab_slots;
+    size_t *pending;
+    size_t pend_count;
+    size_t pend_cap;
+    struct fsk_pack *packs;
+    size_t pack_count;
+    struct fsk_ref *snap;
+    size_t snap_count;
+    size_t snap_cap;
+    int errors;
+    int strict;
+    int show_tags;
+    int show_root;
+    int show_unreachable;
+    int show_dangling;
+    int connectivity_only;
+    int include_reflogs;
+    int check_full;
+    int default_refs;
+    int64_t now;
+};
+
+/* Слово типа для текстов git; незнакомый тип — «unknown». */
+static const char *fsk_type_word(int type)
+{
+    switch (type) {
+    case OBJ_COMMIT:
+        return "commit";
+    case OBJ_TREE:
+        return "tree";
+    case OBJ_BLOB:
+        return "blob";
+    case OBJ_TAG:
+        return "tag";
+    default:
+        return "unknown";
+    }
+}
+
+static uint32_t fsk_be32(const unsigned char *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
+           | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t fsk_be64(const unsigned char *p)
+{
+    return ((uint64_t)fsk_be32(p) << 32) | (uint64_t)fsk_be32(p + 4);
+}
+
+/* ---------- хеш объектов fsck (открытая адресация по 20 байтам) ---------- */
+
+static size_t fsk_hash(const unsigned char oid[20])
+{
+    uint64_t h = 1469598103934665603ull;
+    size_t i;
+
+    for (i = 0; i < 20; i++)
+        h = (h ^ oid[i]) * 1099511628211ull;
+    return (size_t)h;
+}
+
+static void fsk_tab_grow(struct fsk_ctx *ctx)
+{
+    size_t slots = ctx->tab_slots == 0 ? 256 : ctx->tab_slots * 2;
+    size_t *tab = xmalloc(slots * sizeof(*tab));
+    size_t i;
+
+    memset(tab, 0, slots * sizeof(*tab));
+    for (i = 0; i < ctx->obj_count; i++) {
+        size_t slot = fsk_hash(ctx->objs[i].oid) & (slots - 1u);
+
+        while (tab[slot] != 0)
+            slot = (slot + 1) & (slots - 1u);
+        tab[slot] = i + 1;
+    }
+    free(ctx->tab);
+    ctx->tab = tab;
+    ctx->tab_slots = slots;
+}
+
+/* Номер объекта в ctx->objs; SIZE_MAX — нет. create: завести запись. */
+static size_t fsk_obj_at(struct fsk_ctx *ctx, const unsigned char oid[20],
+                         int create)
+{
+    size_t slot;
+
+    if (ctx->tab_slots == 0 || (ctx->obj_count + 1) * 2 >= ctx->tab_slots)
+        fsk_tab_grow(ctx);
+    slot = fsk_hash(oid) & (ctx->tab_slots - 1u);
+    while (ctx->tab[slot] != 0) {
+        size_t idx = ctx->tab[slot] - 1;
+
+        if (ctx->objs != NULL && memcmp(ctx->objs[idx].oid, oid, 20) == 0)
+            return idx;
+        slot = (slot + 1) & (ctx->tab_slots - 1u);
+    }
+    if (!create)
+        return (size_t)-1;
+    if (ctx->obj_count == ctx->obj_cap) {
+        ctx->obj_cap = ctx->obj_cap > 0 ? ctx->obj_cap * 2 : 64;
+        ctx->objs = xrealloc(ctx->objs, ctx->obj_cap * sizeof(*ctx->objs));
+    }
+    {
+        struct fsk_obj *obj = &ctx->objs[ctx->obj_count];
+
+        memset(obj, 0, sizeof(*obj));
+        memcpy(obj->oid, oid, 20);
+        if (sha_bin_to_hex(oid, obj->hex) != 1)
+            fatal("fsk: sha_bin_to_hex failed");
+        obj->hex[40] = '\0';
+        ctx->tab[slot] = ctx->obj_count + 1;
+        return ctx->obj_count++;
+    }
+}
+
+static size_t fsk_obj_hex(struct fsk_ctx *ctx, const char *hex, int create)
+{
+    unsigned char oid[20];
+
+    if (sha_hex_to_bin(hex, oid) != 1)
+        return (size_t)-1;
+    return fsk_obj_at(ctx, oid, create);
+}
+
+static void fsk_obj_free_parsed(struct fsk_obj *obj)
+{
+    size_t i;
+
+    for (i = 0; i < obj->parent_count; i++)
+        free(obj->parents[i]);
+    free(obj->parents);
+    obj->parents = NULL;
+    obj->parent_count = 0;
+    free(obj->children);
+    obj->children = NULL;
+    obj->child_count = 0;
+    free(obj->tag_name);
+    obj->tag_name = NULL;
+    obj->has_tag_oid = 0;
+    obj->kind = 0;
+}
+
+static void fsk_ctx_free(struct fsk_ctx *ctx)
+{
+    size_t i;
+
+    for (i = 0; i < ctx->obj_count; i++)
+        fsk_obj_free_parsed(&ctx->objs[i]);
+    free(ctx->objs);
+    free(ctx->tab);
+    free(ctx->pending);
+    for (i = 0; i < ctx->snap_count; i++)
+        free(ctx->snap[i].name);
+    free(ctx->snap);
+    for (i = 0; i < ctx->pack_count; i++) {
+        struct fsk_pack *pk = &ctx->packs[i];
+
+        free(pk->pack_text);
+        free(pk->idx_text);
+        free(pk->pack_abs);
+        free(pk->idx_abs);
+        free(pk->rev.items);
+        fsck_set_free(&pk->bad);
+    }
+    free(ctx->packs);
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+/* ---------- пути в текстах git: относительные от текущего каталога ------ */
+
+/* Относительный путь от текущего каталога: git печатает путь объекта как
+ * «<gitdir>/objects/...», где gitdir — путь каталога метаданных от cwd
+ * (у голого репозитория изнутри него — «.»). */
+static char *fsk_relpath(const char *abs)
+{
+    char cwd[OS_PATH_MAX];
+    size_t cl;
+    char *out;
+    size_t k;
+    int ups;
+    size_t olen;
+
+    if (os_getcwd(cwd, sizeof(cwd)) == NULL || cwd[0] != '/')
+        return xstrdup(abs);
+    cl = strlen(cwd);
+    while (cl > 1 && cwd[cl - 1] == '/')
+        cl--;
+    if (strncmp(abs, cwd, cl) == 0 && abs[cl] == '\0')
+        return xstrdup(".");
+    if (strncmp(abs, cwd, cl) == 0 && abs[cl] == '/')
+        return xstrdup(abs + cl + 1);
+    /* Общий префикс по компонентам: "../" на каждый лишний уровень cwd. */
+    k = 0;
+    {
+        size_t last = 0;
+        size_t n = strlen(abs);
+
+        while (k < cl && k < n && abs[k] == cwd[k]) {
+            if (abs[k] == '/')
+                last = k;
+            k++;
+        }
+        ups = 0;
+        for (k = last + 1; k < cl; k++) {
+            if (cwd[k] == '/' && k + 1 < cl)
+                ups++;
+        }
+        if (abs[last + 1] == '\0')
+            ups--;              /* кончился сам cwd */
+        olen = (size_t)ups * 3 + (strlen(abs) - last - 1) + 2;
+        out = xmalloc(olen);
+        out[0] = '\0';
+        olen = 0;
+        for (k = 0; k < (size_t)ups; k++) {
+            out[olen++] = '.';
+            out[olen++] = '.';
+            out[olen++] = '/';
+        }
+        memcpy(out + olen, abs + last + 1, strlen(abs) - last - 1);
+        olen += strlen(abs) - last - 1;
+        out[olen] = '\0';
+        return out;
+    }
+}
+
+static char *fsk_gitdir_text(void)
+{
+    return fsk_relpath(git_dir);
+}
+
+/* ---------- .idx пака: open_pack_index ---------- */
+
+static void fsk_idx_drop(struct fsk_pack *pk)
+{
+    if (pk->idx != NULL) {
+        if (pk->idx_mapped)
+            os_unmap(pk->idx, (size_t)pk->idx_len);
+        else
+            free(pk->idx);
+    }
+    pk->idx = NULL;
+    pk->idx_len = 0;
+    pk->idx_mapped = 0;
+}
+
+/* Открыть .idx пака так же, как check_packed_git_idx/load_idx: размер,
+ * сигнатура/версия, fanout, размер файла под версию. Каждый отказ печатает
+ * текст git и НЕ запоминается (git зовёт open_pack_index снова — и печатает
+ * снова). 0 — открыт. */
+static int fsk_open_index(struct fsk_pack *pk)
+{
+    struct os_stat st;
+    uint32_t version;
+    uint32_t nr = 0;
+    uint32_t i;
+    const unsigned char *idx;
+    size_t fan_off;
+    uint64_t min_size;
+    uint64_t max_size;
+    int idx_mapped = 0;
+
+    if (pk->idx_ok)
+        return 0;
+    fsk_idx_drop(pk);
+    if (os_stat(pk->idx_abs, &st) != 0)
+        return -1;
+    if ((uint64_t)st.size < 4 * 256 + 40) {
+        fprintf(stderr, "error: index file %s is too small\n", pk->idx_text);
+        return -1;
+    }
+    pk->idx = map_path(pk->idx_abs, &pk->idx_len, &idx_mapped);
+    if (pk->idx == NULL) {
+        uint64_t len = 0;
+        unsigned char *buf = read_path(pk->idx_abs, &len);
+
+        if (buf == NULL) {
+            fprintf(stderr, "error: index file %s is too small\n",
+                    pk->idx_text);
+            return -1;
+        }
+        pk->idx = buf;
+        pk->idx_len = len;
+        pk->idx_mapped = 0;
+    } else {
+        pk->idx_mapped = idx_mapped;
+    }
+    idx = pk->idx;
+    if (pk->idx_len < 4 * 256 + 40) {
+        fprintf(stderr, "error: index file %s is too small\n", pk->idx_text);
+        fsk_idx_drop(pk);
+        return -1;
+    }
+    if (fsk_be32(idx) == 0xff744f63u) {
+        version = fsk_be32(idx + 4);
+        if (version != 2) {
+            fprintf(stderr, "error: index file %s is version %" PRIu32
+                    " and is not supported by this binary (try upgrading "
+                    "GIT to a newer version)\n", pk->idx_text, version);
+            fsk_idx_drop(pk);
+            return -1;
+        }
+        fan_off = 8;
+    } else {
+        version = 1;
+        fan_off = 0;
+    }
+    for (i = 0; i < 256; i++) {
+        uint32_t n = fsk_be32(idx + fan_off + 4 * i);
+
+        if (n < nr) {
+            fprintf(stderr, "error: non-monotonic index %s\n", pk->idx_text);
+            fsk_idx_drop(pk);
+            return -1;
+        }
+        nr = n;
+    }
+    if (version == 1) {
+        min_size = 4 * 256 + 40 + (uint64_t)nr * 24;
+        if (pk->idx_len != min_size) {
+            fprintf(stderr, "error: wrong index v1 file size in %s\n",
+                    pk->idx_text);
+            fsk_idx_drop(pk);
+            return -1;
+        }
+    } else {
+        min_size = 8 + 4 * 256 + 40 + (uint64_t)nr * 28;
+        max_size = min_size;
+        if (nr > 0)
+            max_size = min_size + (uint64_t)(nr - 1) * 8;
+        if (pk->idx_len < min_size || pk->idx_len > max_size) {
+            fprintf(stderr, "error: wrong index v2 file size in %s\n",
+                    pk->idx_text);
+            fsk_idx_drop(pk);
+            return -1;
+        }
+    }
+    pk->idx_ok = 1;
+    pk->idx_version = (int)version;
+    pk->idx_nr = nr;
+    return 0;
+}
+
+static void fsk_idx_oid(const struct fsk_pack *pk, uint32_t n,
+                        unsigned char out[20])
+{
+    if (pk->idx_version == 1)
+        memcpy(out, pk->idx + 1024 + (size_t)n * 24 + 4, 20);
+    else
+        memcpy(out, pk->idx + 8 + 1024 + (size_t)n * 20, 20);
+}
+
+static uint64_t fsk_idx_offset(const struct fsk_pack *pk, uint32_t n)
+{
+    if (pk->idx_version == 1)
+        return fsk_be32(pk->idx + 1024 + (size_t)n * 24);
+    {
+        size_t crc_tab = 8 + 1024 + (size_t)pk->idx_nr * 20;
+        size_t off_tab = crc_tab + (size_t)pk->idx_nr * 4;
+        uint32_t off = fsk_be32(pk->idx + off_tab + (size_t)n * 4);
+
+        if (!(off & 0x80000000u))
+            return off;
+        {
+            size_t big = off_tab + (size_t)pk->idx_nr * 4;
+            uint64_t n64 = off & 0x7fffffffu;
+
+            return fsk_be64(pk->idx + big + n64 * 8);
+        }
+    }
+}
+
+static uint32_t fsk_idx_crc(const struct fsk_pack *pk, uint32_t n)
+{
+    size_t crc_tab = 8 + 1024 + (size_t)pk->idx_nr * 20;
+
+    return fsk_be32(pk->idx + crc_tab + (size_t)n * 4);
+}
+
+/* bsearch_pack: поиск по oid в .idx (диапазон из fanout, как у git).
+ * 1 — найдено, номер в *result. */
+static int fsk_idx_bsearch(const struct fsk_pack *pk,
+                           const unsigned char oid[20], uint32_t *result)
+{
+    uint32_t lo;
+    uint32_t hi;
+    size_t fan_off = pk->idx_version == 1 ? 0 : 8;
+
+    lo = oid[0] != 0 ? fsk_be32(pk->idx + fan_off + 4 * (oid[0] - 1)) : 0;
+    hi = fsk_be32(pk->idx + fan_off + 4 * oid[0]);
+    if (hi > pk->idx_nr)
+        hi = pk->idx_nr;
+    if (lo > hi)
+        lo = hi;
+    while (lo < hi) {
+        uint32_t mi = lo + (hi - lo) / 2;
+        unsigned char name[20];
+        int cmp;
+
+        fsk_idx_oid(pk, mi, name);
+        cmp = memcmp(oid, name, 20);
+        if (cmp < 0)
+            hi = mi;
+        else if (cmp > 0)
+            lo = mi + 1;
+        else {
+            *result = mi;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---------- поиск в паках: fill_pack_entry / open_packed_git ------------ */
+
+/* error(): «error: …» в stderr (как git) без выхода. */
+static void fsk_error(const char *fmt, ...)
+{
+    va_list ap;
+
+    fputs("error: ", stderr);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);        /* flawfinder: ignore — формат-литерал */
+    va_end(ap);
+    fputc('\n', stderr);
+}
+
+/* Блок под n байт (n > 0 обязательно). Отличие от xmalloc — нет ветки
+ * «size ? size : 1»: без неё clang --analyze считал регион размером в 1 байт
+ * и выдавал ложное «Out of bound access» на массивах среза 46. */
+static void *fsk_malloc_exact(size_t size)
+{
+    void *p;
+
+    if (size == 0)
+        fatal("fsk: zero-size allocation");
+    p = malloc(size);
+    if (p == NULL)
+        fatal("out of memory");
+    return p;
+}
+
+static void fsk_mark_bad(struct fsk_pack *pk, const unsigned char oid[20])
+{
+    char hex[41];
+
+    if (sha_bin_to_hex(oid, hex) != 1)
+        return;
+    hex[40] = '\0';
+    fsck_set_add(&pk->bad, hex);
+}
+
+static int fsk_bad_has(const struct fsk_pack *pk, const unsigned char oid[20])
+{
+    char hex[41];
+
+    if (pk->bad.count == 0)
+        return 0;
+    if (sha_bin_to_hex(oid, hex) != 1)
+        return 0;
+    hex[40] = '\0';
+    return fsck_set_has(&pk->bad, hex);
+}
+
+static uint64_t fsk_find_entry_one(struct fsk_pack *pk,
+                                   const unsigned char oid[20])
+{
+    uint32_t pos;
+
+    if (!pk->idx_ok && fsk_open_index(pk) != 0)
+        return 0;
+    if (!fsk_idx_bsearch(pk, oid, &pos))
+        return 0;
+    return fsk_idx_offset(pk, pos);
+}
+
+/* open_packed_git_1/open_packed_git: проверка заголовка пака, числа
+ * объектов и трейлера против индекса. Каждый отказ печатает текст git. */
+static int fsk_open_pack(struct fsk_pack *pk)
+{
+    struct os_stat st;
+    uint32_t version;
+    uint32_t nobj;
+    unsigned char trailer[20];
+
+    if (pk->pack_open)
+        return 0;
+    if (fsk_open_index(pk) != 0) {
+        fsk_error("packfile %s index unavailable", pk->pack_text);
+        return -1;
+    }
+    if (os_stat(pk->pack_abs, &st) != 0)
+        return -1;
+    if (!os_is_reg(&st)) {
+        fsk_error("packfile %s not a regular file", pk->pack_text);
+        return -1;
+    }
+    if ((uint64_t)st.size != pk->pack_size) {
+        fsk_error("packfile %s size changed", pk->pack_text);
+        return -1;
+    }
+    if (pk->pack == NULL) {
+        pk->pack = map_path(pk->pack_abs, &pk->pack_len, &pk->pack_mapped);
+        if (pk->pack == NULL) {
+            uint64_t len = 0;
+            unsigned char *buf = read_path(pk->pack_abs, &len);
+
+            if (buf != NULL) {
+                pk->pack = buf;
+                pk->pack_len = len;
+            }
+        }
+    }
+    if (pk->pack == NULL || pk->pack_len < 12) {
+        fsk_error("file %s is far too short to be a packfile", pk->pack_text);
+        return -1;
+    }
+    if (memcmp(pk->pack, "PACK", 4) != 0) {
+        fsk_error("file %s is not a GIT packfile", pk->pack_text);
+        return -1;
+    }
+    version = fsk_be32(pk->pack + 4);
+    if (version != 2 && version != 3) {
+        fsk_error("packfile %s is version %" PRIu32 " and not supported "
+                  "(try upgrading GIT to a newer version)", pk->pack_text,
+                  version);
+        return -1;
+    }
+    nobj = fsk_be32(pk->pack + 8);
+    if (nobj != pk->idx_nr) {
+        fsk_error("packfile %s claims to have %" PRIu32 " objects while "
+                  "index indicates %" PRIu32 " objects", pk->pack_text, nobj,
+                  pk->idx_nr);
+        return -1;
+    }
+    if (pk->pack_len < 20) {
+        fsk_error("packfile %s signature is unavailable", pk->pack_text);
+        return -1;
+    }
+    memcpy(trailer, pk->pack + pk->pack_len - 20, 20);
+    {
+        const unsigned char *idx_hash = pk->idx + pk->idx_len - 40;
+
+        if (memcmp(trailer, idx_hash, 20) != 0) {
+            fsk_error("packfile %s does not match index", pk->pack_text);
+            return -1;
+        }
+    }
+    pk->pack_open = 1;
+    return 0;
+}
+
+static int fsk_is_pack_valid(struct fsk_pack *pk)
+{
+    if (pk->pack_open)
+        return 1;
+    return fsk_open_pack(pk) == 0;
+}
+
+/* find_pack_entry: перебор паков (fill_pack_entry = bad-набор + bsearch +
+ * is_pack_valid). 1 — нашли (пак и смещение), 0 — нет. */
+static int fsk_find_pack_entry(struct fsk_ctx *ctx, const unsigned char oid[20],
+                               struct fsk_pack **out_pk, uint64_t *out_off)
+{
+    size_t i;
+
+    for (i = 0; i < ctx->pack_count; i++) {
+        struct fsk_pack *pk = &ctx->packs[i];
+        uint64_t off;
+
+        if (fsk_bad_has(pk, oid))
+            continue;
+        off = fsk_find_entry_one(pk, oid);
+        if (off == 0)
+            continue;
+        if (!fsk_is_pack_valid(pk))
+            continue;
+        if (out_pk != NULL)
+            *out_pk = pk;
+        if (out_off != NULL)
+            *out_off = off;
+        return 1;
+    }
+    return 0;
+}
+
+/* ---------- разбор записей пака: unpack_object_header/entry ------------- */
+
+/* Заголовок записи пака (тип, размер), курсор сдвигается за заголовок.
+ * Негодный заголовок — «error: bad object header» и FSK_TYPE_BAD (курсор
+ * не двигается, как у unpack_object_header при used == 0). */
+static int fsk_entry_header(const struct fsk_pack *pk, uint64_t data_end,
+                            uint64_t *curpos, uint64_t *size_out)
+{
+    uint64_t p = *curpos;
+    uint64_t used = 0;
+    unsigned char c;
+    unsigned shift;
+    uint64_t size;
+    int type;
+
+    if (p >= data_end) {
+        fsk_error("bad object header");
+        *size_out = 0;
+        return FSK_TYPE_BAD;
+    }
+    c = pk->pack[p + used++];
+    type = (c >> 4) & 7;
+    size = c & 15;
+    shift = 4;
+    while (c & 0x80) {
+        if (p + used >= data_end || shift > 57) {
+            fsk_error("bad object header");
+            *size_out = 0;
+            return FSK_TYPE_BAD;
+        }
+        c = pk->pack[p + used++];
+        size += (uint64_t)(c & 0x7f) << shift;
+        shift += 7;
+    }
+    *curpos = p + used;
+    *size_out = size;
+    return type;
+}
+
+/* Текст ошибки zlib по коду ядра (inf_err). Ядро различает меньше случаев,
+ * чем zlib (коды 5/6/8 — по месту отказа), поэтому текст — приближение;
+ * названо в отчёте среза. */
+static const char *fsk_zlib_msg(int64_t code)
+{
+    switch (code) {
+    case 1:
+        return "incorrect header check";
+    case 2:
+        return "invalid block type";
+    case 3:
+        return "invalid stored block lengths";
+    case 4:
+        return "unexpected end of file";
+    case 5:
+        return "invalid code lengths set";
+    case 6:
+        return "invalid distance code";
+    case 7:
+        return "incorrect data check";
+    case 8:
+        return "invalid distances set";
+    default:
+        return "unknown";
+    }
+}
+
+/* unpack_compressed_entry: разжать тело записи пака. NULL — отказ (текст
+ * печатает только ошибка самого потока, как у git). */
+static unsigned char *fsk_inflate_entry(struct fsk_pack *pk, uint64_t curpos,
+                                        uint64_t size)
+{
+    pack_inflate_entry_s_request request;
+    struct kernel_pack_inflate result;
+    unsigned char *buf;
+    uint64_t data_end = pk->pack_len - PACK_TRAILER_LEN;
+    uint64_t base = (uint64_t)(uintptr_t)pk->pack;
+
+    if (size > PACK_OBJ_CAP_MAX) {
+        fsk_error("cannot allocate memory for unpack");
+        return NULL;
+    }
+    buf = xmalloc((size_t)size + 1);
+    memset(&result, 0, sizeof(result));
+    request.pack = base;
+    request.bound = base + data_end;
+    request.cursor = base + curpos;
+    request.buf = (uint64_t)(uintptr_t)buf;
+    request.cap = size + 1;
+    request.out = (uint64_t)(uintptr_t)&result;
+    if (pack_inflate_entry_s(&request) != 0)
+        fatal("pack_inflate_entry_s: bad request");
+    if (result.code == -3) {
+        free(buf);
+        fprintf(stderr, "fatal: offset beyond end of packfile "
+                "(truncated pack?)\n");
+        exit(128);
+    }
+    if (result.code < 0) {
+        if (result.code == -1)
+            fsk_error("inflate: data stream error (%s)",
+                      fsk_zlib_msg(result.inf_err));
+        free(buf);
+        return NULL;
+    }
+    if ((uint64_t)result.code != size) {
+        free(buf);
+        return NULL;
+    }
+    buf[size] = '\0';
+    return buf;
+}
+
+/* get_delta_base: смещение базы дельты (0 — негодно). *curpos двигается за
+ * полем базы (как у git — даже если база не найдена). */
+static uint64_t fsk_delta_base(struct fsk_pack *pk, uint64_t data_end,
+                               uint64_t *curpos, int type,
+                               uint64_t delta_obj_offset)
+{
+    if (type == 6) {            /* OFS_DELTA */
+        uint64_t p = *curpos;
+        uint64_t used = 0;
+        unsigned char c;
+        uint64_t base_off;
+
+        if (p + 1 > data_end)
+            return 0;
+        c = pk->pack[p + used++];
+        base_off = c & 127;
+        while (c & 128) {
+            base_off += 1;
+            if (base_off == 0 || (base_off >> 57) != 0)
+                return 0;       /* переполнение, как MSB(base, 7) */
+            if (p + used >= data_end)
+                return 0;
+            c = pk->pack[p + used++];
+            base_off = (base_off << 7) + (c & 127);
+        }
+        /* Как у git: на отказе (вне границ) курсор НЕ двигается — в тексте
+         * «failed to validate delta base reference at offset …» стоит адрес
+         * за заголовком записи. */
+        if (base_off == 0 || base_off >= delta_obj_offset)
+            return 0;           /* вне границ: base_offset <= 0 или >= себя */
+        *curpos = p + used;
+        return delta_obj_offset - base_off;
+    }
+    if (type == 7) {            /* REF_DELTA */
+        unsigned char oid[20];
+
+        if (*curpos + 20 > data_end) {
+            *curpos += 20;
+            return 0;
+        }
+        memcpy(oid, pk->pack + *curpos, 20);
+        *curpos += 20;
+        return fsk_find_entry_one(pk, oid);
+    }
+    return 0;
+}
+
+static int fsk_rev_cmp(const void *a, const void *b)
+{
+    const struct fsk_rev *ra = (const struct fsk_rev *)a;
+    const struct fsk_rev *rb = (const struct fsk_rev *)b;
+
+    if (ra->offset < rb->offset)
+        return -1;
+    if (ra->offset > rb->offset)
+        return 1;
+    return 0;
+}
+
+/* Обратный индекс пака строится по .idx при первом обращении. */
+static void fsk_revindex_build(struct fsk_pack *pk)
+{
+    struct fsk_revindex *slot = &pk->rev;
+
+    if (slot->built)
+        return;
+    slot->built = 1;
+    slot->count = pk->idx_nr;
+    slot->end_offset = pk->pack_size - 20;
+    if (pk->idx_nr > 0) {
+        size_t n = pk->idx_nr;
+        uint32_t i;
+
+        slot->items = fsk_malloc_exact(n * sizeof(*slot->items));
+        for (i = 0; i < pk->idx_nr; i++) {
+            slot->items[i].offset = fsk_idx_offset(pk, i);
+            slot->items[i].index = i;
+        }
+        if (pk->idx_nr > 1)
+            qsort(slot->items, n, sizeof(*slot->items), fsk_rev_cmp);
+    }
+}
+
+static uint64_t fsk_rev_offset(struct fsk_pack *pk, uint32_t pos)
+{
+    if (pos == pk->rev.count)
+        return pk->rev.end_offset;
+    return pk->rev.items[pos].offset;
+}
+
+/* offset_to_pack_pos: смещение → позиция в порядке пака. Отсутствие —
+ * «error: bad offset for revindex» и -1 (так у git). */
+static int fsk_offset_to_pack_pos(struct fsk_pack *pk, uint64_t ofs,
+                                  uint32_t *pos)
+{
+    uint32_t lo = 0;
+    uint32_t hi;
+
+    fsk_revindex_build(pk);
+    hi = pk->rev.count + 1;
+    do {
+        uint32_t mi = lo + (hi - lo) / 2;
+        uint64_t got = fsk_rev_offset(pk, mi);
+
+        if (got == ofs) {
+            *pos = mi;
+            return 0;
+        }
+        if (ofs < got)
+            hi = mi;
+        else
+            lo = mi + 1;
+    } while (lo < hi);
+    fsk_error("bad offset for revindex");
+    return -1;
+}
+
+/* ---------- набор объектов (fsck_ctx) и его счётчики ---------- */
+
+static void fsk_pending_push(struct fsk_ctx *ctx, size_t idx)
+{
+    if (ctx->pend_count == ctx->pend_cap) {
+        ctx->pend_cap = ctx->pend_cap > 0 ? ctx->pend_cap * 2 : 64;
+        ctx->pending = xrealloc(ctx->pending,
+                                ctx->pend_cap * sizeof(*ctx->pending));
+    }
+    ctx->pending[ctx->pend_count++] = idx;
+}
+
+/* ---------- предварительные объявления части ----------------------------- */
+
+static unsigned char *fsk_unpack_entry(struct fsk_ctx *ctx, struct fsk_pack *pk,
+                                       uint64_t off, int *final_type,
+                                       uint64_t *final_size);
+static const char *fsk_printable(struct fsk_ctx *ctx, struct fsk_obj *obj);
+
+/* ---------- разбор тел объектов (parse_object_buffer) -------------------- */
+
+static int fsk_hex40_ok(const unsigned char *p)
+{
+    int i;
+
+    for (i = 0; i < 40; i++) {
+        unsigned char c = p[i];
+
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+              || (c >= 'A' && c <= 'F')))
+            return 0;
+    }
+    return 1;
+}
+
+/* Разбор тела: коммит (дерево и родители), дерево (записи), тег (цель и
+ * имя). Блоб — ничего. 0 — разобрано, -1 — тело негодно. */
+static int fsk_parse_body(struct fsk_obj *obj, int type,
+                          const unsigned char *body, uint64_t len)
+{
+    fsk_obj_free_parsed(obj);
+    if (type == OBJ_TREE) {
+        uint64_t pos = 0;
+        size_t cap = 0;
+
+        while (pos < len) {
+            unsigned mode = 0;
+            int digits = 0;
+            uint64_t name_start;
+            uint64_t name_end;
+            char name[4096];
+            struct fsk_child child;
+
+            while (pos < len && body[pos] >= '0' && body[pos] <= '7') {
+                mode = mode * 8 + (unsigned)(body[pos] - '0');
+                digits++;
+                pos++;
+            }
+            if (digits == 0 || pos >= len || body[pos] != ' ')
+                return -1;
+            pos++;
+            name_start = pos;
+            while (pos < len && body[pos] != '\0')
+                pos++;
+            if (pos >= len)
+                return -1;
+            name_end = pos;
+            pos++;
+            if (pos + 20 > len)
+                return -1;
+            memset(&child, 0, sizeof(child));
+            if (sha_bin_to_hex(body + pos, child.hex) != 1)
+                return -1;
+            child.hex[40] = '\0';
+            child.mode = mode;
+            pos += 20;
+            {
+                uint64_t nl = name_end - name_start;
+
+                if (nl >= sizeof(name))
+                    nl = sizeof(name) - 1;
+                memcpy(name, body + name_start, (size_t)nl);
+                name[nl] = '\0';
+            }
+            if ((mode & 0170000u) != 0040000u && (mode & 0170000u) != 0160000u
+                && (mode & 0170000u) != 0100000u
+                && (mode & 0170000u) != 0120000u) {
+                fprintf(stderr, "error: in tree %s: entry %s has bad mode "
+                        "%.6o\n", obj->hex, name, mode);
+            }
+            if (obj->child_count == cap) {
+                cap = cap > 0 ? cap * 2 : 16;
+                obj->children = xrealloc(obj->children,
+                                         cap * sizeof(*obj->children));
+            }
+            obj->children[obj->child_count++] = child;
+        }
+        obj->kind = 2;
+        return 0;
+    }
+    if (type == OBJ_COMMIT) {
+        uint64_t pos = 0;
+
+        if (len < 46 || memcmp(body, "tree ", 5) != 0
+            || !fsk_hex40_ok(body + 5) || body[45] != '\n')
+            return -1;
+        memcpy(obj->tree_hex, body + 5, 40);
+        obj->tree_hex[40] = '\0';
+        pos = 46;
+        while (pos + 48 <= len && memcmp(body + pos, "parent ", 7) == 0
+               && fsk_hex40_ok(body + pos + 7) && body[pos + 47] == '\n') {
+            obj->parents = xrealloc(obj->parents,
+                                    (obj->parent_count + 1)
+                                    * sizeof(*obj->parents));
+            obj->parents[obj->parent_count] = xmalloc(41);
+            memcpy(obj->parents[obj->parent_count], body + pos + 7, 40);
+            obj->parents[obj->parent_count][40] = '\0';
+            obj->parent_count++;
+            pos += 48;
+        }
+        obj->kind = 1;
+        return 0;
+    }
+    if (type == OBJ_TAG) {
+        uint64_t pos = 0;
+
+        while (pos < len) {
+            uint64_t eol = pos;
+
+            while (eol < len && body[eol] != '\n')
+                eol++;
+            if (eol == pos)
+                break;          /* пустая строка — конец заголовка */
+            if (eol - pos == 47 && memcmp(body + pos, "object ", 7) == 0
+                && fsk_hex40_ok(body + pos + 7)) {
+                memcpy(obj->tag_oid, body + pos + 7, 40);
+                obj->tag_oid[40] = '\0';
+                obj->has_tag_oid = 1;
+            } else if (eol - pos > 5 && memcmp(body + pos, "type ", 5) == 0) {
+                uint64_t tl = eol - pos - 5;
+
+                if (tl >= sizeof(obj->tag_type))
+                    tl = sizeof(obj->tag_type) - 1;
+                memcpy(obj->tag_type, body + pos + 5, (size_t)tl);
+                obj->tag_type[tl] = '\0';
+            } else if (eol - pos > 4 && memcmp(body + pos, "tag ", 4) == 0) {
+                uint64_t tl = eol - pos - 4;
+
+                free(obj->tag_name);
+                obj->tag_name = xmalloc((size_t)tl + 1);
+                memcpy(obj->tag_name, body + pos + 4, (size_t)tl);
+                obj->tag_name[tl] = '\0';
+            }
+            pos = eol + 1;
+        }
+        obj->kind = 3;
+        return 0;
+    }
+    if (type == OBJ_BLOB) {
+        obj->kind = 4;
+        return 0;
+    }
+    return -1;
+}
+
+static int fsk_tag_type_of(const char *word)
+{
+    if (strcmp(word, "commit") == 0)
+        return OBJ_COMMIT;
+    if (strcmp(word, "tree") == 0)
+        return OBJ_TREE;
+    if (strcmp(word, "blob") == 0)
+        return OBJ_BLOB;
+    if (strcmp(word, "tag") == 0)
+        return OBJ_TAG;
+    return FSK_TYPE_NONE;
+}
+
+static int fsk_check_signature(const unsigned char oid[20],
+                               const unsigned char *data, uint64_t size,
+                               int type)
+{
+    object_sha_request request;
+    unsigned char digest[20];
+
+    if (type < 1 || type > 4)
+        return -1;
+    memset(&request, 0, sizeof(request));
+    request.type = (uint64_t)type;
+    request.body = (uint64_t)(uintptr_t)data;
+    request.len = size;
+    request.out = (uint64_t)(uintptr_t)digest;
+    if (object_sha(&request) != 1)
+        return -1;
+    return memcmp(digest, oid, 20) == 0 ? 0 : -1;
+}
+
+/* ---------- чтение свободного объекта для поиска (не fsck-скан) ---------- */
+
+/* Прокси-чтение свободного объекта при поиске (odb_source_loose_read_object_info):
+ * want 0 — только наличие (stat, как stat_loose_object), 1 — тип/размер,
+ * 2 — ещё и тело. Тексты отказов — из lookup-пути git («unable to unpack
+ * <sha> header»), а не из fsck_loose. */
+static int fsk_loose_lookup(struct fsk_ctx *ctx, const char *hex, int want,
+                            int *type_out, uint64_t *size_out,
+                            unsigned char **content_out)
+{
+    char *path = git_object_path(hex);
+    struct os_stat st;
+    uint64_t file_len = 0;
+    unsigned char *file;
+    unsigned char *out;
+    uint64_t capacity;
+    uint64_t total = 0;
+    obj_parse_header_s_request header_request;
+    struct kernel_obj_header header;
+
+    (void)ctx;
+    if (os_stat(path, &st) != 0 || !os_is_reg(&st)) {
+        free(path);
+        return 0;
+    }
+    if (want == 0) {
+        free(path);
+        return 1;
+    }
+    file = read_path(path, &file_len);
+    if (file == NULL) {
+        free(path);
+        return 0;
+    }
+    if (file_len == 0) {
+        fprintf(stderr, "error: object file %s is empty\n",
+                git_msg_path(path));
+        free(file);
+        free(path);
+        return 0;
+    }
+    if (file_len < 2 || (file[0] & 0x0Fu) != 8u || (file[0] >> 4) > 7u
+        || ((((unsigned)file[0] << 8) | (unsigned)file[1]) % 31u) != 0) {
+        fsk_error("inflate: data stream error (incorrect header check)");
+        fsk_error("unable to unpack %s header", hex);
+        free(file);
+        free(path);
+        return 0;
+    }
+    capacity = file_len * 4;
+    if (capacity < GIT_OBJ_MIN_CAP)
+        capacity = GIT_OBJ_MIN_CAP;
+    if (capacity > GIT_OBJ_CAP_MAX)
+        capacity = GIT_OBJ_CAP_MAX;
+    out = xmalloc((size_t)capacity + 1);
+    for (;;) {
+        inflate_lim_s_request request;
+        struct kernel_inflate_result result;
+
+        memset(&result, 0, sizeof(result));
+        request.stream = (uint64_t)(uintptr_t)file;
+        request.len = file_len;
+        request.out = (uint64_t)(uintptr_t)out;
+        request.cap = capacity;
+        request.result = (uint64_t)(uintptr_t)&result;
+        if (inflate_lim_s(&request) != 0)
+            fatal("inflate_lim_s: bad request");
+        if (result.code >= 0) {
+            total = (uint64_t)result.code;
+            break;
+        }
+        if (result.code == -1) {
+            fsk_error("inflate: data stream error (%s)",
+                      fsk_zlib_msg(result.inf_err));
+            fsk_error("unable to unpack %s header", hex);
+            free(out);
+            free(file);
+            free(path);
+            return 0;
+        }
+        if (capacity >= GIT_OBJ_CAP_MAX) {
+            fsk_error("unable to unpack %s header", hex);
+            free(out);
+            free(file);
+            free(path);
+            return 0;
+        }
+        capacity *= 2;
+        if (capacity > GIT_OBJ_CAP_MAX)
+            capacity = GIT_OBJ_CAP_MAX;
+        out = xrealloc(out, (size_t)capacity + 1);
+    }
+    free(file);
+    header_request.data = (uint64_t)(uintptr_t)out;
+    header_request.len = total;
+    header_request.out = (uint64_t)(uintptr_t)&header;
+    if (obj_parse_header_s(&header_request) != 0)
+        fatal("obj_parse_header_s: bad request");
+    if (header.type < 1 || header.type > 4 || header.offset > total) {
+        fsk_error("unable to parse %s header", hex);
+        free(out);
+        free(path);
+        return 0;
+    }
+    if (type_out != NULL)
+        *type_out = (int)header.type;
+    if (size_out != NULL)
+        *size_out = total - header.offset;
+    if (want >= 2) {
+        uint64_t body_len = total - header.offset;
+        unsigned char *body = xmalloc((size_t)body_len + 1);
+
+        if (body_len > 0)
+            memcpy(body, out + header.offset, (size_t)body_len);
+        body[body_len] = '\0';
+        if (content_out != NULL)
+            *content_out = body;
+        else
+            free(body);
+    }
+    free(out);
+    free(path);
+    return 1;
+}
+
+/* ---------- packed_object_info: тип/размер/тело упакованного объекта ----- */
+
+/* 1 — прочитано; 0 — отказ (диагностика уже напечатана; пак помечает
+ * вызывающий). want: 1 — тип и размер, 2 — ещё и тело. Для дельт берётся
+ * полный unpack_entry (git читает только заголовки — на наших фикстурах
+ * запрашиваются недельтовые объекты, тело читается там, где нужно). */
+static int fsk_packed_info(struct fsk_ctx *ctx, struct fsk_pack *pk,
+                           uint64_t off, int want, int *type_out,
+                           uint64_t *size_out, unsigned char **content_out)
+{
+    uint64_t curpos = off;
+    uint64_t data_end = pk->pack_len - PACK_TRAILER_LEN;
+    int type;
+    uint64_t size = 0;
+
+    type = fsk_entry_header(pk, data_end, &curpos, &size);
+    if (type == FSK_TYPE_BAD || type <= 0 || type > 7) {
+        if (type_out != NULL)
+            *type_out = FSK_TYPE_BAD;
+        return 0;
+    }
+    if (want >= 2 || type == 6 || type == 7) {
+        unsigned char *data;
+        int final_type = 0;
+        uint64_t final_size = 0;
+
+        data = fsk_unpack_entry(ctx, pk, off, &final_type, &final_size);
+        if (data == NULL) {
+            if (type_out != NULL)
+                *type_out = FSK_TYPE_BAD;
+            return 0;
+        }
+        if (type_out != NULL)
+            *type_out = final_type;
+        if (size_out != NULL)
+            *size_out = final_size;
+        if (want >= 2 && content_out != NULL)
+            *content_out = data;
+        else
+            free(data);
+        return 1;
+    }
+    if (type_out != NULL)
+        *type_out = type;
+    if (size_out != NULL)
+        *size_out = size;
+    return 1;
+}
+
+/* ---------- чтение объекта через odb (как do_oid_object_info_extended) --- */
+
+/* want: 0 — существование (oi == NULL), 1 — тип/размер, 2 — тело.
+ * Не-QUICK обход делает ДВЕ попытки пака (pack → loose → reprepare → pack),
+ * отсюда удвоение ошибок открытия пака в выводе git. */
+static int fsk_pack_try(struct fsk_ctx *ctx, const unsigned char oid[20],
+                        int want, int *type_out, uint64_t *size_out,
+                        unsigned char **content_out)
+{
+    struct fsk_pack *pk = NULL;
+    uint64_t off = 0;
+
+    if (!fsk_find_pack_entry(ctx, oid, &pk, &off))
+        return 0;
+    if (want == 0)
+        return 1;
+    if (!fsk_packed_info(ctx, pk, off, want, type_out, size_out, content_out)) {
+        fsk_mark_bad(pk, oid);
+        return 0;
+    }
+    return 1;
+}
+
+static int fsk_read_object(struct fsk_ctx *ctx, const unsigned char oid[20],
+                           int want, int *type_out, uint64_t *size_out,
+                           unsigned char **content_out)
+{
+    char hex[41];
+
+    if (sha_bin_to_hex(oid, hex) != 1)
+        return 0;
+    hex[40] = '\0';
+    if (fsk_pack_try(ctx, oid, want, type_out, size_out, content_out))
+        return 1;
+    if (fsk_loose_lookup(ctx, hex, want, type_out, size_out, content_out))
+        return 1;
+    /* reprepare: пак перечитывается — вторая попытка пака (не loose). */
+    if (fsk_pack_try(ctx, oid, want, type_out, size_out, content_out))
+        return 1;
+    return 0;
+}
+
+/* ---------- unpack_entry: распаковка записи пака для проверки ------------ */
+struct fsk_frame {
+    uint64_t off;
+    uint64_t curpos;
+    uint64_t size;
+};
+
+#define FSK_ANY (-2)
+
+static unsigned char *fsk_unpack_entry(struct fsk_ctx *ctx, struct fsk_pack *pk,
+                                       uint64_t off, int *final_type,
+                                       uint64_t *final_size)
+{
+    uint64_t data_end = pk->pack_len - PACK_TRAILER_LEN;
+    uint64_t curpos = off;
+    uint64_t obj_offset = off;
+    unsigned char *data = NULL;
+    uint64_t size = 0;
+    int type;
+    struct fsk_frame *stack = NULL;
+    size_t sn = 0;
+    size_t scap = 0;
+
+    /* PHASE 1: спуск к самому глубокому основания цепочки */
+    for (;;) {
+        uint64_t base;
+
+        type = fsk_entry_header(pk, data_end, &curpos, &size);
+        if (type != 6 && type != 7)
+            break;
+        base = fsk_delta_base(pk, data_end, &curpos, type, obj_offset);
+        if (base == 0) {
+            fsk_error("failed to validate delta base reference at offset "
+                      "%" PRIu64 " from %s", curpos, pk->pack_text);
+            data = NULL;
+            break;
+        }
+        if (sn == scap) {
+            scap = scap > 0 ? scap * 2 : 16;
+            stack = xrealloc(stack, scap * sizeof(*stack));
+        }
+        stack[sn].off = obj_offset;
+        stack[sn].curpos = curpos;
+        stack[sn].size = size;
+        sn++;
+        curpos = base;
+        obj_offset = base;
+        if (sn > PACK_DEPTH_MAX) {
+            /* Цикл дельт: git fsck зацикливается (проба build/minigit-46:
+             * timeout 124); мини-гит останавливается и называет случай. */
+            fsk_error("delta chain cycle at offset %" PRIu64 " in %s",
+                      obj_offset, pk->pack_text);
+            data = NULL;
+            sn = 0;
+            break;
+        }
+    }
+    /* PHASE 2: основание */
+    switch (type) {
+    case 6:
+    case 7:
+        break;
+    case OBJ_COMMIT:
+    case OBJ_TREE:
+    case OBJ_BLOB:
+    case OBJ_TAG:
+        data = fsk_inflate_entry(pk, curpos, size);
+        break;
+    default:
+        fsk_error("unknown object type %d at offset %" PRIu64 " in %s", type,
+                  obj_offset, pk->pack_text);
+        data = NULL;
+        break;
+    }
+    /* PHASE 3: применяем дельты в порядке стека */
+    while (sn > 0) {
+        unsigned char *base = data;
+        uint64_t base_len = size;
+        struct fsk_frame frame;
+        unsigned char *delta_data;
+        uint64_t delta_size;
+
+        data = NULL;
+        if (base == NULL) {
+            uint32_t pos = 0;
+
+            fsk_revindex_build(pk);
+            if (fsk_offset_to_pack_pos(pk, obj_offset, &pos) == 0
+                && pos < pk->rev.count) {
+                unsigned char base_oid[20];
+                char bhex[41];
+                uint32_t index_pos = pk->rev.items[pos].index;
+
+                fsk_idx_oid(pk, index_pos, base_oid);
+                if (sha_bin_to_hex(base_oid, bhex) != 1)
+                    bhex[0] = '\0';
+                bhex[40] = '\0';
+                fsk_error("failed to read delta base object %s at offset "
+                          "%" PRIu64 " from %s", bhex, obj_offset,
+                          pk->pack_text);
+                fsk_mark_bad(pk, base_oid);
+                {
+                    int bt = 0;
+                    uint64_t bsz = 0;
+                    unsigned char *buf = NULL;
+
+                    if (fsk_read_object(ctx, base_oid, 2, &bt, &bsz, &buf)) {
+                        base = buf;
+                        base_len = bsz;
+                        size = bsz;
+                        type = bt;
+                    }
+                }
+            }
+        }
+        frame = stack[--sn];
+        obj_offset = frame.off;
+        curpos = frame.curpos;
+        delta_size = frame.size;
+        if (base == NULL)
+            continue;
+        delta_data = fsk_inflate_entry(pk, curpos, delta_size);
+        if (delta_data == NULL) {
+            fsk_error("failed to unpack compressed delta at offset "
+                      "%" PRIu64 " from %s", curpos, pk->pack_text);
+            data = NULL;
+            free(base);
+            continue;
+        }
+        {
+            uint64_t cap = base_len + delta_size + 1;
+            unsigned char *out;
+            long got = -1;
+
+            if (cap < 64)
+                cap = 64;
+            if (cap > PACK_OBJ_CAP_MAX)
+                cap = PACK_OBJ_CAP_MAX;
+            out = xmalloc((size_t)cap + 1);
+            for (;;) {
+                got = delta_apply(base, base_len, delta_data, delta_size, out,
+                                  cap);
+                if (got >= 0)
+                    break;
+                if (got != -2 || cap >= PACK_OBJ_CAP_MAX) {
+                    free(out);
+                    out = NULL;
+                    break;
+                }
+                cap *= 2;
+                if (cap > PACK_OBJ_CAP_MAX)
+                    cap = PACK_OBJ_CAP_MAX;
+                out = xrealloc(out, (size_t)cap + 1);
+            }
+            if (out == NULL) {
+                fsk_error("failed to apply delta");
+                data = NULL;
+            } else {
+                out[got] = '\0';
+                data = out;
+                size = (uint64_t)got;
+            }
+        }
+        free(delta_data);
+        free(base);
+    }
+    free(stack);
+    if (final_type != NULL)
+        *final_type = type;
+    if (final_size != NULL)
+        *final_size = size;
+    return data;
+}
+
+/* ---------- fsck объекта: отметка USED у детей, root/tagged --------------- */
+
+static void fsk_mark_used(struct fsk_ctx *ctx, size_t idx)
+{
+    struct fsk_obj *obj = &ctx->objs[idx];
+    size_t i;
+
+    if (obj->type == OBJ_COMMIT) {
+        size_t child;
+
+        if (obj->tree_hex[0] != '\0') {
+            child = fsk_obj_hex(ctx, obj->tree_hex, 1);
+            if (child != (size_t)-1) {
+                if (ctx->objs[child].type == FSK_TYPE_NONE)
+                    ctx->objs[child].type = OBJ_TREE;
+                ctx->objs[child].flags |= FSK_F_USED;
+            }
+        }
+        for (i = 0; i < obj->parent_count; i++) {
+            child = fsk_obj_hex(ctx, obj->parents[i], 1);
+            if (child != (size_t)-1) {
+                if (ctx->objs[child].type == FSK_TYPE_NONE)
+                    ctx->objs[child].type = OBJ_COMMIT;
+                ctx->objs[child].flags |= FSK_F_USED;
+            }
+        }
+    } else if (obj->type == OBJ_TREE) {
+        for (i = 0; i < obj->child_count; i++) {
+            struct fsk_child *c = &obj->children[i];
+            size_t child;
+            int ctype;
+
+            if ((c->mode & 0170000u) == 0160000u)
+                continue;
+            ctype = (c->mode & 0170000u) == 0040000u ? OBJ_TREE : OBJ_BLOB;
+            child = fsk_obj_hex(ctx, c->hex, 1);
+            if (child == (size_t)-1)
+                continue;
+            if (ctx->objs[child].type == FSK_TYPE_NONE)
+                ctx->objs[child].type = ctype;
+            ctx->objs[child].flags |= FSK_F_USED;
+        }
+    } else if (obj->type == OBJ_TAG && obj->has_tag_oid) {
+        size_t child = fsk_obj_hex(ctx, obj->tag_oid, 1);
+        int ctype = fsk_tag_type_of(obj->tag_type);
+
+        if (child != (size_t)-1) {
+            if (ctype != FSK_TYPE_NONE && ctx->objs[child].type == FSK_TYPE_NONE)
+                ctx->objs[child].type = ctype;
+            ctx->objs[child].flags |= FSK_F_USED;
+        }
+    }
+}
+
+static void fsk_fsck_obj(struct fsk_ctx *ctx, size_t idx)
+{
+    struct fsk_obj *obj = &ctx->objs[idx];
+
+    if (obj->flags & FSK_F_SEEN)
+        return;
+    obj->flags |= FSK_F_SEEN;
+    fsk_mark_used(ctx, idx);
+    if (obj->type == OBJ_COMMIT && obj->parent_count == 0 && ctx->show_root)
+        printf("root %s\n", obj->hex);
+    if (obj->type == OBJ_TAG && ctx->show_tags && obj->has_tag_oid) {
+        size_t child = fsk_obj_hex(ctx, obj->tag_oid, 0);
+        const char *word = "unknown";
+
+        if (child != (size_t)-1)
+            word = fsk_type_word(ctx->objs[child].type);
+        else if (obj->tag_type[0] != '\0')
+            word = fsk_type_word(fsk_tag_type_of(obj->tag_type));
+        printf("tagged %s %s (%s) in %s\n", word, obj->tag_oid,
+               obj->tag_name != NULL ? obj->tag_name : "", obj->hex);
+    }
+}
+
+/* fsck_obj_buffer: тело из пака разобрано и сверено по SHA. */
+static void fsk_obj_buffer(struct fsk_ctx *ctx, const unsigned char oid[20],
+                           int type, uint64_t size, const unsigned char *data)
+{
+    size_t idx = fsk_obj_at(ctx, oid, 1);
+    struct fsk_obj *obj = &ctx->objs[idx];
+
+    if (fsk_parse_body(obj, type, data, size) != 0) {
+        ctx->errors |= FSK_ERR_OBJECT;
+        fsk_error("%s: object corrupt or missing", obj->hex);
+        return;
+    }
+    obj->type = type;
+    obj->parsed = 1;
+    obj->flags &= ~(FSK_F_REACH | FSK_F_SEEN);
+    obj->flags |= FSK_F_HAS;
+    fsk_fsck_obj(ctx, idx);
+}
+
+/* ---------- verify_pack_index / verify_packfile -------------------------- */
+
+static int fsk_verify_pack_index(struct fsk_pack *pk)
+{
+    unsigned char digest[20];
+
+    if (fsk_open_index(pk) != 0) {
+        fsk_error("packfile %s index not opened", pk->pack_text);
+        return -1;
+    }
+    if (pk->idx_len < 40)
+        return -1;
+    sha1(pk->idx, pk->idx_len - 20, digest);
+    if (memcmp(digest, pk->idx + pk->idx_len - 20, 20) != 0) {
+        fsk_error("Packfile index for %s hash mismatch", pk->pack_text);
+        return -1;
+    }
+    return 0;
+}
+
+static int fsk_verify_packfile(struct fsk_ctx *ctx, struct fsk_pack *pk)
+{
+    int err = 0;
+    uint32_t nr = pk->idx_nr;
+    struct fsk_rev *entries;
+    unsigned char digest[20];
+    uint64_t data_end;
+    uint32_t i;
+
+    if (!fsk_is_pack_valid(pk)) {
+        fsk_error("packfile %s cannot be accessed", pk->pack_text);
+        return -1;
+    }
+    if (pk->pack_len < 20)
+        return -1;
+    data_end = pk->pack_len - 20;
+    sha1(pk->pack, data_end, digest);
+    if (memcmp(digest, pk->pack + data_end, 20) != 0) {
+        fsk_error("%s pack checksum mismatch", pk->pack_text);
+        err = -1;
+    }
+    if (pk->idx_len < 40
+        || memcmp(pk->idx + pk->idx_len - 40, pk->pack + data_end, 20) != 0) {
+        fsk_error("%s pack checksum does not match its index", pk->pack_text);
+        err = -1;
+    }
+    entries = fsk_malloc_exact((size_t)(nr > 0 ? nr : 1) * sizeof(*entries));
+    for (i = 0; i < nr; i++) {
+        entries[i].offset = fsk_idx_offset(pk, i);
+        entries[i].index = i;
+    }
+    if (nr > 1)
+        qsort(entries, nr, sizeof(*entries), fsk_rev_cmp);
+    for (i = 0; i < nr; i++) {
+        unsigned char oid[20];
+        char ohex[41];
+        uint64_t off = entries[i].offset;
+        uint64_t next = i + 1 < nr ? entries[i + 1].offset : data_end;
+        int64_t len = (int64_t)next - (int64_t)off;
+        uint64_t size = 0;
+        int type;
+        unsigned char *data = NULL;
+
+        fsk_idx_oid(pk, entries[i].index, oid);
+        if (sha_bin_to_hex(oid, ohex) != 1)
+            ohex[0] = '\0';
+        ohex[40] = '\0';
+        if (pk->idx_version > 1) {
+            uint32_t want_crc = fsk_idx_crc(pk, entries[i].index);
+            uint32_t got_crc;
+            uint64_t crc_end = off + (uint64_t)(len > 0 ? len : 0);
+
+            if (crc_end > pk->pack_len)
+                crc_end = pk->pack_len;
+            got_crc = (uint32_t)crc32_finish((unsigned)crc32_update(
+                0xFFFFFFFFu, pk->pack, off, crc_end));
+            if (got_crc != want_crc) {
+                fsk_error("index CRC mismatch for object %s from %s at "
+                          "offset %" PRIu64, ohex, pk->pack_text, off);
+                err = -1;
+            }
+        }
+        {
+            int ft = 0;
+            uint64_t fs = 0;
+
+            /* Тип и размер — из unpack_entry (его же фаза 1 зовёт
+             * fsk_entry_header и печатает «bad object header»). */
+            data = fsk_unpack_entry(ctx, pk, off, &ft, &fs);
+            type = ft;
+            size = fs;
+        }
+        if (data == NULL) {
+            fsk_error("cannot unpack %s from %s at offset %" PRIu64, ohex,
+                      pk->pack_text, off);
+            err = -1;
+        } else if (fsk_check_signature(oid, data, size, type) < 0) {
+            fsk_error("packed %s from %s is corrupt", ohex, pk->pack_text);
+            err = -1;
+            free(data);
+        } else {
+            fsk_obj_buffer(ctx, oid, type, size, data);
+            free(data);
+        }
+    }
+    free(entries);
+    return err;
+}
+
+static void fsk_verify_pack(struct fsk_ctx *ctx, struct fsk_pack *pk)
+{
+    int err = 0;
+
+    err |= fsk_verify_pack_index(pk);
+    if (!pk->idx_ok) {
+        ctx->errors |= FSK_ERR_PACK;
+        return;
+    }
+    err |= fsk_verify_packfile(ctx, pk);
+    (void)err;
+    if (err != 0)
+        ctx->errors |= FSK_ERR_PACK;
+}
+
+/* ---------- чтение объекта для поиска (parse_object) ---------------------- */
+
+static int fsk_parse_object(struct fsk_ctx *ctx, const char *hex)
+{
+    unsigned char oid[20];
+    size_t idx;
+    struct fsk_obj *obj;
+    int type = 0;
+    uint64_t size = 0;
+    unsigned char *data = NULL;
+
+    if (sha_hex_to_bin(hex, oid) != 1)
+        return 0;
+    idx = fsk_obj_at(ctx, oid, 1);
+    obj = &ctx->objs[idx];
+    if (obj->parsed)
+        return 1;
+    if (obj->type == FSK_TYPE_NONE || obj->type == OBJ_BLOB) {
+        int t = 0;
+
+        if (fsk_read_object(ctx, oid, 1, &t, NULL, NULL) && t == OBJ_BLOB) {
+            unsigned char *body = NULL;
+            int t2 = 0;
+            uint64_t s2 = 0;
+
+            if (!fsk_read_object(ctx, oid, 2, &t2, &s2, &body))
+                return 0;
+            if (fsk_check_signature(oid, body, s2, t2) < 0) {
+                free(body);
+                fsk_error("hash mismatch %s", hex);
+                return 0;
+            }
+            free(body);
+            obj->type = OBJ_BLOB;
+            obj->parsed = 1;
+            obj->kind = 4;
+            return 1;
+        }
+    }
+    if (!fsk_read_object(ctx, oid, 2, &type, &size, &data))
+        return 0;
+    if (fsk_check_signature(oid, data, size, type) < 0) {
+        free(data);
+        fsk_error("hash mismatch %s", hex);
+        return 0;
+    }
+    if (fsk_parse_body(obj, type, data, size) != 0) {
+        free(data);
+        return 0;
+    }
+    obj->type = type;
+    obj->parsed = 1;
+    free(data);
+    return 1;
+}
+
+/* printable_type: тип для текста; неизвестный — подгружается (как у git). */
+static const char *fsk_printable(struct fsk_ctx *ctx, struct fsk_obj *obj)
+{
+    if (obj->type >= 1 && obj->type <= 4)
+        return fsk_type_word(obj->type);
+    if (obj->type == FSK_TYPE_NONE) {
+        int t = 0;
+
+        if (fsk_read_object(ctx, obj->oid, 1, &t, NULL, NULL) && t >= 1
+            && t <= 4) {
+            obj->type = t;
+            return fsk_type_word(t);
+        }
+    }
+    return "unknown";
+}
+
+/* ---------- снимок ссылок (snapshot_refs / snapshot_ref) ----------------- */
+
+static void fsk_snapshot_ref(struct fsk_ctx *ctx, const char *name,
+                             const char *hex)
+{
+    size_t idx;
+
+    if (!fsk_parse_object(ctx, hex)) {
+        fprintf(stderr, "error: %s: invalid sha1 pointer %s\n", name, hex);
+        ctx->errors |= FSK_ERR_REACHABLE;
+        return;
+    }
+    idx = fsk_obj_hex(ctx, hex, 0);
+    if (idx != (size_t)-1 && ctx->objs[idx].type != OBJ_COMMIT
+        && strncmp(name, "refs/heads/", 11) == 0) {
+        fprintf(stderr, "error: %s: not a commit\n", name);
+        ctx->errors |= FSK_ERR_REFS;
+    }
+    ctx->default_refs++;
+    if (ctx->snap_count == ctx->snap_cap) {
+        ctx->snap_cap = ctx->snap_cap > 0 ? ctx->snap_cap * 2 : 16;
+        ctx->snap = xrealloc(ctx->snap, ctx->snap_cap * sizeof(*ctx->snap));
+    }
+    ctx->snap[ctx->snap_count].name = xstrdup(name);
+    memcpy(ctx->snap[ctx->snap_count].hex, hex, 41);
+    ctx->snap_count++;
+}
+
+/* Разрешение HEAD: прямая ссылка или символическая цепочка (по набору
+ * refs/ и свободным файлам). 1 — oid получен. */
+static int fsk_head_hex(const struct refset *set, char out[41])
+{
+    char *path = join_path(head_root(refs_root()), "HEAD");
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(path, &len);
+    unsigned char bin[20];
+    const char *target = NULL;
+    size_t target_len = 0;
+    long kind;
+    int depth;
+
+    free(path);
+    if (content == NULL)
+        return 0;
+    kind = parse_loose_ref(content, len, bin, &target, &target_len);
+    if (kind == 1) {
+        free(content);
+        if (sha_bin_to_hex(bin, out) != 1)
+            return 0;
+        out[40] = '\0';
+        return 1;
+    }
+    if (kind != 2 || target == NULL) {
+        free(content);
+        return 0;
+    }
+    {
+        char name[OS_PATH_MAX];
+
+        if (target_len >= sizeof(name)) {
+            free(content);
+            return 0;
+        }
+        memcpy(name, target, target_len);
+        name[target_len] = '\0';
+        free(content);
+        for (depth = 0; depth < 16; depth++) {
+            size_t i;
+            int found = 0;
+
+            for (i = 0; i < set->count; i++) {
+                struct ref_entry *item = &set->items[i];
+
+                if (strcmp(item->name, name) != 0)
+                    continue;
+                found = 1;
+                if (item->resolved && item->sha[0] != '\0') {
+                    memcpy(out, item->sha, 41);
+                    return 1;
+                }
+                if (item->sym != NULL) {
+                    size_t sl = strlen(item->sym);
+
+                    if (sl >= sizeof(name))
+                        return 0;
+                    memcpy(name, item->sym, sl + 1);
+                    break;
+                }
+                return 0;
+            }
+            if (!found) {
+                char *rpath = join_path(refs_root(), name);
+                uint64_t rlen = 0;
+                unsigned char *rc = read_file_if_exists(rpath, &rlen);
+                unsigned char rbin[20];
+                const char *rt = NULL;
+                size_t rtlen = 0;
+                long rk;
+
+                free(rpath);
+                if (rc == NULL)
+                    return 0;
+                rk = parse_loose_ref(rc, rlen, rbin, &rt, &rtlen);
+                if (rk == 1) {
+                    free(rc);
+                    if (sha_bin_to_hex(rbin, out) != 1)
+                        return 0;
+                    out[40] = '\0';
+                    return 1;
+                }
+                if (rk != 2 || rt == NULL || rtlen >= sizeof(name)) {
+                    free(rc);
+                    return 0;
+                }
+                memcpy(name, rt, rtlen);
+                name[rtlen] = '\0';
+                free(rc);
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---------- набор «что есть» (odb_has_object) и mark_object -------------- */
+
+static int fsk_odb_has(struct fsk_ctx *ctx, const unsigned char oid[20])
+{
+    char hex[41];
+
+    if (sha_bin_to_hex(oid, hex) != 1)
+        return 0;
+    hex[40] = '\0';
+    if (fsk_pack_try(ctx, oid, 0, NULL, NULL, NULL))
+        return 1;
+    if (fsk_loose_lookup(ctx, hex, 0, NULL, NULL, NULL))
+        return 1;
+    /* reprepare: вторая попытка пака (не loose) */
+    if (fsk_pack_try(ctx, oid, 0, NULL, NULL, NULL))
+        return 1;
+    return 0;
+}
+
+static int fsk_mark_object(struct fsk_ctx *ctx, size_t parent, size_t idx,
+                           int type_expected)
+{
+    struct fsk_obj *obj = &ctx->objs[idx];
+
+    if (type_expected != FSK_ANY && obj->type != FSK_TYPE_NONE
+        && obj->type != type_expected) {
+        if (parent != (size_t)-1) {
+            struct fsk_obj *p = &ctx->objs[parent];
+
+            fprintf(stderr, "error in %s %s: wrong object type in link\n",
+                    fsk_printable(ctx, p), p->hex);
+            ctx->errors |= FSK_ERR_OBJECT;
+        }
+    }
+    if (obj->flags & FSK_F_REACH)
+        return 0;
+    obj->flags |= FSK_F_REACH;
+    if (!(obj->flags & FSK_F_HAS)) {
+        if (parent != (size_t)-1) {
+            if (!fsk_odb_has(ctx, obj->oid)) {
+                struct fsk_obj *p = &ctx->objs[parent];
+
+                printf("broken link from %7s %s\n", fsk_printable(ctx, p),
+                       p->hex);
+                printf("              to %7s %s\n", fsk_printable(ctx, obj),
+                       obj->hex);
+                ctx->errors |= FSK_ERR_REACHABLE;
+            }
+        }
+        return 1;
+    }
+    fsk_pending_push(ctx, idx);
+    return 0;
+}
+
+/* Обход детей объекта (fsck_walk с mark_object): дерево, родители, записи
+ * дерева, цель тега. */
+static void fsk_walk_one(struct fsk_ctx *ctx, size_t idx)
+{
+    struct fsk_obj *obj = &ctx->objs[idx];
+    size_t i;
+
+    if (obj->kind == 0 && (obj->flags & FSK_F_HAS)) {
+        int t = 0;
+        uint64_t s = 0;
+        unsigned char *body = NULL;
+
+        if (fsk_read_object(ctx, obj->oid, 2, &t, &s, &body)) {
+            if (fsk_parse_body(obj, t, body, s) == 0) {
+                obj->type = t;
+                obj->parsed = 1;
+            }
+            free(body);
+        }
+    }
+    if (obj->type == OBJ_COMMIT) {
+        size_t child;
+
+        if (obj->tree_hex[0] != '\0') {
+            child = fsk_obj_hex(ctx, obj->tree_hex, 1);
+            if (child != (size_t)-1) {
+                if (ctx->objs[child].type == FSK_TYPE_NONE)
+                    ctx->objs[child].type = OBJ_TREE;
+                fsk_mark_object(ctx, idx, child, OBJ_TREE);
+            }
+        }
+        for (i = 0; i < obj->parent_count; i++) {
+            child = fsk_obj_hex(ctx, obj->parents[i], 1);
+            if (child == (size_t)-1)
+                continue;
+            if (ctx->objs[child].type == FSK_TYPE_NONE)
+                ctx->objs[child].type = OBJ_COMMIT;
+            fsk_mark_object(ctx, idx, child, OBJ_COMMIT);
+        }
+    } else if (obj->type == OBJ_TREE) {
+        for (i = 0; i < obj->child_count; i++) {
+            struct fsk_child *c = &obj->children[i];
+            size_t child;
+            int ctype;
+
+            if ((c->mode & 0170000u) == 0160000u)
+                continue;
+            ctype = (c->mode & 0170000u) == 0040000u ? OBJ_TREE : OBJ_BLOB;
+            child = fsk_obj_hex(ctx, c->hex, 1);
+            if (child == (size_t)-1)
+                continue;
+            if (ctx->objs[child].type == FSK_TYPE_NONE)
+                ctx->objs[child].type = ctype;
+            fsk_mark_object(ctx, idx, child, ctype);
+        }
+    } else if (obj->type == OBJ_TAG && obj->has_tag_oid) {
+        size_t child = fsk_obj_hex(ctx, obj->tag_oid, 1);
+        int ctype = fsk_tag_type_of(obj->tag_type);
+
+        if (child != (size_t)-1) {
+            if (ctype != FSK_TYPE_NONE && ctx->objs[child].type == FSK_TYPE_NONE)
+                ctx->objs[child].type = ctype;
+            fsk_mark_object(ctx, idx, child, FSK_ANY);
+        }
+    } else if (obj->type == FSK_TYPE_NONE) {
+        fprintf(stderr, "error: Unknown object type for %s\n", obj->hex);
+    }
+}
+
+/* ---------- reflog (fsck_handle_reflog / fsck_handle_reflog_oid) --------- */
+
+static int fsk_refname_ok_onelevel(const char *name)
+{
+    size_t len = strlen(name);
+    size_t i;
+
+    if (len == 0)
+        return 0;
+    if (name[0] == '.')
+        return 0;
+    if (strstr(name, "..") != NULL)
+        return 0;
+    if (len >= 5 && strcmp(name + len - 5, ".lock") == 0)
+        return 0;
+    if (name[len - 1] == '.')
+        return 0;
+    if (strcmp(name, "@") == 0)
+        return 0;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+
+        if (c < 0x20 || c == 0x7f || c == ' ' || c == '~' || c == '^'
+            || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\')
+            return 0;
+    }
+    return 1;
+}
+
+static int fsk_hexval(unsigned char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* 40 hex с позиции p; 1 — разобрано. */
+static int fsk_parse_hex40(const char *p, unsigned char out[20])
+{
+    int i;
+
+    for (i = 0; i < 20; i++) {
+        int hi = fsk_hexval((unsigned char)p[2 * i]);
+        int lo = fsk_hexval((unsigned char)p[2 * i + 1]);
+
+        if (hi < 0 || lo < 0)
+            return 0;
+        out[i] = (unsigned char)((hi << 4) | lo);
+    }
+    return 1;
+}
+
+static int fsk_oid_is_null(const unsigned char oid[20])
+{
+    int i;
+
+    for (i = 0; i < 20; i++)
+        if (oid[i] != 0)
+            return 0;
+    return 1;
+}
+
+static void fsk_reflog_oid(struct fsk_ctx *ctx, const char *refname,
+                           const unsigned char oid[20])
+{
+    size_t idx;
+
+    if (fsk_oid_is_null(oid))
+        return;
+    idx = fsk_obj_at(ctx, oid, 0);
+    if (idx != (size_t)-1 && (ctx->objs[idx].flags & FSK_F_HAS)) {
+        ctx->objs[idx].flags |= FSK_F_USED;
+        fsk_mark_object(ctx, (size_t)-1, idx, FSK_ANY);
+    } else {
+        char hex[41];
+
+        if (sha_bin_to_hex(oid, hex) != 1)
+            return;
+        hex[40] = '\0';
+        fprintf(stderr, "error: %s: invalid reflog entry %s\n", refname, hex);
+        ctx->errors |= FSK_ERR_REACHABLE;
+    }
+}
+
+static void fsk_reflog_line(struct fsk_ctx *ctx, const char *refname,
+                            const char *line, size_t len)
+{
+    unsigned char ooid[20];
+    unsigned char noid[20];
+    size_t p;
+    size_t gt;
+    uint64_t timestamp = 0;
+    int digits = 0;
+
+    /* old SP new SP name <email> SP time TAB msg LF */
+    if (len < 82 || line[len - 1] != '\n')
+        return;
+    if (!fsk_parse_hex40(line, ooid) || line[40] != ' ')
+        return;
+    if (!fsk_parse_hex40(line + 41, noid) || line[81] != ' ')
+        return;
+    p = 82;
+    gt = p;
+    while (gt < len && line[gt] != '>')
+        gt++;
+    if (gt + 2 >= len || line[gt + 1] != ' ')
+        return;
+    p = gt + 2;
+    while (p < len && line[p] >= '0' && line[p] <= '9') {
+        if (timestamp > (UINT64_MAX - 9) / 10)
+            return;
+        timestamp = timestamp * 10 + (uint64_t)(line[p] - '0');
+        digits++;
+        p++;
+    }
+    if (digits == 0 || timestamp == 0)
+        return;
+    if (p + 6 > len || line[p] != ' ')
+        return;
+    if (line[p + 1] != '+' && line[p + 1] != '-')
+        return;
+    if (line[p + 2] < '0' || line[p + 2] > '9' || line[p + 3] < '0'
+        || line[p + 3] > '9' || line[p + 4] < '0' || line[p + 4] > '9'
+        || line[p + 5] < '0' || line[p + 5] > '9')
+        return;
+    if (ctx->now != 0 && (int64_t)timestamp > ctx->now)
+        return;
+    fsk_reflog_oid(ctx, refname, ooid);
+    fsk_reflog_oid(ctx, refname, noid);
+}
+
+static void fsk_reflog_file(struct fsk_ctx *ctx, const char *abs,
+                            const char *rel)
+{
+    uint64_t len = 0;
+    unsigned char *content = read_file_if_exists(abs, &len);
+    size_t pos = 0;
+
+    if (content == NULL)
+        return;
+    while (pos < len) {
+        size_t eol = pos;
+
+        while (eol < len && content[eol] != '\n')
+            eol++;
+        if (eol >= len)
+            break;              /* хвост без перевода строки не читается */
+        fsk_reflog_line(ctx, rel, (const char *)content + pos, eol - pos + 1);
+        pos = eol + 1;
+    }
+    free(content);
+}
+
+static int fsk_name_cmp(const void *a, const void *b)
+{
+    const char *const *na = (const char *const *)a;
+    const char *const *nb = (const char *const *)b;
+
+    return strcmp(*na, *nb);
+}
+
+/* Рекурсивный обход logs/ с сортировкой имён — как dir_iterator SORTED. */
+static void fsk_logs_walk(struct fsk_ctx *ctx, const char *absdir,
+                          const char *relprefix)
+{
+    struct os_dir *dir = os_opendir(absdir);
+    struct os_dirent *e;
+    char **names = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    size_t i;
+
+    if (dir == NULL)
+        return;
+    while ((e = os_readdir(dir)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+            continue;
+        if (count == cap) {
+            cap = cap > 0 ? cap * 2 : 16;
+            names = xrealloc(names, cap * sizeof(*names));
+        }
+        names[count++] = xstrdup(e->d_name);
+    }
+    os_closedir(dir);
+    if (count > 1)
+        qsort(names, count, sizeof(*names), fsk_name_cmp);
+    for (i = 0; i < count; i++) {
+        char *abs = join_path(absdir, names[i]);
+        char *rel;
+        struct os_stat st;
+        const char *base;
+
+        if (relprefix[0] != '\0') {
+            size_t a = strlen(relprefix);
+            size_t b = strlen(names[i]);
+
+            rel = fsk_malloc_exact(a + b + 2);
+            memcpy(rel, relprefix, a);
+            rel[a] = '/';
+            memcpy(rel + a + 1, names[i], b + 1);
+        } else {
+            rel = xstrdup(names[i]);
+        }
+        base = strrchr(rel, '/');
+        base = base != NULL ? base + 1 : rel;
+        if (os_lstat(abs, &st) == 0) {
+            if (os_is_dir(&st) && !os_is_link(&st))
+                fsk_logs_walk(ctx, abs, rel);
+            else if (os_is_reg(&st)) {
+                if (fsk_refname_ok_onelevel(base))
+                    fsk_reflog_file(ctx, abs, rel);
+            }
+        }
+        free(abs);
+        free(rel);
+        free(names[i]);
+    }
+    free(names);
+}
+
+static void fsk_reflogs(struct fsk_ctx *ctx)
+{
+    char *logs = join_path(head_root(refs_root()), "logs");
+
+    fsk_logs_walk(ctx, logs, "");
+    free(logs);
+    /* Общие журналы связанных worktree не обходим (названо в отчёте). */
+}
+
+/* ---------- свободные объекты (fsck_loose) ------------------------------- */
+
+static void fsk_loose_scan(struct fsk_ctx *ctx)
+{
+    size_t k;
+
+    git_objects_scan();
+    for (k = 0; k < git_keys_count; k++) {
+        char hex[41];
+        struct kernel_idx_entry entry;
+        unsigned char *body = NULL;
+        int corrupt = 0;
+        char *path;
+        size_t idx;
+        struct fsk_obj *obj;
+
+        if (sha_bin_to_hex(git_keys + 20 * k, hex) != 1)
+            continue;
+        hex[40] = '\0';
+        path = git_object_path(hex);
+        if (!fsck_loose_read(hex, path, &entry, &body, &corrupt)) {
+            free(path);
+            if (corrupt) {
+                /* Объект в хеш не заводится (как у git: parse_object_buffer
+                 * не дошёл): если на него сошлётся дерево, тип даст обход. */
+                ctx->errors |= FSK_ERR_OBJECT;
+            }
+            continue;
+        }
+        idx = fsk_obj_at(ctx, git_keys + 20 * k, 1);
+        obj = &ctx->objs[idx];
+        if (fsk_parse_body(obj, (int)entry.type, body, entry.size) != 0) {
+            fsk_error("%s: object could not be parsed: %s", hex,
+                      git_msg_path(path));
+            ctx->errors |= FSK_ERR_OBJECT;
+            free(path);
+            free(body);
+            continue;
+        }
+        free(path);
+        obj->type = (int)entry.type;
+        obj->parsed = 1;
+        obj->flags &= ~(FSK_F_REACH | FSK_F_SEEN);
+        obj->flags |= FSK_F_HAS;
+        fsk_fsck_obj(ctx, idx);
+        free(body);
+    }
+}
+
+/* --connectivity-only: объекты помечаются HAS без чтения (mark_*_for_
+ * connectivity), затем при показе висячих их дети читаются, как у git. */
+static void fsk_connectivity_marks(struct fsk_ctx *ctx)
+{
+    size_t k;
+
+    git_objects_scan();
+    for (k = 0; k < git_keys_count; k++) {
+        size_t idx = fsk_obj_at(ctx, git_keys + 20 * k, 1);
+
+        ctx->objs[idx].flags |= FSK_F_HAS;
+    }
+    for (k = 0; k < ctx->pack_count; k++) {
+        struct fsk_pack *pk = &ctx->packs[k];
+        uint32_t n;
+
+        if (fsk_open_index(pk) != 0)
+            continue;
+        for (n = 0; n < pk->idx_nr; n++) {
+            unsigned char oid[20];
+            size_t idx;
+
+            fsk_idx_oid(pk, n, oid);
+            idx = fsk_obj_at(ctx, oid, 1);
+            ctx->objs[idx].flags |= FSK_F_HAS;
+        }
+    }
+}
+
+/* ---------- связность и висячие ------------------------------------------ */
+
+static int fsk_has_object_pack(struct fsk_ctx *ctx, const unsigned char oid[20])
+{
+    return fsk_find_pack_entry(ctx, oid, NULL, NULL);
+}
+
+static void fsk_check_reachable(struct fsk_ctx *ctx, struct fsk_obj *obj)
+{
+    if (!(obj->flags & FSK_F_HAS)) {
+        if (fsk_has_object_pack(ctx, obj->oid))
+            return;
+        printf("missing %s %s\n", fsk_printable(ctx, obj), obj->hex);
+        ctx->errors |= FSK_ERR_REACHABLE;
+    }
+}
+
+static void fsk_check_unreachable(struct fsk_ctx *ctx, struct fsk_obj *obj)
+{
+    if (!(obj->flags & FSK_F_HAS))
+        return;
+    if (ctx->show_unreachable) {
+        printf("unreachable %s %s\n", fsk_printable(ctx, obj), obj->hex);
+        return;
+    }
+    if (!(obj->flags & FSK_F_USED)) {
+        if (ctx->show_dangling)
+            printf("dangling %s %s\n", fsk_printable(ctx, obj), obj->hex);
+    }
+}
+
+/* mark_unreachable_referents: объект есть, но не достижим — его дети
+ * получают USED (иначе висячие считались бы неверно). Объект при
+ * необходимости разбирается. */
+static void fsk_unreachable_referents(struct fsk_ctx *ctx, size_t idx)
+{
+    struct fsk_obj *obj = &ctx->objs[idx];
+
+    if (!(obj->flags & FSK_F_HAS))
+        return;
+    if (obj->flags & FSK_F_REACH)
+        return;
+    if (obj->kind == 0 && obj->type >= 1 && obj->type <= 4) {
+        int t = 0;
+        uint64_t s = 0;
+        unsigned char *body = NULL;
+
+        if (fsk_read_object(ctx, obj->oid, 2, &t, &s, &body)) {
+            if (fsk_parse_body(obj, t, body, s) == 0) {
+                obj->type = t;
+                obj->parsed = 1;
+            }
+            free(body);
+        }
+    }
+    fsk_mark_used(ctx, idx);
+}
+
+static void fsk_connectivity(struct fsk_ctx *ctx)
+{
+    size_t i;
+    size_t k;
+
+    while (ctx->pend_count > 0) {
+        size_t idx = ctx->pending[--ctx->pend_count];
+
+        fsk_walk_one(ctx, idx);
+    }
+    if (ctx->connectivity_only && ctx->show_dangling) {
+        git_objects_scan();
+        for (i = 0; i < git_keys_count; i++) {
+            size_t idx = fsk_obj_at(ctx, git_keys + 20 * i, 0);
+
+            if (idx != (size_t)-1)
+                fsk_unreachable_referents(ctx, idx);
+        }
+        for (k = 0; k < ctx->pack_count; k++) {
+            struct fsk_pack *pk = &ctx->packs[k];
+            uint32_t n;
+
+            if (fsk_open_index(pk) != 0)
+                continue;
+            for (n = 0; n < pk->idx_nr; n++) {
+                unsigned char oid[20];
+                size_t idx;
+
+                fsk_idx_oid(pk, n, oid);
+                idx = fsk_obj_at(ctx, oid, 0);
+                if (idx != (size_t)-1)
+                    fsk_unreachable_referents(ctx, idx);
+            }
+        }
+    }
+    for (i = 0; i < ctx->obj_count; i++) {
+        struct fsk_obj *obj = &ctx->objs[i];
+
+        if (obj->flags & FSK_F_REACH)
+            fsk_check_reachable(ctx, obj);
+        else
+            fsk_check_unreachable(ctx, obj);
+    }
+}
+
+/* ---------- паки: перепись (prepare_packed_git_one) ---------------------- */
+
+static int fsk_pack_cmp(const void *a, const void *b)
+{
+    const struct fsk_pack *pa = (const struct fsk_pack *)a;
+    const struct fsk_pack *pb = (const struct fsk_pack *)b;
+
+    if (pa->mtime != pb->mtime)
+        return pa->mtime < pb->mtime ? 1 : -1;
+    if (pa->order != pb->order)
+        return pa->order < pb->order ? -1 : 1;
+    return 0;
+}
+
+static void fsk_packs_scan(struct fsk_ctx *ctx)
+{
+    char *base;
+    char *gdt;
+    char *objtext;
+    char *packdir;
+    struct os_dir *dir;
+    struct os_dirent *e;
+    size_t cap = 0;
+
+    base = join_path(git_objects_root(), "pack");
+    gdt = fsk_gitdir_text();
+    objtext = join_path(gdt, "objects");
+    packdir = join_path(objtext, "pack");
+    dir = os_opendir(base);
+    if (dir != NULL) {
+        while ((e = os_readdir(dir)) != NULL) {
+            size_t len = strlen(e->d_name);
+            char *pack_name;
+            char *idx_abs;
+            char *pack_abs;
+            struct os_stat st;
+
+            if (len < 5 || strcmp(e->d_name + len - 4, ".idx") != 0)
+                continue;
+            pack_name = xmalloc(len + 2);
+            memcpy(pack_name, e->d_name, len + 1);
+            memcpy(pack_name + len - 4, ".pack", 6);
+            idx_abs = join_path(base, e->d_name);
+            pack_abs = join_path(base, pack_name);
+            if (os_stat(pack_abs, &st) != 0 || !os_is_reg(&st)) {
+                free(pack_name);
+                free(idx_abs);
+                free(pack_abs);
+                continue;
+            }
+            if (ctx->pack_count == cap) {
+                cap = cap > 0 ? cap * 2 : 4;
+                ctx->packs = xrealloc(ctx->packs,
+                                      cap * sizeof(*ctx->packs));
+            }
+            {
+                struct fsk_pack *pk = &ctx->packs[ctx->pack_count];
+
+                memset(pk, 0, sizeof(*pk));
+                pk->idx_abs = idx_abs;
+                pk->pack_abs = pack_abs;
+                pk->idx_text = join_path(packdir, e->d_name);
+                pk->pack_text = join_path(packdir, pack_name);
+                pk->pack_size = (uint64_t)st.size;
+                pk->mtime = st.mtime;
+                pk->order = ctx->pack_count;
+                fsck_set_init(&pk->bad);
+                ctx->pack_count++;
+            }
+            free(pack_name);
+        }
+        os_closedir(dir);
+    }
+    free(base);
+    free(packdir);
+    free(objtext);
+    free(gdt);
+    if (ctx->pack_count > 1)
+        qsort(ctx->packs, ctx->pack_count, sizeof(*ctx->packs),
+              fsk_pack_cmp);
+}
+
+static void fsk_refs_dispose(struct refset *set)
+{
+    size_t i;
+
+    for (i = 0; i < set->count; i++) {
+        free(set->items[i].name);
+        free(set->items[i].sym);
+        free(set->items[i].contents);
+        free(set->items[i].subject);
+        free(set->items[i].tail_body);
+    }
+    free(set->items);
+    memset(set, 0, sizeof(*set));
+}
+
+/* ---------- точка входа BACKEND_GIT-ветки fsck --------------------------- */
+
+static int fsk_run(int strict, int show_tags, int show_root,
+                   int show_unreachable, int show_dangling,
+                   int connectivity_only, int include_reflogs, int check_full)
+{
+    struct fsk_ctx ctx;
+    struct refset set;
+    size_t count;
+    size_t k;
+    int result;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.strict = strict;
+    ctx.show_tags = show_tags;
+    ctx.show_root = show_root;
+    ctx.show_unreachable = show_unreachable;
+    ctx.show_dangling = show_dangling;
+    ctx.connectivity_only = connectivity_only;
+    ctx.include_reflogs = include_reflogs;
+    ctx.check_full = check_full;
+
+    fsk_packs_scan(&ctx);
+
+    /* 1. снимок ссылок: refs/ по возрастанию имени, затем HEAD */
+    count = refs_load(&set, refs_root());
+    for (k = 0; k < count; k++) {
+        struct ref_entry *ref = &set.items[k];
+
+        if (!ref->resolved || ref->sha[0] == '\0')
+            continue;
+        fsk_snapshot_ref(&ctx, ref->name, ref->sha);
+    }
+    {
+        char head_hex[41];
+
+        if (fsk_head_hex(&set, head_hex))
+            fsk_snapshot_ref(&ctx, "HEAD", head_hex);
+    }
+    fsk_refs_dispose(&set);
+    ctx.now = (int64_t)time(NULL);
+
+    /* 2-3. хранилище: свободные объекты, затем паки */
+    if (connectivity_only) {
+        fsk_connectivity_marks(&ctx);
+    } else {
+        fsk_loose_scan(&ctx);
+        if (check_full) {
+            for (k = 0; k < ctx.pack_count; k++)
+                fsk_verify_pack(&ctx, &ctx.packs[k]);
+        }
+    }
+
+    /* 4. process_refs: ссылки, журналы, notice */
+    for (k = 0; k < ctx.snap_count; k++) {
+        size_t idx = fsk_obj_hex(&ctx, ctx.snap[k].hex, 0);
+
+        if (idx == (size_t)-1)
+            continue;
+        ctx.objs[idx].flags |= FSK_F_USED;
+        fsk_mark_object(&ctx, (size_t)-1, idx, FSK_ANY);
+    }
+    if (include_reflogs)
+        fsk_reflogs(&ctx);
+    if (ctx.default_refs == 0) {
+        fputs("notice: No default references\n", stderr);
+        ctx.show_unreachable = 0;
+    }
+
+    /* 5. обратный индекс: open_pack_index не открылся */
+    for (k = 0; k < ctx.pack_count; k++) {
+        if (fsk_open_index(&ctx.packs[k]) != 0) {
+            fsk_error("unable to load rev-index for pack '%s'",
+                      ctx.packs[k].pack_text);
+            ctx.errors |= FSK_ERR_REV_INDEX;
+        }
+    }
+
+    /* 6. связность и висячие */
+    fsk_connectivity(&ctx);
+
+    result = ctx.errors;
+    fsk_ctx_free(&ctx);
+    return result;
+}
+
 static void usage_fsck(void)
 {
     fputs("usage: " PROGRAM " fsck [--no-dangling] [--no-progress]"
           " [--strict] [--unreachable]\n", stderr);
 }
 
-/* minigit fsck [--no-dangling] [--no-progress] [--strict] [--unreachable]
+/* minigit fsck [опции git] [<объект>...]
  *
- * Корни — значения ссылок (и HEAD у .git); обход — свободные объекты плюс
- * паки через обычный слой чтения. Код выхода — биты git: 1 порча объекта,
- * 2 недостижимость (нет объекта). Проверяется ПОДМНОЖЕСТВО, названное в
- * шапке блока: без reflog, целостности паков, commit-graph, подписей и
- * порядка записей дерева. */
+ * Срез 46: на настоящем .git поведение — как у git 2.53.0 (см. шапку блока
+ * fsk_*): снимок ссылок и HEAD, свободные объекты, паки (индекс, заголовок,
+ * CRC, распаковка, SHA), reflog, обратный индекс, связность и висячие; коды
+ * выхода — биты git. На своём хранилище (objects.idx/objects.bin) остаётся
+ * прежний путь: свободных паков и журналов там нет, а висячие и битые тела
+ * проверяются теми же функциями, что и раньше. */
 static int cmd_fsck(int argc, char **argv)
 {
     int no_dangling = 0;
+    int show_tags = 0;
+    int show_root = 0;
+    int show_unreachable = 0;
+    int connectivity_only = 0;
+    int include_reflogs = 1;
+    int check_full = 1;
     int strict = 0;
     int end_opts = 0;
     int i;
@@ -21684,6 +24371,10 @@ static int cmd_fsck(int argc, char **argv)
             no_dangling = 1;
             continue;
         }
+        if (!end_opts && strcmp(arg, "--dangling") == 0) {
+            no_dangling = 0;
+            continue;
+        }
         if (!end_opts && (strcmp(arg, "--no-progress") == 0
                           || strcmp(arg, "--progress") == 0
                           || strcmp(arg, "-v") == 0
@@ -21694,18 +24385,44 @@ static int cmd_fsck(int argc, char **argv)
             strict = 1;
             continue;
         }
-        if (!end_opts && (strcmp(arg, "--unreachable") == 0
-                          || strcmp(arg, "--dangling") == 0)) {
-            /* Проба build/minigit-20_dang.log: git 2.53.0 при --unreachable
-             * печатает те же строки «dangling» — повторяем как есть. */
+        if (!end_opts && strcmp(arg, "--unreachable") == 0) {
+            show_unreachable = 1;
             continue;
         }
-        if (!end_opts && (strcmp(arg, "--root") == 0
-                          || strcmp(arg, "--tags") == 0
-                          || strcmp(arg, "--cache") == 0
-                          || strcmp(arg, "--no-reflogs") == 0
+        if (!end_opts && strcmp(arg, "--tags") == 0) {
+            show_tags = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--root") == 0) {
+            show_root = 1;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "--reflog") == 0
+                          || strcmp(arg, "--reflogs") == 0)) {
+            include_reflogs = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-reflogs") == 0) {
+            include_reflogs = 0;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--connectivity-only") == 0) {
+            connectivity_only = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--full") == 0) {
+            check_full = 1;
+            continue;
+        }
+        if (!end_opts && strcmp(arg, "--no-full") == 0) {
+            check_full = 0;
+            continue;
+        }
+        if (!end_opts && (strcmp(arg, "--cache") == 0
                           || strcmp(arg, "--lost-found") == 0
-                          || strcmp(arg, "--connectivity-only") == 0)) {
+                          || strcmp(arg, "--name-objects") == 0
+                          || strcmp(arg, "--references") == 0
+                          || strcmp(arg, "--no-references") == 0)) {
             char what[64];
 
             snprintf(what, sizeof(what), "option '%s'", arg);
@@ -21721,6 +24438,10 @@ static int cmd_fsck(int argc, char **argv)
         usage_fsck();
         return 129;
     }
+    if (backend == BACKEND_GIT)
+        return fsk_run(strict, show_tags, show_root, show_unreachable,
+                       !no_dangling, connectivity_only, include_reflogs,
+                       check_full);
     (void)strict;               /* наши проверки уже строгие */
     objects_open(&store, store_dir());
     ctx.store = &store;
@@ -27961,11 +30682,8 @@ static int cmd_push(int argc, char **argv)
 /* Ядро: SHA-1 буфера и CRC-32 потока — для .idx версии 2 и имени пака. В
  * minigit/kernel.h этих объявлений нет (шапка ядра вне среза, как было у
  * pack_header/pack_entry среза 32), поэтому прототипы здесь, дословно по
- * docs/CONTRACT.md: весь результат в RAX, аргументы по System V AMD64. */
-extern long sha1(const void *data, uint64_t len, void *out);
-extern long crc32_update(unsigned int crc, const void *data, uint64_t start,
-                         uint64_t end);
-extern long crc32_finish(unsigned int crc);
+ * docs/CONTRACT.md: весь результат в RAX, аргументы по System V AMD64.
+ * Объявлены выше — в блоке fsck среза 46 (там sha1 и crc32 нужны раньше). */
 
 #define GC_PRUNE_NEVER (-1)         /* --prune=never, --no-prune */
 #define GC_DEFAULT_PRUNE_DAYS 14    /* 2.weeks.ago — умолчание git */

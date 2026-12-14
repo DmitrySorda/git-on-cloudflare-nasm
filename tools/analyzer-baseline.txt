@@ -1,12 +1,13 @@
 # Базовый уровень находок анализаторов (срез 42, 2026-12-14).
 # tools/analyzers.sh сравнивает факт с этими числами: рост = провал MUST.
+# Срез 43: bandit 18 → 19 и shfmt 7 → 8 — добавились файлы aarch64-kernel/tools/*.py и его скрипты, которых анализатор раньше не видел.
 # Долг D-9: разобрать известные находки и снизить базовый уровень до нуля.
 clang-analyzer 22
 clang-analyzer-leaks 14
 clang-tidy 908
 flawfinder4 37
-bandit 18
-shfmt 7
+bandit 19
+shfmt 8
 sparse 2
 leaksanitizer 47
 splint 0

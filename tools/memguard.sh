@@ -32,7 +32,7 @@ ts() { date '+%Y-%m-%dT%H:%M:%S%z'; }
 
 logline() {
     printf '%s\t%s\n' "$(ts)" "$*" >> "$LOG" 2>/dev/null || true
-    printf '%s\tMG %s\n' "$(ts)" "$*" >> "$HOMELOG" 2>/dev/null || true
+    [ -d "$(dirname "$HOMELOG")" ] && printf '%s\tMG %s\n' "$(ts)" "$*" >> "$HOMELOG" 2>/dev/null || true
 }
 
 inc_count() {

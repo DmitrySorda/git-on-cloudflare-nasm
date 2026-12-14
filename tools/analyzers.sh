@@ -95,14 +95,20 @@ guard() { # guard <метка> <сек> <vmem|-> -- команда...
 }
 
 # ============================== C ==============================
-CFILES=$(find "$TARGET" -maxdepth 3 -name '*.c' -not -path '*/build/*' -not -path '*/.git/*' -not -path '*/aarch64-kernel/*' 2>/dev/null | sort | tr '\n' ' ')
-INC=$TARGET/minigit; [ -d "$INC" ] || INC=$TARGET
+# .c-файлы каталога (вложенный aarch64-kernel — только когда проверяется не он сам)
+if [ "$TARGET" = "$ROOT/aarch64-kernel" ]; then
+    CFILES=$(find "$TARGET" -maxdepth 3 -name '*.c' -not -path '*/build/*' -not -path '*/.git/*' 2>/dev/null | sort | tr '\n' ' ')
+else
+    CFILES=$(find "$TARGET" -maxdepth 3 -name '*.c' -not -path '*/build/*' -not -path '*/.git/*' -not -path "$ROOT/aarch64-kernel/*" 2>/dev/null | sort | tr '\n' ' ')
+fi
+# Заголовки: minigit/ проверяемого каталога, общий minigit/, сам каталог
+INC="-I$TARGET/minigit -I$ROOT/minigit -I$TARGET"
 C=$TARGET/minigit/minigit.c
 if [ -n "$CFILES" ]; then
 
     L=$OUT/gcc-warn.log; : > "$L"
     for CF in $CFILES; do
-        guard gcc-warn 120 - -- gcc -fsyntax-only -std=gnu11 -I "$INC" -Wall -Wextra -Wshadow -Wformat=2 \
+        guard gcc-warn 120 - -- gcc -fsyntax-only -std=gnu11 $INC -Wall -Wextra -Wshadow -Wformat=2 \
             -Wstrict-prototypes -Wmissing-declarations -Wpointer-arith -Wcast-align -Wundef \
             -Wredundant-decls "$CF" >> "$L" 2>&1
     done
@@ -111,7 +117,7 @@ if [ -n "$CFILES" ]; then
 
     L=$OUT/gcc-analyzer.log; : > "$L"
     for CF in $CFILES; do
-        guard gcc-analyzer 400 - -- gcc -fanalyzer -c -o /dev/null -std=gnu11 -I "$INC" -Wall -Wextra "$CF" >> "$L" 2>&1
+        guard gcc-analyzer 400 - -- gcc -fanalyzer -c -o /dev/null -std=gnu11 $INC -Wall -Wextra "$CF" >> "$L" 2>&1
     done
     n=$(grep -cE '\[-Wanalyzer' "$L" 2>/dev/null || true); n=${n:-0}
     addc gcc-analyzer MUST "$n" "$L" '-fanalyzer'
@@ -121,14 +127,14 @@ if [ -n "$CFILES" ]; then
         guard cppcheck 400 - -- cppcheck -q --enable=warning,performance,portability --inconclusive \
             --std=c11 --language=c --suppress=missingIncludeSystem --suppress=missingInclude \
             --suppress=uninitvar --suppress=doubleFree --suppress=deallocret \
-            -I "$INC" --template='{file}:{line}: {severity}: {message} ({id})' "$CF" >> "$L" 2>&1
+            $INC --template='{file}:{line}: {severity}: {message} ({id})' "$CF" >> "$L" 2>&1
     done
     n=$(grep -cE ': (error|warning|performance|portability):' "$L" 2>/dev/null || true); n=${n:-0}
     addc cppcheck MUST "$n" "$L" '--enable=warning,performance,portability; подавлены uninitvar/doubleFree/deallocret (структуры заполняет ядро, cppcheck не понимает MG_NORETURN)'
 
     L=$OUT/clang-analyze.log; : > "$L"
     for CF in $CFILES; do
-        guard clang-analyze 400 - -- clang --analyze -std=gnu11 -I "$INC" -Xanalyzer -analyzer-output=text "$CF" >> "$L" 2>&1
+        guard clang-analyze 400 - -- clang --analyze -std=gnu11 $INC -Xanalyzer -analyzer-output=text "$CF" >> "$L" 2>&1
     done
     n=$(grep -cE 'warning:.*\[(core|deadcode)\.' "$L" 2>/dev/null || true); n=${n:-0}
     addc clang-analyzer MUST "$n" "$L" 'core.*/deadcode.*'
@@ -137,7 +143,7 @@ if [ -n "$CFILES" ]; then
 
     L=$OUT/clang-tidy.log; : > "$L"
     for CF in $CFILES; do
-        guard clang-tidy 600 - -- clang-tidy -quiet --checks='-*,clang-analyzer-*,bugprone-branch-clone,bugprone-sizeof-expression,bugprone-suspicious-memset-usage,bugprone-too-small-loop-variable,bugprone-undefined-memory-manipulation,bugprone-string-literal-with-embedded-nul,bugprone-infinite-loop,bugprone-misplaced-widening-cast,bugprone-standalone-empty,bugprone-unused-return-value' "$CF" -- -std=gnu11 -I "$INC" >> "$L" 2>&1
+        guard clang-tidy 600 - -- clang-tidy -quiet --checks='-*,clang-analyzer-*,bugprone-branch-clone,bugprone-sizeof-expression,bugprone-suspicious-memset-usage,bugprone-too-small-loop-variable,bugprone-undefined-memory-manipulation,bugprone-string-literal-with-embedded-nul,bugprone-infinite-loop,bugprone-misplaced-widening-cast,bugprone-standalone-empty,bugprone-unused-return-value' "$CF" -- -std=gnu11 $INC >> "$L" 2>&1
     done
     n=$(grep -cE ': warning:' "$L" 2>/dev/null || true); n=${n:-0}
     addc clang-tidy INFO "$n" "$L" 'целевой набор (вкл. clang-analyzer-security.insecureAPI — 822; долг D-9)'
@@ -154,7 +160,7 @@ if [ -n "$CFILES" ]; then
     L=$OUT/splint.log; : > "$L"
     if have splint; then
         for CF in $CFILES; do
-            guard splint 200 - -- splint -weak -I "$INC" "$CF" >> "$L" 2>&1
+            guard splint 200 - -- splint -weak $INC "$CF" >> "$L" 2>&1
         done
         n=$(grep -cE '^ +[A-Za-z]+\.c:[0-9]+:[0-9]+' "$L" 2>/dev/null || true); n=${n:-0}
         addc splint INFO "$n" "$L" 'устаревшие соглашения; много ложных'
@@ -162,7 +168,7 @@ if [ -n "$CFILES" ]; then
     L=$OUT/sparse.log; : > "$L"
     if have sparse; then
         for CF in $CFILES; do
-            guard sparse 200 - -- sparse -I "$INC" "$CF" >> "$L" 2>&1
+            guard sparse 200 - -- sparse $INC "$CF" >> "$L" 2>&1
         done
         n=$(grep -cE ': (error|warning):' "$L" 2>/dev/null || true); n=${n:-0}
         addc sparse INFO "$n" "$L" 'ориентирован на ядро Linux'
@@ -280,7 +286,7 @@ if [ "$QUICK" -eq 0 ] && [ -f "$C" ] && [ -x "$ROOT/build/minigit" ]; then
         [ -f "$ROOT/build/$m.o" ] && OBJS="$OBJS $ROOT/build/$m.o"
     done
     L=$OUT/asan-build.log
-    guard asan-build 400 - -- gcc -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-pie -no-pie -I "$INC" -o "$OUT/minigit-asan" "$C" $OBJS > "$L" 2>&1
+    guard asan-build 400 - -- gcc -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-pie -no-pie $INC -o "$OUT/minigit-asan" "$C" $OBJS > "$L" 2>&1
     if [ -x "$OUT/minigit-asan" ]; then
         rm -f "$OUT/asan-tool."* "$OUT/ubsan-tool."*
         ASAN_TR=$OUT/smoke-asan.txt

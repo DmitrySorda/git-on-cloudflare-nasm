@@ -11524,6 +11524,236 @@ else
         "$S44_SHARED"
 fi
 
+
+# ============================================================================
+# Стенд 45 (срез 37, долг C-9): точность текстов обмена — выравнивание колонки
+# источника в негромком fetch ПО ПАРТИИ и хвостовые пробелы sideband приёмника.
+# Правила сняты пробами build/minigit-37_probe_{a..p}.{sh,log} настоящим
+# git 2.53.0 (LC_ALL=C, вывод в файл — не терминал):
+#   * ширина колонки источника = max(10, ширина в КОЛОНКАХ по строкам партии);
+#     строка участвует, только если колонок терминала не меньше rlen+llen+26;
+#     ширину git считает в ЗНАКАХ (utf8_strwidth: CJK — две колонки), а поле
+#     добивает БАЙТАМИ, поэтому на многобайтных именах поле неровное;
+#     строки без dst (FETCH_HEAD) и уже совпавшие строки в ширину не входят;
+#   * ширина терминала: COLUMNS, иначе опрос дескриптора ВЫВОДА, иначе 80;
+#   * sideband приёмника: у непустой строки 8 хвостовых пробелов, у пустой 1.
+# Сверка — «git против мини-гита» в одинаковых приёмниках: код, stdout, stderr
+# и состояние. Строки автоследованных тегов сверяются НАБОРОМ: их порядок у
+# git — порядок его внутренней карты ссылок, он меняется от состава refspec
+# (проба P), у нас — по именам (расхождение названо в отчёте среза 37).
+section 'стенд 45: точность текстов обмена — выравнивание и sideband (срез 37)'
+
+S45=$ROOT/s45
+mkdir -p "$S45" || exit 1
+S45G='git -c user.email=s45@example.invalid -c user.name=s45'
+S45PAIRS=0
+S45CALLS=0
+
+s45_mk_src() { # каталог
+    git init -q --bare "$1" || exit 1
+    local w=$S45/w
+    rm -rf "$w"
+    git init -q "$w" || exit 1
+    ( cd "$w" || exit 1
+      printf 's45-1\n' > a.txt; git add a.txt
+      $S45G commit -q -m 'с45 коммит 1'; git branch b1c
+      $S45G tag -a -m 'тег один' t1
+      printf 's45-2\n' > b.txt; git add b.txt
+      $S45G commit -q -m 'с45 коммит 2'; git branch main
+      $S45G tag -a -m 'тег два' t2; git tag light
+      for n in 11 21 30; do
+          git branch "$(printf 'B%s' "$(printf '%*s' "$n" '' | tr ' ' x)")"
+      done
+      git branch 'кириллица-ветка-длинная-очень'
+      git branch '漢字漢字漢字漢字漢字'
+      git update-ref refs/signals/node/todo__a "$(git rev-parse refs/heads/b1c)"
+      git update-ref refs/signals/node/todo__b "$(git rev-parse refs/heads/main)"
+      git update-ref refs/remotes/up/z "$(git rev-parse refs/heads/main)"
+      git push -q "$1" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*' \
+          'refs/signals/*:refs/signals/*' 'refs/remotes/*:refs/remotes/*' )
+}
+
+S45SRC=$S45/src
+s45_mk_src "$S45SRC"
+check_condition 'стенд 45: источник собран' $?
+git init -q --bare "$S45/base" || exit 1
+
+# Строки автоследованных тегов — отдельным набором (порядок у git свой).
+s45_state() { # каталог файл — состояние приёмника, FETCH_HEAD набором строк
+    { git -C "$1" for-each-ref --format='%(objectname) %(refname)' 2>&1
+      printf -- '--- FETCH_HEAD (набор строк)
+'
+      { cat "$1/FETCH_HEAD" 2>/dev/null || printf -- '(нет)
+'; } | sort
+      printf -- '--- objects
+'
+      git -C "$1" cat-file --batch-all-objects           --batch-check='%(objectname) %(objecttype)' 2>/dev/null | sort
+    } > "$2"
+}
+s45_split() { # файл-вывод префикс
+    grep -E '\[(new tag|tag update)\]' "$1" | sort > "$2.tags"
+    grep -vE '\[(new tag|tag update)\]' "$1" > "$2.rest"
+}
+
+s45_fetch_pair() { # метка COLUMNS(или none) refspec...
+    local label=$1 cols=$2
+    shift 2
+    rm -rf "$S45/fg" "$S45/fm"
+    cp -a "${S45BASE:-$S45/base}" "$S45/fg" || exit 1
+    cp -a "${S45BASE:-$S45/base}" "$S45/fm" || exit 1
+    S45PAIRS=$((S45PAIRS + 1))
+    if [ "$cols" = none ]; then
+        ( cd "$S45/fg" && $S45G fetch "$S45SRC" "$@" ) \
+            > "$S45/g.out" 2> "$S45/g.err"
+    else
+        ( cd "$S45/fg" && COLUMNS=$cols $S45G fetch "$S45SRC" "$@" ) \
+            > "$S45/g.out" 2> "$S45/g.err"
+    fi
+    local grc=$?
+    S45CALLS=$((S45CALLS + 1))
+    if [ "$cols" = none ]; then
+        ( cd "$S45/fm" && "$BIN" fetch "$S45SRC" "$@" ) \
+            > "$S45/m.out" 2> "$S45/m.err"
+    else
+        ( cd "$S45/fm" && COLUMNS=$cols "$BIN" fetch "$S45SRC" "$@" ) \
+            > "$S45/m.out" 2> "$S45/m.err"
+    fi
+    local mrc=$?
+    check_rc "$label: код выхода" "$mrc" "$grc"
+    same_file "$label: stdout" "$S45/g.out" "$S45/m.out"
+    s45_split "$S45/g.err" "$S45/g"
+    s45_split "$S45/m.err" "$S45/m"
+    same_file "$label: stderr без строк тегов (дословно)" \
+        "$S45/g.rest" "$S45/m.rest"
+    same_file "$label: строки автоследованных тегов (набор)" \
+        "$S45/g.tags" "$S45/m.tags"
+    s45_state "$S45/fg" "$S45/g.state"
+    s45_state "$S45/fm" "$S45/m.state"
+    same_file "$label: состояние приёмника" "$S45/g.state" "$S45/m.state"
+    s35_fsck_check "$label: git fsck --strict на приёмнике мини-гита" \
+        "$S45/fm"
+}
+
+printf 'INFO: стенд 45: партии ссылок разной длины — ширина колонки источника\n'
+s45_fetch_pair 'стенд 45: одна короткая ссылка' none \
+    'refs/heads/b1c:refs/remotes/origin/b1c'
+s45_fetch_pair 'стенд 45: две ссылки (короткая и длинная, партия)' none \
+    'refs/heads/b1c:refs/remotes/origin/b1c' \
+    'refs/heads/Bxxxxxxxxxxx:refs/remotes/origin/Bxxxxxxxxxxx'
+s45_fetch_pair 'стенд 45: пять ветвей (партия, ширина по самой длинной)' 200 \
+    'refs/heads/*:refs/remotes/origin/*'
+s45_fetch_pair 'стенд 45: все ветви и сигналы (как gitsignals)' none \
+    'refs/heads/*:refs/remotes/origin/*' \
+    'refs/signals/*:refs/signals-sync/*'
+s45_fetch_pair 'стенд 45: --quiet поверх партии' 200 --quiet \
+    'refs/heads/*:refs/remotes/origin/*'
+
+printf 'INFO: стенд 45: границы ширины терминала (строка участвует при COLUMNS >= rlen+llen+26)\n'
+# rlen=12 («B» и 11 знаков), llen=19 («origin/» и имя) — порог 57.
+for s45c in 50 56 57 58; do
+    s45_fetch_pair "стенд 45: COLUMNS=$s45c (граница 57)" "$s45c" \
+        'refs/heads/Bxxxxxxxxxxx:refs/remotes/origin/Bxxxxxxxxxxx' \
+        'refs/heads/b1c:refs/remotes/origin/b1c'
+done
+s45_fetch_pair 'стенд 45: COLUMNS=0 (у git умолчание 80)' 0 \
+    'refs/heads/Bxxxxxxxxxxxxxxxxxxxxx:refs/remotes/origin/Bxxxxxxxxxxxxxxxxxxxxx' \
+    'refs/heads/b1c:refs/remotes/origin/b1c'
+s45_fetch_pair 'стенд 45: COLUMNS=abc (мусор — умолчание 80)' abc \
+    'refs/heads/Bxxxxxxxxxxxxxxxxxxxxx:refs/remotes/origin/Bxxxxxxxxxxxxxxxxxxxxx' \
+    'refs/heads/b1c:refs/remotes/origin/b1c'
+
+printf 'INFO: стенд 45: многобайтные имена — ширина в знаках, поле в байтах\n'
+for s45c in 73 74 200; do
+    s45_fetch_pair "стенд 45: CJK при COLUMNS=$s45c" "$s45c" \
+        'refs/heads/漢字漢字漢字漢字漢字:refs/remotes/origin/漢字漢字漢字漢字漢字' \
+        'refs/heads/b1c:refs/remotes/origin/b1c'
+done
+for s45c in 90 91 200; do
+    s45_fetch_pair "стенд 45: кириллица при COLUMNS=$s45c" "$s45c" \
+        'refs/heads/кириллица-ветка-длинная-очень:refs/remotes/origin/кириллица-ветка-длинная-очень' \
+        'refs/heads/b1c:refs/remotes/origin/b1c'
+done
+
+printf 'INFO: стенд 45: строки без dst, обновления, отказы и +refspec\n'
+s45_fetch_pair 'стенд 45: строка без dst не участвует в ширине' 200 \
+    'refs/heads/Bxxxxxxxxxxxxxxxxxxxxx' \
+    'refs/heads/b1c:refs/remotes/origin/b1c' \
+    'refs/heads/Bxxxxxxxxxxx:refs/remotes/origin/Bxxxxxxxxxxx'
+s45_fetch_pair 'стенд 45: источник в refs/remotes (метка remote-tracking)' 200 \
+    'refs/remotes/up/z:refs/remotes/origin/z'
+
+# Заранее заполненный приёмник: fast-forward, отказ non-fast-forward, +refspec.
+cp -a "$S45/base" "$S45/base2" || exit 1
+( cd "$S45/base2" && $S45G fetch -q "$S45SRC" \
+    'refs/heads/b1c:refs/remotes/origin/main' \
+    'refs/heads/main:refs/heads/local' > /dev/null 2>&1 )
+S45BASE=$S45/base2
+s45_fetch_pair 'стенд 45: fast-forward и отказ non-fast-forward' 200 \
+    'refs/heads/main:refs/remotes/origin/main' \
+    'refs/heads/b1c:refs/heads/local'
+s45_fetch_pair 'стенд 45: +refspec (forced update) рядом с новой' 200 \
+    '+refs/heads/b1c:refs/remotes/origin/main' \
+    'refs/heads/Bxxxxxxxxxxxxxxxxxxxxx:refs/remotes/origin/Bxxxxxxxxxxxxxxxxxxxxx'
+S45BASE=
+
+printf 'INFO: стенд 45: sideband приёмника — 8 хвостовых пробелов у непустой\n'
+printf '            строки, 1 у пустой (push в проверенную ветку не-голого)\n'
+s45_push_pair() { # метка «ждать отказ» 1/0 receive.denyCurrentBranch флаги...
+    local label=$1 want_deny=$2 deny=$3
+    shift 3
+    rm -rf "$S45/pg" "$S45/pm"
+    git init -q -b main "$S45/pg" || exit 1
+    cp -a "$S45/pg" "$S45/pm"
+    if [ -n "$deny" ]; then
+        git -C "$S45/pg" config receive.denyCurrentBranch "$deny"
+        git -C "$S45/pm" config receive.denyCurrentBranch "$deny"
+    fi
+    S45PAIRS=$((S45PAIRS + 1))
+    ( cd "$S45SRC" && $S45G push "$@" "$S45/pg" \
+        'refs/heads/b1c:refs/heads/main' ) > /dev/null 2> "$S45/pg.err"
+    local grc=$?
+    S45CALLS=$((S45CALLS + 1))
+    ( cd "$S45SRC" && "$BIN" push "$@" "$S45/pm" \
+        'refs/heads/b1c:refs/heads/main' ) > /dev/null 2> "$S45/pm.err"
+    local mrc=$?
+    sed "s|$S45/pg|<RECV>|g" "$S45/pg.err" > "$S45/pg.n"
+    sed "s|$S45/pm|<RECV>|g" "$S45/pm.err" > "$S45/pm.n"
+    check_rc "$label: код выхода" "$mrc" "$grc"
+    same_file "$label: stderr байт в байт" "$S45/pg.n" "$S45/pm.n"
+    if [ "$want_deny" = 1 ]; then
+        local bad
+        bad=$(awk '{ n = 0;
+                    for (i = length($0); i > 0 && substr($0, i, 1) == " "; i--) n++
+                    if (index($0, "remote:") != 1) next
+                    if ($0 == "remote: " && n != 1) printf "пустая строка: %d; ", n
+                    if ($0 != "remote: " && n != 8) printf "непустая строка: %d; ", n }' \
+              "$S45/pm.n")
+        check_condition "$label: 8 пробелов у непустой строки, 1 у пустой" \
+            "$([ -z "$bad" ] && echo 0 || echo 1)"
+        if [ -n "$bad" ]; then printf '      хвосты: %s\n' "$bad"; fi
+    fi
+    s35_fsck_check "$label: git fsck --strict на приёмнике мини-гита" \
+        "$S45/pm"
+}
+s45_push_pair 'стенд 45: отказ в проверенную ветку (умолчание)' 1 ''
+s45_push_pair 'стенд 45: --quiet при отказе' 1 '' --quiet
+s45_push_pair 'стенд 45: receive.denyCurrentBranch=warn' 0 warn
+
+printf 'INFO: стенд 45: парных сверок %d, вызовов мини-гита %d\n' \
+    "$S45PAIRS" "$S45CALLS"
+check_condition 'стенд 45: мини-гит вызывался в парах (барьер счётчика)' \
+    "$([ "$S45PAIRS" -ge 20 ] && [ "$S45CALLS" -ge 20 ] && echo 0 || echo 1)"
+printf 'INFO: стенд 45: осознанные расхождения (названы в отчёте среза 37):\n'
+printf '      * порядок строк автоследованных тегов: у git это порядок его\n'
+printf '        внутренней карты ссылок — он ДЕТЕРМИНИРОВАН, но зависит от\n'
+printf '        состава refspec (та же четвёрка тегов печатается в другом\n'
+printf '        порядке, если добавить refspec без dst; проба P), у мини-гита —\n'
+printf '        по именам ссылок; сверяются НАБОР строк, ссылки и объекты;\n'
+printf '      * полная таблица ширины знаков Юникода (utf8.c у git) не\n'
+printf '        повторена: повторены основные диапазоны широких и совмещаемых\n'
+printf '        знаков, редкий знак может посчитаться иначе;\n'
+printf '      * прогресса «Enumerating/Counting objects» нет — git печатает его\n'
+printf '        только когда stderr — терминал (стенд вывод перенаправляет).\n'
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

@@ -172,6 +172,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pwd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -588,6 +589,20 @@ static char *os_user_gecos(void)
 static int os_hostname(char *buf, size_t cap)
 {
     return gethostname(buf, cap);
+}
+
+/* Число колонок терминала у дескриптора (0 — не терминал или запрос не
+ * удался). Срез 37: выравнивание колонки источника в fetch зависит от ширины
+ * терминала, и git спрашивает именно дескриптор ВЫВОДА (fd 1), а не stderr, —
+ * проба build/minigit-37_probe_j.log, J5 (pty на stdout и файл на stderr —
+ * партия; файл на stdout и pty на stderr — по строке). */
+static long os_fd_columns(int fd)
+{
+    struct winsize ws;
+
+    if (ioctl(fd, TIOCGWINSZ, &ws) != 0)
+        return 0;
+    return (long)ws.ws_col;
 }
 
 /* Местное и всеобщее время момента when (секунды от эпохи). 0 — успех,
@@ -23389,9 +23404,118 @@ static int transport_have_object(struct store *store, const char *hex)
     return entry.found == 1;
 }
 
+/* Ширина одного знака Юникода в колонках: 0 — управляющие и совмещаемые,
+ * 2 — широкие (CJK, эмодзи), 1 — прочие. Это utf8_strwidth у git: проба K1
+ * («漢字漢字漢字漢字漢字» — 10 знаков, 20 колонок, 30 байт — выравнивается как 20),
+ * проба K2 (три знака = 6 колонок, ширина не доходит до пола 10). Полную
+ * таблицу Юникода из utf8.c git не повторяем: различие возможно на редких
+ * знаках (названо в отчёте среза 37). */
+static int transport_char_width(uint32_t cp)
+{
+    static const uint32_t wide[][2] = {
+        { 0x1100, 0x115F }, { 0x2E80, 0x303E }, { 0x3041, 0x33FF },
+        { 0x3400, 0x4DBF }, { 0x4E00, 0x9FFF }, { 0xA000, 0xA4CF },
+        { 0xA960, 0xA97F }, { 0xAC00, 0xD7A3 }, { 0xF900, 0xFAFF },
+        { 0xFE10, 0xFE19 }, { 0xFE30, 0xFE6F }, { 0xFF00, 0xFF60 },
+        { 0xFFE0, 0xFFE6 }, { 0x1B000, 0x1B001 }, { 0x1F300, 0x1F64F },
+        { 0x1F900, 0x1F9FF }, { 0x20000, 0x3FFFD }
+    };
+    static const uint32_t zero[][2] = {
+        { 0x0300, 0x036F }, { 0x0483, 0x0489 }, { 0x0591, 0x05BD },
+        { 0x0610, 0x061A }, { 0x064B, 0x065F }, { 0x200B, 0x200F },
+        { 0x20D0, 0x20FF }, { 0xFE00, 0xFE0F }, { 0xFE20, 0xFE2F }
+    };
+    size_t i;
+
+    if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0))
+        return 0;
+    for (i = 0; i < sizeof(zero) / sizeof(zero[0]); i++) {
+        if (cp >= zero[i][0] && cp <= zero[i][1])
+            return 0;
+    }
+    for (i = 0; i < sizeof(wide) / sizeof(wide[0]); i++) {
+        if (cp >= wide[i][0] && cp <= wide[i][1])
+            return 2;
+    }
+    return 1;
+}
+
+/* Ширина строки в колонках (utf8_strwidth у git). Негодная последовательность
+ * считается по одному байту за колонку — как у git для «сырых» байтов. */
+static size_t transport_str_width(const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    size_t width = 0;
+
+    while (*p != '\0') {
+        uint32_t cp;
+        size_t extra;
+        size_t i;
+        int broken = 0;
+
+        if (*p < 0x80) {
+            cp = *p;
+            extra = 0;
+        } else if ((*p & 0xE0) == 0xC0) {
+            cp = (uint32_t)(*p & 0x1F);
+            extra = 1;
+        } else if ((*p & 0xF0) == 0xE0) {
+            cp = (uint32_t)(*p & 0x0F);
+            extra = 2;
+        } else if ((*p & 0xF8) == 0xF0) {
+            cp = (uint32_t)(*p & 0x07);
+            extra = 3;
+        } else {
+            width += 1;
+            p++;
+            continue;
+        }
+        for (i = 0; i < extra; i++) {
+            if ((p[1 + i] & 0xC0) != 0x80) {
+                broken = 1;
+                break;
+            }
+            cp = (cp << 6) | (uint32_t)(p[1 + i] & 0x3F);
+        }
+        if (broken) {
+            width += 1;
+            p++;
+            continue;
+        }
+        width += (size_t)transport_char_width(cp);
+        p += 1 + extra;
+    }
+    return width;
+}
+
+/* Ширина терминала для выравнивания — как term_columns у git (usage.c):
+ * COLUMNS из окружения (положительное число), иначе опрос дескриптора вывода,
+ * иначе 80. Мусор в COLUMNS (0, отрицательное, буквы) у git даёт 80, и опрос
+ * дескриптора при этом уже не делается — проба build/minigit-37_probe_e.log,
+ * E5. Значение запоминается на процесс, как у git. */
+static long transport_term_columns(void)
+{
+    static long cached;
+    const char *col_string;
+    long n_cols;
+
+    if (cached != 0)
+        return cached;
+    col_string = getenv("COLUMNS");
+    n_cols = col_string != NULL ? atol(col_string) : 0;
+    if (n_cols <= 0) {
+        n_cols = os_fd_columns(OS_STDOUT_FD);
+        if (n_cols <= 0)
+            n_cols = 80;
+    }
+    cached = n_cols;
+    return cached;
+}
+
 /* Строка обмена: код, сводка (поле 17), удалённое имя (поле remote_width;
  * 0 — без выравнивания), локальное имя и пояснение в скобках. Формы сняты
- * пробами C, G, H, I, J. */
+ * пробами C, G, H, I, J; ширина поля (remote_width) — в КОЛОНКАХ, как у git,
+ * а добивка идёт байтами (%*s) — срез 37, проба M. */
 static void transport_line_put(char code, const char *summary,
                                const char *remote, const char *local,
                                size_t remote_width, const char *note,
@@ -23402,6 +23526,10 @@ static void transport_line_put(char code, const char *summary,
         /* Удаление ссылки: пары «источник -> приёмник» нет (проба D13). */
         fprintf(stderr, "%s", remote);
     } else if (remote_width > 0) {
+        /* Поле добивается БАЙТАМИ (%-*s), а ширина в remote_width — в
+         * КОЛОНКАХ: так у git, и на многобайтных именах поле выходит
+         * неровным (проба build/minigit-37_probe_m.log: «кириллица» — 9
+         * знаков, 18 байт при поле 10 — добивки нет вообще). */
         fprintf(stderr, "%-*s -> %s", (int)remote_width, remote, local);
     } else {
         fprintf(stderr, "%s -> %s", remote, local);
@@ -23443,6 +23571,9 @@ static char *fetch_head_desc(const char *refname, const char *spec)
         sprintf(out, "branch '%s' of %s", refname + 11, spec);
     else if (strncmp(refname, "refs/tags/", 10) == 0)
         sprintf(out, "tag '%s' of %s", refname + 10, spec);
+    else if (strncmp(refname, "refs/remotes/", 13) == 0)
+        sprintf(out, "remote-tracking branch '%s' of %s",
+                refname + 13, spec);
     else
         sprintf(out, "'%s' of %s", refname, spec);
     return out;
@@ -23480,6 +23611,40 @@ static struct transport_op *ops_push(struct transport_ops *ops)
     }
     memset(&ops->items[ops->count], 0, sizeof(ops->items[0]));
     return &ops->items[ops->count++];
+}
+
+/* Ширина колонки источника на ПАРТИЮ — adjust_refcol_width у git: максимум
+ * по строкам партии, но НЕ меньше 10, и только по тем строкам, что влезают в
+ * терминал. Оценка длины строки у git — 21 (" %c %-17s ") + 4 (" -> ") + 1,
+ * то есть rlen + llen + 26; строка не участвует, если колонок меньше оценки.
+ * Замерено пробами (build/minigit-37_probe_e/f/k/l.log): граница ровно
+ * rlen+llen+26 при dst в refs/remotes/origin (llen = 7+rlen), refs/remotes/o
+ * (2+rlen), refs/signals (13+rlen), для CJK (rlen = 2 на знак) и кириллицы.
+ * Строки без dst (FETCH_HEAD) и уже совпавшие строки не участвуют — пробы I1,
+ * D5, B6. */
+static size_t fetch_refcol_width(struct transport_op *ops, size_t count)
+{
+    size_t width = 10;
+    long cols = transport_term_columns();
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        struct transport_op *op = &ops[i];
+        size_t rlen;
+        size_t llen;
+
+        if (op->code == '\0')
+            continue;
+        if (op->local == NULL || strcmp(op->local, "FETCH_HEAD") == 0)
+            continue;
+        rlen = transport_str_width(op->remote);
+        llen = transport_str_width(op->local);
+        if (cols < (long)(rlen + llen + 26))
+            continue;
+        if (width < rlen)
+            width = rlen;
+    }
+    return width;
 }
 
 static void ops_free(struct transport_ops *ops)
@@ -23526,14 +23691,19 @@ static int peer_ref_at(struct peer *peer, size_t index, const char **name,
     return 1;
 }
 
-/* Ссылка пира по ИМЕНИ, как её показывать: refs/heads/x и refs/tags/x — без
- * приставки, прочие — полным именем (пробы C1, C7, H). */
+/* Сокращение имени для строк обмена — prettify_refname у git: снимается
+ * refs/heads/, refs/tags/ и refs/remotes/ (пробы C1, C7, H и срез 37,
+ * build/minigit-37_probe_n.log, N1–N5: «main -> origin/main», источник
+ * «refs/remotes/up/z» печатается как «up/z»); прочие ссылки (refs/signals/,
+ * refs/notes/) git печатает целиком (проба N3). */
 static const char *transport_pretty(const char *name)
 {
     if (strncmp(name, "refs/heads/", 11) == 0)
         return name + 11;
     if (strncmp(name, "refs/tags/", 10) == 0)
         return name + 10;
+    if (strncmp(name, "refs/remotes/", 13) == 0)
+        return name + 13;
     return name;
 }
 
@@ -24585,11 +24755,16 @@ static int cmd_fetch(int argc, char **argv)
         if (match->dst == NULL) {
             op = ops_push(&ops);
             op->code = '*';
-            /* Метка строки без dst — по ИСТОЧНИКУ: ссылка под refs/tags/ —
-             * «tag», всё прочее — «branch» (проба Q3). */
-            snprintf(op->summary, sizeof(op->summary), "%s",
-                     strncmp(match->src, "refs/tags/", 10) == 0 ? "tag"
-                                                                : "branch");
+            /* Метка строки без dst — по ИСТОЧНИКУ: refs/tags/ — «tag»,
+             * refs/remotes/ — «remote-tracking branch», всё прочее —
+             * «branch» (пробы Q3 срезa 33 и O срезa 37). */
+            if (strncmp(match->src, "refs/tags/", 10) == 0)
+                snprintf(op->summary, sizeof(op->summary), "tag");
+            else if (strncmp(match->src, "refs/remotes/", 13) == 0)
+                snprintf(op->summary, sizeof(op->summary),
+                         "remote-tracking branch");
+            else
+                snprintf(op->summary, sizeof(op->summary), "branch");
             op->remote = xstrdup(transport_pretty(match->src));
             op->local = xstrdup("FETCH_HEAD");
             op->status = 1;
@@ -24745,15 +24920,20 @@ static int cmd_fetch(int argc, char **argv)
                 any = 1;
         }
         if (any) {
+            /* Срез 37 (долг C-9): ширина колонки источника — на ПАРТИЮ, как у
+             * git; строки без dst и совпавшие в неё не входят. */
+            size_t refcol = fetch_refcol_width(ops.items, ops.count);
+
             fprintf(stderr, "From %s\n", display_spec);
             for (j = 0; j < ops.count; j++) {
                 struct transport_op *op = &ops.items[j];
-                size_t width = 10;
+                size_t width;
 
                 if (op->code == '\0')
                     continue;
-                if (strlen(op->remote) > width)
-                    width = strlen(op->remote);
+                width = transport_str_width(op->remote);
+                if (width < refcol)
+                    width = refcol;
                 transport_line_put(op->code, op->summary, op->remote,
                                    op->local, width, op->note, 2);
             }

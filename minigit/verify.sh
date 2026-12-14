@@ -11754,6 +11754,109 @@ printf '        повторена: повторены основные диап
 printf '        знаков, редкий знак может посчитаться иначе;\n'
 printf '      * прогресса «Enumerating/Counting objects» нет — git печатает его\n'
 printf '        только когда stderr — терминал (стенд вывод перенаправляет).\n'
+# ==================== срез 38: merge-base и --is-ancestor на больших паках ===
+#
+# Долг D-2: на упакованной истории до среза 38 каждый коммит разбирался ДВАЖДЫ
+# (время коммитера при постановке в очередь и родители при снятии), а
+# .git/objects/info/commit-graph не читался вовсе. Срез 38 завёл узел обхода
+# (время и родители разбираются один раз) и чтение commit-graph как ускоритель.
+# Стенд проверяет, что ОТВЕТЫ и КОДЫ не изменились на ФИКСТУРЕ ИЗ ПАКА — и с
+# графом, и без него (файл графа удалён из копии репозитория).
+section 'стенд 46: merge-base и --is-ancestor на большой упакованной истории (срез 38)'
+
+S46=$ROOT/s46
+rm -rf "$S46"
+mkdir -p "$S46" || exit 1
+S46G='git -c user.email=s46@example.invalid -c user.name=s46'
+S46REPO=$S46/repo
+git init -q --bare "$S46REPO" || exit 1
+
+# Поток fast-import: main из 1200 коммитов, ветка side из 20-го (длинный общий
+# предок у корня, много коммитов на обход), ветка other без общего предка с
+# main (отрицательный ответ), тег t20 — предок в глубине main.
+s46_stream() {
+    local i t=1600000000
+    for i in $(seq 1 1200); do
+        printf 'commit refs/heads/main\nmark :%d\n' "$i"
+        printf 'committer s46 <s46@example.invalid> %d +0000\n' "$((t + i * 60))"
+        printf 'data 7\nc%05d\n' "$i"
+    done
+    for i in $(seq 1201 1260); do
+        printf 'commit refs/heads/side\nmark :%d\n' "$i"
+        printf 'committer s46 <s46@example.invalid> %d +0000\n' "$((t + i * 60))"
+        printf 'data 7\nd%05d\n' "$((i - 1200))"
+        if [ "$i" -eq 1201 ]; then printf 'from :20\n'; fi
+    done
+    for i in $(seq 1261 1560); do
+        printf 'commit refs/heads/other\nmark :%d\n' "$i"
+        printf 'committer s46 <s46@example.invalid> %d +0000\n' "$((t + i * 60))"
+        printf 'data 7\ne%05d\n' "$((i - 1260))"
+    done
+    printf 'reset refs/tags/t20\nfrom :20\n'
+}
+s46_stream > "$S46/stream" || exit 1
+git -C "$S46REPO" fast-import --quiet < "$S46/stream" || exit 1
+
+# Перекрёстные слияния: два слияния ОДНОЙ пары в разном порядке родителей —
+# у такого ответа две лучшие общие базы (side и main), как в git.
+S46TREE=$(git -C "$S46REPO" rev-parse 'refs/heads/main^{tree}') || exit 1
+S46SIDE=$(git -C "$S46REPO" rev-parse refs/heads/side) || exit 1
+S46MAIN=$(git -C "$S46REPO" rev-parse refs/heads/main) || exit 1
+S46M1=$(GIT_AUTHOR_DATE='1600999000 +0000' GIT_COMMITTER_DATE='1600999000 +0000' \
+    $S46G -C "$S46REPO" commit-tree "$S46TREE" -p "$S46SIDE" -p "$S46MAIN" \
+    -m 's46 перекрёсток 1') || exit 1
+S46M2=$(GIT_AUTHOR_DATE='1600999060 +0000' GIT_COMMITTER_DATE='1600999060 +0000' \
+    $S46G -C "$S46REPO" commit-tree "$S46TREE" -p "$S46MAIN" -p "$S46SIDE" \
+    -m 's46 перекрёсток 2') || exit 1
+git -C "$S46REPO" update-ref refs/heads/m1 "$S46M1" || exit 1
+git -C "$S46REPO" update-ref refs/heads/m2 "$S46M2" || exit 1
+
+# Всё упаковать: без пака стенд проверял бы другой путь чтения.
+git -C "$S46REPO" gc --quiet --prune=now || exit 1
+check_condition 'стенд 46: большая упакованная фикстура собрана' \
+    "$([ "$(git -C "$S46REPO" rev-list --all --count)" -ge 1500 ] && echo 0 || echo 1)"
+check_condition 'стенд 46: история упакована (пак на месте)' \
+    "$([ -n "$(ls "$S46REPO"/objects/pack/*.pack 2>/dev/null)" ] && echo 0 || echo 1)"
+
+s46_pairs() { # каталог префикс метки
+    local dir=$1 tag=$2
+    git_c "$tag: merge-base далеко" "$dir" \
+        merge-base refs/heads/main refs/heads/side
+    git_c "$tag: merge-base --all далеко" "$dir" \
+        merge-base --all refs/heads/main refs/heads/side
+    git_c "$tag: is-ancestor предок в глубине" "$dir" \
+        merge-base --is-ancestor refs/tags/t20 refs/heads/main
+    git_c "$tag: is-ancestor ОТРИЦАТЕЛЬНЫЙ (ветка в main)" "$dir" \
+        merge-base --is-ancestor refs/heads/side refs/heads/main
+    git_c "$tag: merge-base без общих предков" "$dir" \
+        merge-base refs/heads/main refs/heads/other
+    git_c "$tag: is-ancestor без общих предков" "$dir" \
+        merge-base --is-ancestor refs/heads/other refs/heads/main
+    git_c "$tag: is-ancestor равные" "$dir" \
+        merge-base --is-ancestor refs/heads/main refs/heads/main
+    git_c "$tag: is-ancestor ветка сама в себе" "$dir" \
+        merge-base --is-ancestor refs/heads/side refs/heads/side
+    git_c "$tag: merge-base перекрёсток (две базы)" "$dir" \
+        merge-base --all refs/heads/m1 refs/heads/m2
+    git_c "$tag: merge-base перекрёсток (первая база)" "$dir" \
+        merge-base refs/heads/m1 refs/heads/m2
+}
+
+# С графом (git gc его пишет) и БЕЗ графа — тем же набором пар: ускоритель
+# обязан не менять ответ, а без файла обход идёт прежним путём.
+s46_pairs "$S46REPO" 'стенд 46 (граф)'
+cp -a "$S46REPO" "$S46/nograph" || exit 1
+rm -f "$S46/nograph/objects/info/commit-graph"
+s46_pairs "$S46/nograph" 'стенд 46 (без графа)'
+
+# Конфигурация core.commitGraph=false выключает ускоритель и у git, и у нас:
+# ответы обязаны остаться теми же.
+git_c 'стенд 46 (граф выключен -c): merge-base далеко' "$S46REPO" \
+    -c core.commitGraph=false merge-base refs/heads/main refs/heads/side
+git_c 'стенд 46 (граф выключен -c): is-ancestor отрицательный' "$S46REPO" \
+    -c core.commitGraph=false merge-base --is-ancestor refs/heads/side \
+    refs/heads/main
+
 # ---------------------------------------------------------------- итог
 printf '\n'
 if [ "$fails" -eq 0 ]; then

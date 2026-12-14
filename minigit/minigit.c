@@ -12615,111 +12615,446 @@ static int cmd_log(int argc, char **argv)
  */
 
 /* Лучшие общие предки: метки обхода, как PARENT1/PARENT2/STALE у git
- * (commit-reach.c, paint_down_to_common). Метки хранятся в своей таблице:
- * у hist_seen метка одна на ключ, а обходу merge-base нужно три. */
+ * (commit-reach.c, paint_down_to_common). До среза 38 они лежали в отдельной
+ * таблице, а время коммитера и родители каждого коммита читались из тела
+ * ВТОРОЙ раз — при снятии с очереди; на истории в 10 000 коммитов это 82%
+ * времени команды (замер — build/minigit-38-progress.md). Теперь узел обхода
+ * держит всё сразу: SHA, время коммитера, родителей и метки, и тело коммита
+ * (или запись commit-graph) разбирается РОВНО один раз на коммит.
+ */
 #define MB_ONE    0x01u     /* достижим от первого аргумента */
 #define MB_TWO    0x02u     /* достижим от второго */
 #define MB_STALE  0x04u     /* найденный предок: в список уже отдан */
+#define MB_SEEN   0x08u     /* уже побывал в обходе (--is-ancestor) */
 
-/* Таблица «SHA -> байт меток»: открытая адресация, линейное пробирование. */
-struct mb_table {
-    unsigned char *keys;    /* по 20 байт на гнездо */
-    unsigned char *marks;   /* по байту меток */
-    unsigned char *used;    /* по байту: 0 — гнездо свободно */
-    size_t slots;           /* степень двойки */
-    size_t count;
+/* Узел обхода. known — «время и родители разобраны»; used — гнездо занято
+ * (пустое гнездо таблицы отличается от узла без меток и без родителей). */
+struct mb_node {
+    unsigned char sha[20];
+    int64_t when;           /* время коммитера, как у commit_committer_time */
+    uint32_t par_off;       /* номер первого родителя в арене (по 20 байт) */
+    uint32_t par_count;
+    unsigned char marks;    /* MB_ONE | MB_TWO | MB_STALE | MB_SEEN */
+    unsigned char known;
+    unsigned char used;
+    uint32_t gen;           /* номер поколения; 0 — нет данных */
 };
 
-/* Гнездо ключа: младшие биты произведения по байтам SHA. */
-static size_t mb_hash(const unsigned char sha[20], size_t slots)
-{
-    uint64_t hash = 0;
-    size_t i;
+/* --------------------------------------- ускоритель: commit-graph (срез 38) --
+ *
+ * .git/objects/info/commit-graph читается ТОЛЬКО как ускоритель и только на
+ * чтение: нет файла, нет в нём коммита, файл чужой версии — обход идёт
+ * прежним путём, по телам объектов. Из файла берутся две вещи:
+ *
+ *   1. время коммитера и родители (позиции в графе) — тело коммита тогда не
+ *      читается ВОВСЕ ни разу, весь обход идёт по отображённому файлу;
+ *   2. номер поколения (topo-level) — для --is-ancestor он даёт отрицательный
+ *      ответ БЕЗ обхода: у предка номер строго меньше, чем у потомка, значит
+ *      «поколение цели больше поколения старта» — доказательство, что целью
+ *      старт не заканчивается. То же сравнение делает git при наличии графа
+ *      (repo_is_descendant_of в commit-reach.c).
+ *
+ * ПОРЯДОК ОБХОДА НЕ МЕНЯЕТСЯ: очередь по-прежнему упорядочена по времени
+ * коммитера. git с графом сравнивает сначала номера поколений
+ * (compare_commits_by_gen_then_commit_date), но это влияет на ПОРЯДОК выдачи
+ * баз, а поведение среза менять нельзя — поэтому сравнение по поколениям
+ * здесь используется только как доказательство, а не как порядок.
+ *
+ * Формат (Documentation/gitformat-commit-graph.txt, проверен разбором файлов
+ * стенда — build/minigit-38/cgprobe.py):
+ *   * шапка 8 байт: «CGPH», версия 1, версия хеша 1, число чанков,
+ *     число базовых графов (у разбитого графа не 0 — такой файл не берём);
+ *   * таблица чанков: по 12 байт на чанк (4 байта имени + 8 байт смещения от
+ *     начала файла), за ней ещё одна запись с нулевым именем; последние
+ *     20 байт файла — контрольная сумма;
+ *   * OIDF — 256 счётчиков по 4 байта: N-й — число ключей, у которых ПЕРВЫЙ
+ *     байт не больше N (кумулятивно, включая равные — как в .idx пака);
+ *   * OIDL — ключи по 20 байт по возрастанию;
+ *   * CDAT — запись по 36 байт на коммит: 0..19 — дерево коммита, 20..23 —
+ *     позиция первого родителя, 24..27 — второго, 28..35 — старшие 30 бит
+ *     номер поколения и время коммитера (два старших бита времени — для дат
+ *     после 2038 года);
+ *   * GDA2/GDAT (corrected commit date) не нужны: номер поколения берётся из
+ *     CDAT, а когда его там нет (0 или 0x3FFFFFFF = «данных нет») — сравнение
+ *     номеров просто не делается.
+ */
+#define MB_GRAPH_PARENT_NONE   0x70000000u   /* у коммита нет такого родителя */
+#define MB_GRAPH_EXTRA_EDGES   0x80000000u   /* родители в чанке EDGE */
+#define MB_GRAPH_GEN_INF       0x3FFFFFFFu   /* «номера нет» */
+#define MB_GRAPH_REC           36u           /* байт записи CDAT при SHA-1 */
 
-    for (i = 0; i < 20; i++)
-        hash = hash * 1000003u + sha[i];
-    return (size_t)(hash & (uint64_t)(slots - 1));
+struct mb_graph {
+    void *map;                  /* отображение файла целиком */
+    uint64_t len;
+    const unsigned char *fan;   /* чанк OIDF */
+    const unsigned char *oidl;  /* чанк OIDL */
+    const unsigned char *cdat;  /* чанк CDAT */
+    size_t count;               /* коммитов в файле; 0 — ускорителя нет */
+};
+
+static int mb_graph_usable(const struct mb_graph *graph)
+{
+    return graph != NULL && graph->count > 0;
 }
 
-static void mb_table_alloc(struct mb_table *table, size_t slots)
+/* Число из файла графа: там всё в big-endian, как в индексе пака. */
+static uint32_t mb_be32(const unsigned char *p)
 {
-    table->keys = xmalloc(slots * 20);
-    table->marks = xmalloc(slots);
-    table->used = xmalloc(slots);
-    memset(table->keys, 0, slots * 20);
-    memset(table->marks, 0, slots);
-    memset(table->used, 0, slots);
-    table->slots = slots;
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
+           | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-/* Перестроение таблицы вдвое: ключи переезжают, метки — с ними. */
-static void mb_table_grow(struct mb_table *table)
+static uint64_t mb_be64(const unsigned char *p)
 {
-    struct mb_table grown;
+    return ((uint64_t)mb_be32(p) << 32) | (uint64_t)mb_be32(p + 4);
+}
+
+/* Открыть ускоритель. Молча ничего не делает, если графа нет, формат чужой
+ * (разбитый граф, не SHA-1, другая версия) или конфигурация его запрещает —
+ * core.commitGraph=false выключает граф и у git, и здесь. */
+static void mb_graph_open(struct mb_graph *graph)
+{
+    const unsigned char *data;
+    const unsigned char *fan = NULL;
+    const unsigned char *oidl = NULL;
+    const unsigned char *cdat = NULL;
+    struct os_stat st;
+    char *path;
+    size_t count;
+    unsigned nchunks;
+    unsigned i;
+    int fd;
+
+    memset(graph, 0, sizeof(*graph));
+    if (backend != BACKEND_GIT)
+        return;
+    {
+        const char *flag = cfg_get("core.commitGraph");
+        int enabled = 1;
+
+        if (flag != NULL && cfg_bool_value(flag, &enabled) && !enabled)
+            return;
+    }
+    path = join_path(git_objects_root(), "info/commit-graph");
+    fd = os_open(path, OS_OPEN_READ, 0);
+    free(path);
+    if (fd < 0)
+        return;
+    if (os_fstat(fd, &st) != 0 || st.size < (int64_t)(8 + 12 * 4)
+        || st.size > (int64_t)(1u << 30)) {
+        os_close(fd);
+        return;
+    }
+    graph->len = (uint64_t)st.size;
+    graph->map = os_map_read(fd, graph->len);
+    os_close(fd);
+    if (graph->map == NULL) {
+        graph->len = 0;
+        return;
+    }
+    data = graph->map;
+    if (memcmp(data, "CGPH", 4) != 0 || data[4] != 1 || data[5] != 1
+        || data[7] != 0)
+        return;                     /* разбитый граф или чужой формат */
+    nchunks = data[6];
+    if (nchunks < 3 || nchunks > 16)
+        return;
+    if (8 + 12 * (uint64_t)(nchunks + 1) > graph->len - 20)
+        return;
+    for (i = 0; i < nchunks; i++) {
+        const unsigned char *entry = data + 8 + 12 * (size_t)i;
+        uint64_t off = mb_be64(entry + 4);
+
+        if (off >= graph->len - 20)
+            return;
+        if (memcmp(entry, "OIDF", 4) == 0)
+            fan = data + off;
+        else if (memcmp(entry, "OIDL", 4) == 0)
+            oidl = data + off;
+        else if (memcmp(entry, "CDAT", 4) == 0)
+            cdat = data + off;
+    }
+    if (fan == NULL || oidl == NULL || cdat == NULL)
+        return;                     /* без любого из трёх чанков ускорителя нет */
+    count = (size_t)mb_be32(fan + 4 * 255);
+    if (count == 0)
+        return;
+    /* Границы чанков: пишем по файлу — проверяем, что не выйдем за данные
+     * (последние 20 байт — контрольная сумма, их не задеваем). */
+    if ((uint64_t)(fan - data) + 4 * 256 > graph->len - 20)
+        return;
+    if ((uint64_t)(oidl - data) + 20 * (uint64_t)count > graph->len - 20)
+        return;
+    if ((uint64_t)(cdat - data) + MB_GRAPH_REC * (uint64_t)count
+        > graph->len - 20)
+        return;
+    graph->fan = fan;
+    graph->oidl = oidl;
+    graph->cdat = cdat;
+    graph->count = count;
+}
+
+static void mb_graph_close(struct mb_graph *graph)
+{
+    if (graph->map != NULL && graph->len > 0)
+        os_unmap(graph->map, graph->len);
+    memset(graph, 0, sizeof(*graph));
+}
+
+/* Позиция коммита в графе: двоичный поиск по OIDL в границах байта из OIDF.
+ * 1 — найден. Ключи отсортированы по возрастанию, как в индексе пака. */
+static int mb_graph_pos(const struct mb_graph *graph, const unsigned char sha[20],
+                        size_t *out)
+{
+    size_t first = (size_t)sha[0];
+    size_t lo;
+    size_t hi;
+
+    lo = first > 0 ? (size_t)mb_be32(graph->fan + 4 * (first - 1)) : 0;
+    hi = (size_t)mb_be32(graph->fan + 4 * first);
+    if (hi > graph->count)
+        return 0;
+    while (lo < hi) {
+        const unsigned char *key = graph->oidl + 20 * (lo + (hi - lo) / 2);
+        uint64_t head_key;
+        uint64_t head_sha;
+        size_t mid = lo + (hi - lo) / 2;
+
+        /* Старшие 8 байт как big-endian число: они решают порядок в
+         * подавляющем большинстве шагов, memcmp нужен только при
+         * совпадении (весь ключ — 20 байт). */
+        memcpy(&head_key, key, 8);
+        memcpy(&head_sha, sha, 8);
+        head_key = mb_be64(key);
+        head_sha = mb_be64(sha);
+        if (head_key < head_sha) {
+            lo = mid + 1;
+            continue;
+        }
+        if (head_key > head_sha) {
+            hi = mid;
+            continue;
+        }
+        if (memcmp(key, sha, 20) == 0) {
+            *out = mid;
+            return 1;
+        }
+        lo = mid + 1;
+    }
+    return 0;
+}
+
+/* Номер поколения коммита; 0 — граф его не знает или номера нет (0 и
+ * 0x3FFFFFFF у файлов с corrected commit date). */
+static uint64_t mb_graph_generation(const struct mb_graph *graph,
+                                    const unsigned char sha[20])
+{
+    size_t pos;
+    uint64_t gen;
+
+    if (!mb_graph_usable(graph))
+        return 0;
+    if (!mb_graph_pos(graph, sha, &pos))
+        return 0;
+    gen = mb_be64(graph->cdat + MB_GRAPH_REC * pos + 28) >> 34;
+    if (gen == 0 || gen >= MB_GRAPH_GEN_INF)
+        return 0;
+    return gen;
+}
+
+/* Доказательство отрицательного ответа --is-ancestor: у предка номер
+ * поколения строго меньше, чем у потомка, поэтому «поколение цели больше
+ * поколения старта» означает, что цель предком старта не является. 1 —
+ * доказано, 0 — номера нет и нужен обход. */
+static int mb_graph_not_ancestor(const struct mb_graph *graph,
+                                 const unsigned char target[20],
+                                 const unsigned char start[20])
+{
+    uint64_t tgen = mb_graph_generation(graph, target);
+    uint64_t sgen;
+
+    if (tgen == 0)
+        return 0;
+    sgen = mb_graph_generation(graph, start);
+    if (sgen == 0)
+        return 0;
+    return tgen > sgen;
+}
+
+/* Таблица узлов обхода: SHA -> узел, открытая адресация с шагом 1, ёмкость —
+ * степень двойки, заполнение не выше половины. Родители — в общей арене по
+ * 20 байт: у октопуса их может быть много, а у обычного коммита один. */
+struct mb_walk {
+    struct mb_node *slots;
+    size_t slots_cap;
+    size_t count;
+    unsigned char *par;
+    size_t par_count;
+    size_t par_cap;
+    struct revlist list;        /* очередь обхода hist_pq */
+    struct mb_graph *graph;     /* ускоритель; count == 0 — нет */
+};
+
+/* Хеш ключа: три загрузки и два умножения. FNV-1a по байту (20
+ * умножений подряд в одной цепочке зависимостей, ~190 тактов на
+ * обращение) на замер среза 38 оказался 24% времени обхода. */
+static size_t mb_slot_hash(const unsigned char sha[20], size_t cap)
+{
+    uint64_t head;
+    uint64_t tail;
+    uint64_t mix;
+    uint32_t last;
+
+    memcpy(&head, sha, 8);
+    memcpy(&tail, sha + 8, 8);
+    memcpy(&last, sha + 16, 4);
+    mix = head * 0x9E3779B97F4A7C15ULL;
+    mix ^= tail + 0x165667B19E3779F9ULL;
+    mix ^= (uint64_t)last * 0x27D4EB2F165667C5ULL;
+    mix ^= mix >> 29;
+    mix *= 0x9E3779B97F4A7C15ULL;
+    mix ^= mix >> 32;
+    return (size_t)mix & (cap - 1);
+}
+
+static void mb_slots_alloc(struct mb_walk *walk, size_t cap)
+{
+    walk->slots = xmalloc(cap * sizeof(*walk->slots));
+    memset(walk->slots, 0, cap * sizeof(*walk->slots));
+    walk->slots_cap = cap;
+}
+
+/* Переселение таблицы узлов вдвое: занятые гнёзда переезжают целиком. */
+static void mb_slots_grow(struct mb_walk *walk)
+{
+    struct mb_node *old = walk->slots;
+    size_t old_cap = walk->slots_cap;
     size_t i;
 
-    memset(&grown, 0, sizeof(grown));
-    grown.count = table->count;
-    mb_table_alloc(&grown, table->slots * 2);
-    for (i = 0; i < table->slots; i++) {
+    mb_slots_alloc(walk, old_cap * 2);
+    for (i = 0; i < old_cap; i++) {
+        size_t mask = walk->slots_cap - 1;
         size_t slot;
 
-        if (table->used[i] == 0)
+        if (old[i].used == 0)
             continue;
-        slot = mb_hash(table->keys + 20 * i, grown.slots);
-        while (grown.used[slot] != 0)
-            slot = (slot + 1) & (grown.slots - 1);
-        memcpy(grown.keys + 20 * slot, table->keys + 20 * i, 20);
-        grown.marks[slot] = table->marks[i];
-        grown.used[slot] = 1;
+        slot = mb_slot_hash(old[i].sha, walk->slots_cap);
+        while (walk->slots[slot].used != 0)
+            slot = (slot + 1) & mask;
+        walk->slots[slot] = old[i];
     }
-    free(table->keys);
-    free(table->marks);
-    free(table->used);
-    *table = grown;
+    free(old);
 }
 
-static void mb_table_begin(struct mb_table *table)
+/* Гнездо коммита: существующее либо заведённое (пустой узел). Номер, а не
+ * указатель: таблица переезжает при росте. */
+static size_t mb_node_get(struct mb_walk *walk, const unsigned char sha[20])
 {
-    memset(table, 0, sizeof(*table));
-    mb_table_alloc(table, 64);
-}
-
-static void mb_table_free(struct mb_table *table)
-{
-    free(table->keys);
-    free(table->marks);
-    free(table->used);
-    memset(table, 0, sizeof(*table));
-}
-
-/* Метки коммита: гнездо заводится при первом обращении. Указатель годен
- * до следующего вызова mb_marks (таблица может переехать). */
-static unsigned char *mb_marks(struct mb_table *table,
-                               const unsigned char sha[20])
-{
+    size_t mask;
     size_t slot;
 
-    if (table->count * 2 >= table->slots)
-        mb_table_grow(table);
-    slot = mb_hash(sha, table->slots);
-    while (table->used[slot] != 0) {
-        if (memcmp(table->keys + 20 * slot, sha, 20) == 0)
-            return table->marks + slot;
-        slot = (slot + 1) & (table->slots - 1);
+    if (walk->count * 2 >= walk->slots_cap)
+        mb_slots_grow(walk);
+    mask = walk->slots_cap - 1;
+    slot = mb_slot_hash(sha, walk->slots_cap);
+    while (walk->slots[slot].used != 0) {
+        if (memcmp(walk->slots[slot].sha, sha, 20) == 0)
+            return slot;
+        slot = (slot + 1) & mask;
     }
-    memcpy(table->keys + 20 * slot, sha, 20);
-    table->marks[slot] = 0;
-    table->used[slot] = 1;
-    table->count++;
-    return table->marks + slot;
+    memcpy(walk->slots[slot].sha, sha, 20);
+    walk->slots[slot].used = 1;
+    walk->count++;
+    return slot;
+}
+
+static void mb_par_add(struct mb_walk *walk, const unsigned char *sha)
+{
+    if (walk->par_count == walk->par_cap) {
+        walk->par_cap = walk->par_cap > 0 ? walk->par_cap * 2 : 64;
+        walk->par = xrealloc(walk->par, walk->par_cap * 20);
+    }
+    memcpy(walk->par + 20 * walk->par_count, sha, 20);
+    walk->par_count++;
+}
+
+/* Узел из графа: время коммитера и родители по позициям. 1 — заполнено;
+ * 0 — графа для этого коммита нет (нет в файле, лишние родители в чанке
+ * EDGE, битая позиция) — тогда читается тело объекта. */
+static int mb_graph_fill(struct mb_walk *walk, size_t idx)
+{
+    const struct mb_graph *graph = walk->graph;
+    const unsigned char *rec;
+    uint32_t first;
+    uint32_t second;
+    uint64_t word;
+    size_t pos;
+
+    if (!mb_graph_usable(graph))
+        return 0;
+    if (!mb_graph_pos(graph, walk->slots[idx].sha, &pos))
+        return 0;
+    rec = graph->cdat + MB_GRAPH_REC * pos;
+    first = mb_be32(rec + 20);
+    second = mb_be32(rec + 24);
+    if (second == MB_GRAPH_EXTRA_EDGES)
+        return 0;
+    if (first != MB_GRAPH_PARENT_NONE && (size_t)first >= graph->count)
+        return 0;
+    if (second != MB_GRAPH_PARENT_NONE && (size_t)second >= graph->count)
+        return 0;
+    if (second != MB_GRAPH_PARENT_NONE && first == MB_GRAPH_PARENT_NONE)
+        return 0;
+    word = mb_be64(rec + 28);
+    walk->slots[idx].gen = (uint32_t)(word >> 34);
+    if (walk->slots[idx].gen >= MB_GRAPH_GEN_INF)
+        walk->slots[idx].gen = 0;      /* «номера нет» */
+    walk->slots[idx].when =
+        (int64_t)((((word >> 32) & 3u) << 32) | (word & 0xffffffffu));
+    walk->slots[idx].par_off = (uint32_t)walk->par_count;
+    walk->slots[idx].par_count = 0;
+    if (first != MB_GRAPH_PARENT_NONE) {
+        mb_par_add(walk, graph->oidl + 20 * (size_t)first);
+        walk->slots[idx].par_count++;
+    }
+    if (second != MB_GRAPH_PARENT_NONE) {
+        mb_par_add(walk, graph->oidl + 20 * (size_t)second);
+        walk->slots[idx].par_count++;
+    }
+    walk->slots[idx].known = 1;
+    return 1;
+}
+
+/* Время коммитера и родители узла — ОДИН раз на коммит: из графа, если он
+ * есть, иначе из тела объекта (odb_get_hashed за store_body_typed). */
+static void mb_node_resolve(struct mb_walk *walk, size_t idx)
+{
+    char hex[41];
+    uint64_t len;
+    long when;
+    size_t i;
+
+    if (walk->slots[idx].known)
+        return;
+    if (mb_graph_fill(walk, idx))
+        return;
+    hex_of(walk->slots[idx].sha, hex);
+    len = revlist_body(&walk->list, hex);
+    when = commit_committer_time(walk->list.buf, len);
+    collect_parents(&walk->list, walk->list.buf, len);
+    walk->slots[idx].when = when < 0 ? 0 : (int64_t)when;
+    walk->slots[idx].par_off = (uint32_t)walk->par_count;
+    walk->slots[idx].par_count = (uint32_t)walk->list.parent_count;
+    for (i = 0; i < walk->list.parent_count; i++)
+        mb_par_add(walk, walk->list.parents + 20 * i);
+    walk->slots[idx].known = 1;
 }
 
 /* Лёгкий старт обхода merge-base: у revlist_begin таблицы hist_seen строятся
  * по числу объектов, а это на свободном .git стоит переписи всего каталога
  * objects (замер: 10,7 мс против 1,7 мс у упакованного на ответе расстояния
- * 1). Обходу merge-base эти таблицы не нужны — метки он держит в своей
- * таблице, — поэтому здесь заводится только очередь с буферами. */
+ * 1). Обходу merge-base эти таблицы не нужны — метки он держит в узлах, —
+ * поэтому здесь заводится только очередь с буферами. */
 static void mb_list_begin(struct revlist *list, struct store *store,
                           uint64_t cap)
 {
@@ -12764,18 +13099,40 @@ static void mb_push(struct revlist *list, int64_t when,
         fatal("merge-base queue overflow");
 }
 
-/* Постановка коммита в очередь с его временем коммитера (его читает ядро:
- * commit_committer_time). */
-static void mb_push_commit(struct revlist *list, const unsigned char sha[20])
+/* Постановка узла в очередь по времени коммитера (его читает ядро:
+ * commit_committer_time; из графа — то же самое время). */
+static void mb_push_node(struct mb_walk *walk, size_t idx)
 {
-    char hex[41];
-    uint64_t len;
-    long when;
+    mb_node_resolve(walk, idx);
+    mb_push(&walk->list, walk->slots[idx].when, walk->slots[idx].sha);
+}
 
-    hex_of(sha, hex);
-    len = revlist_body(list, hex);
-    when = commit_committer_time(list->buf, len);
-    mb_push(list, when < 0 ? 0 : (int64_t)when, sha);
+/* Обход двух аргументов merge-base: собственная таблица узлов и очередь. */
+static void mb_walk_begin(struct mb_walk *walk, struct store *store,
+                          struct mb_graph *graph)
+{
+    size_t slots = 1024;
+
+    memset(walk, 0, sizeof(*walk));
+    walk->graph = graph;
+    mb_list_begin(&walk->list, store, 256);
+    /* Таблица сразу по числу коммитов графа: иначе на 10 000
+     * коммитов она переселяется пять раз и пере хеширует всё
+     * (~10% времени обхода по замеру среза 38). */
+    while (mb_graph_usable(graph) && slots < graph->count
+           && slots < ((size_t)1 << 22))
+        slots *= 2;
+    mb_slots_alloc(walk, slots);
+}
+
+static void mb_walk_free(struct mb_walk *walk)
+{
+    free(walk->slots);
+    free(walk->par);
+    free(walk->list.queue);
+    free(walk->list.buf);
+    free(walk->list.parents);
+    memset(walk, 0, sizeof(*walk));
 }
 
 /* Список лучших предков в порядке строк: время коммитера плюс 20 байт SHA. */
@@ -12814,63 +13171,95 @@ static void mb_base_add(struct mb_bases *bases, const unsigned char sha[20],
     bases->count++;
 }
 
-/* Достижим ли target от start (сам start считается): лёгкий обход той же
- * очередью ядра и своей таблицей меток — БЕЗ таблиц hist_seen, которые у
- * свободного .git тянут перепись всего каталога objects (замер: 10,7 мс
- * против 1,7 мс на ответе merge-base). Нужен только отбрасыванию лишних баз. */
-static int mb_reaches(struct store *store, const unsigned char target[20],
-                      const unsigned char start[20])
+/* Достижим ли target от start (сам start считается). Один обход — и для
+ * --is-ancestor, и для отбрасывания лишних баз: до среза 38 это были ДВЕ
+ * копии обхода (вторая — с таблицами hist_seen, которые у свободного .git
+ * тянут перепись всего каталога objects). Теперь копия одна. */
+static int ancestry_reach(struct store *store, struct mb_graph *graph,
+                          const unsigned char target[20],
+                          const unsigned char start[20])
 {
-    struct revlist list;
-    struct mb_table table;
+    struct mb_walk walk;
+    uint64_t tgen;
     int found = 0;
+    size_t base;
+    size_t np;
+    size_t idx;
+    size_t i;
 
     if (memcmp(target, start, 20) == 0)
         return 1;
-    mb_list_begin(&list, store, 256);
-    mb_table_begin(&table);
-    *mb_marks(&table, start) = 1;
-    mb_push_commit(&list, start);
+    /* Отрицательный ответ без обхода: номер поколения доказывает, что цель
+     * предком старта быть не может (см. блок про commit-graph выше). */
+    if (mb_graph_not_ancestor(graph, target, start))
+        return 0;
+    tgen = mb_graph_generation(graph, target);
+    mb_walk_begin(&walk, store, graph);
+    idx = mb_node_get(&walk, start);
+    walk.slots[idx].marks |= MB_SEEN;
+    mb_push_node(&walk, idx);
     for (;;) {
         unsigned char sha[20];
-        char hex[41];
-        uint64_t len;
         int64_t when = 0;
-        size_t i;
 
-        if (!queue_pop(&list, &when, sha))
+        if (!queue_pop(&walk.list, &when, sha))
             break;
         if (memcmp(sha, target, 20) == 0) {
             found = 1;
             break;
         }
-        hex_of(sha, hex);
-        len = revlist_body(&list, hex);
-        collect_parents(&list, list.buf, len);
-        for (i = 0; i < list.parent_count; i++) {
-            unsigned char *marks = mb_marks(&table, list.parents + 20 * i);
+        idx = mb_node_get(&walk, sha);
+        mb_node_resolve(&walk, idx);
+        /* Отсечение по номеру поколения: сам коммит целью не
+         * оказался, а все его предки имеют номера ЕЩЁ МЕНЬШЕ —
+         * целью не может быть никто из них. */
+        if (tgen != 0 && walk.slots[idx].gen != 0
+            && (uint64_t)walk.slots[idx].gen < tgen)
+            continue;
+        base = (size_t)walk.slots[idx].par_off;
+        np = (size_t)walk.slots[idx].par_count;
+        for (i = 0; i < np; i++) {
+            unsigned char up_sha[20];
+            size_t up;
 
-            if (*marks != 0)
+            memcpy(up_sha, walk.par + 20 * (base + i), 20);
+            up = mb_node_get(&walk, up_sha);
+            if ((walk.slots[up].marks & MB_SEEN) != 0)
                 continue;
-            *marks = 1;
-            mb_push_commit(&list, list.parents + 20 * i);
+            walk.slots[up].marks |= MB_SEEN;
+            mb_push_node(&walk, up);
         }
     }
-    mb_table_free(&table);
-    free(list.queue);
-    free(list.buf);
-    free(list.parents);
+    mb_walk_free(&walk);
+    return found;
+}
+
+/* Достижим ли target от start — для обмена (transport_is_ancestor, срез 33):
+ * тот же обход и тот же ускоритель, но граф открывается на один вызов
+ * (в merge-base он открыт один раз на команду). */
+static int mb_reaches(struct store *store, const unsigned char target[20],
+                      const unsigned char start[20])
+{
+    struct mb_graph graph;
+    int found;
+
+    mb_graph_open(&graph);
+    found = ancestry_reach(store, &graph, target, start);
+    mb_graph_close(&graph);
     return found;
 }
 
 /* Все лучшие общие предки двух коммитов в порядке git. Возвращает их число;
  * 0 — общих предков нет (у git это код 1 и пустой вывод). */
-static size_t merge_bases(struct store *store, const unsigned char one[20],
+static size_t merge_bases(struct store *store, struct mb_graph *graph,
+                          const unsigned char one[20],
                           const unsigned char two[20],
                           struct mb_bases *bases)
 {
-    struct revlist list;
-    struct mb_table table;
+    struct mb_walk walk;
+    size_t base;
+    size_t np;
+    size_t idx;
     size_t i;
 
     memset(bases, 0, sizeof(*bases));
@@ -12881,24 +13270,23 @@ static size_t merge_bases(struct store *store, const unsigned char one[20],
         mb_base_add(bases, one, 0);
         return bases->count;
     }
-    mb_list_begin(&list, store, 256);
-    mb_table_begin(&table);
-    *mb_marks(&table, one) |= MB_ONE;
-    *mb_marks(&table, two) |= MB_TWO;
-    mb_push_commit(&list, one);
-    mb_push_commit(&list, two);
+    mb_walk_begin(&walk, store, graph);
+    idx = mb_node_get(&walk, one);
+    walk.slots[idx].marks |= MB_ONE;
+    mb_push_node(&walk, idx);
+    idx = mb_node_get(&walk, two);
+    walk.slots[idx].marks |= MB_TWO;
+    mb_push_node(&walk, idx);
     for (;;) {
         unsigned char sha[20];
-        unsigned char *marks;
-        unsigned cur;
+        unsigned char cur;
         int64_t when = 0;
-        char hex[41];
-        uint64_t len;
 
-        if (!queue_pop(&list, &when, sha))
+        if (!queue_pop(&walk.list, &when, sha))
             break;
-        marks = mb_marks(&table, sha);
-        cur = (unsigned)(*marks & (MB_ONE | MB_TWO | MB_STALE));
+        idx = mb_node_get(&walk, sha);
+        cur = (unsigned char)(walk.slots[idx].marks
+                              & (MB_ONE | MB_TWO | MB_STALE));
         if ((cur & (MB_ONE | MB_TWO)) == (MB_ONE | MB_TWO)) {
             /* Найденный общий предок: в список (если ещё не там) и ВСЁ —
              * родителей обход не трогает. Так же поступает git: у попавшего
@@ -12907,25 +13295,27 @@ static size_t merge_bases(struct store *store, const unsigned char one[20],
              * положительном ответе кончается сразу (замеры: 53 мс против
              * 2 мс у git до этой правки). */
             if ((cur & MB_STALE) == 0) {
-                *marks |= MB_STALE;
+                walk.slots[idx].marks |= MB_STALE;
                 mb_base_add(bases, sha, when);
             }
             continue;
         }
-        hex_of(sha, hex);
-        len = revlist_body(&list, hex);
-        collect_parents(&list, list.buf, len);
-        for (i = 0; i < list.parent_count; i++) {
-            unsigned char *parent = list.parents + 20 * i;
-            unsigned char *parent_marks = mb_marks(&table, parent);
+        mb_node_resolve(&walk, idx);
+        base = (size_t)walk.slots[idx].par_off;
+        np = (size_t)walk.slots[idx].par_count;
+        for (i = 0; i < np; i++) {
+            unsigned char up_sha[20];
+            size_t up;
 
-            if ((*parent_marks & cur) == cur)
+            memcpy(up_sha, walk.par + 20 * (base + i), 20);
+            up = mb_node_get(&walk, up_sha);
+            if ((walk.slots[up].marks & cur) == cur)
                 continue;
-            *parent_marks |= cur;
-            mb_push_commit(&list, parent);
+            walk.slots[up].marks |= cur;
+            mb_push_node(&walk, up);
         }
     }
-    mb_table_free(&table);
+    mb_walk_free(&walk);
     /* Отбрасывание «лишних» баз: предок другой найденной базы лучшим не
      * является. У git это отдельный шаг после paint_down_to_common
      * (remove_redundant): обход кончается на первой найденной базе и НЕ
@@ -12943,8 +13333,8 @@ static size_t merge_bases(struct store *store, const unsigned char one[20],
             for (other = 0; other < bases->count; other++) {
                 if (other == at)
                     continue;
-                if (mb_reaches(store, bases->sha + 20 * at,
-                               bases->sha + 20 * other)) {
+                if (ancestry_reach(store, graph, bases->sha + 20 * at,
+                                   bases->sha + 20 * other)) {
                     redundant = 1;
                     break;
                 }
@@ -12959,12 +13349,8 @@ static size_t merge_bases(struct store *store, const unsigned char one[20],
         }
         bases->count = keep;
     }
-    free(list.queue);
-    free(list.buf);
-    free(list.parents);
     return bases->count;
 }
-
 
 static void usage_merge_base(void)
 {
@@ -13025,69 +13411,6 @@ static void merge_base_commit(struct store *store, struct lazy_refs *lazy,
     }
 }
 
-/* Есть ли target среди start и его предков. Порядок — общий с историей
- * (hist_pq по времени коммитера), поэтому положительный ответ находится сразу;
- * отрицательный требует осмотреть всё достижимое от start: индекса детей и
- * номеров поколений у нас нет, короче честно не выходит (числа — в отчёте). */
-static int ancestry_reach(struct store *store, const unsigned char target[20],
-                          const unsigned char start[20])
-{
-    struct revlist list;
-    int found = 0;
-    size_t i;
-
-    revlist_begin(&list, store);
-    {
-        char hex[41];
-        uint64_t len;
-        long when;
-
-        hex_of(start, hex);
-        len = revlist_body(&list, hex);
-        when = commit_committer_time(list.buf, len);
-        seen_call(list.seen, list.seen_bits, start);
-        queue_push(&list, when < 0 ? 0 : (int64_t)when, start);
-    }
-    for (;;) {
-        unsigned char sha[20];
-        char hex[41];
-        uint64_t len;
-        int64_t when = 0;
-
-        if (!queue_pop(&list, &when, sha))
-            break;
-        if (memcmp(sha, target, 20) == 0) {
-            found = 1;
-            break;
-        }
-        hex_of(sha, hex);
-        len = revlist_body(&list, hex);
-        collect_parents(&list, list.buf, len);
-        for (i = 0; i < list.parent_count; i++) {
-            const unsigned char *parent = list.parents + 20 * i;
-            char parent_hex[41];
-            uint64_t parent_len;
-            long parent_when;
-
-            if (seen_call(list.seen, list.seen_bits, parent) != 0)
-                continue;
-            hex_of(parent, parent_hex);
-            parent_len = revlist_body(&list, parent_hex);
-            parent_when = commit_committer_time(list.buf, parent_len);
-            queue_push(&list, parent_when < 0 ? 0 : (int64_t)parent_when,
-                       parent);
-        }
-    }
-    free(list.seen);
-    free(list.excl_table);
-    free(list.excl);
-    free(list.stack);
-    free(list.queue);
-    free(list.buf);
-    free(list.parents);
-    return found;
-}
-
 /* minigit merge-base [--all|-a] <commit> <commit>
  *                    | merge-base --is-ancestor <commit> <commit> */
 static int cmd_merge_base(int argc, char **argv)
@@ -13106,6 +13429,7 @@ static int cmd_merge_base(int argc, char **argv)
     unsigned char bin_one[20];
     unsigned char bin_two[20];
     struct mb_bases bases;
+    struct mb_graph graph;
     struct lazy_refs lazy;
     struct store store;
     const char *dir = refs_root();   /* у .git — общий каталог репозитория */
@@ -13163,6 +13487,9 @@ static int cmd_merge_base(int argc, char **argv)
                     "commits");
     objects_open(&store, dir);
     lazy_reset(&lazy, dir);
+    /* Ускоритель открывается ДО обхода и один раз на команду: без файла
+     * графа он просто ничего не находит и обход идёт по телам объектов. */
+    mb_graph_open(&graph);
     /* Оба аргумента проверяются по порядку и текстами git (mb18-mb25). */
     merge_base_commit(&store, &lazy, dir, first, one);
     merge_base_commit(&store, &lazy, dir, second, two);
@@ -13171,13 +13498,14 @@ static int cmd_merge_base(int argc, char **argv)
     if (sha_hex_to_bin(two, bin_two) != 1)
         fatal("sha_hex_to_bin failed");
     if (is_ancestor) {
-        i = ancestry_reach(&store, bin_one, bin_two);
+        i = ancestry_reach(&store, &graph, bin_one, bin_two);
+        mb_graph_close(&graph);
         lazy_release(&lazy);
         os_close(store.idx_fd);
         os_close(store.bin_fd);
         return i ? 0 : 1;
     }
-    found = merge_bases(&store, bin_one, bin_two, &bases);
+    found = merge_bases(&store, &graph, bin_one, bin_two, &bases);
     /* Без --all печатается ПЕРВАЯ база списка, как у git (gb_1). */
     for (k = 0; k < found; k++) {
         char hex[41];
@@ -13189,6 +13517,7 @@ static int cmd_merge_base(int argc, char **argv)
     }
     free(bases.sha);
     free(bases.when);
+    mb_graph_close(&graph);
     if (fflush(stdout) != 0)
         fatal("write error: %s", strerror(errno));
     lazy_release(&lazy);

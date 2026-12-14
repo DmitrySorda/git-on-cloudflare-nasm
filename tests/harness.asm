@@ -40,6 +40,10 @@ extern deflate_multi
 extern deflate_dyn_lim
 extern inflate
 extern inf_err
+extern inf_out
+extern inf_out_start
+extern inf_out_end
+extern inf_copy_match
 extern obj_parse_header
 extern obj_header_encode
 extern sha_hex_to_bin
@@ -163,6 +167,7 @@ dyn_i: resd 1
 inf_outbuf: resb 300000
 ; --- БЫСТРЫЙ ХАФФМАН (срез 19): таблица, потоки и сверки двух декодеров ---
 fh_fasttab:    resd 512          ; таблица inf_fast_build (2 КБ)
+icm_buf:       resb 128          ; буфер прямой проверки inf_copy_match
 fh_sym_c:      resd FH_STEPS     ; символы канонического прохода
 fh_sym_f:      resd FH_STEPS     ; символы быстрого прохода
 fh_used_c:     resd FH_STEPS     ; израсходовано бит на шаг (канон)
@@ -1803,6 +1808,106 @@ _start:
 .fh_empty_adv:
     inc     r13d
     mov     dword [inf_err], 0
+
+; --- INF_COPY_MATCH: копирование совпадения (срез 47) ---
+; Макрос OCHECK объявлен ниже по файлу, поэтому у этого блока свой такой же.
+%macro ICMCHECK 1
+    mov     byte [rbx + r13], '.'
+    jmp     .icm_%1_adv
+.icm_%1_fail:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+.icm_%1_adv:
+    inc     r13d
+%endmacro
+; Горячий цикл inflate теперь копирует совпадение сам, и inf_copy_match зовётся
+; только точным путём (код длиннее девяти бит, вход на исходе, середина
+; совпадения). Чтобы все его ветви остались под гейтом, функция проверяется
+; напрямую: начало и предел вывода ставятся в .bss руками, буфер заполняется
+; известным узором.
+.icm_start:
+    xor     ecx, ecx
+.icm_fill:
+    mov     eax, ecx
+    add     eax, 0x10
+    mov     [icm_buf + rcx], al
+    inc     ecx
+    cmp     ecx, 64
+    jb      .icm_fill
+    lea     rax, [icm_buf]
+    mov     [inf_out_start], rax
+    lea     rdx, [icm_buf + 16]      ; «выведено» 16 байт
+    mov     [inf_out], rdx
+    lea     rdx, [icm_buf + 64]      ; предел вывода
+    mov     [inf_out_end], rdx
+    mov     dword [inf_err], 0
+    mov     edi, 20                  ; длина 20, расстояние 16: блоки и хвост
+    mov     esi, 16
+    call    inf_copy_match
+    cmp     dword [inf_err], 0
+    jne     .icm_1_fail
+    lea     rdx, [icm_buf + 36]
+    cmp     [inf_out], rdx
+    jne     .icm_1_fail
+    movzx   eax, byte [icm_buf + 16] ; копия первого байта
+    cmp     eax, 0x10
+    jne     .icm_1_fail
+    movzx   eax, byte [icm_buf + 31] ; копия шестнадцатого
+    cmp     eax, 0x1F
+    jne     .icm_1_fail
+    movzx   eax, byte [icm_buf + 32] ; хвост — уже записанное (перекрытие)
+    cmp     eax, 0x10
+    jne     .icm_1_fail
+    movzx   eax, byte [icm_buf + 35]
+    cmp     eax, 0x13
+    jne     .icm_1_fail
+    ICMCHECK 1
+
+    mov     byte [icm_buf + 33], 'a' ; расстояние 3: побайтово, перекрытие
+    mov     byte [icm_buf + 34], 'b'
+    mov     byte [icm_buf + 35], 'c'
+    lea     rdx, [icm_buf + 36]
+    mov     [inf_out], rdx
+    mov     edi, 10
+    mov     esi, 3
+    call    inf_copy_match
+    cmp     dword [inf_err], 0
+    jne     .icm_2_fail
+    lea     rdx, [icm_buf + 46]
+    cmp     [inf_out], rdx
+    jne     .icm_2_fail
+    movzx   eax, byte [icm_buf + 36]
+    cmp     eax, 'a'
+    jne     .icm_2_fail
+    movzx   eax, byte [icm_buf + 45]
+    cmp     eax, 'a'
+    jne     .icm_2_fail
+    ICMCHECK 2
+
+    mov     edi, 4                   ; расстояние дальше начала вывода
+    mov     esi, 100
+    call    inf_copy_match
+    cmp     dword [inf_err], 6
+    jne     .icm_3_fail
+    lea     rdx, [icm_buf + 46]
+    cmp     [inf_out], rdx
+    jne     .icm_3_fail
+    ICMCHECK 3
+
+    mov     dword [inf_err], 0       ; совпадение не влезает в предел
+    lea     rdx, [icm_buf + 46]
+    mov     [inf_out_end], rdx
+    mov     edi, 4
+    mov     esi, 3
+    call    inf_copy_match
+    cmp     dword [inf_err], 9
+    jne     .icm_4_fail
+    lea     rdx, [icm_buf + 46]
+    cmp     [inf_out], rdx
+    jne     .icm_4_fail
+    ICMCHECK 4
+
+    mov     qword [inf_out_end], -1  ; предел снят — как у inflate
     jmp     .cf_start
 
 ; .fh_pass: прогон одного декодера по потоку текущего случая.

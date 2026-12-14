@@ -30,12 +30,17 @@
 ;                   по 8 байт при расстоянии не меньше 8, иначе побайтово.
 ;   inf_fast_build: RDI = счётчики длин (16 dword, индексы 1..15),
 ;                   RSI = символы (dword, канонический порядок),
-;                   RDX = таблица 512 записей по 4 байта (символ в младших
-;                   16 битах, длина кода в битах 16..23, 0 — длиннее 9 бит).
+;                   RDX = таблица 512 записей по 4 байта (срез 47): биты
+;                   0..8 — символ, 9..12 — длина кода, 13..27 — база,
+;                   28..31 — добавочные биты; база и добавка берутся из
+;                   таблицы метаданных inf_meta (её ставит inflate; у прямых
+;                   вызовов харнесса она нулевая). Длина кода 0 — запись
+;                   свободна (код длиннее 9 бит или символов 286/287 нет).
 ;                   RAX = 1; 0 — счётчики переполняют Крафта (таблица
 ;                   обнуляется, все коды уходят в медленный путь).
 ;   inf_fast_decode: RDI = таблица, RSI = символы, RDX = счётчики длин.
-;                   В горячем цикле символов его тело встроено (срез 25а):
+;                   В горячем цикле символов его тело встроено (срез 25а, с
+;                   среза 47 горячий цикл разбирает символ и совпадение сам):
 ;                   состояние битового входа и указатели вывода и входа живут
 ;                   в регистрах, а inf_fast_decode зовётся только на медленном
 ;                   пути (хвост короче 9 бит, исчерпанный вход, код длиннее
@@ -110,6 +115,9 @@ global inf_in_end
 global inf_acc
 global inf_cnt
 global inf_out
+global inf_out_start
+global inf_out_end
+global inf_meta
 
 extern adler32_update
 extern len_base
@@ -132,6 +140,9 @@ inf_out:        resq 1
 inf_out_start:  resq 1
 inf_out_end:    resq 1
 inf_err:        resd 1
+; Указатель на метаданные символов текущей сборки быстрой таблицы: его
+; ставит inflate; 0 (до первого inflate) — нулевые метаданные.
+inf_meta:       resq 1
 inf_final:      resd 1
 inf_lit_counts: resd 16
 inf_dist_counts: resd 16
@@ -143,6 +154,9 @@ inf_idx:        resd 17
 inf_cl_counts:  resd 16
 inf_cl_sym:     resd 19
 inf_cl_lens:    resb 19
+; Быстрая таблица алфавита кодов длин (срез 47): по ней разбираются длины
+; литералов и расстояний — вместо канонического huff_decode по биту.
+inf_cl_fast:    resd 512
 inf_ncl:        resd 1
 fx_len:         resd 1
 
@@ -168,6 +182,130 @@ inf_rev8:
   db inf_rev_r
   %assign inf_rev_i inf_rev_i + 1
 %endrep
+
+; Таблицы фиксированного блока (срез 47): длины 0..287, счётчики длин, их
+; начальные индексы (в том виде, какой оставлял прежний код после
+; раскладки), символы канонического порядка и тридцать расстояний. Сверены
+; с дампом прежнего inf_fixed_tables пробой build/minigit-47/cmp_fixed.py
+; (build/minigit-47/old_fixed_tables.txt).
+align 16
+fx_lens:
+    db 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
+    db 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
+    db 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
+    db 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
+    db 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
+    db 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
+    db 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
+    db 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
+    db 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
+    db 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9
+    db 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9
+    db 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9
+    db 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9
+    db 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9
+    db 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9
+    db 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9
+    db 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7
+    db 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8
+align 16
+fx_lit_counts:
+    dd 0, 0, 0, 0, 0, 0, 0, 24
+    dd 152, 112, 0, 0, 0, 0, 0, 0
+align 16
+fx_idx:
+    dd 0, 0, 0, 0, 0, 0, 0, 24
+    dd 176, 288, 288, 288, 288, 288, 288, 288
+    dd 288
+align 16
+fx_lit_sym:
+    dd 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267
+    dd 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279
+    dd 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+    dd 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+    dd 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+    dd 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47
+    dd 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59
+    dd 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71
+    dd 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83
+    dd 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95
+    dd 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107
+    dd 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119
+    dd 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131
+    dd 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143
+    dd 280, 281, 282, 283, 284, 285, 286, 287, 144, 145, 146, 147
+    dd 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159
+    dd 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171
+    dd 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183
+    dd 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195
+    dd 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207
+    dd 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219
+    dd 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 231
+    dd 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243
+    dd 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255
+align 16
+fx_dist_counts:
+    dd 0, 0, 0, 0, 0, 30, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+align 16
+fx_dist_sym:
+    dd 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
+    dd 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+    dd 20, 21, 22, 23, 24, 25, 26, 27, 28, 29
+; Метаданные символов быстрой таблицы (срез 47): слово на символ —
+; (база << 13) | (добавка << 28). База и добавочные биты длины для
+; символов 257..285 и расстояния для 0..29 (RFC 1951, 3.2.5); значения те
+; же, что у len_base/len_extra/dist_base/dist_extra из deflate.asm, и
+; сверены с ними пробой build/minigit-47/genmeta.py (побайтно).
+align 16
+inf_lit_meta:
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 0, 0, 0, 0, 0, 0, 0
+    dd 0, 24576, 32768, 40960, 49152, 57344, 65536, 73728
+    dd 81920, 268525568, 268541952, 268558336, 268574720, 537026560, 537059328, 537092096
+    dd 537124864, 805593088, 805658624, 805724160, 805789696, 1074290688, 1074421760, 1074552832
+    dd 1074683904, 1343250432, 1343512576, 1343774720, 1344036864, 2113536, 0, 0
+align 16
+inf_dist_meta:
+    dd 8192, 16384, 24576, 32768, 268476416, 268492800, 536944640, 536977408
+    dd 805445632, 805511168, 1074012160, 1074143232, 1342709760, 1342971904, 1611669504, 1612193792
+    dd 1881153536, 1882202112, 2151686144, 2153783296, 2424315904, 2428510208, 2701139968, 2709528576
+    dd 2986352640, 3003129856, 3288342528, 3321896960, 3623886848, 3690995712
+; Нулевые метаданные: их получают прямые вызовы inf_fast_build (харнесс),
+; когда inf_meta ещё не поставлен.
+align 4
+inf_zero_meta:
+    times 288 dd 0
 
 section .text align=16
 
@@ -347,6 +485,7 @@ inf_skip_end:
 ; Меняет rax, rcx, rdx, rsi, rdi, r8-r11.
 inf_fast_build:
     push    rbx
+    push    rbp
     push    r12
     push    r13
     push    r14
@@ -354,6 +493,10 @@ inf_fast_build:
     mov     r12, rdi                ; счётчики длин
     mov     r13, rsi                ; символы
     mov     r14, rdx                ; таблица
+    mov     rbp, [inf_meta]         ; метаданные символов
+    test    rbp, rbp
+    lea     rax, [inf_zero_meta]    ; ноль — нулевые метаданные
+    cmovz   rbp, rax
     mov     rdi, r14
     xor     eax, eax
     mov     ecx, 512
@@ -373,31 +516,51 @@ inf_fast_build:
     test    r10d, r10d
     jz      .fb_next_len
 .fb_sym:
-    movzx   eax, word [r13 + r8 * 4]
+    mov     edi, [r13 + r8 * 4]    ; символ
+    cmp     edi, 286                ; символов 286/287 в DEFLATE нет
+    ja      .fb_long                ; запись для них не кладётся
     cmp     r9d, 9
     ja      .fb_long
-    mov     rdx, r15                ; код
-    and     edx, 0xFF
-    movzx   edx, byte [inf_rev8 + rdx]
+    mov     rax, r15                ; код
+    and     eax, 0xFF
+    movzx   edx, byte [inf_rev8 + rax]
     shl     edx, 8                  ; rev8(младший байт кода)
-    mov     ecx, r15d
-    shr     ecx, 8
-    shl     ecx, 7                  ; 0x80, если девятый бит кода установлен
-    or      edx, ecx                ; rev16(код)
+    mov     eax, r15d
+    shr     eax, 8
+    shl     eax, 7                  ; 0x80, если девятый бит кода установлен
+    or      edx, eax                ; rev16(код)
     mov     ecx, 16
     sub     ecx, r9d
     shr     edx, cl                 ; первая запись: rev9(код << (9 - длина))
     mov     ecx, r9d
+    shl     ecx, 9
+    lea     eax, [rdi + rcx]        ; запись: символ | длина << 9
+    or      eax, [rbp + rdi * 4]    ; база << 13 | добавка << 28
+    mov     ecx, r9d
     mov     ebx, 1
     shl     ebx, cl                 ; шаг: 1 << длина
-    mov     ecx, r9d
-    shl     ecx, 16
-    or      eax, ecx                ; запись: символ | длина << 16
-.fb_fill:
+    ; Записей у кода длины L ровно 512 >> L, и они идут с шагом 1 << L.
+    ; Для L <= 7 записей не меньше четырёх и их число кратно четырём —
+    ; раскладка идёт по четыре записи за оборот (как в ядре AArch64).
+    cmp     r9d, 7
+    ja      .fb_fill1
+.fb_fill4:
+    mov     [r14 + rdx * 4], eax
+    add     rdx, rbx
+    mov     [r14 + rdx * 4], eax
+    add     rdx, rbx
+    mov     [r14 + rdx * 4], eax
+    add     rdx, rbx
     mov     [r14 + rdx * 4], eax
     add     rdx, rbx
     cmp     rdx, 512
-    jb      .fb_fill
+    jb      .fb_fill4
+    jmp     .fb_long
+.fb_fill1:                          ; длина 8 или 9: одна-две записи
+    mov     [r14 + rdx * 4], eax
+    add     rdx, rbx
+    cmp     rdx, 512
+    jb      .fb_fill1
 .fb_long:
     inc     r15                     ; следующий канонический код
     inc     r8d                     ; следующий символ
@@ -413,6 +576,7 @@ inf_fast_build:
     pop     r14
     pop     r13
     pop     r12
+    pop     rbp
     pop     rbx
     ret
 .fb_overflow:
@@ -425,6 +589,7 @@ inf_fast_build:
     pop     r14
     pop     r13
     pop     r12
+    pop     rbp
     pop     rbx
     ret
 inf_fast_build_end:
@@ -460,14 +625,15 @@ inf_fast_decode:
     and     eax, 0x1FF
     mov     r8d, [rdi + rax * 4]     ; запись таблицы для этих 9 бит
     mov     r9d, r8d
-    shr     r9d, 16
-    movzx   r9d, r9b                 ; длина кода
+    shr     r9d, 9
+    and     r9d, 0x0F                ; длина кода
     test    r9d, r9d
     jz      .fd_slow
     mov     rcx, r9
     shr     qword [inf_acc], cl      ; израсходовать длину кода
     sub     qword [inf_cnt], rcx
-    movzx   eax, r8w                 ; символ
+    mov     eax, r8d
+    and     eax, 0x1FF               ; символ
     ret
 .fd_slow:
     mov     rdi, rdx                 ; счётчики длин
@@ -485,85 +651,36 @@ inf_fast_decode_end:
 ; литералов 144..255 съезжают на четыре. Сами символы в корректных потоках не
 ; встречаются и отвергаются в inflate как неверный код.
 ; Расстояния — тридцать пятибитных кодов.
+; Срез 47: таблицы ПОСТОЯННЫ, поэтому лежат в .rodata готовыми, а функция
+; заливает их куском (rep movsb/movsd) — счётных циклов по 288 символам
+; больше нет. Байт в байт это те же массивы, какие собирал прежний вариант
+; (сверено дампом build/minigit-47/old_fixed_tables.txt). Меняет rax, rcx,
+; rsi, rdi; callee-saved регистры не трогает.
 inf_fixed_tables:
-    xor     r8d, r8d
-.ft_lens:
-    cmp     r8d, 144
-    jb      .ft_l8
-    cmp     r8d, 256
-    jb      .ft_l9
-    cmp     r8d, 280
-    jb      .ft_l7
-    jmp     .ft_l8b
-.ft_l8:
-    mov     byte [inf_lens + r8], 8
-    jmp     .ft_next
-.ft_l9:
-    mov     byte [inf_lens + r8], 9
-    jmp     .ft_next
-.ft_l7:
-    mov     byte [inf_lens + r8], 7
-    jmp     .ft_next
-.ft_l8b:
-    mov     byte [inf_lens + r8], 8
-.ft_next:
-    inc     r8d
-    cmp     r8d, 288
-    jb      .ft_lens
-
+    lea     rsi, [fx_lens]          ; длины литералов и длин
+    lea     rdi, [inf_lens]
+    mov     ecx, 288
+    rep     movsb
+    lea     rsi, [fx_lit_counts]    ; счётчики длин
     lea     rdi, [inf_lit_counts]
-    xor     eax, eax
     mov     ecx, 16
-.ft_zero_lit:
-    mov     [rdi], eax
-    add     rdi, 4
-    dec     ecx
-    jnz     .ft_zero_lit
-
-    xor     r8d, r8d
-.ft_count:
-    movzx   eax, byte [inf_lens + r8]
-    inc     dword [inf_lit_counts + rax * 4]
-    inc     r8d
-    cmp     r8d, 288
-    jb      .ft_count
-
-    xor     eax, eax
-    mov     r11d, 1
-.ft_index:
-    mov     [inf_idx + r11 * 4], eax
-    add     eax, [inf_lit_counts + r11 * 4]
-    inc     r11d
-    cmp     r11d, 16
-    jbe     .ft_index
-
-    xor     r8d, r8d
-.ft_place:
-    movzx   eax, byte [inf_lens + r8]
-    mov     ecx, [inf_idx + rax * 4]
-    mov     [inf_lit_sym + rcx * 4], r8d
-    inc     ecx
-    mov     [inf_idx + rax * 4], ecx
-    inc     r8d
-    cmp     r8d, 288
-    jb      .ft_place
-
+    rep     movsd
+    lea     rsi, [fx_idx]           ; начальные индексы раскладки
+    lea     rdi, [inf_idx]
+    mov     ecx, 17
+    rep     movsd
+    lea     rsi, [fx_lit_sym]       ; символы канонического порядка
+    lea     rdi, [inf_lit_sym]
+    mov     ecx, 288
+    rep     movsd
+    lea     rsi, [fx_dist_counts]   ; счётчики расстояний
     lea     rdi, [inf_dist_counts]
-    xor     eax, eax
     mov     ecx, 16
-.ft_zero_dist:
-    mov     [rdi], eax
-    add     rdi, 4
-    dec     ecx
-    jnz     .ft_zero_dist
-
-    mov     dword [inf_dist_counts + 5 * 4], 30
-    xor     r8d, r8d
-.ft_dist:
-    mov     [inf_dist_sym + r8 * 4], r8d
-    inc     r8d
-    cmp     r8d, 30
-    jb      .ft_dist
+    rep     movsd
+    lea     rsi, [fx_dist_sym]      ; тридцать пятибитных кодов
+    lea     rdi, [inf_dist_sym]
+    mov     ecx, 30
+    rep     movsd
     ret
 inf_fixed_tables_end:
 
@@ -634,6 +751,14 @@ inf_dynamic_tables:
     lea     rdx, [inf_cl_lens]
     mov     ecx, 19
     call    inf_dyn_table
+    ; быстрая таблица алфавита кодов длин (срез 47): разбор длин идёт по ней
+    ; одним просмотром, а не каноническим huff_decode по биту
+    lea     rdi, [inf_cl_counts]
+    lea     rsi, [inf_cl_sym]
+    lea     rdx, [inf_cl_fast]
+    lea     rax, [inf_zero_meta]
+    mov     [inf_meta], rax
+    call    inf_fast_build
 
     ; длины литералов и расстояний: HLIT+257+HDIST+1 значений
     mov     r15d, r12d
@@ -644,11 +769,12 @@ inf_dynamic_tables:
     jae     .idt_lens_done
     cmp     dword [inf_err], 0
     jne     .idt_done
-    lea     rdi, [inf_cl_counts]
+    lea     rdi, [inf_cl_fast]
     lea     rsi, [inf_cl_sym]
-    call    huff_decode
-    cmp     dword [inf_err], 0
-    jne     .idt_done
+    lea     rdx, [inf_cl_counts]
+    call    inf_fast_decode
+    cmp     eax, -1                 ; ошибка: код уже в inf_err
+    je      .idt_done
     cmp     eax, 15
     ja      .idt_repeat
     mov     [inf_dyn_lens + r14], al
@@ -991,21 +1117,39 @@ inflate_body:
 .if_fixed:
     call    inf_fixed_tables
     jmp     .if_tables
+; Быстрые таблицы по тем же счётчикам и символам, что собрали построители.
+; Запись таблицы (срез 47) несёт всё, что нужно символу: биты 0..8 — символ,
+; 9..12 — длина кода, 13..27 — база (длина совпадения или расстояние),
+; 28..31 — добавочные биты. Метаданные символа берутся из inf_meta — таблицы,
+; которую inflate ставит перед вызовом (литералы/длины или расстояния);
+; харнесс зовёт inf_fast_build напрямую и получает нулевые метаданные.
 .if_tables:
-    ; быстрые таблицы по тем же счётчикам и символам, что собрали построители
     lea     rdi, [inf_lit_counts]
     lea     rsi, [inf_lit_sym]
     lea     rdx, [inf_fast_lit]
+    lea     rax, [inf_lit_meta]
+    mov     [inf_meta], rax
     call    inf_fast_build
     lea     rdi, [inf_dist_counts]
     lea     rsi, [inf_dist_sym]
     lea     rdx, [inf_fast_dist]
+    lea     rax, [inf_dist_meta]
+    mov     [inf_meta], rax
     call    inf_fast_build
-    ; адреса таблиц и символов литералов — в callee-saved регистрах на весь
-    ; блок: горячий цикл символов их не перезагружает (срез 25а)
+    ; адреса таблиц, предел вывода минус восемь и начало вывода — в
+    ; callee-saved регистрах на весь блок: горячий цикл их не перезагружает
     lea     r12, [inf_fast_lit]
-    lea     r13, [inf_lit_sym]
-    lea     r14, [inf_lit_counts]
+    lea     r13, [inf_fast_dist]
+    mov     r14, [inf_out_end]
+    sub     r14, 8                  ; меньше девяти байт места — хвост вывода
+    mov     r15, [inf_out_start]
+; --- горячий цикл символов (срез 47) ---
+; Регистры цикла: rbx = указатель входа, rbp = конец входа минус восемь,
+; r8 = аккумулятор бит, r9 = сколько в нём бит, r10 = указатель вывода,
+; r11 = предел вывода в хвостовом цикле, r12 = таблица литералов и длин,
+; r13 = таблица расстояний, r14 = предел вывода минус восемь, r15 = начало
+; вывода. Рабочие: rax, rcx, rdx, rsi, rdi. Точный путь (.if_sym_slow и
+; .if_match_dist) живёт в .bss и зовётся прежним кодом.
 .if_sym:
     cmp     dword [inf_err], 0
     jne     .if_bad
@@ -1014,61 +1158,234 @@ inflate_body:
     mov     r10, [inf_out]          ; а не в .bss: на символ было четыре
     mov     rbx, [inf_in]           ; обмена с памятью
     mov     rbp, [inf_in_end]
-    jmp     .if_sym_fill
-    ; Цикл символа: таблица на 9 бит, литерал пишется прямо в вывод.
-.if_sym_loop:
-    mov     rax, r8
-    and     eax, 0x1FF
-    mov     r11d, [r12 + rax * 4]   ; запись таблицы литералов и длин
-    mov     ecx, r11d
-    shr     ecx, 16                 ; длина кода (выше 24 бит в записи нули)
-    test    cl, cl
-    jz      .if_sym_slow            ; код длиннее девяти бит — медленный путь
-    shr     r8, cl                  ; код израсходован
-    sub     r9, rcx
-    movzx   eax, r11w               ; символ — младшие 16 бит записи
-    cmp     eax, 256
-    jae     .if_sym_other
-    cmp     r10, [inf_out_end]      ; литерал пишется только ниже предела
-    jae     .if_sym_full
-    mov     [r10], al
-    inc     r10
-    ; догрузка: пока в аккумуляторе меньше девяти бит. Четыре байта берутся
-    ; одним чтением — тогда догрузка случается раз на пять символов, а не на
-    ; каждый (восьмибитные коды фиксированного блока съедают по восемь бит).
-.if_sym_fill:
-    cmp     r9, 9
-    jae     .if_sym_loop
-    mov     rax, rbp
-    sub     rax, rbx                ; сколько байт входа осталось
-    jbe     .if_sym_slow            ; вход исчерпан — прежний медленный путь
-    cmp     rax, 4
-    jb      .if_sym_fill1
+    sub     rbp, 8                  ; дозаправка четырьмя байтами безопасна,
+    cmp     rbx, rbp                ; пока за указателем входа восемь байт
+    ja      .if_sym_slow
+    jmp     .if_loop
+
+; Цикл символа. Место под литерал и под короткое совпадение (до восьми байт)
+; проверено здесь ДО разбора: r10 < предел - 8. Осталось меньше девяти байт
+; места — разбор тот же, но каждая запись сверяется с пределом (.if_tail).
+; Инвариант .if_decode: в аккумуляторе не меньше 32 бит.
+.if_loop:
+    cmp     r10, r14
+    jae     .if_tail
+    cmp     r9, 32
+    jae     .if_decode
+    cmp     rbx, rbp
+    ja      .if_sym_slow            ; входа меньше восьми байт — точный путь
     mov     eax, [rbx]
     add     rbx, 4
-    mov     rcx, r9
+    mov     ecx, r9d
     shl     rax, cl
     or      r8, rax
     add     r9, 32
-    jmp     .if_sym_loop
-.if_sym_fill1:
-    movzx   eax, byte [rbx]         ; у конца входа — по байту
-    inc     rbx
-    mov     rcx, r9
+.if_decode:
+    mov     eax, r8d
+    and     eax, 0x1FF
+    mov     edx, [r12 + rax * 4]    ; запись таблицы литералов и длин
+    mov     ecx, edx
+    shr     ecx, 9
+    and     ecx, 0x0F               ; длина кода
+    jz      .if_sym_slow            ; код длиннее девяти бит — точный путь
+    shr     r8, cl                  ; код израсходован
+    sub     r9, rcx
+    test    edx, 0x100              ; бит 8: конец блока (256) и длины (257..285)
+    jz      .if_lit
+    ; --- совпадение целиком в горячем цикле ---
+    mov     esi, edx
+    shr     esi, 13
+    mov     edi, esi
+    and     edi, 0x7FFF             ; база: ноль только у конца блока
+    jz      .if_end_block
+    shr     esi, 15                 ; добавочные биты длины (0..5)
+    mov     ecx, esi
+    mov     rdx, 1
+    shl     rdx, cl
+    dec     rdx                     ; маска добавки
+    and     rdx, r8
+    shr     r8, cl
+    sub     r9, rcx
+    add     rdi, rdx                ; длина совпадения
+    cmp     r9, 28                  ; хватает на код расстояния и добавку?
+    jae     .if_dist
+    cmp     rbx, rbp
+    ja      .if_match_fail          ; длина разобрана, расстояние — точным путём
+    mov     eax, [rbx]
+    add     rbx, 4
+    mov     ecx, r9d
     shl     rax, cl
     or      r8, rax
-    add     r9, 8
-    jmp     .if_sym_loop
-.if_sym_other:                      ; 256 — конец блока, 257..285 — длина
-    mov     [inf_acc], r8           ; дальше — общий путь по .bss
+    add     r9, 32
+.if_dist:
+    mov     eax, r8d
+    and     eax, 0x1FF
+    mov     edx, [r13 + rax * 4]    ; запись таблицы расстояний
+    mov     ecx, edx
+    shr     ecx, 9
+    and     ecx, 0x0F
+    jz      .if_match_fail          ; код расстояния длиннее девяти бит
+    shr     r8, cl
+    sub     r9, rcx
+    shr     edx, 13
+    mov     eax, edx
+    and     eax, 0x7FFF             ; база расстояния
+    shr     edx, 15                 ; добавочные биты расстояния (0..13)
+    mov     ecx, edx
+    mov     rdx, 1
+    shl     rdx, cl
+    dec     rdx
+    and     rdx, r8
+    shr     r8, cl
+    sub     r9, rcx
+    add     rax, rdx                ; расстояние
+    mov     rdx, r10
+    sub     rdx, rax                ; источник
+    cmp     rdi, 8
+    jae     .if_copy_long
+    cmp     rdx, r15                ; расстояние дальше начала вывода?
+    jb      .if_dist_far
+    cmp     eax, 8
+    jb      .if_copy_byte
+.if_c4:                             ; хвост копии 0..7 байт ступенями 4/2/1
+    test    edi, 4
+    jz      .if_c2
+    mov     ecx, [rdx]
+    mov     [r10], ecx
+    add     rdx, 4
+    add     r10, 4
+.if_c2:
+    test    edi, 2
+    jz      .if_c1
+    movzx   ecx, word [rdx]
+    mov     [r10], cx
+    add     rdx, 2
+    add     r10, 2
+.if_c1:
+    test    edi, 1
+    jz      .if_loop
+    movzx   ecx, byte [rdx]
+    mov     [r10], cl
+    inc     r10
+    jmp     .if_loop
+.if_copy_long:                      ; длина не меньше восьми
+    mov     rcx, r10
+    add     rcx, rdi
+    cmp     rcx, [inf_out_end]      ; совпадение должно влезть целиком
+    ja      .if_sym_full
+    cmp     rdx, r15
+    jb      .if_dist_far
+    cmp     eax, 8
+    jb      .if_copy_byte
+    cmp     eax, 16
+    jb      .if_cp8
+.if_cp16:
+    cmp     rdi, 16
+    jb      .if_cp8
+    movdqu  xmm0, [rdx]
+    movdqu  [r10], xmm0
+    add     rdx, 16
+    add     r10, 16
+    sub     rdi, 16
+    jmp     .if_cp16
+.if_cp8:
+    cmp     rdi, 8
+    jb      .if_c4
+    mov     rcx, [rdx]
+    mov     [r10], rcx
+    add     rdx, 8
+    add     r10, 8
+    sub     rdi, 8
+    jmp     .if_cp8
+.if_copy_byte:                      ; расстояние меньше восьми: побайтово
+    test    rdi, rdi
+    jz      .if_loop
+.if_cb_loop:
+    movzx   ecx, byte [rdx]
+    mov     [r10], cl
+    inc     rdx
+    inc     r10
+    dec     rdi
+    jnz     .if_cb_loop
+    jmp     .if_loop
+; --- хвост вывода: места меньше девяти байт ---
+; Разбор тот же по быстрой таблице, но предел вывода сверяется перед литералом
+; (до записи байта). Литерал пишется здесь же, а код расстояния и копирование
+; совпадения уходят в точный путь (.if_match_fail -> .if_match_dist): хвост
+; вывода — это последние байты потока, и лишний дублированный разбор
+; расстояния (с редкой ветвью дозаправки середины) там не нужен. Порядок
+; проверок прежний: сначала «не влезло» (ошибка 9, ни байта не записано),
+; потом «расстояние дальше начала вывода» (ошибка 6).
+.if_tail:
+    lea     r11, [r14 + 8]          ; предел вывода без вычета восьми
+    cmp     r9, 32
+    jae     .if_tl_decode
+    cmp     rbx, rbp
+    ja      .if_sym_slow
+    mov     eax, [rbx]
+    add     rbx, 4
+    mov     ecx, r9d
+    shl     rax, cl
+    or      r8, rax
+    add     r9, 32
+.if_tl_decode:
+    mov     eax, r8d
+    and     eax, 0x1FF
+    mov     edx, [r12 + rax * 4]
+    mov     ecx, edx
+    shr     ecx, 9
+    and     ecx, 0x0F
+    jz      .if_sym_slow
+    shr     r8, cl
+    sub     r9, rcx
+    test    edx, 0x100
+    jnz     .if_tl_match
+.if_tl_lit:
+    cmp     r10, r11                ; литерал пишется только ниже предела
+    jae     .if_sym_full
+    mov     [r10], dl
+    inc     r10
+    jmp     .if_tail
+.if_tl_match:                      ; длина совпадения; расстояние — точным путём
+    mov     esi, edx
+    shr     esi, 13
+    mov     edi, esi
+    and     edi, 0x7FFF
+    jz      .if_end_block
+    shr     esi, 15
+    mov     ecx, esi
+    mov     rdx, 1
+    shl     rdx, cl
+    dec     rdx
+    and     rdx, r8
+    shr     r8, cl
+    sub     r9, rcx
+    add     rdi, rdx
+    jmp     .if_match_fail          ; расстояние и копия — прежним кодом
+; Дальше — общий путь символа: литерал из точного разбора, конец блока,
+; совпадение из точного разбора и точки отказа.
+.if_end_block:                      ; символ 256: блок кончился
+    mov     [inf_acc], r8
     mov     [inf_cnt], r9
     mov     [inf_out], r10
     mov     [inf_in], rbx
-    cmp     eax, 256
-    je      .if_next
-    cmp     eax, 286
-    jae     .if_lit_bad
-.if_match:
+    jmp     .if_next
+.if_match_fail:                     ; длина разобрана, расстояние — точным путём
+    mov     [fx_len], edi
+    mov     [inf_acc], r8
+    mov     [inf_cnt], r9
+    mov     [inf_out], r10
+    mov     [inf_in], rbx
+    jmp     .if_match_dist
+.if_dist_far:
+    mov     [inf_out], r10
+    mov     dword [inf_err], 6
+    jmp     .if_bad
+.if_lit:                            ; литерал: запись байта и провал в цикл
+    mov     [r10], dl
+    inc     r10
+    jmp     .if_loop
+.if_match:                          ; совпадение из точного разбора
     sub     eax, 257
     mov     r9d, eax                ; индекс символа длины
     movzx   esi, byte [len_extra + r9]
@@ -1076,6 +1393,7 @@ inflate_body:
     movzx   edx, word [len_base + r9 * 2]
     add     eax, edx
     mov     [fx_len], eax
+.if_match_dist:
     lea     rdi, [inf_fast_dist]
     lea     rsi, [inf_dist_sym]
     lea     rdx, [inf_dist_counts]
@@ -1091,37 +1409,37 @@ inflate_body:
     call    inf_copy_match
     jmp     .if_sym
 .if_sym_slow:
-    ; прежний путь inf_fast_decode: хвост короче девяти бит, исчерпанный вход
-    ; или код длиннее девяти бит. Состояние возвращается в .bss.
+    ; прежний путь inf_fast_decode: вход кончился, код длиннее девяти бит
+    ; или хвост короче девяти бит. Состояние возвращается в .bss.
     mov     [inf_acc], r8
     mov     [inf_cnt], r9
     mov     [inf_out], r10
     mov     [inf_in], rbx
-    mov     rdi, r12
-    mov     rsi, r13
-    mov     rdx, r14
+    lea     rdi, [inf_fast_lit]
+    lea     rsi, [inf_lit_sym]
+    lea     rdx, [inf_lit_counts]
     call    inf_fast_decode
     cmp     eax, -1                 ; ошибка: код уже в inf_err
     je      .if_bad
     cmp     eax, 256
     je      .if_next
-    jb      .if_lit
+    jb      .if_slow_lit
     cmp     eax, 286
     jae     .if_lit_bad
     jmp     .if_match
-.if_sym_full:
-    mov     [inf_out], r10          ; вывод не влез в предел inflate_lim
-    mov     [inf_in], rbx
-.if_full:                           ; та же точка и у литерала медленного пути
-    mov     dword [inf_err], 9
-    jmp     .if_bad
-.if_lit:
+.if_slow_lit:                       ; литерал точного разбора: предел до записи
     mov     rdx, [inf_out]
-    cmp     rdx, [inf_out_end]      ; литерал пишется только ниже предела
+    cmp     rdx, [inf_out_end]
     jae     .if_full
     mov     [rdx], al
     inc     qword [inf_out]
     jmp     .if_sym
+.if_sym_full:
+    mov     [inf_out], r10          ; вывод не влез в предел inflate_lim
+    mov     [inf_in], rbx
+.if_full:                           ; та же точка и у литерала точного разбора
+    mov     dword [inf_err], 9
+    jmp     .if_bad
 .if_dyn:
     call    inf_dynamic_tables
     jmp     .if_tables
@@ -1165,6 +1483,13 @@ inflate_body:
     mov     rax, [inf_out]
     sub     rax, r15
     mov     r9, [inf_in]            ; первый байт за zlib-потоком
+    ; За потоком аккумулятор мог прихватить лишние ЦЕЛЫЕ байты (горячий цикл
+    ; догружает по четыре байта): их и есть остаток inf_cnt, а поток кончается
+    ; на inf_in - inf_cnt / 8 (выравнивание перед трейлером и сам трейлер в 32
+    ; бита держат inf_cnt кратным восьми).
+    mov     rcx, [inf_cnt]
+    shr     rcx, 3
+    sub     r9, rcx
     add     rsp, 8
     pop     r15
     pop     r14

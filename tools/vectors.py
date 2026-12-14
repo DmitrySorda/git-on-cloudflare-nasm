@@ -588,6 +588,19 @@ def inflate_cases():
     _fixed_emit_match(writer, 3, 1)
     dist_far = writer.stream()
 
+    # Срез 47: ошибка 6 в ГОРЯЧЕМ цикле. Восемь литералов, затем совпадение с
+    # расстоянием дальше начала вывода; за трейлером — тридцать два байта
+    # мусора: они не читаются, но держат горячему циклу восемь байт входа в
+    # запасе (с коротким входом разбирает точный путь, как у вектора dist_far).
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(1, 2)
+    for byte in b"hot-far-":
+        _fixed_emit_literal(writer, byte)
+    _fixed_emit_match(writer, 20, 100)
+    _fixed_emit_literal(writer, 256)
+    hot_dist_far = writer.stream() + bytes([0x5A] * 32)
+
     # Динамические блоки (BTYPE=10) от zlib: текст, скошенные частоты и
     # записи с числовыми полями — три разных класса распределений.
     import random
@@ -697,6 +710,7 @@ def inflate_cases():
         ("bad_lit_code", bad_lit, 5),
         ("bad_dist_code", bad_dist, 5),
         ("dist_far", dist_far, 6),
+        ("hot_dist_far", hot_dist_far, 6),
     ] + dyn_bad
     return ok + [(name, stream, b"", err) for name, stream, err in bad]
 
@@ -2049,9 +2063,12 @@ def _fh_build(counts, syms):
         for _ in range(count):
             symbol = syms[index]
             index += 1
-            if length <= 9:
+            if length <= 9 and symbol <= 285:
+                # раскладка записи среза 47: символ (биты 0..8), длина кода
+                # (9..12), база (13..27) и добавочные биты (28..31) — базу и
+                # добавку даёт таблица метаданных, у прямых вызовов она нулевая
                 for slot in range(_fh_reverse(code, length), 512, 1 << length):
-                    table[slot] = (symbol & 0xFFFF) | (length << 16)
+                    table[slot] = symbol | (length << 9)
             code += 1
         code <<= 1
     return table
@@ -2062,10 +2079,10 @@ def _fh_decode(bits, table, counts, syms):
     value, avail = bits.peek()
     if avail >= 9:
         entry = table[value]
-        length = (entry >> 16) & 0xFF
+        length = (entry >> 9) & 0x0F
         if length:
             bits.skip(length)
-            return entry & 0xFFFF
+            return entry & 0x1FF
     symbol = _fh_canonical_decode(bits, counts, syms)
     if bits.err:
         return -1
@@ -2202,7 +2219,7 @@ def fast_huff_cases():
                 if length > 9:
                     continue
                 entry = table[_fh_reverse(code, length)]
-                if (entry & 0xFFFF) != symbol or ((entry >> 16) & 0xFF) != length:
+                if (entry & 0x1FF) != symbol or ((entry >> 9) & 0x0F) != length:
                     raise SystemExit("быстрый Хаффман %s: запись таблицы %d не сошлась" % (
                         name, code << (9 - length)))
         vectors.append({
@@ -4908,6 +4925,27 @@ def packinflate_vectors(packread):
 
     # (имя, поток, разжатое, вместимость, код inflate_lim, inf_err lim,
     #  код inflate, inf_err inflate)
+    # Срез 47: поток для хвостового совпадения — двадцать литералов и два
+    # совпадения (длины 6 и 4); за трейлером шестнадцать байт мусора, они не
+    # читаются (inflate отдаёт 30 байт), но держат горячему циклу восемь байт
+    # входа в запасе.
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(1, 2)
+    for byte in b"0123456789abcdefghij":
+        _fixed_emit_literal(writer, byte)
+    _fixed_emit_match(writer, 6, 16)
+    _fixed_emit_match(writer, 4, 8)
+    _fixed_emit_literal(writer, 256)
+    tail_match_body = bytearray(b"0123456789abcdefghij")
+    tail_match_body += tail_match_body[4:10]
+    tail_match_body += tail_match_body[18:22]
+    tail_match_expected = bytes(tail_match_body)
+    tail_match_stream = writer.stream(adler_of=tail_match_expected) + (
+        bytes([0xDE, 0xAD, 0xBE, 0xEF]) * 4)
+    if zlib.decompress(tail_match_stream[:-16]) != tail_match_expected:
+        raise SystemExit("хвостовой вектор: zlib разжал поток иначе")
+
     lim_cases = [
         # Обрезанный поток и испорченный Adler-32: формат не даёт тела.
         ("truncated", cases["trunc_adler"][0], hand_expected,
@@ -4925,6 +4963,12 @@ def packinflate_vectors(packread):
          len(hand_expected) - 1, -2, 0, len(hand_expected), 0),
         ("fixed_literal", hand_stream, hand_expected,
          3, -2, 0, len(hand_expected), 0),
+        # Срез 47: хвост вывода на совпадении. Двадцать литералов,
+        # совпадение длины 6 с расстоянием 16 (влезает в вместимость 26 и
+        # копируется ХВОСТОВЫМ циклом .if_tail), затем совпадение длины 4 — оно
+        # уже не влезает: -2 и inf_err = 9.
+        ("fixed_tail_match", tail_match_stream, tail_match_expected,
+         26, -2, 0, len(tail_match_expected), 0),
         ("dynamic_short", dyn_stream, dyn_expected,
          len(dyn_expected) - 1, -2, 0, len(dyn_expected), 0),
     ]

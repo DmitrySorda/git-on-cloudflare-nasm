@@ -1376,6 +1376,19 @@ static const char *tree_mode_type(uint64_t mode)
     return "blob";
 }
 
+/* Срез 48 (долг D-1): таблица значений hex-символа. Значение — цифра плюс
+ * один: 1..16 — hex (0..15), 0 — не hex (таким и остаётся умолчание массива).
+ * Разбор 40 hex в --batch-check идёт на КАЖДЫЙ объект трижды (normalize_hex,
+ * git_hex_ok, ключ из имени): три сравнения на символ — это 0,5–0,7 мс на
+ * 1335 объектов (профиль build/minigit-48/phase-before.log). Таблица заменяет их
+ * одной загрузкой. Приём тот же, что у ядра в GITIDX_HEXVAL. */
+static const unsigned char hex_digit_tab[256] = {
+    ['0'] = 1, ['1'] = 2, ['2'] = 3, ['3'] = 4, ['4'] = 5, ['5'] = 6,
+    ['6'] = 7, ['7'] = 8, ['8'] = 9, ['9'] = 10, ['a'] = 11, ['b'] = 12,
+    ['c'] = 13, ['d'] = 14, ['e'] = 15, ['f'] = 16, ['A'] = 11, ['B'] = 12,
+    ['C'] = 13, ['D'] = 14, ['E'] = 15, ['F'] = 16
+};
+
 /* 40 hex в нижнем регистре; 0 — не 40 hex. */
 static int normalize_hex(const char *in, char out[41])
 {
@@ -1384,14 +1397,12 @@ static int normalize_hex(const char *in, char out[41])
     if (strlen(in) != 40)
         return 0;
     for (i = 0; i < 40; i++) {
-        char c = in[i];
+        unsigned v = hex_digit_tab[(unsigned char)in[i]];
 
-        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))
-            out[i] = c;
-        else if (c >= 'A' && c <= 'F')
-            out[i] = (char)(c - 'A' + 'a');
-        else
+        if (v == 0)
             return 0;
+        v--;
+        out[i] = (char)(v < 10 ? '0' + (int)v : 'a' + (int)v - 10);
     }
     out[40] = '\0';
     return 1;
@@ -1688,16 +1699,31 @@ static int git_hex_ok(const char *hex, char out[41])
     size_t i;
 
     for (i = 0; i < 40; i++) {
-        char c = hex[i];
+        unsigned v = hex_digit_tab[(unsigned char)hex[i]];
 
-        if (c >= 'A' && c <= 'F')
-            c = (char)(c - 'A' + 'a');
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+        if (v == 0)
             return 0;
-        out[i] = c;
+        v--;
+        out[i] = (char)(v < 10 ? '0' + (int)v : 'a' + (int)v - 10);
     }
     out[40] = '\0';
     return 1;
+}
+
+/* Срез 48 (долг D-1): 20 байт ключа из 40 hex в нижнем регистре. Имя уже
+ * проверил git_hex_ok, поэтому это один проход по таблице — вместо вызова
+ * ядра sha_hex_to_bin (он снова проверял те же 40 символов; в --batch-check
+ * это 1335 вызовов). Значение то же, бит в бит. */
+static void git_key_from_hex(const char *name, unsigned char key[20])
+{
+    size_t i;
+
+    for (i = 0; i < 20; i++) {
+        key[i] = (unsigned char)(((hex_digit_tab[(unsigned char)name[2 * i]]
+                                   - 1u) << 4)
+                                 | (hex_digit_tab[(unsigned char)name[i * 2 + 1]]
+                                    - 1u));
+    }
 }
 
 /* Каталог объектов: у связанного worktree объекты лежат в ОБЩЕМ каталоге
@@ -2186,6 +2212,73 @@ static int git_object_exists(const char *hex);
 static int git_object_load(const char *hex, int want_body,
                            struct kernel_idx_entry *entry,
                            unsigned char **buf, size_t *cap);
+
+/* ---------- срез 48 (долг D-1): маска каталогов шардов objects/<xx> --------
+ *
+ * git_loose_possible() и раньше переписывала objects/ одной opendir — но
+ * останавливалась на первом же каталоге xx и не запоминала, КАКИЕ шарды
+ * есть. Из-за этого при --batch-check по упакованному клону, где рядом с
+ * паками лежит горстка свободных объектов (недостижимые при repack -ad
+ * остаются свободными), КАЖДЫЙ объект получал stat по пути
+ * objects/<xx>/<38 hex>: 1335 stat = 2,03 мс из 6,8 мс прогона (профиль
+ * build/minigit-48/phase-before.log), а поиск по .idx — 0,33 мс. Шарда, которого
+ * нет, stat промахивается всегда.
+ *
+ * Маска — 256 бит: бит шарда стоит, если в objects/ была запись с именем из
+ * двух hex (ровно то, что и раньше считалось доказательством «свободные
+ * объекты возможны», только перепись идёт до конца). Запись-файл с именем из
+ * двух hex тоже ставит бит — ложный бит безопасен: тогда stat идёт как
+ * прежде. Объекту, чей шард в маске не отмечен, свободным файлом лежать
+ * негде: каталога нет, — и stat не нужен, сразу поиск по пакам.
+ *
+ * Маска снимается везде, где перепись могла устареть: при записи свободного
+ * объекта (git_loose_write — каталог шарда мог появиться), в
+ * git_object_cache_reset (после записи и импорта), в repo_ctx_clear и на
+ * переключении снимка репозитория (repo_ctx_capture/install — как
+ * git_loose_seen). Пока маска не готова (git_loose_seen = 1 поставлен
+ * записью, переписи не было; или objects/ не открылся), git_loose_mask_ready
+ * = 0 и всё идёт прежним путём — лишний stat, но не пропущенный объект. */
+static unsigned long long git_loose_mask[4];
+static int git_loose_mask_ready;
+
+/* Значение двух hex-символов (имя шарда objects/<xx>) — 0..255. Символы
+ * заведомо hex: в переписи их отбирает git_hex2, в имени объекта —
+ * git_hex_ok (оба дают нижний регистр). */
+static unsigned git_shard_value(const char *text)
+{
+    unsigned hi = (unsigned)(text[0] <= '9' ? text[0] - '0'
+                                            : text[0] - 'a' + 10);
+    unsigned lo = (unsigned)(text[1] <= '9' ? text[1] - '0'
+                                            : text[1] - 'a' + 10);
+
+    return (hi << 4) | lo;
+}
+
+/* Была ли в переписи objects/ запись шарда этого объекта. name — 40 hex в
+ * нижнем регистре (после git_hex_ok). */
+static int git_loose_shard_known(const char *name)
+{
+    unsigned shard = git_shard_value(name);
+
+    return (int)((git_loose_mask[shard >> 6] >> (shard & 63)) & 1u);
+}
+
+/* Срез 48 (долг D-1): счётчики проверки свободного файла. Печатаются на
+ * stderr при выходе, ТОЛЬКО если задана MINIGIT_LOOSE_STATS (как
+ * MINIGIT_FS_STATS среза 45): stat — сколько раз путь свободного объекта
+ * собирался и проверялся stat'ом, skipped — сколько раз stat отсечён маской
+ * шардов (каталога шарда в переписи objects/ нет — свободного файла быть не
+ * может). Без переменной на stdout, stderr и коды команд не влияют. Стенд 51
+ * проверяет ими, что на упакованном клоне с горсткой свободных объектов stat
+ * не идёт на каждый объект. */
+static unsigned long git_loose_stat_calls;
+static unsigned long git_loose_stat_skipped;
+
+static void git_loose_stats_report(void)
+{
+    fprintf(stderr, "INFO: loose stats: stat=%lu skipped=%lu\n",
+            git_loose_stat_calls, git_loose_stat_skipped);
+}
 
 /* Перепись всех пар .idx + .pack из objects/pack. Пара без второго файла
  * пропускается: .idx без .pack бесполезен. */
@@ -3266,8 +3359,7 @@ static int git_packed_load(const char *hex, int want_body,
 
     if (!git_hex_ok(hex, name))
         return 0;
-    if (sha_hex_to_bin(name, key) != 1)
-        return 0;
+    git_key_from_hex(name, key);
     if (!git_pack_find_index(key, &pack_index, &offset))
         return 0;
     if (!want_body) {
@@ -3313,8 +3405,7 @@ static int git_packed_body_ref(const char *hex, const unsigned char **body,
 
     if (!git_hex_ok(hex, name))
         return 0;
-    if (sha_hex_to_bin(name, key) != 1)
-        return 0;
+    git_key_from_hex(name, key);
     if (!git_pack_find_index(key, &pack_index, &offset))
         return 0;
     memset(marks, 0, sizeof(marks));
@@ -3516,7 +3607,14 @@ static int git_object_load(const char *hex, int want_body,
      * объекты есть) всё идёт прежним путём. */
     if (!git_loose_possible())
         return git_packed_load(hex, want_body, entry, buf, cap);
+    /* Срез 48 (долг D-1): шарда этого объекта в переписи objects/ нет —
+     * свободного файла быть не может, stat не нужен (маска выше). */
+    if (git_loose_mask_ready && !git_loose_shard_known(name)) {
+        git_loose_stat_skipped++;
+        return git_packed_load(hex, want_body, entry, buf, cap);
+    }
     path = git_object_path(name);
+    git_loose_stat_calls++;
     if (os_stat(path, &st) != 0 || !os_is_reg(&st)) {
         free(path);
         /* Срез 23b: свободного файла нет — объект может лежать в паке. */
@@ -3708,19 +3806,30 @@ static int git_loose_possible(void)
     struct os_dirent *entry;
     char prefix[3];
     int possible = 1;      /* не смогли посмотреть — считаем, что возможны */
+    unsigned i;
 
     if (git_loose_seen >= 0)
         return git_loose_seen;
     dir = os_opendir(git_objects_root());
     if (dir != NULL) {
         possible = 0;
+        /* Срез 48 (долг D-1): за ту же перепись — маска ВСЕХ шардов (раньше
+         * здесь был break на первом же). */
+        for (i = 0; i < 4; i++)
+            git_loose_mask[i] = 0;
         while ((entry = os_readdir(dir)) != NULL) {
-            if (strlen(entry->d_name) == 2 && git_hex2(entry->d_name, prefix)) {
-                possible = 1;
-                break;
-            }
+            unsigned shard;
+
+            if (strlen(entry->d_name) != 2 || !git_hex2(entry->d_name, prefix))
+                continue;
+            possible = 1;
+            shard = git_shard_value(prefix);
+            git_loose_mask[shard >> 6] |= 1ull << (shard & 63);
         }
         os_closedir(dir);
+        git_loose_mask_ready = 1;
+    } else {
+        git_loose_mask_ready = 0;
     }
     git_loose_seen = possible;
     return possible;
@@ -16011,6 +16120,9 @@ static void git_loose_write(int type, const unsigned char *body, uint64_t len,
     free(object_path);
     free(dir_path);
     free(packed);
+    /* Срез 48: запись могла завести каталог шарда objects/<xx> — маска
+     * шардов устарела (лишний stat после этого, но не пропущенный объект). */
+    git_loose_mask_ready = 0;
 }
 
 /* Объект в СВОЁ хранилище: тело в objects.bin, строка в objects.idx
@@ -16055,6 +16167,8 @@ static void object_write(struct store *store, int type,
              * идёт мимо objects/, и тогда флаг лишь заставит сделать лишний
              * stat — на результат это не влияет (лишний, а не пропущенный). */
             git_loose_seen = 1;
+            /* Срез 48: в objects/ мог появиться новый шард — маска устарела. */
+            git_loose_mask_ready = 0;
         }
         return;
     }
@@ -19485,6 +19599,7 @@ static int cmd_pack_refs(int argc, char **argv)
 static void git_object_cache_reset(void)
 {
     git_loose_seen = -1;
+    git_loose_mask_ready = 0;      /* срез 48: маска шардов — тем же сбросом */
     git_cache_ready = 0;
     free(git_keys);
     git_keys = NULL;
@@ -26920,6 +27035,10 @@ struct repo_ctx {
     size_t free_hint;
     struct git_meta metas[GIT_META_SLOTS];
     int loose_seen;
+    /* Срез 48 (долг D-1): маска шардов objects/<xx> едет вместе с
+     * loose_seen — она про тот же каталог объектов. */
+    unsigned long long loose_mask[4];
+    int loose_mask_ready;
 };
 
 /* Глобальное состояние — в пустое (свежий .git-слой, своего хранилища нет). */
@@ -26958,6 +27077,8 @@ static void repo_ctx_clear(void)
     git_pobj_free_hint = 0;
     memset(git_metas, 0, sizeof(git_metas));
     git_loose_seen = -1;
+    memset(git_loose_mask, 0, sizeof(git_loose_mask));
+    git_loose_mask_ready = 0;
 }
 
 /* Забрать текущее состояние в снимок (глобальное становится пустым). */
@@ -26996,6 +27117,8 @@ static void repo_ctx_capture(struct repo_ctx *ctx)
     ctx->free_hint = git_pobj_free_hint;
     memcpy(ctx->metas, git_metas, sizeof(ctx->metas));
     ctx->loose_seen = git_loose_seen;
+    memcpy(ctx->loose_mask, git_loose_mask, sizeof(ctx->loose_mask));
+    ctx->loose_mask_ready = git_loose_mask_ready;
     repo_ctx_clear();
 }
 
@@ -27037,6 +27160,8 @@ static void repo_ctx_install(const struct repo_ctx *ctx)
     git_pobj_free_hint = ctx->free_hint;
     memcpy(git_metas, ctx->metas, sizeof(git_metas));
     git_loose_seen = ctx->loose_seen;
+    memcpy(git_loose_mask, ctx->loose_mask, sizeof(git_loose_mask));
+    git_loose_mask_ready = ctx->loose_mask_ready;
 }
 
 
@@ -33365,6 +33490,10 @@ int main(int argc, char **argv)
      * (MINIGIT_FS_STATS), на обычные прогоны не влияет. */
     if (getenv("MINIGIT_FS_STATS") != NULL)
         atexit(os_fs_stats_report);
+    /* Срез 48 (долг D-1): счётчики проверки свободного файла — по запросу
+     * (MINIGIT_LOOSE_STATS), на обычные прогоны не влияет. */
+    if (getenv("MINIGIT_LOOSE_STATS") != NULL)
+        atexit(git_loose_stats_report);
     /* Бэкенд определяется один раз до команды: от него зависит, откуда
      * читаются ссылки и что команде доступно (срез 20). */
     repo_detect(store_dir());

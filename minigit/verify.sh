@@ -79,6 +79,14 @@
 #   * файл на месте каталога шарда в кэш не попадает: mkdir зовётся
 #     по-настоящему, запись срывается с кодом 128 (поведение до среза).
 #
+# Срез 48 (долг D-1, стенд 51):
+#   * --batch-check на упакованном клоне с горсткой недостижимых свободных
+#     объектов: маска шардов objects/<xx> (собирается за той же переписью,
+#     что и git_loose_possible) отсекает stat свободного файла там, где
+#     каталога шарда нет; счётчики при MINIGIT_LOOSE_STATS=1 (stat / skipped)
+#     сверяются с числом объектов в существующих шардах, вывод — побайтово
+#     как git; все свободные и полностью упакованный — пути прежние.
+#
 # Срез 46 (долг C-4, стенд 50):
 #   * fsck на настоящем .git идёт по фазам git 2.53.0: снимок ссылок и HEAD ->
 #     свободные объекты -> паки (индекс, заголовок, sha1, CRC записей, распаковка
@@ -13680,6 +13688,113 @@ main()
 PY50B
 same_file 'стенд 50: второй прогон матрицы — те же вердикты' \
     "$S50/verdicts.txt" "$S50/verdicts2.txt"
+
+# ---------------------------------------------------------------- 51
+section 'стенд 51: свободный файл не статится там, где шарда нет — упакованный клон с горсткой свободных объектов (срез 48, долг D-1)'
+
+# До среза 48 git_loose_possible() переписывала objects/ до первого каталога
+# xx и не помнила, какие шарды есть. В упакованном клоне, где рядом с паком
+# лежит горстка недостижимых свободных объектов (repack -ad их не берёт),
+# --batch-check делал stat objects/<xx>/<38 hex> на КАЖДЫЙ объект: 1335 stat =
+# 2,03 мс из 6,8 мс прогона (build/minigit-48/phase.log). Срез 48 собирает
+# маску шардов за той же переписью; драйвер считает свои проверки при
+# MINIGIT_LOOSE_STATS=1 (stat — сколько раз путь свободного объекта
+# проверялся stat'ом, skipped — сколько раз stat отсечён маской: каталога
+# шарда в переписи objects/ нет, свободного файла быть не может).
+S51=$ROOT/s51
+mkdir -p "$S51"
+git init -q -b main "$S51/mixed" || exit 1
+s51_i=1
+while [ "$s51_i" -le 5 ]; do
+    printf 'стенд 51: строка %s %s\n' "$s51_i" 'xxxxxxxx' > "$S51/mixed/f$s51_i.txt"
+    s51_i=$((s51_i + 1))
+done
+git -C "$S51/mixed" add -A >/dev/null 2>&1 && git -C "$S51/mixed" commit -qm c1 >/dev/null 2>&1 || exit 1
+s51_i=1
+while [ "$s51_i" -le 5 ]; do
+    printf 'правка %s\n' "$s51_i" >> "$S51/mixed/f$s51_i.txt"
+    s51_i=$((s51_i + 1))
+done
+git -C "$S51/mixed" add -A >/dev/null 2>&1 && git -C "$S51/mixed" commit -qm c2 >/dev/null 2>&1 || exit 1
+printf 'стенд 51: свободный объект 1\n' | git -C "$S51/mixed" hash-object -w --stdin > "$S51/loose1.sha"
+printf 'стенд 51: свободный объект 2\n' | git -C "$S51/mixed" hash-object -w --stdin > "$S51/loose2.sha"
+git -C "$S51/mixed" repack -adq >/dev/null 2>&1 && git -C "$S51/mixed" prune-packed >/dev/null 2>&1 || exit 1
+git -C "$S51/mixed" cat-file --batch-all-objects --batch-check | awk '{print $1}' | sort > "$S51/list.txt"
+s51_total=$(wc -l < "$S51/list.txt")
+ls "$S51/mixed/.git/objects" | grep -E '^[0-9a-f]{2}$' | sort -u > "$S51/shards.txt"
+s51_shards=$(wc -l < "$S51/shards.txt")
+cut -c1-2 "$S51/list.txt" | sort > "$S51/prefix.txt"
+s51_expect_stat=$(comm -12 "$S51/prefix.txt" "$S51/shards.txt" | wc -l)
+s51_expect_skip=$((s51_total - s51_expect_stat))
+check_condition 'стенд 51: в фикстуре есть и пак, и свободные объекты' \
+    "$([ "$s51_shards" -ge 1 ] && [ "$s51_expect_skip" -ge 1 ] && echo 0 || echo 1)"
+
+MINIGIT_LOOSE_STATS=1 "$BIN" -C "$S51/mixed" cat-file --batch-check \
+    < "$S51/list.txt" > "$S51/ours.out" 2> "$S51/ours.err"
+s51_rc=$?
+git -C "$S51/mixed" cat-file --batch-check < "$S51/list.txt" > "$S51/git.out" 2>/dev/null
+check_rc 'стенд 51: --batch-check по всем объектам: код выхода' "$s51_rc" 0
+same_file 'стенд 51: --batch-check по всем объектам побайтово как git' \
+    "$S51/git.out" "$S51/ours.out"
+s51_stats=$(sed -n 's/^INFO: loose stats: //p' "$S51/ours.err" | tail -1)
+s51_stat=$(printf '%s\n' "$s51_stats" | sed -n 's/^stat=\([0-9][0-9]*\).*/\1/p')
+s51_skip=$(printf '%s\n' "$s51_stats" | sed -n 's/.*skipped=\([0-9][0-9]*\).*/\1/p')
+printf 'INFO: стенд 51: объектов %s, шардов с каталогом %s; %s\n' \
+    "$s51_total" "$s51_shards" "$s51_stats"
+same_str 'стенд 51: stat — только объектам с существующим шардом' \
+    "$s51_expect_stat" "$s51_stat"
+same_str 'стенд 51: skipped — остальные (stat отсечён маской)' \
+    "$s51_expect_skip" "$s51_skip"
+check_condition 'стенд 51: без маски был бы stat на каждый объект (stat < всего)' \
+    "$([ -n "$s51_stat" ] && [ "$s51_stat" -lt "$s51_total" ] && echo 0 || echo 1)"
+MINIGIT_LOOSE_STATS=1 "$BIN" -C "$S51/mixed" cat-file --batch-check \
+    < "$S51/list.txt" > /dev/null 2> "$S51/ours2.err"
+s51_stats2=$(sed -n 's/^INFO: loose stats: //p' "$S51/ours2.err" | tail -1)
+same_str 'стенд 51: повторный прогон — те же счётчики' "$s51_stats" "$s51_stats2"
+
+# Свободные объекты фикстуры читаются (-t/-s) как у git: их шарды в маске
+# есть, и путь прежний — stat и заголовок свободного файла.
+for s51_f in "$S51/loose1.sha" "$S51/loose2.sha"; do
+    s51_sha=$(cat "$s51_f")
+    s51_gt=$(git -C "$S51/mixed" cat-file -t "$s51_sha")
+    s51_mt=$("$BIN" -C "$S51/mixed" cat-file -t "$s51_sha")
+    same_str "стенд 51: -t свободного объекта $(basename "$s51_f")" "$s51_gt" "$s51_mt"
+    s51_gs=$(git -C "$S51/mixed" cat-file -s "$s51_sha")
+    s51_ms=$("$BIN" -C "$S51/mixed" cat-file -s "$s51_sha")
+    same_str "стенд 51: -s свободного объекта $(basename "$s51_f")" "$s51_gs" "$s51_ms"
+done
+
+# Полностью упакованный без свободных: каталогов шардов нет — ни одного stat
+# проверки свободного файла (и ни одного пропуска).
+git init -q -b main "$S51/allpacked" || exit 1
+printf 'стенд 51: только пак\n' > "$S51/allpacked/a.txt"
+git -C "$S51/allpacked" add -A >/dev/null 2>&1 && git -C "$S51/allpacked" commit -qm c1 >/dev/null 2>&1 || exit 1
+git -C "$S51/allpacked" repack -adq >/dev/null 2>&1 && git -C "$S51/allpacked" prune-packed >/dev/null 2>&1 || exit 1
+git -C "$S51/allpacked" cat-file --batch-all-objects --batch-check | awk '{print $1}' > "$S51/ap.list"
+MINIGIT_LOOSE_STATS=1 "$BIN" -C "$S51/allpacked" cat-file --batch-check \
+    < "$S51/ap.list" > "$S51/ap.ours" 2> "$S51/ap.err"
+s51_ap_rc=$?
+git -C "$S51/allpacked" cat-file --batch-check < "$S51/ap.list" > "$S51/ap.git" 2>/dev/null
+check_rc 'стенд 51: полностью упакованный: код выхода' "$s51_ap_rc" 0
+same_file 'стенд 51: полностью упакованный: вывод побайтово как git' \
+    "$S51/ap.git" "$S51/ap.ours"
+s51_ap_stats=$(sed -n 's/^INFO: loose stats: //p' "$S51/ap.err" | tail -1)
+same_str 'стенд 51: полностью упакованный — ни одного stat свободного файла' \
+    'stat=0 skipped=0' "$s51_ap_stats"
+
+# Все объекты свободные: шарды у всех есть — stat на каждый, как до среза.
+git init -q -b main "$S51/loose" || exit 1
+printf 'стенд 51: свободный\n' > "$S51/loose/b.txt"
+git -C "$S51/loose" add -A >/dev/null 2>&1 && git -C "$S51/loose" commit -qm c1 >/dev/null 2>&1 || exit 1
+git -C "$S51/loose" cat-file --batch-all-objects --batch-check | awk '{print $1}' > "$S51/l.list"
+s51_l_total=$(wc -l < "$S51/l.list")
+MINIGIT_LOOSE_STATS=1 "$BIN" -C "$S51/loose" cat-file --batch-check \
+    < "$S51/l.list" > "$S51/l.ours" 2> "$S51/l.err"
+git -C "$S51/loose" cat-file --batch-check < "$S51/l.list" > "$S51/l.git" 2>/dev/null
+same_file 'стенд 51: все свободные: вывод побайтово как git' "$S51/l.git" "$S51/l.ours"
+s51_l_stats=$(sed -n 's/^INFO: loose stats: //p' "$S51/l.err" | tail -1)
+same_str 'стенд 51: все свободные — stat на каждый объект (путь прежний)' \
+    "stat=$s51_l_total skipped=0" "$s51_l_stats"
 
 # ---------------------------------------------------------------- итог
 printf '\n'

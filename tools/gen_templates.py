@@ -140,7 +140,6 @@ def c_string_literal(data):
 
 def emit_literal(name, data, indent="    "):
     """Литерал в несколько строк по 24 байта источника — читаемо и без сюрпризов."""
-    text = c_string_literal(data)
     lines = []
     chunk = []
     # Режем по исходным байтам, а не по длине литерала: так \\ooo не рвётся.
@@ -204,6 +203,9 @@ def generate(tpl_dir, tried):
     header.append("};")
     header.append("")
     header.append("/* Отметка в бинарнике: по ней стенд видит, что вшито при сборке. */")
+    # Объявление перед определением: символ нарочно внешний (стенд ищет его в
+    # бинарнике по имени), а без объявления sparse просит сделать его static.
+    header.append("extern const char minigit_templates_origin[];")
     header.append("const char minigit_templates_origin[] = "
                   '"minigit templates: %s";' % origin)
     header.append("")
@@ -218,7 +220,7 @@ def generate(tpl_dir, tried):
         for name in HOOK_NAMES:
             header.append('    { "%s", mg_tpl_stub_hook, %dUL, 1 },'
                           % (name, len(STUB_HOOK)))
-        header.append("    { 0, 0, 0, 0 }")
+        header.append("    { NULL, NULL, 0, 0 }")
         header.append("};")
     else:
         header.append(emit_literal("mg_tpl_description", desc))
@@ -234,7 +236,9 @@ def generate(tpl_dir, tried):
                          % (name, ident, len(data), executable))
         header.append("static const struct mg_tpl_file mg_tpl_hooks[] = {")
         header.extend(table)
-        header.append("    { 0, 0, 0, 0 }")
+        # NULL, а не 0: нулевой указатель в арифметике неявных приведений
+        # (sparse: «Using plain integer as NULL pointer»).
+        header.append("    { NULL, NULL, 0, 0 }")
         header.append("};")
     header.append("")
     header.append("#endif")

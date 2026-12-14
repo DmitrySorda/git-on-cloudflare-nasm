@@ -78,10 +78,10 @@ def main():
     ap.add_argument('--cap', type=int, default=32)
     ap.add_argument('--list', action='store_true')
     args = ap.parse_args()
-    ver, entries = parse_pack(args.pack)
+    _ver, entries = parse_pack(args.pack)
     deltas = [e for e in entries if e[1] in (6, 7)]
     over = []
-    for (off, typ, size, comp) in deltas:
+    for (off, _typ, size, comp) in deltas:
         slen = first_block_stored_len(comp)
         if slen is not None and slen > args.cap:
             over.append((off, size, slen))

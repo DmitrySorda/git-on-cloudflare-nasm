@@ -11,7 +11,6 @@
 провал с номером случая. Выход: ноль — все случаи сошлись.
 """
 import random
-import struct
 import subprocess
 import sys
 import zlib
@@ -20,6 +19,8 @@ DRIVER = "build/inffuzz"
 import importlib.util
 spec = importlib.util.spec_from_file_location(
     "vectors", __file__.rsplit("/", 1)[0] + "/vectors.py")
+if spec is None or spec.loader is None:      # проверка нужна и mypy (Optional), и рантайму
+    raise ImportError("vectors.py не найден рядом с fuzz_inflate.py")
 vectors = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vectors)
 

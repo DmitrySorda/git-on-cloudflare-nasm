@@ -30,7 +30,9 @@ WORK=$ROOT/build/negctl
 LOG=$WORK/logs
 rc_all=0
 
-[ -x "$BIN" ] || { echo "FAIL  нет $BIN (сначала make minigit)" >&2; exit 2; }
+[ -x "$BIN" ] || {
+    echo "FAIL  нет $BIN (сначала make minigit)" >&2; exit 2
+}
 rm -rf "$WORK"
 mkdir -p "$LOG"
 
@@ -54,9 +56,9 @@ echo "== контроль 2: сломанная обёртка (копия minig
 mkdir -p "$WORK/src"
 cp "$ROOT/minigit/minigit.c" "$WORK/src/minigit_negctl.c"
 if ! mutate "$WORK/src/minigit_negctl.c" \
-        '(size_t)packed.name_len, normalized, NULL, 0, 1);' \
-        '(size_t)packed.name_len - 1, normalized, NULL, 0, 1);' \
-        name_len; then
+    '(size_t)packed.name_len, normalized, NULL, 0, 1);' \
+    '(size_t)packed.name_len - 1, normalized, NULL, 0, 1);' \
+    name_len; then
     echo "FAIL  контроль 2: якорь мутации не найден — обновите tools/minigit_negctl.sh"
     exit 2
 fi
@@ -74,16 +76,16 @@ if [ -z "$CC" ] || [ -z "$CFLAGS" ] || [ -z "$OBJS" ]; then
     exit 2
 fi
 # Копия лежит не рядом с kernel.h — тот же каталог поиска, что у minigit.c.
-( cd "$ROOT" && $CC $CFLAGS -Iminigit -o build/negctl/minigit_negctl \
-    build/negctl/src/minigit_negctl.c $OBJS ) > "$LOG/build_negctl.log" 2>&1
+(cd "$ROOT" && $CC $CFLAGS -Iminigit -o build/negctl/minigit_negctl \
+    build/negctl/src/minigit_negctl.c $OBJS) >"$LOG/build_negctl.log" 2>&1
 if [ $? -ne 0 ]; then
     echo "FAIL  контроль 2: копия не собралась (журнал $LOG/build_negctl.log)"
     sed 's/^/      /' "$LOG/build_negctl.log" | head -20
     rc_all=1
 else
-    "$ROOT/minigit/verify.sh" "$WORK/minigit_negctl" > "$LOG/stand_negctl.log" 2>&1
-    grep -E '^(PASS|FAIL): minigit:' "$LOG/stand_negctl.log" | head -1 \
-        | sed 's/^/      /'
+    "$ROOT/minigit/verify.sh" "$WORK/minigit_negctl" >"$LOG/stand_negctl.log" 2>&1
+    grep -E '^(PASS|FAIL): minigit:' "$LOG/stand_negctl.log" | head -1 |
+        sed 's/^/      /'
     # Сводка стенда тоже начинается с "FAIL: " — она не сверка, а итог.
     # Считаем только строки провалов сверок, иначе сводка приклеивается к счёту.
     bad=$(grep '^FAIL: ' "$LOG/stand_negctl.log" | grep -vc '^FAIL: minigit:')
@@ -114,7 +116,7 @@ if ! mutate "$STAND/minigit/verify.sh" "'Initialized empty minigit'" "'Initializ
     echo "FAIL  контроль 1: якорь мутации не найден — обновите tools/minigit_negctl.sh"
     exit 2
 fi
-bash "$STAND/minigit/verify.sh" "$BIN" > "$LOG/stand_expect.log" 2>&1
+bash "$STAND/minigit/verify.sh" "$BIN" >"$LOG/stand_expect.log" 2>&1
 grep -E '^(PASS|FAIL): minigit:' "$LOG/stand_expect.log" | head -1 | sed 's/^/      /'
 # Сводка стенда тоже начинается с "FAIL: ": строка "FAIL: minigit: сверок N,
 # провалов M" — это итог, а не сверка. Считаем только провалы сверок.

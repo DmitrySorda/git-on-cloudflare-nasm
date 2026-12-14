@@ -12,11 +12,13 @@ mkdir -p "$DIR/debs" "$DIR/root" || exit 1
 
 echo 'analyzers-install: venv'
 if [ ! -x "$DIR/venv/bin/python" ]; then
-    python3 -m venv "$DIR/venv" || { echo 'analyzers-install: venv не создался' >&2; exit 1; }
+    python3 -m venv "$DIR/venv" || {
+        echo 'analyzers-install: venv не создался' >&2; exit 1
+    }
 fi
 PIP=$DIR/venv/bin/pip
 "$PIP" install -q --disable-pip-version-check ruff shellcheck-py shfmt-py flawfinder bandit pylint mypy \
-    > "$DIR/pip-install.log" 2>&1 && echo '  pip: ок' || echo "  pip: часть пакетов не встала (см. $DIR/pip-install.log)"
+    >"$DIR/pip-install.log" 2>&1 && echo '  pip: ок' || echo "  pip: часть пакетов не встала (см. $DIR/pip-install.log)"
 
 echo 'analyzers-install: apt-пакеты (dpkg-deb -x в build/analyzers/root)'
 if ! command -v apt-get >/dev/null 2>&1 || ! command -v dpkg-deb >/dev/null 2>&1; then

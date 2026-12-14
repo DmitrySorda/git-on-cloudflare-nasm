@@ -31,8 +31,8 @@ avail_mb() { awk '/^MemAvailable:/ {printf "%d", $2 / 1024}' /proc/meminfo 2>/de
 ts() { date '+%Y-%m-%dT%H:%M:%S%z'; }
 
 logline() {
-    printf '%s\t%s\n' "$(ts)" "$*" >> "$LOG" 2>/dev/null || true
-    [ -d "$(dirname "$HOMELOG")" ] && printf '%s\tMG %s\n' "$(ts)" "$*" >> "$HOMELOG" 2>/dev/null || true
+    printf '%s\t%s\n' "$(ts)" "$*" >>"$LOG" 2>/dev/null || true
+    [ -d "$(dirname "$HOMELOG")" ] && printf '%s\tMG %s\n' "$(ts)" "$*" >>"$HOMELOG" 2>/dev/null || true
 }
 
 inc_count() {
@@ -49,8 +49,12 @@ cmd_status() {
     printf 'обвалов записано: %s (%s)\n' "$(inc_count)" "$INC"
     h=$(heavy_running)
     if [ -n "$h" ]; then printf 'ВНИМАНИЕ: уже идут тяжёлые процессы:\n%s\n' "$h"; fi
-    if [ "$a" -lt "$HARD_MIN" ]; then echo 'ВЕРДИКТ: НЕЛЬЗЯ — памяти меньше порога'; return 2; fi
-    if [ "$a" -lt "$SOFT_MIN" ]; then echo 'ВЕРДИКТ: ТОЛЬКО ПО ОДНОЙ с timeout и ulimit'; return 0; fi
+    if [ "$a" -lt "$HARD_MIN" ]; then
+        echo 'ВЕРДИКТ: НЕЛЬЗЯ — памяти меньше порога'; return 2
+    fi
+    if [ "$a" -lt "$SOFT_MIN" ]; then
+        echo 'ВЕРДИКТ: ТОЛЬКО ПО ОДНОЙ с timeout и ulimit'; return 0
+    fi
     echo 'ВЕРДИКТ: МОЖНО, но с замером до и после'
     return 0
 }
@@ -68,11 +72,19 @@ cmd_check() {
 
 cmd_run() {
     label=$1; shift
-    secs=120; vmem=$VMEM_MB
-    if [ "${1-}" = '--vmem' ]; then vmem=$2; shift 2; fi
-    case "${1-}" in ''|--) ;; *) secs=$1; shift ;; esac
+    secs=120
+    vmem=$VMEM_MB
+    if [ "${1-}" = '--vmem' ]; then
+        vmem=$2; shift 2
+    fi
+    case "${1-}" in '' | --) ;; *)
+        secs=$1; shift
+        ;;
+    esac
     [ "${1-}" = '--' ] && shift
-    [ "$#" -gt 0 ] || { echo 'memguard: нет команды' >&2; return 2; }
+    [ "$#" -gt 0 ] || {
+        echo 'memguard: нет команды' >&2; return 2
+    }
     cmd_check || return $?
     h=$(heavy_running)
     if [ -n "$h" ]; then
@@ -80,34 +92,50 @@ cmd_run() {
         echo "$h" >&2
         logline "HEAVY-RUNNING $label"
     fi
-    a0=$(avail_mb); t0=$(date +%s)
+    a0=$(avail_mb)
+    t0=$(date +%s)
     peak=''
     if [ -x /usr/bin/time ]; then
-        ( ulimit -v $(( vmem * 1024 )) 2>/dev/null || true; exec nice -n 10 /usr/bin/time -f 'PEAK_KB=%M' -o "$ROOT/build/.memguard-peak" timeout "$secs" "$@" )
+        (
+            ulimit -v $((vmem * 1024)) 2>/dev/null || true
+            exec nice -n 10 /usr/bin/time -f 'PEAK_KB=%M' -o "$ROOT/build/.memguard-peak" timeout "$secs" "$@"
+        )
         rc=$?
         peak=$(sed -n 's/^PEAK_KB=//p' "$ROOT/build/.memguard-peak" 2>/dev/null | tail -1)
         rm -f "$ROOT/build/.memguard-peak"
     else
-        ( ulimit -v $(( vmem * 1024 )) 2>/dev/null || true; exec nice -n 10 timeout "$secs" "$@" )
+        (
+            ulimit -v $((vmem * 1024)) 2>/dev/null || true
+            exec nice -n 10 timeout "$secs" "$@"
+        )
         rc=$?
     fi
-    t1=$(date +%s); a1=$(avail_mb)
-    logline "AFTER avail=$a1 before=$a0 label=$label secs=$((t1-t0)) rc=$rc peak_kb=${peak:-?}"
-    printf 'memguard: %s — %s с, пик %s КБ, MemAvailable %s -> %s МБ, код %s\n' "$label" "$((t1-t0))" "${peak:-?}" "$a0" "$a1" "$rc" >&2
+    t1=$(date +%s)
+    a1=$(avail_mb)
+    logline "AFTER avail=$a1 before=$a0 label=$label secs=$((t1 - t0)) rc=$rc peak_kb=${peak:-?}"
+    printf 'memguard: %s — %s с, пик %s КБ, MemAvailable %s -> %s МБ, код %s\n' "$label" "$((t1 - t0))" "${peak:-?}" "$a0" "$a1" "$rc" >&2
     return $rc
 }
 
 cmd_incident() {
     what=$*
-    printf '%s\t%s\tavail=%s\n' "$(ts)" "$what" "$(avail_mb)" >> "$INC" 2>/dev/null || true
+    printf '%s\t%s\tavail=%s\n' "$(ts)" "$what" "$(avail_mb)" >>"$INC" 2>/dev/null || true
     logline "INCIDENT $what"
     printf 'записано обвалов: %s\n' "$(inc_count)"
 }
 
 case "${1-}" in
-    status) cmd_status ;;
-    check) cmd_check ;;
-    run) shift; cmd_run "$@" ;;
-    incident) shift; cmd_incident "$@" ;;
-    *) sed -n '2,24p' "$0" >&2; exit 2 ;;
+status) cmd_status ;;
+check) cmd_check ;;
+run)
+    shift
+    cmd_run "$@"
+    ;;
+incident)
+    shift
+    cmd_incident "$@"
+    ;;
+*)
+    sed -n '2,24p' "$0" >&2; exit 2
+    ;;
 esac

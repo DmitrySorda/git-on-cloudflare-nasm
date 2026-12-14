@@ -5641,3 +5641,170 @@ PASS; попутно исправлены 4 давние находки shellche
 → глоб, `[ ! -f ]` с глобом, мёртвая `ANN`). Базовый уровень вырос на два INFO (bandit 18 → 19,
 shfmt 7 → 8) — это файлы `aarch64-kernel/tools/*.py` и его же скрипты, которых до среза 43 анализатор
 не видел; записано в `tools/analyzer-baseline.txt` с пояснением.
+
+## 100. Этап 90: долг D-9 — разбор находок анализаторов, базовый уровень снижен (срез 44)
+
+`tools/analyzers.sh` ввёл анализаторы в обязательную проверку (срез 42) и зафиксировал известные
+находки в `tools/analyzer-baseline.txt` (рост = провал MUST). Срез 44 разбирает КАЖДУЮ находку
+поштучно: настоящие исправлены, ложные и «утечки до выхода процесса» помечены в коде письменным
+пояснением либо исключены классом в скрипте с обоснованием. Ядро `src/*.asm` не тронуто,
+`make gate` не запускался; `shellcheck` по `minigit/verify.sh` по-прежнему не идёт (пик 1,37 ГБ).
+
+### 100.1. Числа: базовый уровень было → стало
+
+| инструмент | было | стало | разбор |
+| --- | ---: | ---: | --- |
+| clang --analyze `core.*/deadcode.*` (MUST) | 22 | **0** | исправлено/сделано видимым (100.2) |
+| clang --analyze `unix.Malloc` | 14 | **0** | 12 исправлены, 2 помечены `MG_LEAK_OK` (100.3) |
+| clang-tidy (целевой набор) | 908 | **35** | класс `insecureAPI.DeprecatedOrUnsafeBufferHandling` (827) исключён (100.4); 30 ArrayBound + 3 branch-clone + 2 unix.Malloc остались и названы |
+| flawfinder ≥ 4 | 37 | **0** | 28 `sprintf` → `snprintf` с точной вместимостью, `strcpy` → `memcpy`, 9 ложных с `flawfinder: ignore` (100.5) |
+| flawfinder ≥ 6 (MUST) | 0 | 0 | — |
+| bandit (High) | 19 | **0** | 18 × `B324 hashlib`: `hashlib.sha1(..., usedforsecurity=False)` (100.6) |
+| shfmt | 8 | **1** | 6 скриптов `tools/*.sh` отформатированы; `verify.sh` намеренно нет (100.7) |
+| sparse | 2 | **0** | оба «unable to open» — ошибка окружения (нет путей включения); исправлено в скрипте, попутно 3 находки в `templates.h` исправлены в генераторе (100.8) |
+| LeakSanitizer (команд с утечками) | 47 | **15** | `store_free()` и освобождения (100.3) |
+| pylint | 1764 | **0** | стилевые классы исключены с пояснением в скрипте, реальные находки исправлены (100.9) |
+| mypy | 4 | **0** | `%%` в сообщении, проверка `spec/loader is None` (100.9) |
+| ASan+UBSan, valgrind (MUST) | PASS | PASS | ошибок нет, журнал совпал |
+| git diff --check, git fsck (MUST) | PASS | PASS | чистые |
+
+### 100.2. clang --analyze `core.*/deadcode.*`: 22 → 0
+
+Разбор трасс дал ЧЕТЫРЕ корня, а не 22 разных дефекта:
+
+1. **Переполнение «длина + 1»** (5 × UndefinedBinaryOperatorResult + 1 × uninitialized.Assign в
+   `xstrdup`/`mg_text_copy`/`join_path`): анализатор допускал `strlen() == SIZE_MAX`, дальше
+   `len + 1 == 0`, `xmalloc(0)`, и байты после копирования считались «мусором» (в разборе формата
+   log, refspec, пути). Инвариант «строки длины SIZE_MAX не бывает» сделан видимым:
+   `xstr_size(len)` (`len == (size_t)-1 → fatal`) в `xstrdup` и `mg_text_copy`, проверка суммы в
+   `join_path`. Код возврата и поведение на реальных входах не изменились.
+2. **Буфер тела объекта** (NullDereference 4 × `body`/`buf` + 5 × NonNullParamChecker в `memcpy`):
+   `store_body`/`git_object_load`/`git_packed_load` считали «размер + 1» и оставляли `*buf`
+   как есть, если `*cap` уже «достаточен», — а `*cap >= need` при `*buf == NULL` невозможно у
+   вызывающих, но анализатору не видно. Сделано: `body_buf_need(size, hex)` (проверка
+   `size >= SIZE_MAX → fatal`) и условие резерва `*buf == NULL || *cap < body_buf_need(...)`.
+3. **Инварианты обхода merge-base**: `walk.par == NULL` при `par_count > 0` (арена заводится
+   `mb_par_add` на каждого родителя), `cdat/oidl/fan == NULL` при `count > 0` (`mb_graph_open`
+   заводит их вместе), `cap == 0` / `bytes == 0` в `mb_slots_alloc` (`memset(0)` не обнулял
+   бы таблицу). Проверки поставлены и объяснены в коде.
+4. **Мелочи по месту**: `log_buf_add` — в условии цикла теперь и `buf->data == NULL`;
+   `refspec_target` — `memcpy` середины под `if (middle_len > 0)` (NULL при нулевой длине —
+   формально UB) и хвост через `memcpy` с точной длиной вместо `strcpy`; `object_payload` —
+   тело длины > 0 обязано быть (`fatal` иначе); `qsort` в обходе reflog — только при `count > 1`;
+   3 мёртвых присваивания удалены (`count = 0` после `mktree_flush`, два `pos = end + 1` перед
+   `break` в разборе bundle).
+
+### 100.3. Утечки: unix.Malloc 14 → 0, LeakSanitizer 47 → 15
+
+Разобраны все 14 находок clang: 12 исправлены по-настоящему — `store_free()` (новый: закрывает
+хранилище И освобождает `idx`/`table`/`idx_path`/`bin_path`/`sorted_keys`; у .git это
+пустышки `xmalloc(1)` из `objects_open`/`store_open_writable`, на них и приходилась основная
+масса LSan-команд), `free(display_spec)` в `cmd_fetch`, `free(common_dir_for(...))` в
+`peer_begin`, `free(auto_name)` в `reflog_who`, `free` до 44 ранних `return` в
+`cmd_hash_object`/`cmd_cat_file`/`cmd_rev_parse`/`cmd_for_each_ref`/`cmd_rev_list`/`cmd_log`
+(одиночные `if` обёрнуты в скобки, чтобы `free` не съел привязку) и 12 оставшихся ручных
+`os_close` заменены на `store_free`. Две оставшиеся находки — НЕ дефекты, помечены в коде
+`MG_LEAK_OK:` с пояснением:
+
+* `cmd_init` — `expanded` из `init_expand_long` (массив — смесь указателей на argv и
+  канонических имён) живёт до выхода процесса, команда возвращает код прямо в `main`;
+* `change_check` — ложная через границу вызова: память `change->name/target` освобождает
+  вызывающий `update_ref_one`.
+
+Исключаются из счёта только помеченные: `tools/analyzers.sh` (`count_annotated`) ищет метку
+`MG_LEAK_OK` в тексте СВОЕЙ функции находки (отчёту — по строке в исходнике; пояснение обязано
+быть содержательным — не короче 24 знаков после метки), иначе находка считается.
+
+LeakSanitizer (INFO, `detect_leaks=1` оставлен осознанно): 47 → 15 команд. Остаток — структуры,
+живущие до выхода процесса (кэш конфигурации, формат log, `xstrdup` строк, `argv` init);
+ASan+UBSan и valgrind (MUST) чисты, поведение «освобождать всё перед выходом» в CLI не требуется.
+
+### 100.4. clang-tidy 908 → 35
+
+* Исключён ОДИН класс — `clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling`
+  (827 находок: `memset`/`memcpy`/`snprintf`/`fprintf`/…): он требует функций Annex K C11
+  (`*_s`, «безопасные» варианты), которых в POSIX/glibc нет вовсе — заменять нечем. Обоснование
+  записано в `tools/analyzers.sh` у `TIDY_CHECKS`; границы контролируются сборкой с
+  `_FORTIFY_SOURCE`, прогонами ASan+UBSan/valgrind (MUST) и оставшимся в наборе
+  `clang-analyzer-security.ArrayBound`.
+* Настоящая находка `insecureAPI.strcpy` (`refspec_target`) заменена на `memcpy` с точной
+  длиной (вместе с flawfinder).
+* `bugprone-branch-clone`: сведены дублирующиеся ветви в `normalize_hex`, разборе
+  `count-objects` (`count_objects_git`), `switch` формата log (`case '%': case '\0':`), цикле
+  чтения ответа remote и отборе reflog-записей; `bugprone-misplaced-widening-cast` — сдвиг
+  часовых поясов считается в `long` с самого начала.
+* Остались и названы 35: 30 × `clang-analyzer-security.ArrayBound` (артефакт модели: анализатор не
+  отслеживает связь «`cap` буфера → размер области» после `xrealloc` и допускает выход за
+  границу; все места проверены чистыми прогонами ASan+UBSan и valgrind), 3 ×
+  `bugprone-branch-clone` с НАМЕРЕННО одинаковыми телами при разных условиях (компоненты
+  `core.fsync`, порядок дат в сортировке for-each-ref), 2 × `unix.Malloc` — те же
+  `MG_LEAK_OK`-помеченные `cmd_init`/`change_check` (дубль `clang --analyze`).
+
+### 100.5. flawfinder ≥ 4: 37 → 0
+
+28 вызовов `sprintf` заменены на `snprintf` с ТОЧНОЙ вместимостью буфера (размер уже считался
+рядом как `xmalloc(strlen(...) + K)`/переменная `need`) — поведение то же, граница проверяется;
+`strcpy` → `memcpy` в `refspec_target`; 9 находок (`readlink` в `os_readlink` и 8 «format»
+у `vfprintf`/`printf`/`snprintf`/`fprintf`) — ложные: форматы это литералы, в том числе
+склеенные макросами `PRI*`, а `readlink` намеренно без нуля (длина из возврата). На них
+`/* flawfinder: ignore — <причина> */` в САМОЙ строке вызова (flawfinder читает метку только в
+строке находки или непосредственно перед ней — проверено на контрольном файле).
+
+### 100.6. bandit 19 → 0
+
+Все 19 High-находок — `B324 hashlib` на `hashlib.sha1(...)`: в git SHA-1 — формат объектов и
+имени, а не криптозащита. 18 вызовов в `tools/check_pack_delta.py`, `tools/realrepo_check.py`,
+`tools/vectors.py` получили `usedforsecurity=False`.
+
+### 100.7. shfmt 8 → 1
+
+`shfmt -i 4 -w` применён к `tools/analyzers-install.sh`, `tools/analyzer_smoke.sh`,
+`tools/analyzers.sh`, `tools/compare_with_project.sh`, `tools/memguard.sh`,
+`tools/minigit_negctl.sh` (поведение проверено: `bash -n`, `make analyze`, стенд).
+`minigit/verify.sh` (726 КБ) НАМЕРЕННО не форматируется: в нём строки тестовых данных с
+хвостовыми пробелами (например `"update refs/heads/u-ws $U_C1   "` — проверка снятия хвостовых
+пробелов `update-ref --stdin`), а переформатирование всего файла даёт 3806 строк дифа и провал
+MUST-проверки `git diff --check` (проверено). Базовый уровень `shfmt 1` с пояснением в файле.
+
+### 100.8. sparse 2 → 0
+
+Оба «unable to open 'limits.h'/'stddef.h'» были ошибкой ОКРУЖЕНИЯ: у sparse нет системных путей
+включения. В `tools/analyzers.sh` добавлены `-I/usr/include` и `gcc -print-file-name=include`.
+С ними sparse реально разбирает драйвер и нашёл 3 находки в сгенерированном `minigit/templates.h`
+— исправлены В ГЕНЕРАТОРЕ (`tools/gen_templates.py`: `extern`-объявление отметки
+`minigit_templates_origin` перед определением и `{ NULL, NULL, 0, 0 }` в сентинеле таблицы
+шаблонов), файл перегенерирован (диф — ровно две строки).
+
+### 100.9. pylint 1764 → 0, mypy 4 → 0
+
+В `tools/analyzers.sh` добавлен список `PYLINT_OFF` с письменным обоснованием по КАЖДОМУ
+стилевому классу: `consider-using-f-string` (1357 — «%»-форматирование сознательно, одинаково с
+C-текстами), `missing-*-docstring` (124), `too-many-*` (123 — метрики сложности), `line-too-long`
+(34), `bad-indentation` (23), `subprocess-run-check` (25 — код возврата проверяется явно),
+`unspecified-encoding`, `redefined-builtin` («input» как параметр-вход), `cell-var-from-loop`
+(лямбды вызываются сразу), `protected-access` (проверки дёргают закрытые методы эталонной
+модели), `wrong-import-position`/`import-outside-toplevel`, `raise-missing-from`,
+`broad-exception-caught`, `unused-argument`, `dangerous-default-value`,
+`consider-using-with`, `useless-object-inheritance`, `use-maxsplit-arg`,
+`redefined-outer-name`, `unbalanced-tuple-unpacking` (ложная — список собирается циклом из трёх
+добавлений), `bad-string-format-type` (ложная — ширина «*» в формате `heat_count.py`).
+Реальные находки исправлены: 14 неиспользуемых переменных (переименованы в `_имя`), неиспользуемый
+`import struct`, `text` в `emit_literal`, отсутствующие переводы строки в конце 3 файлов.
+
+mypy: `%%` в сообщении `refs-short` (иначе `%(refname:short)` читался как ключ формата) и явная
+проверка `spec is None or spec.loader is None` в `tools/fuzz_inflate.py`.
+
+### 100.10. Приёмка среза 44
+
+`make -B minigit` — 0 предупреждений (лог `build/minigit-44-minigit.log`); `make test` — 3224/0;
+`make check-c-call` — 21/0; `make verify-minigit` — PASS 8256/0 (172 с, полный лог
+`build/minigit-44-verify-minigit.log`); `make bench-minigit` — 27/0 (лог
+`build/minigit-44-bench.log`); `tools/minigit_negctl.sh` — итог OK (лог
+`build/minigit-44-negctl.log`); `make analyze` — **PASS** (все MUST прошли, отчёт
+`build/analyze/report.md`, базовый уровень ниже исходного, лог `build/minigit-44-analyze.log`).
+
+Замечание о памяти: `make analyze` под `memguard run` с умолчанием (ulimit -v 2 ГБ) ЛОМАЕТ ASan —
+он резервирует 15 ТБ виртуального пространства, а `ulimit -v` из memguard становится и жёстким
+пределом (55 ложных «ReserveShadowMemoryRange failed»). Полный прогон поэтому:
+`tools/memguard.sh run analyze --vmem 40000000 900 -- make analyze` (записано комментарием в
+`tools/analyzers.sh` у сборки ASan).

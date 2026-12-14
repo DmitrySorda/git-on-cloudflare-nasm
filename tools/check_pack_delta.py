@@ -18,7 +18,7 @@ import vectors
 
 
 def blob_id(data):
-    return hashlib.sha1(b"blob %d" % len(data) + b"\x00" + data).hexdigest()
+    return hashlib.sha1(b"blob %d" % len(data) + b"\x00" + data, usedforsecurity=False).hexdigest()
 
 
 def main():

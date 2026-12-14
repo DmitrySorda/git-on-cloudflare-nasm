@@ -24,6 +24,7 @@ struct mg_tpl_file {
 };
 
 /* Отметка в бинарнике: по ней стенд видит, что вшито при сборке. */
+extern const char minigit_templates_origin[];
 const char minigit_templates_origin[] = "minigit templates: /usr/share/git-core/templates";
 
 static const char mg_tpl_description[] =
@@ -1170,7 +1171,7 @@ static const struct mg_tpl_file mg_tpl_hooks[] = {
     { "push-to-checkout.sample", mg_tpl_hook_11_push_to_checkout_sample, 2783UL, 1 },
     { "sendemail-validate.sample", mg_tpl_hook_12_sendemail_validate_sample, 2308UL, 1 },
     { "update.sample", mg_tpl_hook_13_update_sample, 3650UL, 1 },
-    { 0, 0, 0, 0 }
+    { NULL, NULL, 0, 0 }
 };
 
 #endif

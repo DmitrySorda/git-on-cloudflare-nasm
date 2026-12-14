@@ -371,10 +371,10 @@ def emit_huff(path):
     lines.append("")
     lines.append("; --- ДИНАМИЧЕСКИЙ ХАФФМАН ---")
     lines.append("%%define HUFF_CASE_COUNT %d" % len(huff_cases()))
-    for index, (name, data) in enumerate(huff_cases()):
+    for index, (_name, data) in enumerate(huff_cases()):
         lines.append("%%define HUFF_LEN_%d %d" % (index, len(data)))
     lines.append("section .rodata align=16")
-    for index, (name, data) in enumerate(huff_cases()):
+    for index, (_name, data) in enumerate(huff_cases()):
         lines.append("huff_data_%d:" % index)
         blob = data if data else b"\x00"
         for offset in range(0, len(blob), 16):
@@ -383,7 +383,7 @@ def emit_huff(path):
     lines.append("")
     lines.append("align 16")
     lines.append("huff_table:")
-    for index, (name, data) in enumerate(huff_cases()):
+    for index, (_name, data) in enumerate(huff_cases()):
         lines.append("    dq huff_data_%d" % index)
         lines.append("    dd %d" % len(data))
         lines.append("    dd 0")
@@ -716,7 +716,7 @@ def emit_inflate(path):
     lines.append("; --- INFLATE ---")
     lines.append("%%define INF_COUNT %d" % len(cases))
     lines.append("section .rodata align=16")
-    for index, (name, stream, expected, err) in enumerate(cases):
+    for index, (_name, stream, expected, err) in enumerate(cases):
         lines.append("inf_stream_%d:" % index)
         for offset in range(0, len(stream), 16):
             chunk = stream[offset:offset + 16]
@@ -729,7 +729,7 @@ def emit_inflate(path):
     lines.append("")
     lines.append("align 16")
     lines.append("inf_table:")
-    for index, (name, stream, expected, err) in enumerate(cases):
+    for index, (_name, stream, expected, err) in enumerate(cases):
         lines.append("    dq inf_stream_%d" % index)
         lines.append("    dd %d" % len(stream))
         lines.append("    dd %d" % err)
@@ -1221,7 +1221,7 @@ def _gitidx_body(first_byte, tag):
     """Содержимое блоба, SHA-1 которого начинается с байта first_byte."""
     for index in range(1 << 18):
         body = ("gitidx %s %d" % (tag, index)).encode("ascii")
-        sha = hashlib.sha1(b"blob %d\0" % len(body) + body).digest()
+        sha = hashlib.sha1(b"blob %d\0" % len(body) + body, usedforsecurity=False).digest()
         if sha[0] == first_byte:
             return body
     raise SystemExit("gitidx: нет содержимого с первым байтом SHA 0x%02x"
@@ -1420,7 +1420,7 @@ def gitidx_vectors():
         trailer_pos = GITIDX_HEAD + 28 * count
         large_idx[trailer_pos:trailer_pos] = true_offset.to_bytes(8, "big")
         large_idx = bytes(large_idx[:-20]) + hashlib.sha1(
-            bytes(large_idx[:-20])).digest()
+            bytes(large_idx[:-20]), usedforsecurity=False).digest()
         code, offset, flag, _seen = gitidx_model(large_idx, key)
         if (code, offset, flag) != (1, true_offset, 1):
             raise SystemExit("gitidx: модель не прочла большую таблицу")
@@ -1438,7 +1438,7 @@ def gitidx_vectors():
         # у первого имени меняется только флаг, у остальных — ничего.
         large_queries = []
         for sha_hex in order[:2]:
-            code, offset, flag, seen = gitidx_model(large_idx,
+            code, offset, flag, _seen = gitidx_model(large_idx,
                                                     bytes.fromhex(sha_hex))
             large_queries.append({"key": bytes.fromhex(sha_hex), "code": code,
                                   "offset": offset, "flag": flag,
@@ -1551,7 +1551,7 @@ GITIDX_PREFIX_HEX = "0123456789abcdef"
 
 def gitidx_prefix_sha(body):
     """SHA-1 блоба с телом body — как у git (заголовок «blob N 0»)."""
-    return hashlib.sha1(b"blob %d\0" % len(body) + body).digest()
+    return hashlib.sha1(b"blob %d\0" % len(body) + body, usedforsecurity=False).digest()
 
 
 def _gitidx_prefix_bucket(pool, hexlen):
@@ -2184,7 +2184,7 @@ def fast_huff_cases():
                                                      lambda bits: _fh_canonical_decode(bits, counts, syms))
         if table is None:
             table = [0] * 512
-        fast_syms, fast_used, fast_err = _fh_walk(_FhBits(stream),
+        _fast_syms, fast_used, fast_err = _fh_walk(_FhBits(stream),
                                                   lambda bits: _fh_decode(bits, table, counts, syms))
         if canon_err != fast_err or canon_used != fast_used:
             raise SystemExit("быстрый Хаффман %s: декодеры разошлись (%r/%r, %r/%r)" % (
@@ -2223,7 +2223,7 @@ def print_fast_huff(vectors):
     print("")
     print("БЫСТРЫЙ ХАФФМАН (дифференциальный корпус):")
     for vector in vectors:
-        symbols = vector["symbols"]
+        _symbols = vector["symbols"]
         tail = "отказ %d на шаге %d" % (vector["expect_err"], vector["expect_steps"]) \
             if vector["expect_err"] else "шагов %d" % vector["expect_steps"]
         print("  %-8s счётчиков %-3d символов %-3d поток=%-4d таблица=%d %s" % (
@@ -2393,7 +2393,7 @@ def emit_delta(vectors, path):
         lines.append("    dd %d" % expected)
 
     lines.append("")
-    for index, (name, base, target) in enumerate(vectors["create"]):
+    for index, (_name, base, target) in enumerate(vectors["create"]):
         lines.append("delta_base_%d:" % index)
         blob = base if base else b"\x00"
         for offset in range(0, len(blob), 16):
@@ -2407,7 +2407,7 @@ def emit_delta(vectors, path):
     lines.append("")
     lines.append("align 16")
     lines.append("delta_table:")
-    for index, (name, base, target) in enumerate(vectors["create"]):
+    for index, (_name, base, target) in enumerate(vectors["create"]):
         lines.append("    dq delta_base_%d" % index)
         lines.append("    dd %d" % len(base))
         lines.append("    dd 0")
@@ -2570,7 +2570,7 @@ def main():
     print("")
     print("SHA1:")
     for name, data in SHA1_VECTORS:
-        print("  %-12s len=%-5d %s" % (name, len(data), hashlib.sha1(data).hexdigest()))
+        print("  %-12s len=%-5d %s" % (name, len(data), hashlib.sha1(data, usedforsecurity=False).hexdigest()))
     print("")
     print("SHA256:")
     for name, data in SHA256_VECTORS:
@@ -2912,7 +2912,7 @@ def objmodel_vectors():
             sha = git("rev-parse", reference).strip().decode("ascii")
             body = git("cat-file", OBJMODEL_TYPES[kind], sha)
             header = ("%s %d\0" % (OBJMODEL_TYPES[kind], len(body))).encode("ascii")
-            digest = hashlib.sha1(header + body).digest()
+            digest = hashlib.sha1(header + body, usedforsecurity=False).digest()
             if digest.hex() != sha:
                 raise AssertionError(
                     "objmodel: %s: sha1(заголовок + тело) %s не равен git %s" % (
@@ -2930,7 +2930,7 @@ def objmodel_vectors():
                         marks.append((2, line[7:].decode("ascii")))
                 if not marks or marks[0][0] != 1:
                     raise AssertionError("objmodel: %s: первое поле не tree" % name)
-                for mark_kind, hex_text in marks:
+                for _mark_kind, hex_text in marks:
                     if len(hex_text) != 40 or hex_text != hex_text.lower():
                         raise AssertionError("objmodel: %s: не 40 строчных hex" % name)
                     if any(ch not in "0123456789abcdef" for ch in hex_text):
@@ -3011,7 +3011,7 @@ def build_pack(objects):
     for type_code, data in objects:
         body += pack_varlen(type_code, len(data))
         body += stored_deflate(data)
-    return bytes(body) + hashlib.sha1(bytes(body)).digest()
+    return bytes(body) + hashlib.sha1(bytes(body), usedforsecurity=False).digest()
 
 
 def emit_pack(path):
@@ -3066,7 +3066,7 @@ def emit_sha1(path):
     lines.append("; --- SHA-1 ---")
     lines.append("%%define SHA1_COUNT %d" % len(SHA1_VECTORS))
     lines.append("section .rodata align=16")
-    for index, (name, data) in enumerate(SHA1_VECTORS):
+    for index, (_name, data) in enumerate(SHA1_VECTORS):
         lines.append("sha1_data_%d:" % index)
         blob = data if data else b"\x00"
         for offset in range(0, len(blob), 16):
@@ -3075,8 +3075,8 @@ def emit_sha1(path):
     lines.append("")
     lines.append("align 8")
     lines.append("sha1_table:")
-    for index, (name, data) in enumerate(SHA1_VECTORS):
-        digest = hashlib.sha1(data).digest()
+    for index, (_name, data) in enumerate(SHA1_VECTORS):
+        digest = hashlib.sha1(data, usedforsecurity=False).digest()
         lines.append("    dq sha1_data_%d" % index)
         lines.append("    dd %d" % len(data))
         lines.append("    db " + ", ".join("0x%02X" % byte for byte in digest))
@@ -3091,7 +3091,7 @@ def emit_sha256(path):
     lines.append("; --- SHA-256 ---")
     lines.append("%%define SHA256_COUNT %d" % len(SHA256_VECTORS))
     lines.append("section .rodata align=16")
-    for index, (name, data) in enumerate(SHA256_VECTORS):
+    for index, (_name, data) in enumerate(SHA256_VECTORS):
         lines.append("sha256_data_%d:" % index)
         blob = data if data else b"\x00"
         for offset in range(0, len(blob), 16):
@@ -3100,7 +3100,7 @@ def emit_sha256(path):
     lines.append("")
     lines.append("align 8")
     lines.append("sha256_table:")
-    for index, (name, data) in enumerate(SHA256_VECTORS):
+    for index, (_name, data) in enumerate(SHA256_VECTORS):
         digest = hashlib.sha256(data).digest()
         lines.append("    dq sha256_data_%d" % index)
         lines.append("    dd %d" % len(data))
@@ -3116,7 +3116,7 @@ def emit_b64(path):
     lines.append("; --- BASE64 ---")
     lines.append("%%define B64_COUNT %d" % len(B64_CASES))
     lines.append("section .rodata align=16")
-    for index, (name, encoded, expected) in enumerate(B64_CASES):
+    for index, (_name, encoded, expected) in enumerate(B64_CASES):
         lines.append("b64_in_%d:" % index)
         blob = encoded if encoded else b"\x00"
         for offset in range(0, len(blob), 16):
@@ -3130,7 +3130,7 @@ def emit_b64(path):
     lines.append("")
     lines.append("align 8")
     lines.append("b64_table:")
-    for index, (name, encoded, expected) in enumerate(B64_CASES):
+    for index, (_name, encoded, expected) in enumerate(B64_CASES):
         lines.append("    dq b64_in_%d" % index)
         lines.append("    dd %d" % len(encoded))
         lines.append("    dd %d" % (-1 if expected is None else len(expected)))
@@ -3533,7 +3533,8 @@ def shortname_vectors():
             full, short = line.split(b" ", 1)
             if short != full.rsplit(b"/", 1)[1]:
                 raise AssertionError(
-                    "refs-short: %r: %(refname:short) не последний компонент" % full)
+                    # %% — чтобы «%(refname:short)» в тексте не считался ключом формата (mypy str-format)
+                    "refs-short: %r: %%(refname:short) не последний компонент" % full)
             cases.append((full, short))
     if not cases:
         raise AssertionError("refs-short: git for-each-ref не дал имён")
@@ -4534,7 +4535,7 @@ def _packread_expectations(workdir, env, pack, label, synthetic=False):
     count = int.from_bytes(pack[8:12], "big")
     if version not in (2, 3):
         raise AssertionError("packread: пак %s версии %d" % (label, version))
-    if hashlib.sha1(pack[:-20]).digest() != pack[-20:]:
+    if hashlib.sha1(pack[:-20], usedforsecurity=False).digest() != pack[-20:]:
         raise AssertionError("packread: трейлер пака %s не SHA-1" % label)
     rows = _packread_verify_rows(workdir, env, pack, label)
     if len(rows) != count:
@@ -4705,10 +4706,10 @@ def _packread_synthetic_delta_pack(kind):
         body += encode_ofs_distance(distance)
     else:
         base_sha = hashlib.sha1(
-            b"blob %d\0" % len(base) + base).digest()
+            b"blob %d\0" % len(base) + base, usedforsecurity=False).digest()
         body += pack_varlen(7, len(delta)) + base_sha
     body += zlib.compress(delta, 9)
-    body += hashlib.sha1(bytes(body)).digest()
+    body += hashlib.sha1(bytes(body), usedforsecurity=False).digest()
     return bytes(body)
 
 
@@ -5327,7 +5328,7 @@ def odbio_vectors():
                     "odbio: тело %s из objects.bin не совпало с cat-file" %
                     sha_text)
             header = b"%s %d\x00" % (type_name.encode("ascii"), size)
-            if hashlib.sha1(header + body).hexdigest() != sha_text:
+            if hashlib.sha1(header + body, usedforsecurity=False).hexdigest() != sha_text:
                 raise AssertionError(
                     "odbio: SHA %s не совпал с sha1(заголовок + тело)" %
                     sha_text)
@@ -5622,7 +5623,7 @@ def history_model(parents, times, start):
 
 def history_seen_sha(word):
     """20 байт SHA для таблицы «уже видели»: детерминированно от слова."""
-    return hashlib.sha1(word).digest()
+    return hashlib.sha1(word, usedforsecurity=False).digest()
 
 
 def history_seen_vectors():
@@ -7661,7 +7662,7 @@ def idxhash_synth_index():
     a_shas = []
     for index in range(IDXHASH_SYNTH_A_ROWS):
         tail = hashlib.sha1(
-            ("idxhash-a-%d" % index).encode("ascii")).hexdigest()
+            ("idxhash-a-%d" % index).encode("ascii"), usedforsecurity=False).hexdigest()
         sha_hex = "%016x%s" % (IDXHASH_SYNTH_A_FIRST16, tail[:24])
         if len(sha_hex) != 40:
             raise AssertionError("idxhash: не 40 hex: %r" % sha_hex)
@@ -7681,7 +7682,7 @@ def idxhash_synth_index():
         if (first16 & mask) != (IDXHASH_SYNTH_B_LOW & mask):
             raise AssertionError("idxhash: гнездо B не совпало с маской")
         tail = hashlib.sha1(
-            ("idxhash-b-%d" % index).encode("ascii")).hexdigest()
+            ("idxhash-b-%d" % index).encode("ascii"), usedforsecurity=False).hexdigest()
         sha_hex = "%016x%s" % (first16, tail[:24])
         if len(sha_hex) != 40:
             raise AssertionError("idxhash: не 40 hex: %r" % sha_hex)
@@ -7713,7 +7714,7 @@ def idxhash_synth_index():
         if (first16 & mask) != slot:
             raise AssertionError("idxhash: гнездо уникальной строки не то")
         tail = hashlib.sha1(
-            ("idxhash-u-%d" % index).encode("ascii")).hexdigest()
+            ("idxhash-u-%d" % index).encode("ascii"), usedforsecurity=False).hexdigest()
         sha_hex = "%016x%s" % (first16, tail[:24])
         if len(sha_hex) != 40:
             raise AssertionError("idxhash: не 40 hex: %r" % sha_hex)
@@ -7983,7 +7984,7 @@ def idxhash_vectors(odbio):
                  note)
     for index in range(3):
         tail = hashlib.sha1(
-            ("idxhash-absent-%d" % index).encode("ascii")).hexdigest()
+            ("idxhash-absent-%d" % index).encode("ascii"), usedforsecurity=False).hexdigest()
         first16 = ((0xDEAD0000 + index) << 9) | a_slot
         query = "%016x%s" % (first16, tail[:24])
         if any(row[0] == query for row in synth_rows):

@@ -201,6 +201,12 @@ build/scan_git_forms.py с учётом продолжений строк по �
   отчёт build/analyze/report.md, рост находок над tools/analyzer-baseline.txt — провал; инструменты
   ставятся без root через tools/analyzers-install.sh; тяжёлые прогоны — только через tools/memguard.sh
   (порог MemAvailable, ulimit -v, timeout, пиковый RSS, счётчик обвалов build/incidents.log).
+  Срез 44 (долг D-9) разобрал все известные находки и снизил базовый уровень: clang --analyze
+  core/deadcode 22 → 0, unix.Malloc 14 → 0 (две помечены MG_LEAK_OK в коде), clang-tidy 908 → 35,
+  flawfinder ≥ 4 37 → 0, bandit 19 → 0, shfmt 8 → 1 (verify.sh намеренно не форматируется),
+  sparse 2 → 0, LeakSanitizer 47 → 15, pylint 1764 → 0, mypy 4 → 0 (PROTOCOL §100). Полный
+  make analyze идёт через memguard с --vmem 40000000: с умолчанием (2 ГБ) ASan не может
+  зарезервировать shadow-память.
 - Скорость — ВЕДЁТСЯ инструментом tools/bench_read.py (`make bench-minigit`).
   Срез 25a ускорил ядро разжатия (stored 59 → 444 МБ/с, текст 225 → 386), срез 26
   снял потолок Adler-32 (493 → 2260 МБ/с, 0,8 от zlib): разжатие текста 226 → 356

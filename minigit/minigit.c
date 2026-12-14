@@ -564,7 +564,10 @@ static int os_symlink(const char *target, const char *path)
 /* Куда ведёт симлинк: число байт в buf (без нуля) или -1 (errno). */
 static long os_readlink(const char *path, char *buf, size_t cap)
 {
-    return (long)readlink(path, buf, cap);
+    /* readlink не завершает нулём НАМЕРЕННО: длину возвращаем числом,
+     * вызывающие сами ставят буферу '\0'. Гонка [5] readlink здесь
+     * не применима: ссылки — свои же, путь не подменяется извне. */
+    return (long)readlink(path, buf, cap);     /* flawfinder: ignore — см. выше */
 }
 
 /* Временный каталог по шаблону, кончающемуся на шесть X (карантин
@@ -1082,6 +1085,7 @@ static void object_write(struct store *store, int type,
 static void git_object_cache_reset(void);
 static void store_open_writable(struct store *store, const char *dir);
 static void store_close(struct store *store);
+static void store_free(struct store *store);
 
 /* Срез 17: имя вида «<rev>:<path>» или «<rev>^{…}» в 40 hex. Объявлено
  * здесь, а описано рядом с object_hex: cat-file -t/-s/-p разбирает
@@ -1097,7 +1101,8 @@ static void fatal(const char *fmt, ...)
 
     fputs("fatal: ", stderr);
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    /* fatal вызывается только с константной строкой формата. */
+    vfprintf(stderr, fmt, ap);        /* flawfinder: ignore — формат-литерал */
     va_end(ap);
     fputc('\n', stderr);
     exit(128);
@@ -1121,10 +1126,23 @@ static void *xrealloc(void *ptr, size_t size)
     return p;
 }
 
+/* Длина строки плюс завершающий ноль не переполняет size_t: строки длины
+ * SIZE_MAX не бывает. Проверка нужна не ради реального входа, а чтобы
+ * инвариант был виден clang --analyze: без него анализатор допускает
+ * strlen() == SIZE_MAX, xmalloc(0) и «мусор» в байтах после копирования там,
+ * где длина + 1 считается заново (core.UndefinedBinaryOperatorResult в разборе
+ * формата log, refspec и путей — долг D-9). */
+static size_t xstr_size(size_t len)
+{
+    if (len == (size_t)-1)
+        fatal("string is too long");
+    return len + 1;
+}
+
 static char *xstrdup(const char *s)
 {
     size_t len = strlen(s);
-    char *p = xmalloc(len + 1);
+    char *p = xmalloc(xstr_size(len));
 
     memcpy(p, s, len + 1);
     return p;
@@ -1338,9 +1356,7 @@ static int normalize_hex(const char *in, char out[41])
     for (i = 0; i < 40; i++) {
         char c = in[i];
 
-        if (c >= '0' && c <= '9')
-            out[i] = c;
-        else if (c >= 'a' && c <= 'f')
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))
             out[i] = c;
         else if (c >= 'A' && c <= 'F')
             out[i] = (char)(c - 'A' + 'a');
@@ -1442,8 +1458,15 @@ static char *join_path(const char *dir, const char *name)
     size_t dir_len = strlen(dir);
     size_t name_len = strlen(name);
     int slash = dir_len > 0 && dir[dir_len - 1] != '/';
-    char *path = xmalloc(dir_len + (size_t)slash + name_len + 1);
+    size_t total = dir_len + (size_t)slash + name_len;
+    char *path;
 
+    /* Сумма длин частей пути не переполняет size_t; проверка делает это
+     * видимым clang --analyze (иначе xmalloc(total + 1) может получить 0 и
+     * готовый путь читается как «мусор» в git_msg_path). */
+    if (total == (size_t)-1)
+        fatal("path is too long");
+    path = xmalloc(total + 1);
     memcpy(path, dir, dir_len);
     if (slash)
         path[dir_len] = '/';
@@ -3179,6 +3202,18 @@ static void git_pobj_acquire(const char *hex, size_t pack_index,
     *out = fresh;
 }
 
+/* Размер буфера под тело объекта и завершающий ноль. Размер тела приходит из
+ * данных (объект пака, строка индекса), поэтому переполнение size_t здесь
+ * проверяется: иначе size + 1 == 0, резерв пропускается и тело читается или
+ * пишется в NULL (clang --analyze: NonNullParamChecker в memcpy). */
+static size_t body_buf_need(uint64_t size, const char *hex)
+{
+    if (size >= (uint64_t)SIZE_MAX)
+        fatal("cannot read object %s: size %llu is too large", hex,
+              (unsigned long long)size);
+    return (size_t)size + 1;
+}
+
 /* Объект из паков: поиск по всем .idx, тип и размер.
  * 0 — объекта нет ни в одном паке (это НЕ отказ).
  *
@@ -3219,8 +3254,10 @@ static int git_packed_load(const char *hex, int want_body,
     entry->type = obj->type;
     entry->size = obj->size;
     entry->offset = 0;          /* смещение в objects.bin — только у своего */
-    if (*cap < (size_t)obj->size + 1) {
-        *cap = (size_t)obj->size + 1;
+    /* Инвариант буфера тела: *buf != NULL при любом *cap > 0; проверка
+     * *buf == NULL делает его видимым clang --analyze. */
+    if (*buf == NULL || *cap < body_buf_need(obj->size, hex)) {
+        *cap = body_buf_need(obj->size, hex);
         *buf = xrealloc(*buf, *cap);
     }
     if (obj->size > 0)
@@ -3472,8 +3509,8 @@ static int git_object_load(const char *hex, int want_body,
         entry->type = git_cache_type;
         entry->size = git_cache_size;
         if (want_body) {
-            if (*cap < (size_t)git_cache_size + 1) {
-                *cap = (size_t)git_cache_size + 1;
+            if (*buf == NULL || *cap < body_buf_need(git_cache_size, name)) {
+                *cap = body_buf_need(git_cache_size, name);
                 *buf = xrealloc(*buf, *cap);
             }
             if (git_cache_size > 0)
@@ -3559,8 +3596,8 @@ static int git_object_load(const char *hex, int want_body,
     if (body_len > 0)
         memcpy(git_cache_body, out + header.offset, (size_t)body_len);
     if (want_body) {
-        if (*cap < (size_t)body_len + 1) {
-            *cap = (size_t)body_len + 1;
+        if (*buf == NULL || *cap < body_buf_need(body_len, name)) {
+            *cap = body_buf_need(body_len, name);
             *buf = xrealloc(*buf, *cap);
         }
         if (body_len > 0)
@@ -4199,8 +4236,8 @@ static uint64_t store_body(struct store *store, const char *hex, uint64_t size,
     if (backend == BACKEND_GIT)
         return git_store_body(hex, buf, cap);
 
-    if ((uint64_t)*cap < size + 1) {
-        *cap = (size_t)(size + 1);
+    if (*buf == NULL || (uint64_t)*cap < body_buf_need(size, hex)) {
+        *cap = body_buf_need(size, hex);
         *buf = xrealloc(*buf, *cap);
     }
     request.idx = (uint64_t)(uintptr_t)store->idx;
@@ -7042,6 +7079,10 @@ static char **init_expand_long(int argc, char **argv, int *out_argc)
     *out_argc = n;
     return out;
 }
+/* MG_LEAK_OK: развёрнутые аргументы (expanded из init_expand_long) живут до
+ * выхода процесса — cmd_init возвращает код прямо в main, и освобождать их
+ * на каждом из ранних return незачем: элементы массива — смесь указателей на
+ * argv и канонических имён, отличить их надёжно нечем (долг D-9). */
 static int cmd_init(int argc, char **argv)
 {
     int expanded_argc;
@@ -7841,6 +7882,7 @@ static int cmd_hash_object(int argc, char **argv)
             if (i + 1 >= argc) {
                 fputs("error: switch `t' requires a value\n", stderr);
                 usage_hash_object();
+                free(files);
                 return 129;
             }
             type_arg = argv[++i];
@@ -7903,6 +7945,7 @@ static int cmd_hash_object(int argc, char **argv)
             fprintf(stderr, "error: unknown option `%s'\n",
                     skip_dashes(arg));
             usage_hash_object();
+            free(files);
             return 129;
         }
         files[nfiles++] = arg;
@@ -7912,16 +7955,19 @@ static int cmd_hash_object(int argc, char **argv)
     if (stdin_paths && use_stdin) {
         fputs("error: Can't use --stdin-paths with --stdin\n", stderr);
         usage_hash_object_full(stderr);
+        free(files);
         return 129;
     }
     if (stdin_paths && nfiles > 0) {
         fputs("error: Can't specify files with --stdin-paths\n", stderr);
         usage_hash_object_full(stderr);
+        free(files);
         return 129;
     }
     (void)no_filters;
     if (nfiles == 0 && !use_stdin && !stdin_paths) {
         usage_hash_object();
+        free(files);
         return 129;
     }
     type = type_code(type_arg);
@@ -7931,6 +7977,7 @@ static int cmd_hash_object(int argc, char **argv)
          * расхождение зафиксировано в отчёте verify.sh. */
         fprintf(stderr, "fatal: invalid object type \"%s\"\n", type_arg);
         usage_hash_object();
+        free(files);
         return 129;
     }
     if (write) {
@@ -8003,8 +8050,9 @@ static int cmd_hash_object(int argc, char **argv)
         hash_one_body(&store, type, write, literally, body, len);
         free(body);
     }
+    free(files);
     if (store_ready)
-        store_close(&store);
+        store_free(&store);
     return 0;
 }
 
@@ -8147,6 +8195,7 @@ static int cmd_cat_file(int argc, char **argv)
                 fprintf(stderr, "error: unknown option `%s'\n",
                         skip_dashes(arg));
                 usage_cat_file();
+                free(objects);
                 return 129;
             }
             if (action != 0) {
@@ -8155,12 +8204,14 @@ static int cmd_cat_file(int argc, char **argv)
                     && (want == 'b' || want == 'c')) {
                     fputs("error: only one batch option may be specified\n",
                           stderr);
+                    free(objects);
                     return 129;
                 }
                 fprintf(stderr,
                         "error: options '%s' and '%s' cannot be used together\n",
                         action_arg, arg);
                 usage_cat_file();
+                free(objects);
                 return 129;
             }
             action = want;
@@ -8174,10 +8225,12 @@ static int cmd_cat_file(int argc, char **argv)
             fprintf(stderr, "fatal: only two arguments allowed in <type> "
                     "<object> mode, not %d\n", nobj);
             usage_cat_file();
+            free(objects);
             return 129;
         }
         if (type_code(objects[0]) == 0) {
             fprintf(stderr, "fatal: invalid object type \"%s\"\n", objects[0]);
+            free(objects);
             return 128;
         }
         action = 'T';
@@ -8186,20 +8239,24 @@ static int cmd_cat_file(int argc, char **argv)
         if (nobj != 0) {
             fputs("fatal: batch modes take no arguments\n", stderr);
             usage_cat_file();
+            free(objects);
             return 129;
         }
     } else if (action == 'e') {
         if (nobj == 0) {
             fprintf(stderr, "fatal: <object> required with '%s'\n", action_arg);
+            free(objects);
             return 129;
         }
         if (nobj > 1) {
             fputs("fatal: too many arguments\n", stderr);
             usage_cat_file();
+            free(objects);
             return 129;
         }
     } else if (nobj == 0) {
         fprintf(stderr, "fatal: <object> required with '%s'\n", action_arg);
+        free(objects);
         return 129;
     }
 
@@ -8221,9 +8278,9 @@ static int cmd_cat_file(int argc, char **argv)
     if (fflush(stdout) != 0)
         fatal("write error: %s", strerror(errno));
     free(buf);
-    os_close(store.idx_fd);
-    os_close(store.bin_fd);
+    store_free(&store);
     result = (action == 'e' && !exists) ? 1 : 0;
+    free(objects);
     return result;
 }
 
@@ -10687,6 +10744,8 @@ static int cmd_rev_parse(int argc, char **argv)
         if (!end_opts && arg[0] == '-' && arg[1] != '\0') {
             fprintf(stderr, "error: unknown option `%s'\n", skip_dashes(arg));
             usage_rev_parse();
+            free(args);
+            free(path_flags);
             return 129;
         }
         path_flags[nargs] = (char)paths;
@@ -10697,8 +10756,11 @@ static int cmd_rev_parse(int argc, char **argv)
      * «--short» без аргументов, «--short a b» и «--short -- HEAD» — код 128). */
     if (short_abbrev != 0)
         verify = 1;
-    if (!verify && nargs == 0)
+    if (!verify && nargs == 0) {
+        free(args);
+        free(path_flags);
         return 0;   /* git rev-parse без аргументов ничего не печатает */
+    }
     objects_open(&store, dir);
     lazy_reset(&lazy, dir);
     if (verify) {
@@ -10711,9 +10773,14 @@ static int cmd_rev_parse(int argc, char **argv)
                 revisions++;
         }
         if (revisions != 1) {
-            if (quiet)
+            if (quiet) {
+                free(args);
+                free(path_flags);
                 return 1;
+            }
             fputs("fatal: Needed a single revision\n", stderr);
+            free(args);
+            free(path_flags);
             return 128;
         }
         for (i = 0; i < nargs; i++) {
@@ -10726,9 +10793,14 @@ static int cmd_rev_parse(int argc, char **argv)
             if (!resolve_rev(&store, NULL, &lazy, dir, args[i], hex)) {
                 if (prefix_ambiguous && !quiet)
                     prefix_ambiguous_message(&store, args[i]);
-                if (quiet)
+                if (quiet) {
+                    free(args);
+                    free(path_flags);
                     return 1;
+                }
                 fputs("fatal: Needed a single revision\n", stderr);
+                free(args);
+                free(path_flags);
                 return 128;
             }
             if (short_abbrev != 0)
@@ -10774,10 +10846,7 @@ static int cmd_rev_parse(int argc, char **argv)
     free(args);
     free(path_flags);
     lazy_release(&lazy);
-    if (store.idx_fd >= 0)
-        os_close(store.idx_fd);
-    if (store.bin_fd >= 0)
-        os_close(store.bin_fd);
+    store_free(&store);
     return 0;
 }
 
@@ -11591,7 +11660,8 @@ static void print_date(const struct ref_entry *entry, const struct fmt_seg *seg)
     if (!has)
         return;                     /* даты нет — пустое поле, как у git */
     if (seg->kind == FMT_DATE_UNIX) {
-        printf("%" PRId64, when);
+        /* формат-литерал: PRId64 склеивается препроцессором. */
+        printf("%" PRId64, when);     /* flawfinder: ignore — формат-литерал */
         return;
     }
     if (seg->kind == FMT_DATE_RAW) {
@@ -11816,6 +11886,7 @@ static int cmd_for_each_ref(int argc, char **argv)
                     fputs("error: option `format' requires a value\n",
                           stderr);
                     usage_for_each_ref();
+                    free(patterns);
                     return 129;
                 }
                 format_spec = value != NULL ? value : argv[i];
@@ -11825,6 +11896,7 @@ static int cmd_for_each_ref(int argc, char **argv)
                 if (value == NULL && ++i >= argc) {
                     fputs("error: option `sort' requires a value\n", stderr);
                     usage_for_each_ref();
+                    free(patterns);
                     return 129;
                 }
                 sort_add(value != NULL ? value : argv[i]);
@@ -11835,6 +11907,7 @@ static int cmd_for_each_ref(int argc, char **argv)
                     fputs("error: option `points-at' requires a value\n",
                           stderr);
                     usage_for_each_ref();
+                    free(patterns);
                     return 129;
                 }
                 points_at = value != NULL ? value : argv[i];
@@ -11846,6 +11919,7 @@ static int cmd_for_each_ref(int argc, char **argv)
                 if (value == NULL && ++i >= argc) {
                     fputs("error: option `count' requires a value\n", stderr);
                     usage_for_each_ref();
+                    free(patterns);
                     return 129;
                 }
                 if (value == NULL)
@@ -11855,6 +11929,7 @@ static int cmd_for_each_ref(int argc, char **argv)
                     fprintf(stderr,
                             "error: invalid --count argument: `%s'\n", value);
                     usage_for_each_ref();
+                    free(patterns);
                     return 129;
                 }
                 count = option_number(value, &ok);
@@ -11863,6 +11938,7 @@ static int cmd_for_each_ref(int argc, char **argv)
                     fputs("error: option `count' expects an integer value "
                           "with an optional k/m/g suffix\n", stderr);
                     usage_for_each_ref();
+                    free(patterns);
                     return 129;
                 }
                 count_set = 1;
@@ -11870,6 +11946,7 @@ static int cmd_for_each_ref(int argc, char **argv)
             }
             fprintf(stderr, "error: unknown option `%s'\n", skip_dashes(arg));
             usage_for_each_ref();
+            free(patterns);
             return 129;
         }
         patterns[npatterns++] = arg;
@@ -11955,10 +12032,7 @@ static int cmd_for_each_ref(int argc, char **argv)
     free(all_ref_names);
     all_ref_names = NULL;
     all_ref_names_count = 0;
-    if (store.idx_fd >= 0)
-        os_close(store.idx_fd);
-    if (store.bin_fd >= 0)
-        os_close(store.bin_fd);
+    store_free(&store);
     return 0;
 }
 
@@ -12481,6 +12555,7 @@ static int cmd_rev_list(int argc, char **argv)
                     fputs("error: option `max-count' requires a value\n",
                           stderr);
                     usage_rev_list();
+                    free(revs);
                     return 129;
                 }
                 number = value != NULL ? value : argv[i];
@@ -12491,6 +12566,7 @@ static int cmd_rev_list(int argc, char **argv)
                     if (!ok) {
                         fprintf(stderr, "fatal: '%s': not an integer\n",
                                 number);
+                        free(revs);
                         return 128;
                     }
                 }
@@ -12504,6 +12580,7 @@ static int cmd_rev_list(int argc, char **argv)
                     if (++i >= argc) {
                         fputs("error: option `n' requires a value\n", stderr);
                         usage_rev_list();
+                        free(revs);
                         return 129;
                     }
                     number = argv[i];
@@ -12511,6 +12588,7 @@ static int cmd_rev_list(int argc, char **argv)
                 max_count = (int64_t)option_number(number, &ok);
                 if (!ok) {
                     fprintf(stderr, "fatal: '%s': not an integer\n", number);
+                    free(revs);
                     return 128;
                 }
                 continue;
@@ -12519,6 +12597,7 @@ static int cmd_rev_list(int argc, char **argv)
                 fprintf(stderr, "error: unknown option `%s'\n",
                         skip_dashes(arg));
                 usage_rev_list();
+                free(revs);
                 return 129;
             }
         }
@@ -12526,6 +12605,7 @@ static int cmd_rev_list(int argc, char **argv)
     }
     if (nrevs == 0) {
         usage_rev_list();
+        free(revs);
         return 129;
     }
     /* Срез 22: обход истории читает тела коммитов — у .git это свободные
@@ -12554,8 +12634,7 @@ static int cmd_rev_list(int argc, char **argv)
     free(excludes);
     free(revs);
     lazy_release(&lazy);
-    os_close(store.idx_fd);
-    os_close(store.bin_fd);
+    store_free(&store);
     return 0;
 }
 
@@ -12679,7 +12758,10 @@ static void log_buf_add(struct log_buf *buf, const void *data, size_t len)
 {
     if (len == 0)
         return;
-    while (buf->len + len + 1 > buf->cap) {
+    /* Инвариант буфера: data != NULL при любом cap > 0. Проверка в условии
+     * делает его видимым clang --analyze: без неё анализатор допускал
+     * cap > 0 при data == NULL и ругался на memcpy(NULL, ...). */
+    while (buf->data == NULL || buf->len + len + 1 > buf->cap) {
         buf->cap = buf->cap > 0 ? buf->cap * 2 : 128;
         buf->data = xrealloc(buf->data, buf->cap);
     }
@@ -12810,8 +12892,6 @@ static void log_format_parse(struct log_format *format, const char *fmt)
             log_seg_add(format, LOG_TEXT, "\n", 1);
             break;
         case '%':
-            log_seg_add(format, LOG_TEXT, "%", 1);
-            break;
         case '\0':
             /* «%» в конце формата: git печатает сам знак процента. */
             log_seg_add(format, LOG_TEXT, "%", 1);
@@ -13040,7 +13120,8 @@ static int log_emit(void *ctx, const char *hex, const unsigned char *body,
                        &when, &offset, &off_set);
             if (!has)
                 break;
-            length = snprintf(text, sizeof(text), "%" PRId64, when);
+            /* формат-литерал (PRI* — "lld"), граница — sizeof(text). */
+            length = snprintf(text, sizeof(text), "%" PRId64, when);  /* flawfinder: ignore */
             log_buf_add(&block, text, (size_t)length);
             break;
         }
@@ -13151,12 +13232,14 @@ static int cmd_log(int argc, char **argv)
                     fputs("error: option `max-parents' requires a value\n",
                           stderr);
                     usage_log();
+                    free(revs);
                     return 129;
                 }
                 number = value != NULL ? value : argv[i];
                 filter.max_parents = (int64_t)option_number(number, &ok);
                 if (!ok) {
                     fprintf(stderr, "fatal: '%s': not an integer\n", number);
+                    free(revs);
                     return 128;
                 }
                 continue;
@@ -13168,12 +13251,14 @@ static int cmd_log(int argc, char **argv)
                     fputs("error: option `min-parents' requires a value\n",
                           stderr);
                     usage_log();
+                    free(revs);
                     return 129;
                 }
                 number = value != NULL ? value : argv[i];
                 filter.min_parents = (int64_t)option_number(number, &ok);
                 if (!ok) {
                     fprintf(stderr, "fatal: '%s': not an integer\n", number);
+                    free(revs);
                     return 128;
                 }
                 continue;
@@ -13185,12 +13270,14 @@ static int cmd_log(int argc, char **argv)
                     fputs("error: option `max-count' requires a value\n",
                           stderr);
                     usage_log();
+                    free(revs);
                     return 129;
                 }
                 number = value != NULL ? value : argv[i];
                 max_count = (int64_t)option_number(number, &ok);
                 if (!ok) {
                     fprintf(stderr, "fatal: '%s': not an integer\n", number);
+                    free(revs);
                     return 128;
                 }
                 continue;
@@ -13238,6 +13325,7 @@ static int cmd_log(int argc, char **argv)
                     if (++i >= argc) {
                         fputs("error: option `n' requires a value\n", stderr);
                         usage_log();
+                        free(revs);
                         return 129;
                     }
                     number = argv[i];
@@ -13245,6 +13333,7 @@ static int cmd_log(int argc, char **argv)
                 max_count = (int64_t)option_number(number, &ok);
                 if (!ok) {
                     fprintf(stderr, "fatal: '%s': not an integer\n", number);
+                    free(revs);
                     return 128;
                 }
                 continue;
@@ -13255,6 +13344,7 @@ static int cmd_log(int argc, char **argv)
                 max_count = (int64_t)option_number(arg + 1, &ok);
                 if (!ok) {
                     fprintf(stderr, "fatal: '%s': not an integer\n", arg + 1);
+                    free(revs);
                     return 128;
                 }
                 continue;
@@ -13324,8 +13414,7 @@ static int cmd_log(int argc, char **argv)
     free(revs);
     log_format_free(&format);
     lazy_release(&lazy);
-    os_close(store.idx_fd);
-    os_close(store.bin_fd);
+    store_free(&store);
     return 0;
 }
 
@@ -13549,6 +13638,10 @@ static int mb_graph_pos(const struct mb_graph *graph, const unsigned char sha[20
     size_t lo;
     size_t hi;
 
+    /* fan и oidl заводятся вместе с count (mb_graph_open) — проверка делает
+     * инвариант видимым clang --analyze (NullDereference в mb_be32). */
+    if (graph->fan == NULL || graph->oidl == NULL)
+        return 0;
     lo = first > 0 ? (size_t)mb_be32(graph->fan + 4 * (first - 1)) : 0;
     hi = (size_t)mb_be32(graph->fan + 4 * first);
     if (hi > graph->count)
@@ -13591,7 +13684,9 @@ static uint64_t mb_graph_generation(const struct mb_graph *graph,
     size_t pos;
     uint64_t gen;
 
-    if (!mb_graph_usable(graph))
+    /* cdat заводится вместе с count (mb_graph_open) — проверка делает
+     * инвариант видимым clang --analyze (NullDereference в mb_be64). */
+    if (!mb_graph_usable(graph) || graph->cdat == NULL)
         return 0;
     if (!mb_graph_pos(graph, sha, &pos))
         return 0;
@@ -13658,8 +13753,21 @@ static size_t mb_slot_hash(const unsigned char sha[20], size_t cap)
 
 static void mb_slots_alloc(struct mb_walk *walk, size_t cap)
 {
-    walk->slots = xmalloc(cap * sizeof(*walk->slots));
-    memset(walk->slots, 0, cap * sizeof(*walk->slots));
+    size_t bytes;
+
+    /* Ёмкость таблицы — степень двойки от 64 и растёт вдвое, поэтому
+     * cap * sizeof(*slots) не переполняет size_t. Проверка делает это
+     * видимым clang --analyze: без неё memset(0 байт) не обнуляет таблицу и
+     * поле used читается мусором при переселении (mb_slots_grow). */
+    if (cap == 0 || cap > (size_t)-1 / sizeof(*walk->slots))
+        fatal("mb_walk: bad slot capacity");
+    bytes = cap * sizeof(*walk->slots);
+    /* Анализатор не выводит «cap != 0 => cap * sizeof != 0» для
+     * беззнакового умножения — проверка байт делает инвариант явным. */
+    if (bytes == 0)
+        fatal("mb_walk: bad slot capacity");
+    walk->slots = xmalloc(bytes);
+    memset(walk->slots, 0, bytes);
     walk->slots_cap = cap;
 }
 
@@ -13729,7 +13837,8 @@ static int mb_graph_fill(struct mb_walk *walk, size_t idx)
     uint64_t word;
     size_t pos;
 
-    if (!mb_graph_usable(graph))
+    if (!mb_graph_usable(graph) || graph->cdat == NULL
+        || graph->oidl == NULL)
         return 0;
     if (!mb_graph_pos(graph, walk->slots[idx].sha, &pos))
         return 0;
@@ -13961,6 +14070,11 @@ static int ancestry_reach(struct store *store, struct mb_graph *graph,
             unsigned char up_sha[20];
             size_t up;
 
+            /* Арена родителей заведена, как только у узла появился хоть один
+             * родитель (mb_par_add); проверка делает инвариант
+             * «par_count > 0 => walk.par != NULL» видимым clang --analyze. */
+            if (walk.par == NULL)
+                break;
             memcpy(up_sha, walk.par + 20 * (base + i), 20);
             up = mb_node_get(&walk, up_sha);
             if ((walk.slots[up].marks & MB_SEEN) != 0)
@@ -14046,6 +14160,11 @@ static size_t merge_bases(struct store *store, struct mb_graph *graph,
             unsigned char up_sha[20];
             size_t up;
 
+            /* Арена родителей заведена, как только у узла появился хоть один
+             * родитель (mb_par_add); проверка делает инвариант
+             * «par_count > 0 => walk.par != NULL» видимым clang --analyze. */
+            if (walk.par == NULL)
+                break;
             memcpy(up_sha, walk.par + 20 * (base + i), 20);
             up = mb_node_get(&walk, up_sha);
             if ((walk.slots[up].marks & cur) == cur)
@@ -14240,8 +14359,7 @@ static int cmd_merge_base(int argc, char **argv)
         i = ancestry_reach(&store, &graph, bin_one, bin_two);
         mb_graph_close(&graph);
         lazy_release(&lazy);
-        os_close(store.idx_fd);
-        os_close(store.bin_fd);
+        store_free(&store);
         return i ? 0 : 1;
     }
     found = merge_bases(&store, &graph, bin_one, bin_two, &bases);
@@ -14260,8 +14378,7 @@ static int cmd_merge_base(int argc, char **argv)
     if (fflush(stdout) != 0)
         fatal("write error: %s", strerror(errno));
     lazy_release(&lazy);
-    os_close(store.idx_fd);
-    os_close(store.bin_fd);
+    store_free(&store);
     return found > 0 ? 0 : 1;   /* общих предков нет — у git код 1 */
 }
 
@@ -14641,8 +14758,7 @@ bad:
     free(revs);
     log_format_free(&format);
     lazy_release(&lazy);
-    os_close(store.idx_fd);
-    os_close(store.bin_fd);
+    store_free(&store);
     return 0;
 }
 
@@ -14825,6 +14941,7 @@ static int cmd_ls_tree(int argc, char **argv)
 
                     store_lookup(&store, oid, &blob);
                     if (blob.found == 1)
+                        /* flawfinder: ignore — формат-литерал (PRI* — "llu"), граница sizeof */
                         snprintf(size_text, sizeof(size_text),
                                  "%" PRIu64, blob.size);
                     else
@@ -14847,8 +14964,7 @@ static int cmd_ls_tree(int argc, char **argv)
     if (fflush(stdout) != 0)
         fatal("write error: %s", strerror(errno));
     lazy_release(&lazy);
-    os_close(store.idx_fd);
-    os_close(store.bin_fd);
+    store_free(&store);
     return 0;
 }
 
@@ -14965,7 +15081,8 @@ static void ref_fail(int ctx, const char *name, const char *fmt, ...)
     else
         fputs("fatal: ", stderr);
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    /* ref_fail вызывается только с литералами форматной строки. */
+    vfprintf(stderr, fmt, ap);        /* flawfinder: ignore — формат-литерал */
     va_end(ap);
     fputc('\n', stderr);
 }
@@ -15027,7 +15144,8 @@ static void write_atomic_component(const char *dir, const char *path,
     size_t done = 0;
     int fd;
 
-    sprintf(tmp, "%s/.mgtmp.%ld.%lu", dir, (long)os_pid(), ++write_seq);
+    snprintf(tmp, strlen(dir) + 48, "%s/.mgtmp.%ld.%lu", dir,
+             (long)os_pid(), ++write_seq);
     mkdir_parents(path);
     fd = os_open(tmp, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_TRUNC, 0666);
     if (fd < 0)
@@ -15129,7 +15247,7 @@ static char *path_absolute(const char *path)
         if (os_getcwd(cwd, sizeof(cwd)) == NULL)
             return xstrdup(path);
         joined = xmalloc(strlen(cwd) + strlen(path) + 2);
-        sprintf(joined, "%s/%s", cwd, path);
+        snprintf(joined, strlen(cwd) + strlen(path) + 2, "%s/%s", cwd, path);
     }
     copy = xstrdup(joined);
     free(joined);
@@ -15285,7 +15403,7 @@ static int git_path_prepare(const char *dir, const char *name, int ctx,
 
                 need = strlen(git_refs_abs()) + strlen(name) + 8;
                 lock_abs = xmalloc(need);
-                sprintf(lock_abs, "%s/%s.lock", git_refs_abs(), name);
+                snprintf(lock_abs, need, "%s/%s.lock", git_refs_abs(), name);
                 lock_rel = path_relative_to_cwd(lock_abs);
                 ref_fail(ctx, shown, "cannot lock ref '%s': unable to create "
                          "lock file %s; non-directory in the way", shown,
@@ -15349,8 +15467,8 @@ static int ref_lock_take(const char *dir, const char *name, int ctx,
     need = strlen(git_refs_abs()) + strlen(name) + 16;
     lock->ref_path = xmalloc(need);
     lock->lock_path = xmalloc(need);
-    sprintf(lock->ref_path, "%s/%s", git_refs_abs(), name);
-    sprintf(lock->lock_path, "%s/%s.lock", git_refs_abs(), name);
+    snprintf(lock->ref_path, need, "%s/%s", git_refs_abs(), name);
+    snprintf(lock->lock_path, need, "%s/%s.lock", git_refs_abs(), name);
     fd = os_open(lock->lock_path, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_EXCL, 0666);
     if (fd < 0) {
         git_lock_failed(ctx, shown, lock->lock_path, 1);
@@ -15446,7 +15564,8 @@ static int packed_lock_take(int ctx)
     int fd;
 
     packed_lock_held.path = xmalloc(strlen(git_refs_abs()) + 24);
-    sprintf(packed_lock_held.path, "%s/packed-refs.lock", git_refs_abs());
+    snprintf(packed_lock_held.path, strlen(git_refs_abs()) + 24,
+             "%s/packed-refs.lock", git_refs_abs());
     fd = os_open(packed_lock_held.path, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_EXCL, 0666);
     if (fd < 0) {
         git_lock_failed(ctx, NULL, packed_lock_held.path, 0);
@@ -15492,7 +15611,8 @@ static void packed_write(const char *dir, const void *data, size_t len,
         exit(ctx == REF_CTX_DELETE ? 1 : 128);
     }
     target = xmalloc(strlen(git_refs_abs()) + 24);
-    sprintf(target, "%s/packed-refs", git_refs_abs());
+    snprintf(target, strlen(git_refs_abs()) + 24, "%s/packed-refs",
+             git_refs_abs());
     while (done < len) {
         long n = os_write(packed_lock_held.fd, (const char *)data + done,
                           len - done);
@@ -15658,8 +15778,15 @@ static unsigned char *object_payload(int type, const unsigned char *body,
         fatal("obj_header_encode failed (type %d)", type);
     buf = xmalloc((size_t)hlen + (size_t)len);
     memcpy(buf, header, (size_t)hlen);
-    if (len > 0)
+    if (len > 0) {
+        /* Инвариант вызывающих: у тела длины > 0 есть буфер (так его отдают
+         * bundle_load и git_object_load). Проверка видна clang --analyze и
+         * заодно ловит нарушение инварианта в рантайме. */
+        if (body == NULL)
+            fatal("object_payload: empty body pointer with %llu bytes",
+                  (unsigned long long)len);
         memcpy(buf + hlen, body, (size_t)len);
+    }
     *out_len = (uint64_t)hlen + len;
     return buf;
 }
@@ -15699,8 +15826,8 @@ static void git_loose_write(int type, const unsigned char *body, uint64_t len,
     git_objects_subdir(dir_path);
     object_path = join_path(dir_path, hex + 2);
     tmp_path = xmalloc(strlen(dir_path) + 48);
-    sprintf(tmp_path, "%s/tmp_obj_%ld_%lu", dir_path, (long)os_pid(),
-            ++obj_tmp_seq);
+    snprintf(tmp_path, strlen(dir_path) + 48, "%s/tmp_obj_%ld_%lu", dir_path,
+             (long)os_pid(), ++obj_tmp_seq);
     fd = os_open(tmp_path, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_TRUNC, 0444);
     if (fd < 0) {
         free(tmp_path);
@@ -15825,6 +15952,24 @@ static void store_close(struct store *store)
         os_close(store->idx_fd);
     if (store->bin_fd >= 0)
         os_close(store->bin_fd);
+    store->idx_fd = -1;
+    store->bin_fd = -1;
+}
+
+/* Закрыть хранилище и освободить его буферы: у .git это пустышки xmalloc(1)
+ * из objects_open/store_open_writable, у своего хранилища — содержимое
+ * objects.idx, таблица строк и список ключей. Без освобождения LeakSanitizer
+ * и clang --analyze (unix.Malloc) видят их утечкой до выхода процесса; прежние
+ * ручные free(...) у мест закрытия заменены одним вызовом store_free. */
+static void store_free(struct store *store)
+{
+    store_close(store);
+    free(store->idx_path);
+    free(store->bin_path);
+    free(store->idx);
+    free(store->table);
+    free(store->sorted_keys);
+    memset(store, 0, sizeof(*store));
     store->idx_fd = -1;
     store->bin_fd = -1;
 }
@@ -16105,7 +16250,7 @@ static int cmd_mktree(int argc, char **argv)
         mktree_flush(&store, items, 0);
         free(items);
         free(input);
-        store_close(&store);
+        store_free(&store);
         return 0;
     }
     while (pos < input_len) {
@@ -16146,13 +16291,11 @@ static int cmd_mktree(int argc, char **argv)
     /* Хвост без разделителя — последнее дерево. В batch-режиме оно
      * печатается, только если в нём что-то есть: у git пустой хвост после
      * завершающей пустой строки второго дерева не даёт (C8, D6). */
-    if (count > 0) {
-        mktree_flush(&store, items, count);
-        count = 0;
-    }
+    if (count > 0)
+        mktree_flush(&store, items, count);     /* хвост — последнее дерево */
     free(items);
     free(input);
-    store_close(&store);
+    store_free(&store);
     return 0;
 }
 
@@ -16220,9 +16363,10 @@ static long local_tz_offset(int64_t when)
      * случай отказа — смещение тогда 0, как у UTC. */
     (void)os_localtime(when, &local);
     (void)os_gmtime(when, &utc);
-    diff = (long)((local.tm_hour - utc.tm_hour) * 3600
-                       + (local.tm_min - utc.tm_min) * 60
-                       + (local.tm_sec - utc.tm_sec));
+    /* Считаем в long, а не в int (bugprone-misplaced-widening-cast). */
+    diff = (long)(local.tm_hour - utc.tm_hour) * 3600
+           + (long)(local.tm_min - utc.tm_min) * 60
+           + (long)(local.tm_sec - utc.tm_sec);
 
     if (diff > 20L * 3600)
         diff -= 24L * 3600;
@@ -16857,7 +17001,7 @@ static int cmd_commit_tree(int argc, char **argv)
     object_sha_hex(OBJ_COMMIT, body.data, (uint64_t)body.len, hex);
     printf("%s\n", hex);
     object_write(&store, OBJ_COMMIT, body.data, (uint64_t)body.len, hex);
-    store_close(&store);
+    store_free(&store);
     free(raw_message);
     return 0;
 }
@@ -17107,12 +17251,16 @@ static void reflog_who(struct commit_ident *out)
             if (value == NULL)
                 value = cfg_get("user.name");
         }
-        if (value == NULL || value[0] == '\0') {
-            char *auto_name = ident_auto_name();
+        {
+            char *auto_name = NULL;
 
-            value = auto_name != NULL ? auto_name : "unknown";
+            if (value == NULL || value[0] == '\0') {
+                auto_name = ident_auto_name();
+                value = auto_name != NULL ? auto_name : "unknown";
+            }
+            cached.name = ident_clean_name(value);
+            free(auto_name);   /* ident_clean_name сделал свою копию */
         }
-        cached.name = ident_clean_name(value);
         env = getenv("GIT_COMMITTER_EMAIL");
         if (env == NULL || env[0] == '\0')
             env = getenv("EMAIL");
@@ -17515,6 +17663,10 @@ static void change_apply(const char *dir, const struct ref_change *change,
  * напечатан, код выхода — в *code. Порядок проверок как у git: сначала
  * состояние ссылки (create на существующую, сверка старого значения), затем
  * наличие объекта (пробы AR, AS, AJ, AL1). */
+/* MG_LEAK_OK: change_check ничего не выделяет и не владеет памятью —
+ * change->name и change->target освобождает вызывающий (update_ref_one,
+ * ветка «change_check != 0»). clang --analyze видит «потенциальную утечку» на
+ * раннем return -1 из-за потери связи указателя с вызывающим (долг D-9). */
 static int change_check(struct store *store, struct lazy_refs *lazy,
                         const char *dir, struct ref_change *change, int ctx,
                         int *code)
@@ -18535,8 +18687,7 @@ static int cmd_update_ref(int argc, char **argv)
         else
             rc = update_ref_stdin(&store, &lazy, dir, reason, no_deref);
         lazy_release(&lazy);
-        os_close(store.idx_fd);
-        os_close(store.bin_fd);
+        store_free(&store);
         return rc;
     }
     /* -z без --stdin — usage и 129, как у git (E8, F22); -0 без --stdin —
@@ -18560,8 +18711,7 @@ static int cmd_update_ref(int argc, char **argv)
         rc = update_ref_one(&store, &lazy, dir, 1, args[0], NULL,
                             nargs == 2 ? args[1] : NULL, reason, no_deref);
         lazy_release(&lazy);
-        os_close(store.idx_fd);
-        os_close(store.bin_fd);
+        store_free(&store);
         return rc;
     }
     if (nargs != 2 && nargs != 3) {
@@ -18573,8 +18723,7 @@ static int cmd_update_ref(int argc, char **argv)
     rc = update_ref_one(&store, &lazy, dir, 0, args[0], args[1],
                         nargs == 3 ? args[2] : NULL, reason, no_deref);
     lazy_release(&lazy);
-    os_close(store.idx_fd);
-    os_close(store.bin_fd);
+    store_free(&store);
     return rc;
 }
 
@@ -19113,12 +19262,7 @@ static int cmd_pack_refs(int argc, char **argv)
         free(final[i].name);
     free(final);
     free(peel_buf);
-    os_close(store.idx_fd);
-    os_close(store.bin_fd);
-    free(store.idx);
-    free(store.table);
-    free(store.idx_path);
-    free(store.bin_path);
+    store_free(&store);
     return 0;
 }
 
@@ -20266,7 +20410,7 @@ static int cmd_fast_import(int argc, char **argv)
         fi_print_stats(n_blobs, n_trees, n_commits, branch_count,
                        branch_count, input_len);
     lazy_release(&lazy);
-    store_close(&store);
+    store_free(&store);
     for (i = 0; i < (int)branch_count; i++)
         free(branches[i].name);
     free(branches);
@@ -20320,8 +20464,12 @@ static void count_size_field(int human, uint64_t bytes, char *out,
 {
     if (human)
         count_humanise(bytes, out, out_size);
-    else
-        snprintf(out, out_size, "%" PRIuMAX, (uintmax_t)(bytes / 1024));
+    else {
+        uintmax_t value = (uintmax_t)(bytes / 1024);
+
+        /* формат-литерал (PRIuMAX — "ju"), граница — out_size вызывающего. */
+        snprintf(out, out_size, "%" PRIuMAX, value);  /* flawfinder: ignore */
+    }
 }
 
 static void count_print(int verbose, int human, uint64_t count,
@@ -20404,8 +20552,9 @@ static void count_packs(const char *root, uint64_t *in_pack, uint64_t *packs,
                 continue;
             }
             pack_path = xmalloc(strlen(pack_dir) + name_len + 8);
-            sprintf(pack_path, "%s/%.*s.pack", pack_dir, (int)(name_len - 4),
-                    file->d_name);
+            snprintf(pack_path, strlen(pack_dir) + name_len + 8,
+                     "%s/%.*s.pack", pack_dir, (int)(name_len - 4),
+                     file->d_name);
             idx_content = read_path(idx_path, &idx_len);
             if (idx_content != NULL) {
                 *in_pack += count_idx_objects(idx_content, idx_len);
@@ -20519,13 +20668,7 @@ static void count_objects_store(int verbose, int human)
     store_open(&store, store_dir(), 0);
     count = (uint64_t)store.idx_lines;
     bytes = store.bin_len;
-    os_close(store.idx_fd);
-    os_close(store.bin_fd);
-    free(store.idx);
-    free(store.table);
-    free(store.idx_path);
-    free(store.bin_path);
-    free(store.sorted_keys);
+    store_free(&store);
     count_print(verbose, human, count, bytes, 0, 0, 0, 0, 0, 0);
 }
 
@@ -20567,10 +20710,8 @@ static int cmd_count_objects(int argc, char **argv)
                     verbose = 1;
                 } else if (*c == 'H') {
                     human = 1;
-                } else if (*c == 'h') {
-                    usage_count_objects();
-                    return 129;
                 } else {
+                    /* и «h», и любой незнакомый флаг — usage и 129 */
                     usage_count_objects();
                     return 129;
                 }
@@ -21521,13 +21662,7 @@ static int cmd_fsck(int argc, char **argv)
     fsck_set_free(&ctx.bad);
     fsck_set_free(&ctx.missing);
     free(ctx.queue);
-    os_close(store.idx_fd);
-    os_close(store.bin_fd);
-    free(store.idx);
-    free(store.table);
-    free(store.idx_path);
-    free(store.bin_path);
-    free(store.sorted_keys);
+    store_free(&store);
     return ctx.errors;
 }
 
@@ -21612,7 +21747,7 @@ static char *mg_config_path(void)
 
 static char *mg_text_copy(const char *text, size_t len)
 {
-    char *out = xmalloc(len + 1);
+    char *out = xmalloc(xstr_size(len));
 
     if (len > 0)
         memcpy(out, text, len);
@@ -21987,13 +22122,14 @@ static void mg_config_append(const char *name, const char *url)
     bytebuf_add(&out, "\"]\n\turl = ", 10);
     mg_value_write(&out, url, mg_value_quoted(url));
     fetch = xmalloc(strlen(name) + 64);
-    sprintf(fetch, "+refs/heads/*:refs/remotes/%s/*", name);
+    snprintf(fetch, strlen(name) + 64, "+refs/heads/*:refs/remotes/%s/*",
+             name);
     bytebuf_add(&out, "\n\tfetch = ", 10);
     mg_value_write(&out, fetch, mg_value_quoted(fetch));
     bytebuf_add(&out, "\n", 1);
     free(fetch);
     lock = xmalloc(strlen(path) + 6);
-    sprintf(lock, "%s.lock", path);
+    snprintf(lock, strlen(path) + 6, "%s.lock", path);
     fd = os_open(lock, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_EXCL, 0666);
     if (fd < 0) {
         char *shown = mg_path_display(path);
@@ -22386,7 +22522,7 @@ static char *mg_join_cwd(const char *path)
     if (os_getcwd(cwd, sizeof(cwd)) == NULL)
         return xstrdup(path);
     out = xmalloc(strlen(cwd) + strlen(path) + 2);
-    sprintf(out, "%s/%s", cwd, path);
+    snprintf(out, strlen(cwd) + strlen(path) + 2, "%s/%s", cwd, path);
     return out;
 }
 
@@ -22721,7 +22857,7 @@ static void bundle_add_glob(struct refset *set, const char *pattern,
         full = xstrdup(pattern);
     } else {
         full = xmalloc(strlen(pattern) + 6);
-        sprintf(full, "refs/%s", pattern);
+        snprintf(full, strlen(pattern) + 6, "refs/%s", pattern);
     }
     for (i = 0; i < set->count; i++) {
         struct ref_entry *entry = &set->items[i];
@@ -23052,7 +23188,7 @@ static void bundle_write(const char *file, const unsigned char *data,
     size_t done = 0;
     int fd;
 
-    sprintf(lock, "%s.lock", absolute);
+    snprintf(lock, strlen(absolute) + 6, "%s.lock", absolute);
     fd = os_open(lock, OS_OPEN_WRITE | OS_OPEN_CREATE | OS_OPEN_EXCL, 0666);
     if (fd < 0) {
         fprintf(stderr, "fatal: Unable to create '%s': %s\n", lock,
@@ -23494,10 +23630,8 @@ static int cmd_bundle_verify(struct store *store, int argc, char **argv)
              * пропускается (проба C: обрезанный файл — «0 refs» и код 0). */
             break;
         }
-        if (end == pos) {
-            pos = end + 1;      /* пустая строка: дальше ПАК */
+        if (end == pos)         /* пустая строка: дальше ПАК */
             break;
-        }
         {
             int prereq = 0;
             char sha[41];
@@ -23655,10 +23789,8 @@ static int bundle_header_lines(const char *file, struct bundle_line **refs,
             end++;
         if (end >= (size_t)len)
             break;              /* хвост без перевода строки не разбирается */
-        if (end == pos) {
-            pos = end + 1;      /* пустая строка: дальше ПАК */
+        if (end == pos)         /* пустая строка: дальше ПАК */
             break;
-        }
         if (!bundle_parse_line(content + pos, end - pos, &prereq, sha,
                                &name)) {
             fprintf(stderr, "error: unrecognized header: %.*s (%d)\n",
@@ -24219,9 +24351,14 @@ static void peer_begin(struct peer *peer, const char *spec, int is_dst)
             char *found = git_dir_at(open_path);
 
             if (found != NULL) {
+                char *common_dir = common_dir_for(found);
+
                 peer->kind = PEER_GIT;
                 peer->git_dir = path_absolute(found);
-                peer->common = path_absolute(common_dir_for(found));
+                /* common_dir_for отдаёт свою копию, path_absolute делает ещё
+                 * одну — промежуточную освобождаем (unix.Malloc). */
+                peer->common = path_absolute(common_dir);
+                free(common_dir);
                 peer->refs_dir = peer->common;
                 /* Рабочее дерево — каталог, отличный от каталога
                  * метаданных: у голого репозитория каталог один. Срез 71:
@@ -24271,12 +24408,7 @@ static void peer_free(struct peer *peer)
     free(peer->git_dir);
     free(peer->common);
     if (peer->store_opened) {
-        store_close(&peer->store);
-        free(peer->store.idx_path);
-        free(peer->store.bin_path);
-        free(peer->store.idx);
-        free(peer->store.table);
-        free(peer->store.sorted_keys);
+        store_free(&peer->store);
         peer->store_opened = 0;
     }
     memset(peer, 0, sizeof(*peer));
@@ -24405,8 +24537,13 @@ static char *refspec_target(const char *pattern, const char *middle,
     prefix_len = (size_t)(star - pattern);
     out = xmalloc(strlen(pattern) + middle_len + 1);
     memcpy(out, pattern, prefix_len);
-    memcpy(out + prefix_len, middle, middle_len);
-    strcpy(out + prefix_len + middle_len, star + 1);
+    /* middle бывает NULL при middle_len == 0 (совпадение с пустой
+     * серединой): memcpy(NULL, ...) с нулём формально UB, поэтому под
+     * условием. Хвост шаблона копируется memcpy с точной длиной — strcpy
+     * здесь не нужен (flawfinder: strcpy -> memcpy). */
+    if (middle_len > 0)
+        memcpy(out + prefix_len, middle, middle_len);
+    memcpy(out + prefix_len + middle_len, star + 1, strlen(star + 1) + 1);
     return out;
 }
 
@@ -24617,7 +24754,8 @@ static void transport_line_put(char code, const char *summary,
         fprintf(stderr, "%s -> %s", remote, local);
     }
     if (note != NULL)
-        fprintf(stderr, note_gap == 2 ? "  (%s)" : " (%s)", note);
+        /* обе ветви тернарника — формат-литералы, note идёт аргументом. */
+        fprintf(stderr, note_gap == 2 ? "  (%s)" : " (%s)", note);  /* flawfinder: ignore */
     fputc('\n', stderr);
 }
 
@@ -24650,14 +24788,18 @@ static char *fetch_head_desc(const char *refname, const char *spec)
     char *out = xmalloc(strlen(refname) + strlen(spec) + 32);
 
     if (strncmp(refname, "refs/heads/", 11) == 0)
-        sprintf(out, "branch '%s' of %s", refname + 11, spec);
+        snprintf(out, strlen(refname) + strlen(spec) + 32,
+                 "branch '%s' of %s", refname + 11, spec);
     else if (strncmp(refname, "refs/tags/", 10) == 0)
-        sprintf(out, "tag '%s' of %s", refname + 10, spec);
+        snprintf(out, strlen(refname) + strlen(spec) + 32,
+                 "tag '%s' of %s", refname + 10, spec);
     else if (strncmp(refname, "refs/remotes/", 13) == 0)
-        sprintf(out, "remote-tracking branch '%s' of %s",
-                refname + 13, spec);
+        snprintf(out, strlen(refname) + strlen(spec) + 32,
+                 "remote-tracking branch '%s' of %s",
+                 refname + 13, spec);
     else
-        sprintf(out, "'%s' of %s", refname, spec);
+        snprintf(out, strlen(refname) + strlen(spec) + 32, "'%s' of %s",
+                 refname, spec);
     return out;
 }
 
@@ -26094,6 +26236,7 @@ static int cmd_fetch(int argc, char **argv)
     }
     free(tags);
     free(refargs);
+    free(display_spec);
     bundle_objs_free(&objs);
     transfer_free(&xfer);
     free(local.items);
@@ -26107,12 +26250,7 @@ static int cmd_fetch(int argc, char **argv)
     free(peer.entries);
     free(peer.file);
     peer_free(&peer);
-    store_close(&store);
-    free(store.idx_path);
-    free(store.bin_path);
-    free(store.idx);
-    free(store.table);
-    free(store.sorted_keys);
+    store_free(&store);
     return failed ? 1 : 0;
 
 fail_128:
@@ -26615,13 +26753,16 @@ static void hook_env_build(struct hook_env *env, const char *gitdir,
         char *value;
 
         value = xmalloc(strlen(quarantine) + 32);
-        sprintf(value, "GIT_OBJECT_DIRECTORY=%s", quarantine);
+        snprintf(value, strlen(quarantine) + 32, "GIT_OBJECT_DIRECTORY=%s",
+                 quarantine);
         hook_env_push(env, value);
         value = xmalloc(strlen(quarantine) + 32);
-        sprintf(value, "GIT_QUARANTINE_PATH=%s", quarantine);
+        snprintf(value, strlen(quarantine) + 32, "GIT_QUARANTINE_PATH=%s",
+                 quarantine);
         hook_env_push(env, value);
         value = xmalloc(strlen(gitdir) + 48);
-        sprintf(value, "GIT_ALTERNATE_OBJECT_DIRECTORIES=%s/./objects", gitdir);
+        snprintf(value, strlen(gitdir) + 48,
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES=%s/./objects", gitdir);
         hook_env_push(env, value);
     }
     if (push_option)
@@ -26741,10 +26882,8 @@ static int hook_run(struct push_hooks *hooks, const char *name,
 
             if (got_bytes > 0) {
                 remote_put_bytes(chunk, (size_t)got_bytes);
-            } else if (got_bytes == 0) {
-                os_close(sp.out_fd);
-                sp.out_fd = -1;
-            } else if (errno != EINTR && errno != EAGAIN) {
+            } else if (got_bytes == 0
+                       || (errno != EINTR && errno != EAGAIN)) {
                 os_close(sp.out_fd);
                 sp.out_fd = -1;
             }
@@ -26796,7 +26935,8 @@ static char *quarantine_create(struct push_hooks *hooks)
 {
     char *path = xmalloc(strlen(hooks->gitdir) + 64);
 
-    sprintf(path, "%s/./objects/tmp_objdir-incoming-XXXXXX", hooks->gitdir);
+    snprintf(path, strlen(hooks->gitdir) + 64,
+             "%s/./objects/tmp_objdir-incoming-XXXXXX", hooks->gitdir);
     if (os_mkdtemp(path) != 0) {
         int saved = errno;
 
@@ -27624,12 +27764,7 @@ static int cmd_push(int argc, char **argv)
     free(peer.entries);
     free(peer.file);
     peer_free(&peer);
-    store_close(&store);
-    free(store.idx_path);
-    free(store.bin_path);
-    free(store.idx);
-    free(store.table);
-    free(store.sorted_keys);
+    store_free(&store);
     return failed ? 1 : 0;
 }
 
@@ -28770,7 +28905,7 @@ static void gc_doomed_packs(const char *pack_dir, const char *keep_hex,
         if (gc_list_has(doomed, base))
             continue;
         keep = xmalloc(strlen(pack_dir) + 64);
-        sprintf(keep, "%s/%s.keep", pack_dir, base);
+        snprintf(keep, strlen(pack_dir) + 64, "%s/%s.keep", pack_dir, base);
         if (os_stat(keep, &st) == 0 && os_is_reg(&st)) {
             free(keep);
             continue;
@@ -28779,7 +28914,7 @@ static void gc_doomed_packs(const char *pack_dir, const char *keep_hex,
         /* .idx без своего .pack — мусор, git его сносит (проба D9);
          * такой базы в списке по .pack не было. */
         pack = xmalloc(strlen(pack_dir) + 64);
-        sprintf(pack, "%s/%s.pack", pack_dir, base);
+        snprintf(pack, strlen(pack_dir) + 64, "%s/%s.pack", pack_dir, base);
         orphan = os_stat(pack, &st) != 0 || !os_is_reg(&st);
         free(pack);
         if (orphan && item->d_name[45] != '.')
@@ -28811,7 +28946,8 @@ static void gc_delete_packs(const char *pack_dir, const struct mg_list *doomed,
                           + strlen(suffixes[k]) + 2;
             char *path = xmalloc(need);
 
-            sprintf(path, "%s/%s%s", pack_dir, doomed->items[i], suffixes[k]);
+            snprintf(path, need, "%s/%s%s", pack_dir, doomed->items[i],
+                     suffixes[k]);
             if (os_unlink(path) != 0 && errno != ENOENT)
                 fatal("cannot delete '%s': %s", path, strerror(errno));
             free(path);
@@ -28925,7 +29061,8 @@ static void gc_skip_kept(struct bundle_objs *objs, const char *pack_dir,
         if (slash == NULL || strlen(slash + 1) != 49)
             continue;
         keep = xmalloc(strlen(pack_dir) + 64);
-        sprintf(keep, "%s/%.45s.keep", pack_dir, slash + 1);
+        snprintf(keep, strlen(pack_dir) + 64, "%s/%.45s.keep", pack_dir,
+                 slash + 1);
         if (os_stat(keep, &st) != 0 || !os_is_reg(&st)) {
             free(keep);
             continue;
@@ -29112,8 +29249,8 @@ static void gc_cruft_packed(struct bundle_objs *objs,
         pack_when = (int64_t)st.mtime;
         count = git_idx_names(&git_packs[p]);
         mtimes_path = xmalloc(strlen(idx_path) + 8);
-        sprintf(mtimes_path, "%.*s.mtimes", (int)(strlen(idx_path) - 4),
-                idx_path);
+        snprintf(mtimes_path, strlen(idx_path) + 8, "%.*s.mtimes",
+                 (int)(strlen(idx_path) - 4), idx_path);
         if (count > 0) {
             mtimes = xmalloc((size_t)count * sizeof(*mtimes));
             if (!gc_mtimes_read(mtimes_path, (size_t)count, mtimes)) {
@@ -29547,12 +29684,10 @@ static void reflog_expire_file(struct reflog_expire *cfg, const char *root,
                                 && fsck_set_has(cfg->reachable, new_hex)));
             expired = reflog_entry_expired(cfg, when, reachable);
         }
-        if (expired) {
-            pruned++;
-        } else if (!parsed) {
-            /* Строка, которую git не разобрал, при ПЕРЕЗАПИСИ журнала
-             * теряется (проба T, случай z3: «<old>  <new>  <Имя> <адрес>  ts
-             * tz» с двойными пробелами — файл после expire пуст). */
+        /* Строка, которую git не разобрал, при ПЕРЕЗАПИСИ журнала теряется
+         * (проба T, случай z3: «<old>  <new>  <Имя> <адрес>  ts tz» с
+         * двойными пробелами — файл после expire пуст), как и истёкшая. */
+        if (expired || !parsed) {
             pruned++;
         } else {
             /* Перезапись нормализует строку: у записи БЕЗ сообщения git
@@ -29628,7 +29763,10 @@ static void reflog_expire_walk(struct reflog_expire *cfg, const char *root,
         names[count++] = xstrdup(item->d_name);
     }
     os_closedir(dir);
-    qsort(names, count, sizeof(*names), reflog_name_cmp);
+    /* qsort(NULL, 0, ...) формально UB, а пустой каталог — это нечего
+     * сортировать (clang --analyze: NonNullParamChecker). */
+    if (count > 1)
+        qsort(names, count, sizeof(*names), reflog_name_cmp);
     for (i = 0; i < count; i++) {
         char *child = join_path(path, names[i]);
         struct os_stat st;
@@ -29872,12 +30010,7 @@ static int cmd_reflog(int argc, char **argv)
         for (k = 0; k < set.count; k++)
             free(set.items[k].name);
         free(set.items);
-        store_close(&store);
-        free(store.idx_path);
-        free(store.bin_path);
-        free(store.idx);
-        free(store.table);
-        free(store.sorted_keys);
+        store_free(&store);
         free(refs);
         return 0;
     }
@@ -29889,7 +30022,7 @@ named_refs:
         if (os_lstat(path, &st) != 0) {
             char *alt = xmalloc(strlen(refs[i]) + 16);
 
-            sprintf(alt, "refs/heads/%s", refs[i]);
+            snprintf(alt, strlen(refs[i]) + 16, "refs/heads/%s", refs[i]);
             free(path);
             path = reflog_path_of(reflog_logs_root(0), alt);
             free(alt);
@@ -30204,11 +30337,7 @@ static int cmd_gc(int argc, char **argv)
     free(cruft_pack.buf);
     free(cruft_pack.items);
     free(pack_dir);
-    store_close(&store);
-    free(store.idx_path);
-    free(store.bin_path);
-    free(store.idx);
-    free(store.table);
+    store_free(&store);
     return 0;
 }
 
@@ -30297,7 +30426,7 @@ static int cmd_bundle_unbundle(int argc, char **argv)
                 printf("%s %s\n", refs[j].sha, refs[j].name);
     }
     peer_free(&peer);
-    store_close(&store);
+    store_free(&store);
     bundle_lines_free(refs, ref_count);
     bundle_lines_free(pre, pre_count);
     free(names);
@@ -30417,6 +30546,7 @@ int main(int argc, char **argv)
         return cmd_gc(argc, argv);
     if (strcmp(command, "reflog") == 0)
         return cmd_reflog(argc, argv);
+    /* flawfinder: ignore — формат-литерал, PROGRAM — константа сборки. */
     fprintf(stderr, PROGRAM ": unknown command '%s'\n", command);
     usage_main();
     return 129;

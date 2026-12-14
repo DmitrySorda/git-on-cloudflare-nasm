@@ -16,22 +16,27 @@ cd "$W" || exit 1
 norm() { sed "s|$W|<W>|g"; }
 run() {
     printf '### %s\n' "$*" | norm
-    out=$("$MG" "$@" </dev/null 2>&1); rc=$?
+    out=$("$MG" "$@" </dev/null 2>&1)
+    rc=$?
     printf '%s\n' "$out" | norm
     printf 'rc=%s\n' "$rc"
 }
 run_in() {
     input=$1; shift
     printf '### <in> %s\n' "$*" | norm
-    out=$(printf '%b' "$input" | "$MG" "$@" 2>&1); rc=$?
+    out=$(printf '%b' "$input" | "$MG" "$@" 2>&1)
+    rc=$?
     printf '%s\n' "$out" | norm
     printf 'rc=%s\n' "$rc"
 }
 
 # --- подготовка: репозиторий, объекты, два коммита, ссылки ---
 run init -q r
-printf 'hello\n' > r/a.txt; printf 'world\n' > r/b.txt; printf 'third\n' > r/c.txt
-H1=$("$MG" -C r hash-object -w a.txt </dev/null); H2=$("$MG" -C r hash-object -w b.txt </dev/null)
+printf 'hello\n' >r/a.txt
+printf 'world\n' >r/b.txt
+printf 'third\n' >r/c.txt
+H1=$("$MG" -C r hash-object -w a.txt </dev/null)
+H2=$("$MG" -C r hash-object -w b.txt </dev/null)
 T=$(printf '100644 blob %s\ta.txt\n100644 blob %s\tb.txt\n' "$H1" "$H2" | "$MG" -C r mktree)
 C1=$(printf 'first\n' | "$MG" -C r commit-tree "$T")
 C2=$(printf 'second\n' | "$MG" -C r commit-tree "$T" -p "$C1")

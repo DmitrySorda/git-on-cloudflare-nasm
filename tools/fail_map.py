@@ -21,7 +21,7 @@ def load_vectors():
 
 def check_names(vectors):
     names = []
-    for group, count in (("crc", 7), ("adler", 7)):
+    for group, _count in (("crc", 7), ("adler", 7)):
         names.extend("%s:%s" % (group, name) for name, *_ in vectors.VECTORS)
     names.extend("ofs:%d" % rel for rel in vectors.OFS_VECTORS)
     names.extend("sha1:%s" % name for name, _ in vectors.SHA1_VECTORS)

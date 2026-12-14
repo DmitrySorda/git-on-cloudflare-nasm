@@ -1,15 +1,32 @@
-# Базовый уровень находок анализаторов (срез 42, 2026-12-14).
+# Базовый уровень находок анализаторов (срез 44, 2026-12-15).
 # tools/analyzers.sh сравнивает факт с этими числами: рост = провал MUST.
-# Срез 43: bandit 18 → 19 и shfmt 7 → 8 — добавились файлы aarch64-kernel/tools/*.py и его скрипты, которых анализатор раньше не видел.
-# Долг D-9: разобрать известные находки и снизить базовый уровень до нуля.
-clang-analyzer 22
-clang-analyzer-leaks 14
-clang-tidy 908
-flawfinder4 37
-bandit 19
-shfmt 8
-sparse 2
-leaksanitizer 47
+# Срез 44 (долг D-9): все известные находки разобраны поштучно — настоящие
+# исправлены, ложные и «до выхода процесса» помечены в коде письменным
+# пояснением (MG_LEAK_OK) либо исключены классом в tools/analyzers.sh с
+# обоснованием. Подробности — docs/PROTOCOL.md, раздел 100 и отчёт
+# build/minigit-44-progress.md.
+#   было → стало: clang-analyzer 22→0, leaks 14→0, clang-tidy 908→35,
+#   flawfinder4 37→0, bandit 19→0, shfmt 8→1, sparse 2→0,
+#   leaksanitizer 47→15, pylint 1764→0, mypy 4→0.
+clang-analyzer 0
+clang-analyzer-leaks 0
+# clang-tidy: 30 ArrayBound (артефакт модели анализатора), 3 branch-clone
+# (намеренно одинаковые тела с разными условиями), 2 unix.Malloc (помечены
+# MG_LEAK_OK в коде: cmd_init, change_check). Класс insecureAPI
+# DeprecatedOrUnsafeBufferHandling исключён в tools/analyzers.sh (Annex K).
+clang-tidy 35
+flawfinder4 0
+bandit 0
+# shfmt: minigit/verify.sh (726 КБ) намеренно не переформатируется — в нём
+# строки тестовых данных с хвостовыми пробелами (переформатирование даёт
+# 3806 строк дифа и провал git diff --check). Остальные 6 скриптов — 0.
+shfmt 1
+sparse 0
+# leaksanitizer: утечки до выхода процесса (кэш config, формат log, xstrdup);
+# ASan+UBSan и valgrind (MUST) чисты, detect_leaks=1 оставлен осознанно.
+leaksanitizer 15
 splint 0
-pylint 1764
-mypy 4
+# pylint: стилевые классы разобраны и исключены с пояснением в analyzers.sh
+# (список PYLINT_OFF); реальные находки исправлены.
+pylint 0
+mypy 0

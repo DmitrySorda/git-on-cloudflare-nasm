@@ -81,7 +81,7 @@ def add_blobs(repo, store, count):
                 body = ("scale blob %d %08x\n" % (
                     number, number * 2654435761 % 4294967296)).encode()
                 raw = b"blob %d\0" % len(body) + body
-                sha = hashlib.sha1(raw).hexdigest()
+                sha = hashlib.sha1(raw, usedforsecurity=False).hexdigest()
                 (objects / sha[:2]).mkdir(exist_ok=True)
                 (objects / sha[:2] / sha[2:]).write_bytes(zlib.compress(raw))
                 index.write("%s 3 %d %d\n" % (sha, end, len(body)))

@@ -67,6 +67,17 @@
 #     деревьев дают full = 0;
 #   * --batch-check по всем объектам фикстуры побайтово как git, плюс
 #     cat-file -s/-t/-p одной дельты со stored-блоком — против git.
+#
+# Срез 45 (долг D-8, стенд 49):
+#   * лишние системные вызовы на записываемый объект: до среза драйвер звал
+#     mkdir на КАЖДЫЙ объект (шард objects/xx уже есть — EEXIST) и переписывал
+#     objects/ (opendir + readdir) на каждый объект; теперь mkdir идёт по разу
+#     на уникальный шард (кэш существующих каталогов), а перепись — один раз
+#     на процесс. Счётчики драйвера при MINIGIT_FS_STATS=1 (mkdir /
+#     mkdir_cached / opendir) сверяются с числом уникальных шардов и не должны
+#     расти с числом объектов;
+#   * файл на месте каталога шарда в кэш не попадает: mkdir зовётся
+#     по-настоящему, запись срывается с кодом 128 (поведение до среза).
 ## Срез 10 (команды чтения ссылок и истории):
 #   * check-ref-format, rev-parse, for-each-ref, rev-list против git на
 #     хранилищах из фикстур mkfixture.py (история как в срезе history-1,
@@ -12356,6 +12367,102 @@ same_file 'стенд 48: --batch-check по всем объектам поба�
 s48_stats=$(sed -n 's/^INFO: delta header paths: //p' "$S48/ours.err")
 same_str 'стенд 48: заголовок каждой дельты разобран без полного тела (full=0)' \
     "prefix=$((S48DELTAS - S48STORED)) stored=$S48STORED full=0" "$s48_stats"
+
+# ---------------------------------------------------------------- 49
+section 'стенд 49: mkdir по разу на шард и без переписи objects/ на объект (срез 45, долг D-8)'
+
+# До среза 45 на 100 новых объектах `hash-object -w` в одном процессе драйвер
+# звал mkdir 100 раз (шард objects/xx уже есть — вызов всегда EEXIST), opendir
+# 101 раз и readdir 128 раз: objects/ переписывался на КАЖДЫЙ объект
+# (build/minigit-45-probe-before.log). У git на тех же 100 объектах mkdir = 86
+# (по числу уникальных шардов), opendir = 1. Драйвер считает свои обращения к
+# каталогам при MINIGIT_FS_STATS=1 (одна строка на stderr при выходе: mkdir —
+# сколько раз ДЕЙСТВИТЕЛЬНО звался mkdir, mkdir_cached — сколько раз его
+# отсёк кэш существующих каталогов, opendir — сколько раз звался opendir).
+S49=$ROOT/s49
+mkdir -p "$S49/files" "$S49/mine"
+S49LIST=$S49/list.txt
+python3 - "$S49/files" <<'PY49' || exit 1
+import sys
+root = sys.argv[1]
+for i in range(100):
+    open('%s/f%03d.txt' % (root, i), 'w').write('стенд 49: файл %03d %s\n' % (i, 'x' * (i % 13)))
+PY49
+: > "$S49LIST"
+s49_i=0
+while [ "$s49_i" -lt 100 ]; do
+    printf '%s/f%03d.txt\n' "$S49/files" "$s49_i" >> "$S49LIST"
+    s49_i=$((s49_i + 1))
+done
+
+git -C "$S49" hash-object --stdin-paths < "$S49LIST" > "$S49/git.sha" || exit 1
+s49_shards=$(cut -c1-2 < "$S49/git.sha" | sort -u | wc -l)
+check_condition 'стенд 49: в фикстуре уникальных шардов меньше, чем объектов' \
+    "$([ "$s49_shards" -gt 0 ] && [ "$s49_shards" -lt 100 ] && echo 0 || echo 1)"
+
+MINIGIT_DIR="$S49/mine" "$BIN" init -q || exit 1
+MINIGIT_DIR="$S49/mine" MINIGIT_FS_STATS=1 "$BIN" hash-object -w --stdin-paths \
+    < "$S49LIST" > "$S49/ours.sha" 2> "$S49/ours.err"
+s49_rc=$?
+check_rc 'стенд 49: 100 новых объектов записаны: код выхода' "$s49_rc" 0
+same_file 'стенд 49: SHA 100 объектов побайтово как git' \
+    "$S49/git.sha" "$S49/ours.sha"
+s49_stats=$(sed -n 's/^INFO: fs stats: //p' "$S49/ours.err" | tail -1)
+s49_mkdir=$(printf '%s\n' "$s49_stats" | sed -n 's/^mkdir=\([0-9][0-9]*\).*/\1/p')
+s49_cached=$(printf '%s\n' "$s49_stats" | sed -n 's/.*mkdir_cached=\([0-9][0-9]*\).*/\1/p')
+s49_opendir=$(printf '%s\n' "$s49_stats" | sed -n 's/.*opendir=\([0-9][0-9]*\).*/\1/p')
+printf 'INFO: стенд 49: 100 новых объектов, уникальных шардов %s; %s\n' \
+    "$s49_shards" "$s49_stats"
+same_str 'стенд 49: mkdir — по одному на уникальный шард (как у git)' \
+    "$s49_shards" "$s49_mkdir"
+check_condition 'стенд 49: mkdir не больше числа уникальных шардов' \
+    "$([ -n "$s49_mkdir" ] && [ "$s49_mkdir" -le "$s49_shards" ] && echo 0 || echo 1)"
+check_condition 'стенд 49: кэш каталогов сработал (mkdir_cached > 0)' \
+    "$([ -n "$s49_cached" ] && [ "$s49_cached" -gt 0 ] && echo 0 || echo 1)"
+check_condition 'стенд 49: opendir не растёт с числом объектов (не больше 4)' \
+    "$([ -n "$s49_opendir" ] && [ "$s49_opendir" -le 4 ] && echo 0 || echo 1)"
+
+# Масштаб: на 10 объектах opendir ровно столько же, сколько на 100 — счёт не
+# зависит от числа объектов (до среза было по одному opendir на объект).
+mkdir -p "$S49/mine10"
+head -10 "$S49LIST" > "$S49/list10.txt"
+MINIGIT_DIR="$S49/mine10" "$BIN" init -q || exit 1
+MINIGIT_DIR="$S49/mine10" MINIGIT_FS_STATS=1 "$BIN" hash-object -w --stdin-paths \
+    < "$S49/list10.txt" > /dev/null 2> "$S49/small.err"
+s49_small=$(sed -n 's/^INFO: fs stats: //p' "$S49/small.err" | tail -1)
+s49_opendir10=$(printf '%s\n' "$s49_small" | sed -n 's/.*opendir=\([0-9][0-9]*\).*/\1/p')
+same_str 'стенд 49: opendir на 10 объектах столько же, сколько на 100' \
+    "$s49_opendir" "$s49_opendir10"
+
+# Те же 100 объектов уже существуют: ни одного mkdir, ни одной лишней переписи.
+MINIGIT_DIR="$S49/mine" MINIGIT_FS_STATS=1 "$BIN" hash-object -w --stdin-paths \
+    < "$S49LIST" > "$S49/again.sha" 2> "$S49/again.err"
+s49_rc2=$?
+check_rc 'стенд 49: повторные 100 объектов: код выхода' "$s49_rc2" 0
+s49_stats2=$(sed -n 's/^INFO: fs stats: //p' "$S49/again.err" | tail -1)
+same_str 'стенд 49: на записанных объектах — ни mkdir, ни переписи objects/' \
+    'mkdir=0 mkdir_cached=0 opendir=1' "$s49_stats2"
+
+# Каталог шарда занят ФАЙЛОМ: такой путь в кэш «каталог есть» попасть не может.
+# mkdir зовётся по-настоящему, ответ — EEXIST, и запись срывается на открытии
+# временного файла: код 128 и прежний текст (поведение до и после среза
+# совпадает — build/minigit-45-filedir.log; с git текст тут расходится и
+# расходился до среза: у git «error: unable to create temporary file»).
+MINIGIT_DIR="$S49/filedir" "$BIN" init -q || exit 1
+printf 'стенд 49: файл на месте каталога шарда\n' > "$S49/payload.txt"
+s49_fd_sha=$(git hash-object "$S49/payload.txt")
+s49_fd_sh=$(printf '%s' "$s49_fd_sha" | cut -c1-2)
+rm -rf "${S49}/filedir/.git/objects/$s49_fd_sh"
+printf 'not a dir\n' > "$S49/filedir/.git/objects/$s49_fd_sh"
+MINIGIT_DIR="$S49/filedir" MINIGIT_FS_STATS=1 "$BIN" hash-object -w \
+    "$S49/payload.txt" > "$S49/filedir.out" 2> "$S49/filedir.err"
+s49_fd_rc=$?
+check_rc 'стенд 49: каталог шарда занят файлом: код выхода' "$s49_fd_rc" 128
+contains 'стенд 49: каталог шарда занят файлом: отказ открытия временного файла' \
+    "$S49/filedir.err" 'fatal: cannot create'
+s49_fd_stats=$(sed -n 's/^INFO: fs stats: //p' "$S49/filedir.err" | tail -1)
+same_str 'стенд 49: файл на месте каталога в кэш не попал (mkdir по-настоящему)' \
+    'mkdir=1 mkdir_cached=0 opendir=2' "$s49_fd_stats"
 
 # ---------------------------------------------------------------- итог
 printf '\n'

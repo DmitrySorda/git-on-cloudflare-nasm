@@ -277,6 +277,23 @@ enum os_open_flag {
 #define OS_STDOUT_FD 1
 #define OS_PATH_MAX PATH_MAX
 
+/* Срез 45 (долг D-8): счётчики обращений к каталогам — сколько раз процесс
+ * ДЕЙСТВИТЕЛЬНО позвал mkdir и opendir (до ядра) и сколько раз mkdir отсечён
+ * кэшем существующих каталогов. Печатаются на stderr при выходе, только если
+ * задана MINIGIT_FS_STATS: без неё на stdout, stderr и коды команд не влияют.
+ * Ими стенд 49 проверяет, что на 100 новых объектах mkdir не больше числа
+ * уникальных шардов, а opendir не растёт с числом объектов. Профиль ДО среза —
+ * build/minigit-45-probe-before.log (mkdir=100, opendir=101, stat=102). */
+static unsigned long os_stat_mkdir;
+static unsigned long os_stat_mkdir_hit;
+static unsigned long os_stat_opendir;
+
+static void os_fs_stats_report(void)
+{
+    fprintf(stderr, "INFO: fs stats: mkdir=%lu mkdir_cached=%lu opendir=%lu\n",
+            os_stat_mkdir, os_stat_mkdir_hit, os_stat_opendir);
+}
+
 /* ------------------------------------------------- файлы: открыть/закрыть --- */
 
 static int os_open(const char *path, unsigned flags, unsigned mode)
@@ -389,9 +406,11 @@ static void os_huge_advise(void *p, size_t len)
 
 static struct os_dir *os_opendir(const char *path)
 {
-    DIR *posix = opendir(path);
+    DIR *posix;
     struct os_dir *dir;
 
+    os_stat_opendir++;
+    posix = opendir(path);
     if (posix == NULL)
         return NULL;
     dir = (struct os_dir *)malloc(sizeof(*dir));
@@ -499,11 +518,19 @@ static int os_is_link(const struct os_stat *st)
 
 static int os_mkdir(const char *path, unsigned mode)
 {
+    os_stat_mkdir++;
     return mkdir(path, (mode_t)mode);
 }
 
+/* Кэш существующих каталогов (срез 45): определение — ниже, рядом с mkdir_p,
+ * а сброс нужен уже здесь, при снятии каталога. */
+static void dir_cache_clear(void);
+
 static int os_rmdir(const char *path)
 {
+    /* Каталог снимается — кэш «этот путь есть» больше ничего не доказывает:
+     * сбрасываем целиком (семантика от кэша не зависит). */
+    dir_cache_clear();
     return rmdir(path);
 }
 
@@ -586,6 +613,9 @@ static int os_rmtree(const char *path)
     struct stat info;
     char child[OS_PATH_MAX * 2 + 2];
 
+    /* Снос дерева (карантин приёмника) снимает и каталоги шардов — кэш
+     * существующих каталогов сбрасывается целиком. */
+    dir_cache_clear();
     if (lstat(path, &info) != 0)
         return errno == ENOENT ? 0 : -1;
     if (!S_ISDIR(info.st_mode))
@@ -4308,6 +4338,119 @@ static int store_body_typed(struct store *store, const char *hex,
     return 1;
 }
 
+/* ---- кэш существующих каталогов (срез 45, долг D-8) ----
+ *
+ * На 100 новых объектов `hash-object -w` в одном процессе драйвер до этого
+ * среза звал mkdir 100 раз (шард objects/xx уже есть — вызов всегда EEXIST),
+ * opendir 101 раз и stat 102 раза (build/minigit-45-probe-before.log). У git
+ * на тех же 100 объектах mkdir = 86 (по числу уникальных шардов), opendir = 1.
+ *
+ * Кэш помнит пути каталогов, про которые ЭТОТ процесс уже знает, что они
+ * есть: он их создал (mkdir == 0) или mkdir дал EEXIST и stat подтвердил, что
+ * по пути именно каталог (не файл: на «каталог занят файлом» ответ обязан
+ * остаться прежним — mkdir возвращает EEXIST, и разбирают его вызывающие).
+ * Повторный mkdir по известному пути не зовётся, а ответ тот же, что дало бы
+ * ядро: -1 и errno = EEXIST.
+ *
+ * Семантика от кэша не зависит. Кэш только избавляет от повторного mkdir по
+ * тому же пути. Каталог, снятый этим же процессом (os_rmdir, os_rmtree —
+ * gc/repack, отказ приёмника), сбрасывает кэш целиком, и следующий mkdir
+ * снова идёт в ядро. Внешнее `rm -rf` шарда между вызовами одного процесса не
+ * наблюдается: у git та же гонка (он тоже не перепроверяет каталог перед
+ * записью объекта), а запись объекта всё равно идёт через временный файл и
+ * rename, и отказ открытия остаётся фатальным с прежним текстом.
+ *
+ * Таблица — 512 корзин, в каждой список путей: путей ровно столько, сколько
+ * РАЗНЫХ каталогов завёл процесс (шарды objects/xx — не больше 256, плюс
+ * refs/heads, objects/pack, ...), от числа объектов она не растёт. */
+#define DIR_CACHE_BUCKETS 512u
+
+struct dir_known {
+    struct dir_known *next;
+    char *path;
+};
+
+static struct dir_known *dir_known[DIR_CACHE_BUCKETS];
+
+static unsigned long dir_known_hash(const char *path)
+{
+    unsigned long h = 5381;
+    const char *p = path;
+
+    while (*p != '\0')
+        h = (h << 5) + h + (unsigned char)*p++;
+    return h;
+}
+
+static unsigned dir_known_bucket(const char *path)
+{
+    return (unsigned)(dir_known_hash(path) % (unsigned long)DIR_CACHE_BUCKETS);
+}
+
+static int dir_cache_has(const char *path)
+{
+    const struct dir_known *node = dir_known[dir_known_bucket(path)];
+
+    while (node != NULL) {
+        if (strcmp(node->path, path) == 0)
+            return 1;
+        node = node->next;
+    }
+    return 0;
+}
+
+static void dir_cache_put(const char *path)
+{
+    unsigned bucket = dir_known_bucket(path);
+    struct dir_known *node = xmalloc(sizeof(*node));
+
+    node->path = xstrdup(path);
+    node->next = dir_known[bucket];
+    dir_known[bucket] = node;
+}
+
+static void dir_cache_clear(void)
+{
+    unsigned i;
+
+    for (i = 0; i < DIR_CACHE_BUCKETS; i++) {
+        struct dir_known *node = dir_known[i];
+
+        while (node != NULL) {
+            struct dir_known *next = node->next;
+
+            free(node->path);
+            free(node);
+            node = next;
+        }
+        dir_known[i] = NULL;
+    }
+}
+
+/* mkdir с кэшем: ответ тот же, что у os_mkdir — 0 создан, -1 и errno.
+ * errno на -1 выставлен ЯВНО на каждом пути: вызывающие читают его сразу
+ * после вызова (`!= 0 && errno != EEXIST`), как и после os_mkdir. */
+static int os_mkdir_cached(const char *path, unsigned mode)
+{
+    struct os_stat info;
+    int saved;
+
+    if (dir_cache_has(path)) {
+        os_stat_mkdir_hit++;
+        errno = EEXIST;          /* ровно то, что сказало бы ядро */
+        return -1;
+    }
+    if (os_mkdir(path, mode) == 0) {
+        dir_cache_put(path);
+        return 0;
+    }
+    saved = errno;               /* причина отказа mkdir */
+    if (saved == EEXIST && os_stat(path, &info) == 0 && os_is_dir(&info))
+        dir_cache_put(path);     /* каталог уже был — запомнили */
+    errno = saved;               /* os_stat мог его сбить */
+    return -1;
+}
+
 /* mkdir -p. */
 static void mkdir_p(const char *path)
 {
@@ -4321,7 +4464,7 @@ static void mkdir_p(const char *path)
             continue;
         saved = *p;
         *p = '\0';
-        if (os_mkdir(copy, 0777) != 0 && errno != EEXIST)
+        if (os_mkdir_cached(copy, 0777) != 0 && errno != EEXIST)
             fatal("cannot create directory '%s': %s", copy, strerror(errno));
         *p = saved;
         if (saved == '\0')
@@ -15791,10 +15934,13 @@ static unsigned char *object_payload(int type, const unsigned char *body,
     return buf;
 }
 
-/* Каталог objects/<xx>: mkdir 0777, как у git (umask урезает права сам). */
+/* Каталог objects/<xx>: mkdir 0777, как у git (umask урезает права сам).
+ * Срез 45 (долг D-8): путь идёт через кэш существующих каталогов — на 100
+ * новых объектов mkdir зовётся по разу на УНИКАЛЬНЫЙ шард, а не на объект
+ * (до среза было 100 mkdir вместо 86, build/minigit-45-probe-before.log). */
 static void git_objects_subdir(const char *path)
 {
-    if (os_mkdir(path, 0777) != 0 && errno != EEXIST)
+    if (os_mkdir_cached(path, 0777) != 0 && errno != EEXIST)
         fatal("cannot create directory '%s': %s", path, strerror(errno));
 }
 
@@ -15901,6 +16047,14 @@ static void object_write(struct store *store, int type,
         if (!git_object_exists(hex)) {
             git_loose_write(type, body, len, hex);
             git_object_cache_reset();
+            /* Срез 45 (долг D-8): свободный объект только что записан, значит
+             * каталог шарда под objects/ заведомо есть — доказательство
+             * переписи objects/ (opendir + readdir) больше не нужно. Флаг
+             * ставится в 1, а не остаётся -1, только чтобы следующий объект не
+             * пересканировал objects/ впустую; при карантине приёмника запись
+             * идёт мимо objects/, и тогда флаг лишь заставит сделать лишний
+             * stat — на результат это не влияет (лишний, а не пропущенный). */
+            git_loose_seen = 1;
         }
         return;
     }
@@ -30489,6 +30643,10 @@ int main(int argc, char **argv)
      * (MINIGIT_DELTA_STATS), на обычные прогоны не влияет. */
     if (getenv("MINIGIT_DELTA_STATS") != NULL)
         atexit(git_delta_stats_report);
+    /* Срез 45 (долг D-8): счётчики mkdir/opendir — по запросу
+     * (MINIGIT_FS_STATS), на обычные прогоны не влияет. */
+    if (getenv("MINIGIT_FS_STATS") != NULL)
+        atexit(os_fs_stats_report);
     /* Бэкенд определяется один раз до команды: от него зависит, откуда
      * читаются ссылки и что команде доступно (срез 20). */
     repo_detect(store_dir());

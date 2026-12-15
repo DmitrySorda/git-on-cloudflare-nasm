@@ -6967,3 +6967,198 @@ RAX = 0 («дельты нет»), ровно `max_size` — дельта год
 `remote add` 1,4–1,5 против 2,1, `bundle create` 2,6 против 7,2, `bundle verify` 1,3–1,4 против 2,2 мс.
 Порог «не хуже 3x git ИЛИ не хуже git + 5 мс» оставлен; стенд 19 (`rev-parse HEAD` быстрее 50 мс, Е-10) не
 трогался — там порог абсолютный и далеко от нормы (11–13 мс).
+
+## 107. Этап 97: настоящий git 2.53.0 на Android (NDK) — реальный стенд на устройстве (срез 51)
+
+Спецификация: `tasks/minigit-51.md`. Коммитов и `git add` нет. Ядро `src/*.asm` не
+менялось, `make gate` не запускался. Правки: `aarch64-kernel/scripts/build-git-android.sh`
+(новый), `aarch64-kernel/scripts/git-device-stand.sh` (новый),
+`aarch64-kernel/docs/PORTING.md` (раздел 8), `docs/DEBTS.md` (строка E-4) и этот раздел.
+Всё тяжёлое (сборка git, прогоны на устройстве) — по одной команде через
+`tools/memguard.sh run`; сборка git — `-j2`. `shellcheck` по `minigit/verify.sh` не звался.
+
+### 107.1. Зачем: телефон — стенд корректности (решение владельца 2026-12-15)
+
+До среза 51 настоящего git на телефоне не было: `scripts/android-build.sh --device`
+сверял вывод `minigit_android` с выводом git, посчитанным НА ХОСТЕ (x86-64). Теперь git
+2.53.0 собран под Android, лежит в `/data/local/tmp/minigit-aarch64/git/bin/git`, отвечает
+`git version 2.53.0`, и обе стороны гоняются на САМОМ телефоне. Замеры производительности
+по решению владельца — только на этой машине (x86-64) против настоящего git; под qemu —
+только сборка и функциональные прогоны. В этом срезе замеров нет вовсе.
+
+### 107.2. Сборка: `aarch64-kernel/scripts/build-git-android.sh`
+
+Скрипт воспроизводимый: качает (если нет) `git-2.53.0.tar.gz` с kernel.org (sha256
+`429dc0f5fe5f14109930cdbbb588c5d6ef5b8528910f0d738040744bebdc6275`) и `zlib-1.3.1.tar.gz`
+с github (`9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23`), пишет sha256
+в лог, собирает статическую `libz.a` (130 244 байта) NDK-шным clang-ом, затем git. Ключи:
+`--clean`, `JOBS` (по умолчанию 2, больше двух не берётся). Результат —
+`aarch64-kernel/build/git-android/git` (4 204 920 байт):
+
+    ELF 64-bit LSB pie executable, ARM aarch64, version 1 (SYSV),
+    dynamically linked, interpreter /system/bin/linker64, for Android 21,
+    built by NDK r27d (13750724), not stripped
+
+PIE обязателен (targetSdk 21 не исполняет не-PIE); сборка динамическая, а не `-static` —
+bionic требует выравнивания TLS-сегмента 64 байта (та же причина, что у драйвера). Ни
+root, ни установки приложений: только файлы в `/data/local/tmp`. Рядом кладутся шаблоны
+для `git init` (`build/git-android/templates`), `make.log`, `build.log`.
+
+### 107.3. Конфигурация и что дал bionic (API 21) — по факту, пробной сборкой
+
+Флаги «без сети/шифрования/переводов»: `NO_OPENSSL`, `NO_CURL`, `NO_EXPAT`, `NO_GETTEXT`,
+`NO_TCLTK`, `NO_PERL`, `NO_PYTHON`, `NO_ICONV`, `NO_INSTALL_HARDLINKS`; плюс
+`SHELL_PATH = /system/bin/sh` (на Android нет `/bin/sh`), `prefix = /data/local/tmp/git` и
+`ZLIB_PATH` на собранную `libz.a`. Что есть в bionic, а чего нет — выясняется восемью
+пробами до `make` и пишется в `config.mak`:
+
+| проба | bionic API 21 | что попало в config.mak |
+| --- | --- | --- |
+| `strlcpy` | есть | `NO_STRLCPY =` (пусто) |
+| `strcasestr` | есть | `NO_STRCASESTR =` (пусто) |
+| `sysinfo` | есть | `HAVE_SYSINFO = YesPlease` |
+| `sync_file_range` | нет | `HAVE_SYNC_FILE_RANGE =` (пусто) |
+| `REG_STARTEND` в `<regex.h>` | есть | `NO_REGEX =` (пусто, системный regex) |
+| `getrandom` | нет (объявлен только с API 28) | `CSPRNG_METHOD =` (пусто → `/dev/urandom` в `wrapper.c`) |
+| `pthread_create` | в libc | `PTHREAD_LIBS =` (пусто; `-lpthread` в NDK нет) |
+| `pthread_setcancelstate` | нет вовсе | заголовок-подпорка через `-include` |
+
+Правок исходников git НЕТ ни одной: тара распакована как есть. Три упора решены так:
+
+1. `pthread_setcancelstate` / `PTHREAD_CANCEL_DISABLE` в bionic не объявлены и в `libc.so`
+   отсутствуют (`llvm-nm` по stub-библиотеке: ни одного символа отмены потоков), а git 2.53
+   зовёт их ровно в одном месте — `run-command.c` (`atfork_prepare`/`atfork_parent`,
+   проверено `grep` по `*.c`). Вместо патча скрипт генерирует
+   `build/git-android/include/android-compat.h` с пустой `static inline int
+   pthread_setcancelstate(int, int *)` и подключает сборке через `-include`.
+2. `SHELL_PATH` нужен разный: Makefile запускает генераторы (`generate-cmdlist.sh`,
+   `generate-configlist.sh`, `generate-hooklist.sh`, `GIT-VERSION-GEN`) как
+   `$(SHELL_PATH) ./…`, а на хосте `/system/bin/sh` нет. Поэтому два прохода: (1)
+   `make SHELL=/bin/sh SHELL_PATH=/bin/sh` (`SHELL` — шелл рецептов: Makefile пишет
+   `SHELL = $(SHELL_PATH)`, поэтому задаётся в командной строке); (2) `make SHELL=/bin/sh
+   SHELL_PATH=/system/bin/sh "version_gen=…"` — макрос `version_gen` из `shared.mak`
+   переопределён в командной строке (версия генерируется хост-шеллом), а в объекты через
+   `-DSHELL_PATH` идёт Android-путь: ровно четыре объекта сносятся заранее — `run-command.o`,
+   `help.o`, `builtin/help.o`, `builtin/var.o`.
+3. `-lpthread`: в NDK отдельной библиотеки нет (`ld.lld: unable to find library -lpthread`),
+   pthread внутри libc — `PTHREAD_LIBS` пуст по результату пробы.
+
+### 107.4. Что работает на устройстве, а что нет
+
+Проверено на телефоне (HRY-LX1, Android 10, arm64-v8a; `build/minigit-51-git-func.log`),
+всё кодом 0: `--version`, `init`, `add`, `commit`, `hash-object -w`, `mktree`, `commit-tree`,
+`update-ref`, `pack-refs`, `log`, `rev-list`, `rev-parse`, `ls-tree`, `merge-base`, `merge`,
+`tag` (лёгкий и аннотированный), `cat-file -t/-s/-p/--batch-check/--batch`, `for-each-ref`,
+`count-objects`, `fsck --strict`, `gc`, `repack -adf`, `pack-objects`, `index-pack`,
+`verify-pack`, `bundle create/verify/list-heads`, `clone`, `fetch`, `push` по локальному пути.
+
+Не работает — и почему:
+
+* сети нет (`NO_CURL`, `NO_OPENSSL`) — `http(s)://` и `ssh://` транспорта не существует;
+* шебанг-подкоманд нет (`NO_PERL`, `NO_PYTHON`, `NO_TCLTK`): `git submodule`,
+  `git filter-branch`, `git mergetool`, `git instaweb`, `gitk`, `git gui` не ставятся и не
+  работают — на устройство кладётся только сам бинарь; встроенные (builtin) — все
+  работают;
+* поштучные builtins: локальный транспорт зовёт `git-receive-pack` и `git-upload-pack`
+  ОТДЕЛЬНЫМИ программами (`git-receive-pack: inaccessible or not found` без них), поэтому
+  рядом с бинарём ставятся симлинки на него же (`git-receive-pack`, `git-upload-pack`,
+  `git-upload-archive`) — стенд делает это сам;
+* переводов нет (`NO_GETTEXT`) — сообщения только английские;
+* `git --exec-path` = `/data/local/tmp/git/libexec/git-core` (каталога нет): встроенным
+  это не нужно, поштучным хватает симлинков из `PATH`.
+
+### 107.5. Стенд на устройстве: `aarch64-kernel/scripts/git-device-stand.sh` — 85 сверок PASS
+
+Скрипт ставит на телефон настоящий git, шаблоны, симлинки и `build/minigit_android`;
+снимает `git --version`; запускает НА УСТРОЙСТВЕ сценарий, который НАСТОЯЩИМ git собирает
+две фикстуры (рыхлую и упакованную, после `git gc`) и прогоняет пары команд; забирает
+результаты по adb и сравнивает их НА ХОСТЕ (на телефоне `diff`/`cmp` не нужны).
+Нормализуются пути устройства (`<REPO>`, `<WORK>`, `<REMOTE>`) и имена паков
+(`pack-<40 hex>` → `pack-X`). В каждой паре — одинаковые аргументы и одинаковое окружение
+(`HOME`, `GIT_CONFIG_GLOBAL`, `GIT_TEMPLATE_DIR`, `TMPDIR`, `GIT_CONFIG_NOSYSTEM=1`), даты
+зафиксированы на всё (иначе `commit-tree` берёт текущую секунду, SHA у git и нашего
+расходятся — поймано на `w-commit-tree` в третьем прогоне); сверяются код выхода, stdout и
+stderr байт в байт, а также состояние репозитория, посчитанное НАСТОЯЩИМ git в обоих:
+`for-each-ref`, `fsck --strict` и список файлов `.git` (без `info/refs` и
+`objects/info/commit-graph` — их пишет только `git gc`).
+
+| группа | сверок | что именно |
+| --- | --- | --- |
+| (а) наш читает git-ово, рыхлая фикстура | 40 | `rev-parse` (HEAD, --verify, main, refs/heads/main, `HEAD^{tree}`, --short, отсутствующая), `cat-file` (-t, -s, -p HEAD/blob/подкаталог/дерево/тег, -t тег, -t исполняемый, отсутствующий путь, `--batch-check`, `--batch`), `for-each-ref` ×3, `rev-list` ×3, `log` ×4, `merge-base` ×2, `ls-tree`, `count-objects -v`, `fsck`, `fsck --strict`, `check-ref-format` ×2, `remote -v`, `remote add`, `remote add && remote -v` |
+| (б) наш читает УПАКОВАННОЕ git-ово | 10 | фикстура после `git gc`: `cat-file` ×3, `rev-list --count`, `log`, `for-each-ref`, `fsck --strict`, `count-objects -v`, `rev-parse`, `merge-base` |
+| (в) запись | 14 | `hash-object -w --stdin`, `mktree`, `commit-tree`, `update-ref`, `update-ref -d`, `pack-refs --all`, `gc -q`, `gc`, `bundle create` ×2, `bundle verify`, `bundle list-heads`, `init -q`, `init -q -b trunk` |
+| (г) локальный транспорт | 6 | `push -q`, `push`, `push` тега, `push` двух ссылок, `fetch` в `refs/remotes/origin/main`, `fetch` в новую ветку; после каждой — ещё и состояние bare-приёмника |
+| (д) «git читает наше» (близнецы) | 8 | одинаковый репозиторий строится git и нашим (`init`, `hash-object -w` ×2, `mktree`, `commit-tree` ×2, `update-ref` ×3, `pack-refs --all`), потом НАСТОЯЩИЙ git читает оба: `for-each-ref`, `fsck --strict`, `log`, `rev-list --count`, `cat-file -p HEAD`, `cat-file -p main:a.txt`, `ls-tree`, `count-objects -v` (и сверяется наш вывод по обоим) |
+| (е) bundle крест-накрест | 2 | `git bundle verify` и `git bundle list-heads` на бандле git и на бандле нашего; наш `verify`/`list-heads` на бандле git |
+| (ж) прочее | 5 | `git --version` = `git version 2.53.0`; четыре сверки «git на устройстве против git на хосте» — тот же рецепт фикстуры собран git-ом 2.53.0 на x86-64: совпали `rev-parse HEAD`, `for-each-ref`, `log --format=%H %s`, `rev-list --count --all` |
+| **итого** | **85** | PASS; два прогона подряд — оба PASS |
+
+### 107.6. Расхождения, которые стенд нашёл (мини-гит в этом срезе не правился)
+
+1. `push` с КОРОТКИМ именем приёмника (`push <путь> main:main`): git печатает
+   `* [new branch] main -> main` и создаёт ссылку приёмника; наш печатает
+   `* [new reference] main -> main` и ссылку НЕ создаёт (объекты уезжают, `fsck` приёмника
+   видит «dangling commit»). С полными именами (`refs/heads/main:refs/heads/main`)
+   совпадает всё, побайтно. В стенде 35 основного проекта формы с коротким именем
+   приёмника нет — вот и вылезло на устройстве.
+2. `fetch` в ВЫПИСАННУЮ ветку (при выписанном `refs/heads/main`): git отказывает кодом 128
+   («refusing to fetch into branch … checked out»), наш — исполняет. В стендах 34/35 не
+   проверялось.
+3. `git gc` дополнительно пишет `info/refs` и `objects/info/commit-graph`, наш `gc` — нет
+   (ускорители чтения; на корректность не влияют).
+
+Первые два — кандидаты в долг, в этом срезе не правились (мини-гит не трогаем).
+
+### 107.7. Приёмка среза 51
+
+| строка приёмки | результат | лог |
+| --- | --- | --- |
+| `scripts/build-git-android.sh` | PASS, `build/git-android/git` существует (4 204 920 байт, ELF AArch64 PIE) | `aarch64-kernel/build/minigit-51-git-build.log` |
+| `git --version` на устройстве | `git version 2.53.0` | `aarch64-kernel/build/minigit-51-stand.log` (и `...-git-func.log`) |
+| `scripts/git-device-stand.sh` | PASS — 85 сверок (в т.ч. «наш читает git-ово» и «git читает наше»), два прогона подряд | `aarch64-kernel/build/minigit-51-stand.log` |
+| `scripts/device-test.sh` | PASS — 18 харнессов | `aarch64-kernel/build/minigit-51-device-test.log` |
+| `scripts/android-build.sh --device` | PASS — 17 сверок | `aarch64-kernel/build/minigit-51-android-build.log` |
+| `make analyze` в `aarch64-kernel` | PASS, база не выросла: MUST все 0, shellcheck 0 на 10 файлах, shfmt 8 (все — прежние 8 скриптов; оба новых отформатированы, 0) | `aarch64-kernel/build/minigit-51-analyze.log` |
+| `git status --short` в `aarch64-kernel` | только `scripts/build-git-android.sh`, `scripts/git-device-stand.sh`, `docs/PORTING.md` (build в `.gitignore`) | — |
+
+### 107.8. Названо честно
+
+* Правок исходников git нет; вместо них заголовок-подпорка (`-include`) и два прохода
+  сборки — описано в 107.3 и в `aarch64-kernel/docs/PORTING.md`, раздел 8.
+* Сети, переводов и скриптовых подкоманд у git на телефоне нет (NO_CURL/NO_OPENSSL/
+  NO_GETTEXT/NO_PERL/NO_PYTHON/NO_TCLTK) — стенду это не нужно, но `git clone https://…`
+  там не заработает.
+* `android-build.sh --device` делает `rm -rf /data/local/tmp/minigit-aarch64` и сносит
+  установленный там настоящий git; `git-device-stand.sh` ставит его заново — стенд надо
+  запускать ПОСЛЕ `android-build.sh` (так и сделано в приёмке).
+* Замеров производительности на телефоне в этом срезе нет (решение владельца).
+* Расхождения из 107.6 не исправлены: мини-гит в срезе 51 не правится.
+* Стенд флейкул один раз (третий прогон: `w-commit-tree` — SHA зависел от секунды, в
+  которую каждая сторона делала коммит). Исправлено фиксацией `GIT_AUTHOR_DATE`/
+  `GIT_COMMITTER_DATE` на всё окружение устройства; после правки два прогона подряд PASS.
+* `make analyze` для `aarch64-kernel` по-прежнему даёт INFO-находки shfmt/bandit/pylint —
+  это прежнее состояние (8 неформатированных скриптов и python-инструменты каталога),
+  MUST-уровня находок нет.
+
+### 107.9. Приёмка оркестратора (срез 51, своими прогонами)
+
+`scripts/build-git-android.sh` — **PASS** (88 с, источники в кэше: `build/git-android/git` 4 204 920 байт,
+ELF 64-bit AArch64 PIE, NDK r27d, API 21). На устройстве: `git version 2.53.0`.
+`scripts/git-device-stand.sh` — **PASS, 85 сверок** (53 с: 70 пар «настоящий git против нашего», 8 близнецов
+«git читает наше», 2 крест-накрест по бандлу, 5 прочих). `scripts/device-test.sh` — PASS, 18 харнессов;
+`scripts/android-build.sh --device` — PASS, 17 сверок (при обычном `HOME`: с `HOME=build/adbhome` скрипт не находит
+NDK — задавать `ADB=`/`SERIAL=` явно). `make analyze` в `aarch64-kernel` — **итог PASS**, все 13 MUST зелёные;
+три INFO-строки показывают рост над сниженным в срезе 44 базовым уровнем (`shfmt` 8 против 1, `bandit` 19
+против 0, `pylint` 39 против 0) — это собственные скрипты и Python-инструменты `aarch64-kernel`, которых
+разбор кода среза 44 не касался; MUST не затронуты, названо долгом.
+
+Найденные стендом расхождения мини-гита (push с коротким именем приёмника — `* [new reference]` вместо
+`* [new branch]` и ссылка не создаётся; fetch в выписанную ветку — git отказывает 128, наш исполняет;
+gc без `info/refs` и `objects/info/commit-graph`) внесены в лист долгов строкой **C-12**; мини-гит в срезе 51
+не правился.
+
+Опубликовано: GitHub — `DmitrySorda/git-on-cloudflare-nasm` (публичный) и `DmitrySorda/git-on-cloudflare-aarch64-kernel`
+(публичный); Cloudflare — основной репозиторий догнал GitHub (`e5e9097`); `aarch64-kernel` в Cloudflare ещё не
+создан — требуется `cf-repo create` (wrangler не залогинен) или создание в веб-интерфейсе. GitHub Actions:
+workflow `ci` добавлен, первый запуск не стартовал — «account is locked due to a billing issue» (нужно решить
+биллинг в аккаунте).

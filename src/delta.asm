@@ -19,8 +19,16 @@
 ;                       RAX = сколько байт совпало (не больше предела).
 ;   delta_hash4:        EDI = четыре байта (первый в младшем), EAX = хеш 0..65535.
 ;   delta_create:       RDI = база, ESI = длина базы, RDX = цель, ECX = длина цели,
-;                       R8 = буфер вывода.
-;                       RAX = длина дельты; 0 — база длиннее предела, дельту не строим.
+;                       R8 = буфер вывода, R9D = предел вывода max_size
+;                       (0 — предела нет, старый вызов работает как прежде).
+;                       RAX = длина дельты; 0 — база длиннее предела ИЛИ вывод
+;                       не влез в max_size (срез 50: как у git, create_delta с
+;                       max_size обрывает построение и отвечает «дельты нет»).
+;                       Предел сверяется после заголовка и после каждой
+;                       выписанной порции (литералы, копии): как только
+;                       записано больше max_size байт, вызов прекращается.
+;                       Равенство max_size дельте допустимо (git: outpos >
+;                       max_size — отказ, outpos == max_size — нет).
 ;                       Если RDI и ESI совпали с предыдущим вызовом, индекс базы
 ;                       переиспользуется (см. «Кэш последней базы» ниже).
 ;
@@ -324,6 +332,18 @@ delta_create:
     mov     r14d, esi             ; длина базы
     mov     r15d, ecx             ; длина цели
 
+    ; Предел вывода (срез 50): R9D = max_size, 0 — предела нет. Потолок лежит
+    ; в кадре ([rsp + 32]) уже развёрнутым: ноль превращается в 0xFFFFFFFFFFFFFFFF,
+    ; поэтому сверка на каждом выписывании — два чтения и переход, без ветки
+    ; «предел задан ли». Смысл как у git: вывод больше max_size — дельты нет,
+    ; ровно max_size — дельта ещё годится (create_delta: outpos > max_size).
+    mov     r10d, r9d             ; предел вывода, 0 — без предела
+    test    r10d, r10d
+    jnz     .limit_set
+    mov     r10, -1               ; без предела: потолок недостижим
+.limit_set:
+    mov     [rsp + 32], r10
+
     ; поколение вызова: чужие гнёзда становятся пустыми, таблица не чистится.
     ; В r8d живёт поколение, уже сдвинутое в старшие биты слова гнезда
     ; (r8d = поколение << DELTA_GEN_BITS); слова всех прошлых поколений строго
@@ -372,6 +392,8 @@ delta_create:
     lea     rsi, [rbp + rbx]
     call    delta_varint
     add     rbx, rax
+    cmp     rbx, [rsp + 32]       ; заголовок уже больше предела — дельты нет
+    ja      .too_big
 
     mov     qword [rsp + 0], 0    ; позиция в цели
     mov     qword [rsp + 8], 0    ; начало литералов
@@ -480,12 +502,16 @@ delta_create:
     lea     rdx, [rbp + rbx]
     call    delta_flush_literals
     add     rbx, rax
+    cmp     rbx, [rsp + 32]       ; литералы перевалили за max_size
+    ja      .too_big
 .no_literals:
     mov     edi, [rsp + 24]
     mov     esi, [rsp + 16]
     lea     rdx, [rbp + rbx]
     call    delta_emit_copies
     add     rbx, rax
+    cmp     rbx, [rsp + 32]       ; копии перевалили за max_size
+    ja      .too_big
     mov     r8d, [delta_gen]      ; вызовы копирования r8 портят: вернуть метку
     shl     r8d, DELTA_GEN_BITS
     mov     rax, [rsp + 16]
@@ -508,6 +534,8 @@ delta_create:
     lea     rdx, [rbp + rbx]
     call    delta_flush_literals
     add     rbx, rax
+    cmp     rbx, [rsp + 32]       ; хвост литералов перевалил за max_size
+    ja      .too_big
 .done:
     mov     rax, rbx
     jmp     .ret

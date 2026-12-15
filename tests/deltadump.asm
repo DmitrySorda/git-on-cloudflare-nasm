@@ -1,6 +1,9 @@
 ; Сброс дельт в stdout для независимой проверки на Python.
 ; Кадр: dd длина базы, dd длина цели, dd длина дельты, байты дельты.
 ; База длиннее предела даёт кадр с нулевой длиной дельты.
+; Срез 50: после обычных случаев и случая «длинная база» идут кадры с
+; ПРЕДЕЛОМ вывода max_size (таблица delta_max_table), предел — R9D
+; delta_create; не влезло — нулевая длина дельты.
 
 default rel
 
@@ -25,6 +28,7 @@ _start:
     mov     rdx, [rbx + 16]
     mov     ecx, [rbx + 24]
     lea     r8, [delta_buf]
+    xor     r9d, r9d                ; предела вывода нет
     call    delta_create
     mov     r13, rax
     mov     r14d, [rbx + 8]
@@ -39,11 +43,32 @@ _start:
     lea     rdx, [delta_buf]
     mov     ecx, 4
     lea     r8, [delta_buf]
+    xor     r9d, r9d                ; предела вывода нет: дело в длине базы
     call    delta_create
     mov     r13, rax
     mov     r14d, DELTA_MAX_BASE + 1
     mov     r15d, 4
     call    write_frame
+    lea     rbx, [delta_max_table]
+    xor     r12d, r12d
+.max_next:
+    cmp     r12d, DELTA_MAX_CASE_COUNT
+    jae     .done
+    mov     rdi, [rbx]
+    mov     esi, [rbx + 8]
+    mov     rdx, [rbx + 16]
+    mov     ecx, [rbx + 24]
+    mov     r9d, [rbx + 28]         ; предел вывода max_size (0 — без предела)
+    lea     r8, [delta_buf]
+    call    delta_create
+    mov     r13, rax
+    mov     r14d, [rbx + 8]
+    mov     r15d, [rbx + 24]
+    call    write_frame
+    lea     rbx, [rbx + 32]
+    inc     r12d
+    jmp     .max_next
+.done:
     mov     eax, 60
     xor     edi, edi
     syscall

@@ -38,8 +38,9 @@ def main():
     args = parser.parse_args()
 
     cases = vectors.delta_cases()
+    max_cases = vectors.delta_max_cases()
     frames = read_frames(args.source)
-    expected_frames = len(cases) + 1
+    expected_frames = len(cases) + 1 + len(max_cases)
     if len(frames) != expected_frames:
         raise SystemExit("кадров %d, ожидалось %d" % (len(frames), expected_frames))
 
@@ -70,7 +71,7 @@ def main():
         else:
             print("%-14s %10d %10d %10d %12s" % (name, base_len, target_len, len(delta), "совпало"))
 
-    base_len, target_len, delta = frames[-1]
+    base_len, target_len, delta = frames[len(cases)]
     if base_len != vectors.DELTA_MAX_BASE + 1:
         failures += 1
         print("%-14s размер базы %d, ожидался %d" % ("длинная база", base_len, vectors.DELTA_MAX_BASE + 1))
@@ -79,6 +80,39 @@ def main():
         print("%-14s дельта %d байт вместо нуля" % ("длинная база", len(delta)))
     else:
         print("%-14s %10d %10d %10d %12s" % ("длинная база", base_len, target_len, len(delta), "совпало"))
+
+    # Срез 50: предел вывода max_size. Эталон — delta_model с пределом: она
+    # отвечает None, когда дельта не влезает; ядро отвечает нулевой длиной.
+    header_max = "%-22s %10s %10s %10s %12s" % ("предел", "база", "цель", "max", "итог")
+    print("")
+    print(header_max)
+    print("-" * len(header_max))
+    for index, (name, base, target, limit) in enumerate(max_cases):
+        base_len, target_len, delta = frames[len(cases) + 1 + index]
+        model = vectors.delta_model(base, target, limit)
+        problems = []
+        if base_len != len(base) or target_len != len(target):
+            problems.append("размеры кадра не совпали")
+        if model is None:
+            if delta != b"":
+                problems.append("модель дельты не даёт, а ядро дало %d байт" % len(delta))
+        else:
+            if delta != model:
+                problems.append("байты дельты расходятся с моделью (модель %d байт)" % len(model))
+            try:
+                applied = vectors.apply_delta(base, delta)
+            except ValueError as error:
+                applied = None
+                problems.append("дельта не применяется: %s" % error)
+            if applied is not None and applied != target:
+                problems.append("после применения не совпало с целью")
+        if problems:
+            failures += 1
+            print("%-22s %10d %10d %10d %12s" % (name, base_len, target_len, len(delta), "ПРОВАЛ"))
+            for problem in problems:
+                print("    %s" % problem)
+        else:
+            print("%-22s %10d %10d %10d %12s" % (name, base_len, target_len, len(delta), "совпало"))
 
     total = expected_frames
     print("")

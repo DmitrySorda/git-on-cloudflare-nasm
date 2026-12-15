@@ -7754,7 +7754,7 @@ s34_median() { # каталог, команда...
         vals="$vals $(awk -v a="$t0" -v b="$t1" \
             'BEGIN{printf "%.0f", (b-a)*1000000}')"
     done
-    printf '%s\n' $vals | sort -n | awk 'NR==3{print}'
+    printf '%s\n' $vals | sort -n | awk 'NR==1{print}'   # срез 50: минимум из 5 (устойчивее медианы к всплескам хоста)
 }
 
 # Репозиторий с тремя remotes — один и тот же для обеих сторон.
@@ -7771,7 +7771,9 @@ S34RVG=$(s34_median "$S34RV" git remote -v)
 # микросекундах (наши 1,4–1,5 мс против 2,5–2,7 у git). Под нагрузкой хоста один
 # прогон стенда дал 14,7 мс против 2,5 (флейк, поймано на verify2 среза 46), поэтому
 # к порогу добавлена абсолютная поблажка 5 мс: засчитывается, если не хуже 3x git
-# ИЛИ не хуже git + 5 мс. Для старта процесса разница в 5 мс — шум планировщика, а
+# ИЛИ не хуже git + 5 мс. Срез 50: сами замеры берут МИНИМУМ из 5 (медиана ловила
+# всплески хоста: 17,7 мс при норме 1,4 в прогоне verifyA среза 50). Для старта процесса
+# разница в 5 мс — шум планировщика, а
 # не регресс; настоящая регрессия на этих командах видна в разы.
 S34RVM=$(s34_median "$S34RVMG" "$BIN" remote -v)
 printf 'INFO: стенд 34: замеры (медиана 5):\n'
@@ -7797,7 +7799,7 @@ s34_add_median() { # сторона (git|mg)
         vals="$vals $(awk -v a="$t0" -v b="$t1" \
             'BEGIN{printf "%.0f", (b-a)*1000000}')"
     done
-    printf '%s\n' $vals | sort -n | awk 'NR==3{print}'
+    printf '%s\n' $vals | sort -n | awk 'NR==1{print}'   # срез 50: минимум из 5 (устойчивее медианы к всплескам хоста)
 }
 S34ADDG=$(s34_add_median git)
 S34ADDM=$(s34_add_median mg)
@@ -7824,7 +7826,7 @@ s34_bundle_median() { # сторона (git|mg)
         vals="$vals $(awk -v a="$t0" -v b="$t1" \
             'BEGIN{printf "%.0f", (b-a)*1000000}')"
     done
-    printf '%s\n' $vals | sort -n | awk 'NR==3{print}'
+    printf '%s\n' $vals | sort -n | awk 'NR==1{print}'   # срез 50: минимум из 5 (устойчивее медианы к всплескам хоста)
 }
 S34BCG=$(s34_bundle_median git)
 S34BCM=$(s34_bundle_median mg)
@@ -12509,13 +12511,15 @@ section 'стенд 50: fsck — reflog, целостность паков и к
 # Матрица порчи fsck: 22 порчи паков и индексов (обрезанный .pack/.idx,
 # магия и версия обоих, число объектов в заголовке, CRC/смещение/имя в
 # .idx, fanout вниз и вверх, sha индекса и пака, тип объекта 5, adler32
-# zlib-потока (названный случай — середина потока), дельта на неверную
+# zlib-потока (середина потока — 44-й случай, срез 50 он ДОСЛОВНО как у git), дельта на неверную
 # базу и на себя, .pack без .idx и наоборот, REF-дельта на отсутствующую
 # базу), 21 порча reflog и ссылка на не-коммит. Для каждой:
 # git fsck --no-progress против minigit fsck --no-progress — код, stdout,
 # stderr дословно; плюс --strict, --tags, --no-reflogs, --unreachable (не
 # меняют вывода) и --connectivity-only (на reflog-фикстурах как у git).
-# Названо: текст zlib у порчи середины потока (inf_err ядра грубее) и цикл
+# 44-й случай матрицы (порча середины zlib-потока) срез 50 перевёл из
+# «названного расхождения» в дословное совпадение: ядро развело inf_err по
+# zlib (проверки Крафта при сборке таблиц, коды 10..16). Названо: цикл
 # дельт в REF_DELTA (git зацикливается; у обоих свой предел памяти и timeout).
 S50=$ROOT/s50
 rm -rf "$S50"
@@ -12529,11 +12533,11 @@ python3 - "$ROOT" "$BIN" > "$S50/verdicts.txt" 2> "$S50/verdicts.err" <<'PY50'
   case<TAB>имя<TAB>код+stdout<TAB>stderr
   flag<TAB>флаг<TAB>совпало<TAB>всего
   conn<TAB>совпало<TAB>всего   (--connectivity-only на reflog-фикстурах)
-  named<TAB>pack_zlib<TAB>код<TAB>текст_после_нормализации<TAB>тексты_различны
+  zlib<TAB>pack_zlib<TAB>код<TAB>stderr_дословно<TAB>текст_zlib_назван
   cycle<TAB>код_git<TAB>код_minigit<TAB>наша_защита
 Вердикты ok|bad; подробности расхождений — в ROOT/s50/out/<имя>.*
 """
-import os, re, sys, shutil, subprocess
+import os, sys, shutil, subprocess
 
 ROOT = sys.argv[1]
 BIN = sys.argv[2]
@@ -13020,8 +13024,6 @@ def main():
     # delta_cycle отдельно: git на нём зацикливается (timeout)
     cycle_dir = build_case(FX, 'delta_cycle')
     for name in CASES:
-        if name == 'pack_zlib':
-            continue            # названный случай — сверка ниже (named)
         d = dirs[name]
         grc, gout, gerr = run_one(d, 'git', ['--no-progress'])
         mrc, mout, merr = run_one(d, BIN, ['--no-progress'])
@@ -13034,7 +13036,7 @@ def main():
             dump(name, 'mout', mout)
             dump(name, 'merr', merr)
             print('# %s: rc git=%d minigit=%d' % (name, grc, mrc))
-    strict_cases = [n for n in CASES if n != 'pack_zlib']
+    strict_cases = CASES
     for fl in (['--strict'], ['--tags'], ['--no-reflogs'], ['--unreachable']):
         n_ok = 0
         for name in strict_cases:
@@ -13059,17 +13061,18 @@ def main():
         if grc == mrc and gout == mout and gerr == merr:
             n_ok += 1
     print('conn\t%d\t%d' % (n_ok, n_all))
-    # названное расхождение: текст zlib у порчи середины потока
+    # 44-й случай матрицы — порча середины zlib-потока. Срез 50 развёл коды
+    # inf_err по zlib 1.3.1 (10..16: полнота набора длин по Крафту, повтор
+    # длины, коды конца блока и разбора), поэтому текст zlib теперь ДОСЛОВНО
+    # как у git и подменять его больше не надо: код, stdout и stderr — байт в
+    # байт. Отдельная сверка фиксирует это явно и называет текст.
     d = dirs['pack_zlib']
     grc, gout, gerr = run_one(d, 'git', ['--no-progress'])
     mrc, mout, merr = run_one(d, BIN, ['--no-progress'])
-    pat = re.compile(r'\((invalid [a-z/ ]+ set|invalid distance code|invalid distance too far back|invalid literal/lengths set|invalid code lengths set|incorrect data check|invalid block type)\)')
-    ng = pat.sub('(zlib)', gerr)
-    nm = pat.sub('(zlib)', merr)
-    print('named\tpack_zlib\t%s\t%s\t%s' % (
+    print('zlib\tpack_zlib\t%s\t%s\t%s' % (
         'ok' if grc == mrc and gout == mout else 'bad',
-        'ok' if ng == nm else 'bad',
-        'ok' if gerr != merr else 'bad'))
+        'ok' if gerr == merr else 'bad',
+        'ok' if 'invalid distances set' in gerr and 'invalid distances set' in merr else 'bad'))
     # цикл дельт REF_DELTA: git зацикливается (timeout), мини-гит ограничен
     # Обоим — свой предел памяти (300 МиБ) и timeout: git на цикле дельт
     # зацикливается и растёт стеком до отказа выделения (без предела — см.
@@ -13109,12 +13112,12 @@ while IFS=$'\t' read -r s50_kind s50_a s50_b s50_c s50_d; do
         same_str 'стенд 50: fsck --connectivity-only — reflog-фикстуры как у git' \
             "$s50_a" "$s50_b"
         ;;
-    named)
-        check_condition "стенд 50: $s50_a — код и stdout как у git" \
+    zlib)
+        check_condition "стенд 50: $s50_a — 44-й случай: код и stdout как у git" \
             "$([ "$s50_b" = ok ] && echo 0 || echo 1)"
-        check_condition "стенд 50: $s50_a — stderr совпадает после подстановки текста zlib" \
+        check_condition "стенд 50: $s50_a — 44-й случай: stderr дословно как у git (inf_err ядра 10..16 по zlib)" \
             "$([ "$s50_c" = ok ] && echo 0 || echo 1)"
-        check_condition "стенд 50: $s50_a — тексты zlib различны (названо: inf_err ядра 5/6/8 грубее zlib)" \
+        check_condition "стенд 50: $s50_a — 44-й случай: текст zlib «invalid distances set» у обоих" \
             "$([ "$s50_d" = ok ] && echo 0 || echo 1)"
         ;;
     cycle)
@@ -13126,7 +13129,7 @@ while IFS=$'\t' read -r s50_kind s50_a s50_b s50_c s50_d; do
         ;;
     esac
 done < "$S50/verdicts.txt"
-same_str 'стенд 50: разобрано случаев матрицы (44 = 43 дословных + названный zlib)' '43' "$s50_seen"
+same_str 'стенд 50: разобрано случаев матрицы (все 44 дословно, включая порчу zlib-потока)' '44' "$s50_seen"
 
 # Повторяемость: второй прогон матрицы даёт те же вердикты.
 python3 - "$ROOT" "$BIN" > "$S50/verdicts2.txt" 2> /dev/null <<'PY50B'
@@ -13138,11 +13141,11 @@ python3 - "$ROOT" "$BIN" > "$S50/verdicts2.txt" 2> /dev/null <<'PY50B'
   case<TAB>имя<TAB>код+stdout<TAB>stderr
   flag<TAB>флаг<TAB>совпало<TAB>всего
   conn<TAB>совпало<TAB>всего   (--connectivity-only на reflog-фикстурах)
-  named<TAB>pack_zlib<TAB>код<TAB>текст_после_нормализации<TAB>тексты_различны
+  zlib<TAB>pack_zlib<TAB>код<TAB>stderr_дословно<TAB>текст_zlib_назван
   cycle<TAB>код_git<TAB>код_minigit<TAB>наша_защита
 Вердикты ok|bad; подробности расхождений — в ROOT/s50/out/<имя>.*
 """
-import os, re, sys, shutil, subprocess
+import os, sys, shutil, subprocess
 
 ROOT = sys.argv[1]
 BIN = sys.argv[2]
@@ -13629,8 +13632,6 @@ def main():
     # delta_cycle отдельно: git на нём зацикливается (timeout)
     cycle_dir = build_case(FX, 'delta_cycle')
     for name in CASES:
-        if name == 'pack_zlib':
-            continue            # названный случай — сверка ниже (named)
         d = dirs[name]
         grc, gout, gerr = run_one(d, 'git', ['--no-progress'])
         mrc, mout, merr = run_one(d, BIN, ['--no-progress'])
@@ -13643,7 +13644,7 @@ def main():
             dump(name, 'mout', mout)
             dump(name, 'merr', merr)
             print('# %s: rc git=%d minigit=%d' % (name, grc, mrc))
-    strict_cases = [n for n in CASES if n != 'pack_zlib']
+    strict_cases = CASES
     for fl in (['--strict'], ['--tags'], ['--no-reflogs'], ['--unreachable']):
         n_ok = 0
         for name in strict_cases:
@@ -13668,17 +13669,18 @@ def main():
         if grc == mrc and gout == mout and gerr == merr:
             n_ok += 1
     print('conn\t%d\t%d' % (n_ok, n_all))
-    # названное расхождение: текст zlib у порчи середины потока
+    # 44-й случай матрицы — порча середины zlib-потока. Срез 50 развёл коды
+    # inf_err по zlib 1.3.1 (10..16: полнота набора длин по Крафту, повтор
+    # длины, коды конца блока и разбора), поэтому текст zlib теперь ДОСЛОВНО
+    # как у git и подменять его больше не надо: код, stdout и stderr — байт в
+    # байт. Отдельная сверка фиксирует это явно и называет текст.
     d = dirs['pack_zlib']
     grc, gout, gerr = run_one(d, 'git', ['--no-progress'])
     mrc, mout, merr = run_one(d, BIN, ['--no-progress'])
-    pat = re.compile(r'\((invalid [a-z/ ]+ set|invalid distance code|invalid distance too far back|invalid literal/lengths set|invalid code lengths set|incorrect data check|invalid block type)\)')
-    ng = pat.sub('(zlib)', gerr)
-    nm = pat.sub('(zlib)', merr)
-    print('named\tpack_zlib\t%s\t%s\t%s' % (
+    print('zlib\tpack_zlib\t%s\t%s\t%s' % (
         'ok' if grc == mrc and gout == mout else 'bad',
-        'ok' if ng == nm else 'bad',
-        'ok' if gerr != merr else 'bad'))
+        'ok' if gerr == merr else 'bad',
+        'ok' if 'invalid distances set' in gerr and 'invalid distances set' in merr else 'bad'))
     # цикл дельт REF_DELTA: git зацикливается (timeout), мини-гит ограничен
     # Обоим — свой предел памяти (300 МиБ) и timeout: git на цикле дельт
     # зацикливается и растёт стеком до отказа выделения (без предела — см.

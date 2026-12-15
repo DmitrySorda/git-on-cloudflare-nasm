@@ -71,10 +71,43 @@
 ; предел проверяется до записи, поэтому при -2 в буфере может лежать меньше
 ; байт, чем вместимость.
 ;
-; Коды ошибок inf_err: 1 — заголовок zlib, 2 — BTYPE=3, 3 — NLEN не равен
-; ~LEN, 4 — вход исчерпан, 5 — неверный код Хаффмана, 6 — расстояние дальше
-; начала вывода, 7 — не совпал Adler-32, 8 — сломанный заголовок
-; динамического блока, 9 — вывод не влез в предел inflate_lim (возврат -2).
+; Коды ошибок inf_err (срез 50: коды разведены по zlib 1.3.1, чтобы текст
+; fsk_zlib_msg совпал с текстом zlib на порче потока, а 44-й случай матрицы
+; стенда 50 стал дословным):
+;   1 — заголовок zlib (zlib различает incorrect header check, unknown
+;       compression method, invalid window size, unknown header flags set —
+;       здесь они одним кодом),
+;   2 — BTYPE=3 (invalid block type),
+;   3 — NLEN не равен ~LEN (invalid stored block lengths),
+;   4 — вход исчерпан (у zlib на этом текста нет),
+;   5 — неверный код Хаффмана сам по себе: huff_decode не нашёл код за 15
+;       бит, прогон загоняет его в 5. Вызывающие уточняют код до 11/15/16
+;       по месту разбора (см. .if_sym_slow, .if_match_dist, .idt_len_loop),
+;   6 — расстояние дальше начала вывода (invalid distance too far back),
+;   7 — не совпал Adler-32 (incorrect data check),
+;   8 — заголовок динамического блока: HLIT > 29 или HDIST > 30 (too many
+;       length or distance symbols),
+;   9 — вывод не влез в предел inflate_lim (возврат -2),
+;   10 — повтор длины за пределы набора или без предыдущей длины (invalid
+;       bit length repeat),
+;   11 — набор кодов длин неполон или переполнен (invalid code lengths set:
+;       inflate_table(CODES) у zlib),
+;   12 — набор длин литералов/длин неполон или переполнен (invalid
+;       literal/lengths set: inflate_table(LENS)),
+;   13 — набор расстояний неполон или переполнен (invalid distances set:
+;       inflate_table(DISTS)),
+;   14 — в наборе литералов/длин нет кода конца блока (invalid code --
+;       missing end-of-block),
+;   15 — неверный код литерала/длины при разборе символов (invalid
+;       literal/length code; сюда же символы 286/287 фиксированного блока),
+;   16 — неверный код расстояния при разборе символов (invalid distance
+;       code).
+; Проверки 10..14 — те же, что делает zlib в inflate.c: полнота набора длин
+; по Крафту (переполнение — отказ; неполный набор — отказ, кроме набора
+; расстояний и литералов/длин с единственной длиной 1, как в inflate_table:
+; там неполнота допустима только при max == 1) — стоят там же, где zlib их
+; делает: при сборке таблиц динамического блока (inf_dyn_kraft), до разбора
+; символов. Момент исчерпания входа и побитовое поведение побитово прежние.
 ;
 ; Предел вывода: inf_out_end — адрес первого байта за буфером (вывод пишется
 ; только по адресам ниже него). inflate ставит inf_out_end = -1, то есть
@@ -518,7 +551,7 @@ inf_fast_build:
 .fb_sym:
     mov     edi, [r13 + r8 * 4]    ; символ
     cmp     edi, 286                ; символов 286/287 в DEFLATE нет
-    ja      .fb_long                ; запись для них не кладётся
+    jae     .fb_long                ; запись для них не кладётся
     cmp     r9d, 9
     ja      .fb_long
     mov     rax, r15                ; код
@@ -688,8 +721,13 @@ inf_fixed_tables_end:
 ; Читает HLIT, HDIST, HCLEN, алфавит кодов длин, затем длины литералов/длин
 ; и расстояний; строит канонические таблицы в .bss. Нулевые длины в таблицу
 ; символов не попадают: huff_decode начинает индексацию с длины 1.
-; Коды ошибок: 8 — сломанный заголовок динамического блока, 5 — неверный код
-; Хаффмана, 4 — вход исчерпан (ставит get_bits).
+; Коды ошибок: 8 — HLIT > 29 или HDIST > 30 (zlib: too many length or
+; distance symbols), 4 — вход исчерпан (ставит get_bits), 10 — повтор длины
+; вне набора или без предыдущей длины, 11 — набор кодов длин неполон или
+; переполнен (CODES), 14 — нет кода конца блока, 12 — набор литералов/длин
+; (LENS), 13 — набор расстояний (DISTS); 5 — неверный код в алфавите длин
+; (уточняется до 11 по месту разбора). Проверки 10..14 срез 50 взял у zlib
+; (inflate.c/inftrees.c, версия 1.3.1).
 inf_dynamic_tables:
     push    r12
     push    r13
@@ -751,6 +789,16 @@ inf_dynamic_tables:
     lea     rdx, [inf_cl_lens]
     mov     ecx, 19
     call    inf_dyn_table
+    ; полнота набора кодов длин: zlib зовёт здесь inflate_table(CODES) и при
+    ; переполнении или неполном наборе отвечает «invalid code lengths set».
+    ; У нас до среза 50 проверки не было, и такой поток разбирался дальше
+    ; (давал 4 или 5 вместо своего кода); текст zlib при этом тот же, что у
+    ; кода 5, поэтому коды 5 и 11 в драйвере дают одно сообщение.
+    lea     rdi, [inf_cl_counts]
+    mov     esi, 1
+    call    inf_dyn_kraft
+    test    eax, eax
+    jnz     .idt_cl_set
     ; быстрая таблица алфавита кодов длин (срез 47): разбор длин идёт по ней
     ; одним просмотром, а не каноническим huff_decode по биту
     lea     rdi, [inf_cl_counts]
@@ -802,7 +850,7 @@ inf_dynamic_tables:
     mov     eax, r14d
     add     eax, ecx
     cmp     eax, r15d
-    ja      .idt_hdr
+    ja      .idt_rep_bad             ; повтор вылез за набор длин (zlib: invalid bit length repeat)
     xor     eax, eax
 .idt_zero_loop:
     test    ecx, ecx
@@ -813,7 +861,7 @@ inf_dynamic_tables:
     jmp     .idt_zero_loop
 .idt_rep16:
     test    r14d, r14d
-    jz      .idt_hdr
+    jz      .idt_rep_bad             ; повтор без предыдущей длины (invalid bit length repeat)
     movzx   eax, byte [inf_dyn_lens + r14 - 1]
     push    rax
     mov     esi, 2
@@ -826,7 +874,7 @@ inf_dynamic_tables:
     mov     eax, r14d
     add     eax, ecx
     cmp     eax, r15d
-    ja      .idt_hdr
+    ja      .idt_rep_bad             ; повтор вылез за набор длин (invalid bit length repeat)
 .idt_rep_loop:
     test    ecx, ecx
     jz      .idt_len_loop
@@ -835,26 +883,101 @@ inf_dynamic_tables:
     dec     ecx
     jmp     .idt_rep_loop
 .idt_lens_done:
+    ; конца блока в наборе нет — отказ до сборки таблиц, как у zlib
+    ; («invalid code -- missing end-of-block»)
+    cmp     byte [inf_dyn_lens + 256], 0
+    je      .idt_no_eob
     ; таблицы литералов/длин и расстояний по общему массиву длин
     lea     rdi, [inf_lit_counts]
     lea     rsi, [inf_lit_sym]
     lea     rdx, [inf_dyn_lens]
     mov     ecx, r12d
     call    inf_dyn_table
+    ; полнота набора литералов/длин: inflate_table(LENS) у zlib
+    lea     rdi, [inf_lit_counts]
+    xor     esi, esi
+    call    inf_dyn_kraft
+    test    eax, eax
+    jnz     .idt_lit_set
     lea     rdi, [inf_dist_counts]
     lea     rsi, [inf_dist_sym]
     lea     rdx, [inf_dyn_lens]
     add     rdx, r12
     mov     ecx, r13d
     call    inf_dyn_table
+    ; полнота набора расстояний: inflate_table(DISTS) у zlib
+    lea     rdi, [inf_dist_counts]
+    xor     esi, esi
+    call    inf_dyn_kraft
+    test    eax, eax
+    jnz     .idt_dist_set
     jmp     .idt_done
 .idt_hdr:
-    mov     dword [inf_err], 8
+    mov     dword [inf_err], 8       ; слишком много символов длин/расстояний
+    jmp     .idt_done
+.idt_rep_bad:
+    mov     dword [inf_err], 10      ; повтор длины (invalid bit length repeat)
+    jmp     .idt_done
+.idt_no_eob:
+    mov     dword [inf_err], 14      ; нет кода конца блока
+    jmp     .idt_done
+.idt_cl_set:
+    mov     dword [inf_err], 11      ; набор кодов длин (invalid code lengths set)
+    jmp     .idt_done
+.idt_lit_set:
+    mov     dword [inf_err], 12      ; набор литералов/длин (invalid literal/lengths set)
+    jmp     .idt_done
+.idt_dist_set:
+    mov     dword [inf_err], 13      ; набор расстояний (invalid distances set)
 .idt_done:
     pop     r15
     pop     r14
     pop     r13
     pop     r12
+    ret
+
+; inf_dyn_kraft: полнота набора длин по Крафту — ровно как проверка в
+; inflate_table (inftrees.c) zlib 1.3.1:
+;     left = 1; для len = 1..15: left = left * 2 - count[len]; left < 0 —
+;     переполнен;
+;     неполный набор (left > 0) — отказ, кроме наборов расстояний и
+;     литералов/длин с единственной длиной кода 1 (max == 1);
+;     набор без единой длины (max == 0) zlib не отвергает (таблица получает
+;     «неверный код», ошибка всплывает при разборе символа) — не отвергаем и
+;     мы.
+; RDI = счётчики длин (16 dword, индексы 0..15), ESI = 1 у набора кодов длин
+; (CODES: неполнота — всегда отказ), 0 у наборов литералов/длин и расстояний.
+; EAX = 0 — набор годен, 1 — отказ. Меняет eax, ecx, edx, r8d.
+inf_dyn_kraft:
+    mov     ecx, 15
+.kr_max:
+    cmp     dword [rdi + rcx * 4], 0
+    jne     .kr_have_max
+    dec     ecx
+    jnz     .kr_max
+    xor     eax, eax                 ; длин нет вовсе — не отказ (как у zlib)
+    ret
+.kr_have_max:
+    mov     edx, 1                   ; left
+    mov     r8d, 1                   ; длина кода
+.kr_loop:
+    add     edx, edx
+    sub     edx, [rdi + r8 * 4]
+    js      .kr_bad                  ; переполненный набор
+    inc     r8d
+    cmp     r8d, 15
+    jbe     .kr_loop
+    test    edx, edx
+    jz      .kr_ok                   ; полный набор
+    test    esi, esi
+    jnz     .kr_bad                  ; неполный набор кодов длин
+    cmp     ecx, 1
+    jne     .kr_bad                  ; неполный набор с длиной кода больше 1
+.kr_ok:
+    xor     eax, eax
+    ret
+.kr_bad:
+    mov     eax, 1
     ret
 
 ; inf_dyn_table: каноническая таблица из массива длин.
@@ -1399,7 +1522,14 @@ inflate_body:
     lea     rdx, [inf_dist_counts]
     call    inf_fast_decode
     cmp     dword [inf_err], 0
+    je      .if_dist_got
+    ; неверный код расстояния — свой код (16, как zlib «invalid distance
+    ; code»); исчерпание входа (4) остаётся прежним
+    cmp     dword [inf_err], 5
     jne     .if_bad
+    mov     dword [inf_err], 16
+    jmp     .if_bad
+.if_dist_got:
     mov     r9d, [dist_base + rax * 4]
     movzx   esi, byte [dist_extra + rax]
     call    get_bits
@@ -1420,7 +1550,14 @@ inflate_body:
     lea     rdx, [inf_lit_counts]
     call    inf_fast_decode
     cmp     eax, -1                 ; ошибка: код уже в inf_err
-    je      .if_bad
+    jne     .if_slow_got
+    ; неверный код литерала/длины — свой код (15, как zlib «invalid
+    ; literal/length code»); исчерпание входа (4) остаётся прежним
+    cmp     dword [inf_err], 5
+    jne     .if_bad
+    mov     dword [inf_err], 15
+    jmp     .if_bad
+.if_slow_got:
     cmp     eax, 256
     je      .if_next
     jb      .if_slow_lit
@@ -1444,7 +1581,7 @@ inflate_body:
     call    inf_dynamic_tables
     jmp     .if_tables
 .if_lit_bad:
-    mov     dword [inf_err], 5
+    mov     dword [inf_err], 15      ; символы 286/287: invalid literal/length code
     jmp     .if_bad
 .if_btype3:
     mov     dword [inf_err], 2

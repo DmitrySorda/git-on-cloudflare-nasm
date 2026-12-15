@@ -22529,9 +22529,17 @@ static int fsk_entry_header(const struct fsk_pack *pk, uint64_t data_end,
     return type;
 }
 
-/* Текст ошибки zlib по коду ядра (inf_err). Ядро различает меньше случаев,
- * чем zlib (коды 5/6/8 — по месту отказа), поэтому текст — приближение;
- * названо в отчёте среза. */
+/* Текст ошибки zlib по коду ядра (inf_err). Срез 50 развёл коды по zlib
+ * 1.3.1 (inflate.c/inftrees.c): у каждого места отказа, которое ядро умеет
+ * назвать, свой код и свой текст — 10..16 добавлены, 6 и 8 исправлены (были
+ * «invalid distance code» и «invalid distances set», а zlib там говорит
+ * «invalid distance too far back» и «too many length or distance symbols»).
+ * Остаток приближения (назван в docs/DEBTS.md, долг D-4): код 1 покрывает
+ * четыре текста zlib (incorrect header check, unknown compression method,
+ * invalid window size, unknown header flags set), код 5 — неверный код в
+ * алфавите длин там, где набор без единой длины (zlib тогда отвечает
+ * «invalid code -- missing end-of-block»), код 4 — исчерпание входа (у zlib
+ * своего текста нет). */
 static const char *fsk_zlib_msg(int64_t code)
 {
     switch (code) {
@@ -22546,11 +22554,25 @@ static const char *fsk_zlib_msg(int64_t code)
     case 5:
         return "invalid code lengths set";
     case 6:
-        return "invalid distance code";
+        return "invalid distance too far back";
     case 7:
         return "incorrect data check";
     case 8:
+        return "too many length or distance symbols";
+    case 10:
+        return "invalid bit length repeat";
+    case 11:
+        return "invalid code lengths set";
+    case 12:
+        return "invalid literal/lengths set";
+    case 13:
         return "invalid distances set";
+    case 14:
+        return "invalid code -- missing end-of-block";
+    case 15:
+        return "invalid literal/length code";
+    case 16:
+        return "invalid distance code";
     default:
         return "unknown";
     }
@@ -31313,7 +31335,8 @@ struct gc_pack {
  * В minigit/kernel.h этих объявлений нет (как и sha1/crc32 выше): прототипы
  * дословно по docs/CONTRACT.md — результат в RAX, аргументы System V AMD64. */
 extern long delta_create(const void *base, uint64_t base_len,
-                         const void *target, uint64_t target_len, void *out);
+                         const void *target, uint64_t target_len, void *out,
+                         unsigned max_size);
 extern long pack_entry_delta(unsigned delta_len, unsigned distance,
                              const void *data, void *buf);
 
@@ -31366,6 +31389,39 @@ static int gc_item_cmp(const void *left, const void *right)
  * это не влияет: кандидаты в дельте проверяются сравнением байт
  * (delta_match_len), поэтому худший исход — менее выгодная дельта, а не
  * битый пак. */
+/* Предел вывода дельты — как у git (builtin/pack-objects.c, try_delta):
+ * max_size = trg_size/2 - the_hash_algo->rawsz (20 у SHA-1), затем уменьшение
+ * по глубине базы: max_size * (max_depth - src->depth) / (max_depth - ref_depth + 1),
+ * где ref_depth = 1 для цели, которая ещё не дельта, max_depth — pack.depth
+ * (у git умолчание 50). База окна у нас всегда целое тело, её глубина —
+ * bases[i].depth. Ядро (delta_create, src/delta.asm) обрывает построение, как
+ * только вывод перевалил за этот предел, и отвечает «дельты нет» — ровно как
+ * create_delta у git (diff-delta.c: outpos > max_size — NULL). Ноль — дельту
+ * не ищем вовсе (git: if (max_size == 0) return 0). */
+#define GC_DELTA_GIT_DEPTH 50       /* pack.depth у git (умолчание) */
+#define GC_DELTA_HASH_RAWSZ 20      /* the_hash_algo->rawsz у SHA-1 */
+
+static unsigned gc_delta_max_size(uint64_t trg_size, int base_depth)
+{
+    uint64_t max_size;
+    int depth = base_depth;
+
+    if (trg_size < 2 * GC_DELTA_HASH_RAWSZ)
+        return 0;
+    max_size = trg_size / 2 - GC_DELTA_HASH_RAWSZ;
+    if (depth < 0)
+        depth = 0;
+    if (depth >= GC_DELTA_GIT_DEPTH)
+        return 0;
+    max_size = max_size * (uint64_t)(GC_DELTA_GIT_DEPTH - depth)
+               / (uint64_t)GC_DELTA_GIT_DEPTH;
+    if (max_size == 0)
+        return 0;
+    if (max_size > 0xFFFFFFFFu)
+        max_size = 0xFFFFFFFFu;     /* R9D ядра — 32 бита */
+    return (unsigned)max_size;
+}
+
 static size_t gc_delta_try(const struct gc_base *bases, unsigned type,
                            const unsigned char *body, uint64_t len,
                            unsigned char *delta, unsigned char *best,
@@ -31378,6 +31434,7 @@ static size_t gc_delta_try(const struct gc_base *bases, unsigned type,
     if (len < GC_DELTA_MIN_SIZE || len > GC_DELTA_MAX_TARGET)
         return 0;
     for (i = 0; i < GC_DELTA_WINDOW; i++) {
+        unsigned max_size;
         long got;
 
         if (bases[i].body == NULL || bases[i].type != type)
@@ -31385,7 +31442,11 @@ static size_t gc_delta_try(const struct gc_base *bases, unsigned type,
         if (bases[i].len > GC_DELTA_MAX_BASE
             || bases[i].len > len * GC_DELTA_SIZE_RATIO)
             continue;
-        got = delta_create(bases[i].body, bases[i].len, body, len, delta);
+        max_size = gc_delta_max_size(len, bases[i].depth);
+        if (max_size == 0)
+            continue;
+        got = delta_create(bases[i].body, bases[i].len, body, len, delta,
+                           max_size);
         if (got <= 0 || (size_t)got > cap)
             continue;
         if (best_len == 0 || (size_t)got < best_len) {

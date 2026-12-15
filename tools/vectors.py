@@ -162,15 +162,25 @@ def emit_copies(offset, length):
     return bytes(out)
 
 
-def delta_model(base, target):
-    """Эталонная модель delta_create на Python (жадный поиск, порог 4 байта)."""
+def delta_model(base, target, max_size=0):
+    """Эталонная модель delta_create на Python (жадный поиск, порог 4 байта).
+
+    max_size — предел вывода, как у git create_delta (0 — предела нет):
+    перевалило за него — дельты нет (None). Сверка стоит в те же моменты, что
+    в ядре (src/delta.asm): после заголовка, после литералов, после копий и
+    после хвостовых литералов; равенство max_size дельте допустимо.
+    """
     if len(base) > DELTA_MAX_BASE:
         return None
     out = bytearray()
     out += varint_bytes(len(base))
     out += varint_bytes(len(target))
+    if max_size and len(out) > max_size:
+        return None
     if len(base) < DELTA_MIN_MATCH:
         out += insert_instr(target)
+        if max_size and len(out) > max_size:
+            return None
         return bytes(out)
     head = [-1] * 65536
     nxt = [-1] * len(base)
@@ -199,13 +209,19 @@ def delta_model(base, target):
         if best_len >= DELTA_MIN_MATCH:
             if pos > literal_start:
                 out += insert_instr(target[literal_start:pos])
+                if max_size and len(out) > max_size:
+                    return None
             out += emit_copies(best_pos, best_len)
+            if max_size and len(out) > max_size:
+                return None
             pos += best_len
             literal_start = pos
         else:
             pos += 1
     if literal_start < len(target):
         out += insert_instr(target[literal_start:])
+        if max_size and len(out) > max_size:
+            return None
     return bytes(out)
 
 
@@ -289,6 +305,27 @@ def delta_cases():
     ]
 
 
+def delta_max_cases():
+    """Предел вывода max_size (срез 50): (имя, база, цель, предел).
+
+    Предел берётся от самой дельты пары без предела: ровно длина (дельта
+    та же), длина - 1 (отказ), 1 (отказ уже на заголовке), 0 (предела нет).
+    """
+    picked = ("same", "insert_middle", "shift", "chain_depth")
+    out = []
+    for name, base, target in delta_cases():
+        if name not in picked:
+            continue
+        full = delta_model(base, target)
+        if full is None:
+            raise SystemExit("delta_max-модель: у пары %s нет дельты" % name)
+        limit = len(full)
+        for suffix, value in (("exact", limit), ("short", limit - 1),
+                              ("one", 1 if limit > 1 else 0), ("zero", 0)):
+            out.append(("%s_%s" % (name, suffix), base, target, value))
+    return out
+
+
 VARINT_CASES = [0, 1, 127, 128, 129, 16383, 16384, 0xFFFFFF, 0xFFFFFFFF]
 COPY_CASES = [(0, 1), (1, 1), (0x100, 0x100), (0x10000, 0x10000), (0x1000000, 0xFFFFFF), (0, 65536), (5, 12)]
 EMIT_CASES = [(0, 1), (5, 65536), (3, 70000), (0, 12)]
@@ -346,6 +383,7 @@ def delta_vectors():
         "match": MATCH_CASES,
         "hash": [(window, hash4(window)) for window in HASH_CASES],
         "create": cases,
+        "max": delta_max_cases(),
     }
 
 
@@ -396,6 +434,68 @@ def emit_huff(path):
 
 INFLATE_TEXT = b"Hello, World! " * 6
 INFLATE_PATTERN = bytes([(i * 11 + 5) & 0xFF for i in range(700)])
+
+# Порядок полей алфавита кодов длин (RFC 1951, раздел 3.2.7).
+_CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+
+def _canonical_codes(lens):
+    """Канонические коды Хаффмана: {символ: (код, длина)}; нулевые пропущены."""
+    big = max(lens) if lens else 0
+    counts = [0] * (big + 2)
+    for length in lens:
+        if length:
+            counts[length] += 1
+    code = 0
+    next_code = [0] * (big + 2)
+    for bits in range(1, big + 1):
+        code = (code + counts[bits - 1]) << 1
+        next_code[bits] = code
+    out = {}
+    for sym, length in enumerate(lens):
+        if length:
+            out[sym] = (next_code[length], length)
+            next_code[length] += 1
+    return out
+
+
+def _dyn_lengths(writer, lit_lens, dist_lens, cl_lens):
+    """Заголовок динамического блока и длины литералов/длин и расстояний.
+
+    cl_lens — 19 длин алфавита кодов длин (по символам 0..18), в заголовок
+    пишутся ВСЕ девятнадцать (HCLEN = 15). Длины литералов/длин и расстояний
+    пишутся по одной, без повторов 16/17/18: коды алфавита кодов длин дают
+    только значения 0..15, поэтому в cl_lens обязаны быть ненулевыми ровно
+    те длины, какие встречаются в наборах.
+    """
+    writer.bit(1)
+    writer.lsb(2, 2)
+    writer.lsb(len(lit_lens) - 257, 5)
+    writer.lsb(len(dist_lens) - 1, 5)
+    writer.lsb(19 - 4, 4)
+    for index in range(19):
+        writer.lsb(cl_lens[_CL_ORDER[index]], 3)
+    codes = _canonical_codes(cl_lens)
+    for value in list(lit_lens) + list(dist_lens):
+        code, width = codes[value]
+        writer.code(code, width)
+    return codes
+
+
+def _lens_list(nlen=257, **symbols):
+    """Длины литералов/длин: nlen нулей, затем пары s<символ>=длина."""
+    out = [0] * nlen
+    for key, value in symbols.items():
+        index = int(key[1:])
+        if index >= nlen:
+            raise SystemExit("символ %d не влезает в nlen %d" % (index, nlen))
+        out[index] = value
+    return out
+
+
+# Полный алфавит кодов длин: символы 0..15 четырёхбитными кодами. Годится для
+# любой длины 0..15 и полон по Крафту (16 * 2^-4 = 1).
+_CL16 = [4] * 16 + [0, 0, 0]
 
 
 class _BitWriter:
@@ -573,6 +673,20 @@ def inflate_cases():
     writer.code(0xC6, 8)
     bad_lit = writer.stream()
 
+    # Срез 50: тот же символ 286, но в ГОРЯЧЕМ цикле (вход длиннее восьми
+    # байт за символом): до правки ядра запись быстрой таблицы для символа
+    # 286 всё-таки клалась (cmp edi, 286; ja — 286 не «выше» 286), базой
+    # выходил ноль, и поток разбирался как конец блока — ошибка 7 (Adler-32)
+    # вместо «invalid literal/length code». Восемь литералов впереди держат
+    # горячему циклу запас входа, тридцать два байта за трейлером — тоже.
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(1, 2)
+    for byte in b"hot-lit-":
+        _fixed_emit_literal(writer, byte)
+    writer.code(0xC6, 8)
+    bad_lit_hot = writer.stream() + bytes([0x5A] * 32)
+
     writer = _BitWriter()
     writer.bit(1)
     writer.lsb(1, 2)
@@ -672,11 +786,78 @@ def inflate_cases():
     writer.lsb(0, 32)               # huff_decode дочитывает до длины 15
     dyn_cl_code_bad = writer.stream()
 
+    # Срез 50: наборы длин и коды разведены по zlib 1.3.1 (inflate.c и
+    # inftrees.c). Длины пишутся напрямую алфавитом кодов длин из 16
+    # четырёхбитных кодов (0..15) — он полон по Крафту и кодирует любую
+    # длину 0..15. Каждый поток сверен с zlib ниже: он обязан его отвергать
+    # (или принимать, если вектор положительный).
+    writer = _BitWriter()
+    _dyn_lengths(writer, _lens_list(s256=1), [0], _CL16)
+    writer.code(0, 1)               # код конца блока: единственный длины 1
+    dyn_eob_only = writer.stream(adler_of=b"")
+
+    writer = _BitWriter()
+    _dyn_lengths(writer, _lens_list(s0=2, s256=2), [0], _CL16)
+    dyn_lens_incomplete = writer.stream()
+
+    writer = _BitWriter()
+    _dyn_lengths(writer, _lens_list(s0=1, s1=1, s256=1), [0], _CL16)
+    dyn_lens_over = writer.stream()
+
+    writer = _BitWriter()
+    _dyn_lengths(writer, _lens_list(s0=1, s256=1), [2], _CL16)
+    dyn_dist_incomplete = writer.stream()
+
+    writer = _BitWriter()
+    _dyn_lengths(writer, _lens_list(s0=1, s256=1), [1, 1, 1], _CL16)
+    dyn_dist_over = writer.stream()
+
+    writer = _BitWriter()
+    writer.bit(1)
+    writer.lsb(2, 2)
+    writer.lsb(0, 5)                # 257 литералов
+    writer.lsb(0, 5)                # одно расстояние
+    writer.lsb(19 - 4, 4)           # HCLEN=15: все девятнадцать длин
+    cl_over = [0] * 19
+    cl_over[0] = cl_over[1] = cl_over[2] = 1    # три кода длины 1
+    for index in range(19):
+        writer.lsb(cl_over[_CL_ORDER[index]], 3)
+    dyn_cl_over = writer.stream()
+
+    writer = _BitWriter()
+    _dyn_lengths(writer, _lens_list(s0=1), [0], _CL16)
+    dyn_no_eob = writer.stream()
+
+    writer = _BitWriter()
+    _dyn_lengths(writer, _lens_list(s256=1), [0], _CL16)
+    writer.lsb(1, 1)                # биты «1» кода не образуют
+    writer.lsb(0, 32)               # huff_decode дочитывает до длины 15
+    dyn_lit_code_bad = writer.stream()
+
+    lit_lens = _lens_list(nlen=258, s0=1, s256=2, s257=2)
+    writer = _BitWriter()
+    _dyn_lengths(writer, lit_lens, [0], _CL16)
+    lit_codes = _canonical_codes(lit_lens)
+    for sym in (0, 257):            # литерал 0, затем длина 3 (символ 257)
+        code, width = lit_codes[sym]
+        writer.code(code, width)
+    writer.lsb(0, 32)               # расстояние разбирается при пустом наборе
+    dyn_dist_code_bad = writer.stream()
+
+    dyn_ok_hand = [("dyn_eob_only", dyn_eob_only, b"", 0)]
     dyn_bad = [
         ("dyn_hlit_bad", dyn_hlit_bad, 8),
         ("dyn_hdist_bad", dyn_hdist_bad, 8),
-        ("dyn_rep16_bad", dyn_rep16_bad, 8),
-        ("dyn_cl_code_bad", dyn_cl_code_bad, 5),
+        ("dyn_rep16_bad", dyn_rep16_bad, 10),
+        ("dyn_cl_code_bad", dyn_cl_code_bad, 11),
+        ("dyn_cl_over", dyn_cl_over, 11),
+        ("dyn_lens_incomplete", dyn_lens_incomplete, 12),
+        ("dyn_lens_over", dyn_lens_over, 12),
+        ("dyn_dist_incomplete", dyn_dist_incomplete, 13),
+        ("dyn_dist_over", dyn_dist_over, 13),
+        ("dyn_no_eob", dyn_no_eob, 14),
+        ("dyn_lit_code_bad", dyn_lit_code_bad, 15),
+        ("dyn_dist_code_bad", dyn_dist_code_bad, 16),
     ]
     for name, stream, _err in dyn_bad:
         try:
@@ -692,7 +873,7 @@ def inflate_cases():
         ("hand_fixed", hand_fixed, hand_expected, 0),
         ("hand_two_blocks", two_blocks, b"abcd", 0),
         ("zlib_fixed_ab", zlib_fixed, b"ab" * 16, 0),
-    ] + dyn_ok
+    ] + dyn_ok + dyn_ok_hand
     _check_inflate_ok(ok)
     bad = [
         ("hdr_short", b"\x78", 1),
@@ -707,8 +888,9 @@ def inflate_cases():
         ("trunc_fixed", hand_fixed[:-5], 4),
         ("trunc_adler", hand_fixed[:-2], 4),
         ("adler_bad", hand_fixed[:-1] + bytes([hand_fixed[-1] ^ 0xFF]), 7),
-        ("bad_lit_code", bad_lit, 5),
-        ("bad_dist_code", bad_dist, 5),
+        ("bad_lit_code", bad_lit, 15),
+        ("bad_dist_code", bad_dist, 16),
+        ("bad_lit_hot", bad_lit_hot, 15),
         ("dist_far", dist_far, 6),
         ("hot_dist_far", hot_dist_far, 6),
     ] + dyn_bad
@@ -2431,6 +2613,32 @@ def emit_delta(vectors, path):
         lines.append("    dq delta_target_%d" % index)
         lines.append("    dd %d" % len(target))
         lines.append("    dd 0")
+
+    # Срез 50: предел вывода max_size (delta_max_cases). Запись таблицы —
+    # 32 байта: база, длина базы, цель, длина цели, предел, добивка.
+    lines.append("")
+    lines.append("%%define DELTA_MAX_CASE_COUNT %d" % len(vectors["max"]))
+    for index, (_name, base, target, _limit) in enumerate(vectors["max"]):
+        lines.append("delta_max_base_%d:" % index)
+        blob = base if base else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+        lines.append("delta_max_target_%d:" % index)
+        blob = target if target else b"\x00"
+        for offset in range(0, len(blob), 16):
+            chunk = blob[offset:offset + 16]
+            lines.append("    db " + ", ".join("0x%02X" % byte for byte in chunk))
+    lines.append("")
+    lines.append("align 16")
+    lines.append("delta_max_table:")
+    for index, (_name, base, target, limit) in enumerate(vectors["max"]):
+        lines.append("    dq delta_max_base_%d" % index)
+        lines.append("    dd %d" % len(base))
+        lines.append("    dd 0")
+        lines.append("    dq delta_max_target_%d" % index)
+        lines.append("    dd %d" % len(target))
+        lines.append("    dd %d" % limit)
     lines.append("")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines))

@@ -1054,6 +1054,7 @@ _start:
     mov     rdx, [r15 + 16]
     mov     ecx, [r15 + 24]
     lea     r8, [delta_buf]
+    xor     r9d, r9d               ; предела вывода нет (max_size = 0)
     call    delta_create
     test    rax, rax
     jz      .dcr_fail
@@ -1087,6 +1088,7 @@ _start:
     lea     rdx, [delta_buf]
     mov     ecx, 4
     lea     r8, [delta_buf]
+    xor     r9d, r9d               ; предела вывода нет (max_size = 0)
     call    delta_create
     test    rax, rax
     jnz     .dl_fail
@@ -1105,6 +1107,7 @@ _start:
     lea     rdx, [dp_target]
     mov     ecx, DP_TARGET_LEN
     lea     r8, [delta_buf]
+    xor     r9d, r9d               ; предела вывода нет (max_size = 0)
     call    delta_create
     test    rax, rax
     jz      .dpack_fail
@@ -1216,6 +1219,7 @@ _start:
     mov     rdx, [r15 + 16]        ; цель
     mov     ecx, [r15 + 24]
     lea     r8, [delta_buf]
+    xor     r9d, r9d               ; предела вывода нет (max_size = 0)
     call    delta_create
     ; ожидаемая модель пары
     test    r12d, r12d
@@ -1279,6 +1283,7 @@ _start:
     mov     rdx, [r15 + 16]
     mov     ecx, [r15 + 24]
     lea     r8, [delta_out]        ; первая дельта — в отдельный буфер
+    xor     r9d, r9d               ; предела вывода нет (max_size = 0)
     call    delta_create
     test    rax, rax
     jz      .dru_fail
@@ -1294,6 +1299,7 @@ _start:
     mov     rdx, [r15 + 16]
     mov     ecx, [r15 + 24]
     lea     r8, [delta_buf]
+    xor     r9d, r9d               ; предела вывода нет (max_size = 0)
     call    delta_create
     test    rax, rax
     jz      .dru_fail
@@ -1327,6 +1333,126 @@ _start:
     mov     byte [rbx + r13], 'F'
     inc     r14d
 .dru_adv:
+    inc     r13d
+
+; --- DELTA: предел вывода max_size (срез 50, как у git create_delta) ---
+; Пара «shift» из delta_table (64 байта базы и цели, дельта с копиями и
+; литералами): сначала дельта без предела, затем четыре вызова с пределом.
+;   1) max_size = длине дельты  — дельта та же байт в байт (git: outpos >
+;      max_size — отказ, равенство допускается);
+;   2) max_size = длина - 1     — отказ (RAX = 0), байты буфера не в счёт;
+;   3) max_size = 1             — отказ: заголовок дельты уже длиннее;
+;   4) max_size = 0             — предел не задан, дельта как в первом вызове.
+; Пара берётся по индексу 10 (последняя в delta_table, «shift»).
+.delta_max_start:
+    lea     r15, [delta_table + 10 * 32]
+    ; 1) без предела: дельта есть, её длина запоминается в delta_len
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]
+    mov     ecx, [r15 + 24]
+    lea     r8, [delta_buf]
+    xor     r9d, r9d                 ; предела вывода нет
+    call    delta_create
+    test    rax, rax
+    jz      .dmx_f0
+    mov     [delta_len], rax
+    mov     byte [rbx + r13], '.'
+    jmp     .dmx_t2
+.dmx_f0:
+    ; дельты без предела нет — все пять проверок раздела провалены
+    mov     byte [rbx + r13], 'F'
+    mov     byte [rbx + r13 + 1], 'F'
+    mov     byte [rbx + r13 + 2], 'F'
+    mov     byte [rbx + r13 + 3], 'F'
+    mov     byte [rbx + r13 + 4], 'F'
+    add     r14d, 5
+    add     r13d, 5
+    jmp     .dmx_f5               ; конец раздела
+.dmx_t2:
+    inc     r13d
+    ; 2) предел ровно по длине дельты: дельта обязана совпасть байт в байт
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]
+    mov     ecx, [r15 + 24]
+    lea     r8, [delta_out]
+    mov     r9d, [delta_len]
+    call    delta_create
+    cmp     rax, [delta_len]
+    jne     .dmx_f1
+    lea     rdi, [delta_buf]
+    lea     rsi, [delta_out]
+    xor     ecx, ecx
+.dmx_cmp:
+    cmp     ecx, eax
+    jae     .dmx_t3
+    mov     r11b, [rdi + rcx]
+    cmp     r11b, [rsi + rcx]
+    jne     .dmx_f1
+    inc     ecx
+    jmp     .dmx_cmp
+.dmx_f1:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+    jmp     .dmx_t3
+.dmx_t3:
+    mov     byte [rbx + r13], '.'
+    inc     r13d
+    ; 3) предел на байт меньше длины дельты — отказ (RAX = 0)
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]
+    mov     ecx, [r15 + 24]
+    lea     r8, [delta_out]
+    mov     r9d, [delta_len]
+    dec     r9d
+    call    delta_create
+    test    rax, rax
+    jnz     .dmx_f2
+    mov     byte [rbx + r13], '.'
+    jmp     .dmx_t4
+.dmx_f2:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+    jmp     .dmx_t4
+.dmx_t4:
+    inc     r13d
+    ; 4) предел 1 байт: заголовок дельты (два varint) длиннее — отказ
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]
+    mov     ecx, [r15 + 24]
+    lea     r8, [delta_out]
+    mov     r9d, 1
+    call    delta_create
+    test    rax, rax
+    jnz     .dmx_f3
+    mov     byte [rbx + r13], '.'
+    jmp     .dmx_t5
+.dmx_f3:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+    jmp     .dmx_t5
+.dmx_t5:
+    inc     r13d
+    ; 5) предел 0 — предела нет: дельта та же, что в первом вызове
+    mov     rdi, [r15]
+    mov     esi, [r15 + 8]
+    mov     rdx, [r15 + 16]
+    mov     ecx, [r15 + 24]
+    lea     r8, [delta_out]
+    xor     r9d, r9d
+    call    delta_create
+    cmp     rax, [delta_len]
+    jne     .dmx_f4
+    mov     byte [rbx + r13], '.'
+    jmp     .dmx_f5
+.dmx_f4:
+    mov     byte [rbx + r13], 'F'
+    inc     r14d
+    jmp     .dmx_f5
+.dmx_f5:
     inc     r13d
 
 ; --- ДИНАМИЧЕСКИЙ ХАФФМАН: не хуже фиксированного и меньше данных ---
